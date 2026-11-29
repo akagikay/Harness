@@ -3936,9 +3936,13 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     font-size: 0.72rem;
     color: var(--text-dim);
 }
+/* A composer that cannot send anything must not look enabled. The chips keep
+   their pointer events on purpose: `pointer-events: none` also swallows the
+   tooltip that explains why they are dimmed, so a mouse user got no reason at all
+   (round-10 UX P2-9). The visible hint under the composer carries the message. */
 .starter-chip.disabled {
     opacity: 0.45;
-    pointer-events: none;
+    cursor: not-allowed;
 }
 button:disabled {
     cursor: not-allowed;
@@ -7262,4 +7266,30 @@ body[data-verbosity="compact"] .msg-footer-bar {
     color: #d8b4fe;
     border: 1px solid rgba(168, 85, 247, 0.35);
     font-weight: 600;
+}
+
+/* A focus ring for EVERY control, not just the permission card's buttons.
+   Round-10 UX P2-2: twelve rules still set `outline: none` (a mouse-friendly
+   default that silently removes the only keyboard affordance), and just two
+   controls had a `:focus-visible` ring. Keyboard users tabbing through the
+   composer, the settings panes and the file picker had no idea where they were.
+   `:focus-visible` keeps the mouse experience clean - a ring appears only for
+   keyboard/programmatic focus, which is exactly the case the trap produces. */
+:focus-visible {
+    outline: 2px solid var(--border-focus, rgba(96, 165, 250, 0.85));
+    outline-offset: 2px;
+}
+
+/* Respect the OS "reduce motion" setting. The pulsing approval badge has run
+   forever regardless, which is a real accessibility barrier (and the same block
+   covers every animation in the app in one place). */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+        scroll-behavior: auto !important;
+    }
 }

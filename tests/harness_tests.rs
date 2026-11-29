@@ -7073,8 +7073,8 @@ async fn test_permission_always_allow_is_honored_and_cleared() {
     assert!(!state.is_tool_allowed_for_session("ses-x", "read_file").await);
 
     // Resolving still reaches the waiter.
-    assert!(state.resolve_permission(&perm_id, true).await);
-    assert!(rx.await.unwrap(), "the approval must reach the loop");
+    assert!(state.resolve_permission(&perm_id, true, false).await);
+    assert!(rx.await.unwrap().approved, "the approval must reach the loop");
     assert!(
         state.permission_tool_for(&perm_id).await.is_none(),
         "a resolved request leaves no pending metadata"
@@ -7216,7 +7216,7 @@ async fn test_many_approved_permissions_do_not_abort_the_turn() {
         let mut approved = 0usize;
         while let Some(evt) = rx.recv().await {
             if let HarnessEvent::PermissionRequested { perm_id, .. } = evt {
-                approver_state.resolve_permission(&perm_id, true).await;
+                approver_state.resolve_permission(&perm_id, true, false).await;
                 approved += 1;
             }
         }
@@ -8939,7 +8939,7 @@ async fn test_a_permission_prompt_blocks_the_run_until_it_is_answered() {
     );
 
     // 2) Answering it releases the run.
-    assert!(runner_state.resolve_permission(&perm_id, true).await);
+    assert!(runner_state.resolve_permission(&perm_id, true, false).await);
     let result = tokio::time::timeout(Duration::from_secs(20), runner_handle)
         .await
         .expect("the run must finish once the prompt is answered")

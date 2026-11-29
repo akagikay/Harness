@@ -24,6 +24,19 @@ pub struct TurnCheckpoint {
     pub timestamp: String,
 }
 
+/// A human's answer to a permission prompt.
+///
+/// Carries "always allow" alongside the verdict so the agent loop can report how
+/// the prompt was actually answered. Round-10 UX P2-8: the waiter used to be a
+/// bare `bool`, so the `PermissionDecided` event had no way to say "approved -
+/// and for the rest of this session", and a REPLAYED approval rendered as a plain
+/// "Approved".
+#[derive(Debug, Clone, Copy)]
+pub struct PermissionAnswer {
+    pub approved: bool,
+    pub always_allow: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedPrompt {
     pub id: String,
@@ -452,7 +465,7 @@ pub struct AppState {
     pub registry: Arc<RwLock<PluginRegistry>>,
     pub sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     pub swarm_boards: Arc<RwLock<HashMap<String, SwarmBoard>>>,
-    pub pending_permissions: Arc<RwLock<HashMap<String, oneshot::Sender<bool>>>>,
+    pub pending_permissions: Arc<RwLock<HashMap<String, oneshot::Sender<PermissionAnswer>>>>,
     /// (tool, session) for each pending permission request, so an "always
     /// allow" decision can name the tool it applies to.
     pub pending_permission_meta: Arc<RwLock<HashMap<String, (String, String, Option<String>)>>>,
@@ -1353,7 +1366,7 @@ if !saved_conf.onboarded {
         roots
     }
 
-    pub async fn register_permission_waiter(&self, perm_id: String, tx: oneshot::Sender<bool>) {
+    pub async fn register_permission_waiter(&self, perm_id: String, tx: oneshot::Sender<PermissionAnswer>) {
         let mut lock = self.pending_permissions.write().await;
         lock.insert(perm_id, tx);
     }
@@ -1365,7 +1378,7 @@ if !saved_conf.onboarded {
         perm_id: String,
         session_id: String,
         tool: String,
-        tx: oneshot::Sender<bool>,
+        tx: oneshot::Sender<PermissionAnswer>,
     ) {
         self.register_permission_waiter_with_meta_and_path(
             perm_id, session_id, tool, None, tx,
@@ -1385,7 +1398,7 @@ if !saved_conf.onboarded {
         session_id: String,
         tool: String,
         path: Option<String>,
-        tx: oneshot::Sender<bool>,
+        tx: oneshot::Sender<PermissionAnswer>,
     ) {
         self.pending_permission_meta
             .write()
@@ -1403,7 +1416,7 @@ if !saved_conf.onboarded {
         self.pending_permission_meta.write().await.remove(perm_id);
     }
 
-    pub async fn resolve_permission(&self, perm_id: &str, approved: bool) -> bool {
+    pub async fn resolve_permission(&self, perm_id: &str, approved: bool, always_allow: bool) -> bool {
         let sender = {
             let mut lock = self.pending_permissions.write().await;
             lock.remove(perm_id)
@@ -1411,7 +1424,7 @@ if !saved_conf.onboarded {
         self.pending_permission_meta.write().await.remove(perm_id);
         match sender {
             Some(tx) => {
-                let _ = tx.send(approved);
+                let _ = tx.send(PermissionAnswer { approved, always_allow });
                 true
             }
             None => false,

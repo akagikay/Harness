@@ -952,3 +952,28 @@ time this round that a live check contradicted what the code "obviously" did
 5. **P2-7: onboarding copy still describes the pre-sandbox world** - step 3 says a `Project` folder was created "next to the harness executable", and `default_projects()` still `create_dir_all`s that folder beside the executable on every launch before the relocation moves the pointer, leaving litter in the build-output tree (verified live by the critic).
 6. **P2-8: a replayed `PermissionDecided` loses "always allow"** (`alwaysAllow=false` unconditionally), so it renders "Approved" instead of "Approved - always allowed".
 7. **P2-9: the composer's refusal reason is invisible to a mouse user** - the explanation lives in the disabled button's `title` (Chrome shows no tooltip on disabled controls) and the chips get `pointer-events: none`.
+
+### Closed since then (all verified live)
+
+| Item | Fix |
+|---|---|
+| P2-2 (rest) 12 `outline: none` rules, no `prefers-reduced-motion` | One global `:focus-visible` ring and one reduced-motion block at the end of the stylesheet. Verified live with real Tab presses: 22/22 controls reached by keyboard now show a 2px ring, including the composer textarea and the suggestion chips that previously had none |
+| P2-3 Escape | Closed in `6123ac3` (see above) |
+| P2-4 stale `collapsed` | Closed in `6123ac3` (see above) |
+| P2-5 no end-of-turn footer on a failed turn; orphaned pills read "Stopped" when they errored | A terminal `Error` draws a "Task failed" footer (verified live against a dead provider), and `finalizeOrphanedStreamStates` labels the pills `Failed` vs `Stopped` by outcome |
+| P2-6 the approval badge hid a live blocked agent in another session | The badge is machine-wide: it is re-seeded from `GET /api/permissions` when a session is opened and every 5s. Verified live: a prompt blocked in session A still shows "1 awaiting approval" while the user reads session B |
+| P2-7 onboarding copy + the `Project` folder created beside the executable on every launch | Onboarding step 3 names the real workspace, and `default_projects()` no longer pre-creates the seeded folder (verified live: no litter beside the exe, `<sandbox>/Project` is created as before) |
+| P2-8 a replayed `PermissionDecided` lost "always allow" | `PermissionAnswer` carries `always_allow` through the waiter channel into the event. Verified live: the persisted event is `{approved:true, always_allow:true}` |
+| P2-9 the composer's refusal reason is invisible to a mouse user | The hint is rendered (not only a tooltip on a disabled control), the send button carries a descriptive `aria-label`, and the chips keep `pointer-events` + `cursor: not-allowed` + their tooltip. Verified live in an unconfigured install |
+
+### Accepted, not fixed: P2-1 (readiness tests presence, not operability)
+
+A bogus key still reports ready and fails ~12s later. The server's definition
+(`has_usable_provider`) is about *presence* - a top-level key, a custom provider,
+or a keyless local endpoint - and the inverse mismatch the critic described (a
+keyless local model looking unconfigured) is now closed because readiness comes
+from the server rather than the client. Probing operability ahead of every send
+would add a network round trip to the composer and would mislabel an offline
+install, so the honest behaviour is what is there now: readiness is presence, and
+a failure is terminal and legible (error card + "Task failed" footer). Recorded
+rather than fixed.

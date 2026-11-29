@@ -1059,7 +1059,10 @@ pub async fn decide_permission(
         }
     }
 
-    if state.resolve_permission(&perm_id, payload.approved).await {
+    if state
+        .resolve_permission(&perm_id, payload.approved, payload.always_allow)
+        .await
+    {
         return Ok(Json(serde_json::json!({
             "status": "resolved",
             "approved": payload.approved,

@@ -753,10 +753,14 @@ impl HarnessConfig {
 }
 
 fn default_projects() -> Vec<Project> {
-    // The default project is a `Project` folder beside the harness executable, so a
-    // fresh install never points at whatever directory the binary was launched from.
+    // The default project is *seeded* as a `Project` folder beside the harness
+    // executable, so a fresh install never points at whatever directory the binary
+    // was launched from. It is deliberately NOT created here: on every launch
+    // `relocate_default_project_into_sandbox` moves the pointer inside the sandbox
+    // and creates that folder, so pre-creating the seeded path left an empty
+    // `Project` directory in the build-output tree on every single run (round-10
+    // UX P2-7, verified live by the critic).
     let project_dir = default_project_path();
-    let _ = std::fs::create_dir_all(&project_dir);
     vec![
         Project {
             id: "project".to_string(),

@@ -28,6 +28,12 @@ pub enum HarnessEvent {
         perm_id: String,
         tool: String,
         approved: bool,
+        /// Whether the decision was "approve & always allow", so a REPLAYED prompt
+        /// renders the same way the live one did. Round-10 UX P2-8: the client
+        /// passed `alwaysAllow=false` unconditionally, so a replayed always-allow
+        /// approval read "Approved" instead of "Approved - always allowed".
+        #[serde(default)]
+        always_allow: bool,
         /// Why it was not approved: "timeout" (no answer within 120s), "stopped"
         /// (the user stopped the turn), or None for a plain denial. A timeout or a
         /// stop is NOT a denial, and telling the user they denied something they

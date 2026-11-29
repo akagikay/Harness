@@ -1335,6 +1335,10 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     syncSidebarToggleLabel();
     window.addEventListener('resize', syncSidebarToggleLabel);
+    // Keep the "N awaiting approval" badge truthful machine-wide: a run blocked on a
+    // prompt in a session the user is not looking at must still be visible, and the
+    // local set is rebuilt from the server every few seconds (round-10 UX P2-6).
+    setInterval(() => { seedPermissionsFromServer(); }, 5000);
     if (btnSidebarToggle) btnSidebarToggle.addEventListener('click', toggleSidebar);
     if (btnExpandSidebar) btnExpandSidebar.addEventListener('click', toggleSidebar);
     if (btnMobileSidebar) btnMobileSidebar.addEventListener('click', toggleSidebar);
@@ -4787,8 +4791,9 @@ function startNewConversation(knowledgeMode = false) {
     }
     renderProjectsList();
     streamContainer.innerHTML = '';
-    // Any outstanding approval belonged to the stream we just discarded.
-    clearAllPendingPermissions();
+    // The approvals still outstanding on the SERVER are not affected by opening a
+    // different chat, so the badge must stay machine-wide (round-10 UX P2-6).
+    refreshPermissionBadge();
     if (welcomeCanvas) {
         welcomeCanvas.style.display = 'flex';
         streamContainer.appendChild(welcomeCanvas);
@@ -6172,11 +6177,17 @@ async function forkCurrentSession(turnId = null) {
     }
 }
 
-function finalizeOrphanedStreamStates() {
+/// Settle any tool pill the stream was still showing as active.
+///
+/// `outcome` names why: a turn that ended on its own ("stopped", e.g. a user Stop
+/// or a reload) versus one that FAILED. Round-10 UX P2-5: both used to render
+/// "Stopped", so a model that died mid-tool was reported as user-stopped.
+function finalizeOrphanedStreamStates(outcome = 'stopped') {
     if (!streamContainer) return;
+    const label = outcome === 'failed' ? 'Failed' : 'Stopped';
     streamContainer.querySelectorAll('.tool-status-pill.running, .tool-status-pill.retrying').forEach(pill => {
         pill.className = 'tool-status-pill interrupted';
-        pill.textContent = 'Stopped';
+        pill.textContent = label;
         const card = pill.closest('.tool-card');
         if (card && !card.dataset.success) {
             card.dataset.success = 'false';
@@ -6189,8 +6200,10 @@ function finalizeOrphanedStreamStates() {
 
 function replayHistoryEvents(events) {
     streamContainer.innerHTML = '';
-    // Any outstanding approval belonged to the stream we just discarded.
-    clearAllPendingPermissions();
+    // Opening a session does not resolve anything on the server: rebuild the badge
+    // from `/api/permissions` so a prompt still waiting in ANOTHER session keeps
+    // showing (round-10 UX P2-6).
+    refreshPermissionBadge();
     activeReasoningDrawer = null;
     activeMessageBox = null;
     activeTurnId = null;
@@ -6449,7 +6462,10 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'PermissionDecided':
-            updatePermissionPromptDecision(data.perm_id, data.approved, false, data.reason);
+            // Always-allow must survive a replay: the client used to hardcode
+            // `false`, so a replayed "approve & always allow" read as a plain
+            // "Approved" (round-10 UX P2-8).
+            updatePermissionPromptDecision(data.perm_id, data.approved, !!data.always_allow, data.reason);
             break;
 
         case 'ToolCallStarted':
@@ -6539,16 +6555,14 @@ function handleHarnessEvent(event, isReplay = false) {
 
         case 'Error':
             appendSystemError(data.message || '');
-            finalizeOrphanedStreamStates();
+            // A terminal Error is an end of turn: draw the footer so the stream is
+            // visibly over, exactly like a completed run (round-10 UX P2-5).
+            finishSessionWithError(data.message || '', isReplay);
             // A terminal Error means the turn is over, so any pending approval is
             // dead with it. Without this the top bar kept claiming "N awaiting
             // approval" for a prompt the agent had abandoned, and its Approve click
             // 404'd against an already-finished session.
             clearAllPendingPermissions();
-            if (!isReplay) {
-                updateComposerReadiness();
-                setSessionRunning(false);
-            }
             break;
 
         case 'SessionCompleted':
@@ -7630,6 +7644,35 @@ function pendingPermissionCount() {
     return __pendingPerms.size;
 }
 
+/// Re-seed the outstanding-approval set from the server.
+///
+/// Round-10 UX P2-6: the badge was per-VIEW. `__pendingPerms` is a global set, but
+/// it was cleared whenever the user merely opened another session, so an agent
+/// frozen on a prompt in session A showed no badge while the user read session B -
+/// nothing anywhere said a run was blocked, and the only way back to it was to
+/// remember which chat it was. `/api/permissions` is the machine-wide truth (it
+/// carries each prompt's session id), so the badge is rebuilt from it.
+async function seedPermissionsFromServer() {
+    try {
+        const res = await fetch('/api/permissions');
+        if (!res.ok) return;
+        const data = await res.json();
+        const pending = Array.isArray(data.pending) ? data.pending : [];
+        const ids = pending.map(p => p && p.perm_id).filter(Boolean);
+        const unchanged = ids.length === __pendingPerms.size && ids.every(id => __pendingPerms.has(id));
+        if (unchanged) return; // no churn: keeps the badge from flickering
+        __pendingPerms.clear();
+        ids.forEach(id => __pendingPerms.add(id));
+        syncPermissionBadge();
+    } catch (_) {}
+}
+
+/// Rebuild the badge from the server instead of trusting the local set.
+function refreshPermissionBadge() {
+    __pendingPerms.clear();
+    seedPermissionsFromServer();
+}
+
 window.decidePermission = async function(permId, approved, alwaysAllow = false) {
     try {
         const res = await fetch(`/api/permissions/${permId}/decision`, {
@@ -7670,6 +7713,29 @@ function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, r
         card.removeAttribute('data-pending');
         card.setAttribute('aria-live', 'off');
         card.setAttribute('data-decided', '1');
+    }
+}
+
+/// End-of-turn marker for a turn that FAILED.
+///
+/// `SessionCompleted` draws one, so a successful run is visibly over; a terminal
+/// `Error` used to draw only the red error card and no footer, so the stream just
+/// stopped with no "this run is over" marker (round-10 UX P2-5). The pill state is
+/// finalised first so the footer sits under a settled stream.
+function finishSessionWithError(message, isReplay = false) {
+    finalizeOrphanedStreamStates('failed');
+    const footerBar = document.createElement('div');
+    footerBar.className = 'msg-footer-bar msg-footer-bar-error';
+    footerBar.innerHTML = isReplay
+        ? `<span>Task failed</span>`
+        : `<span>Task failed</span><span>&#183;</span><span>just now</span>`;
+    streamContainer.appendChild(footerBar);
+    if (!isReplay) {
+        updateComposerReadiness();
+        if (swarmCoordinator) swarmCoordinator.status = 'failed';
+        setSessionRunning(false);
+        scheduleSwarmStateSync();
+        fetchSessions();
     }
 }
 
@@ -8234,6 +8300,14 @@ function updateComposerReadiness() {
     const ready = isComposerReady();
     if (btnSubmit) {
         btnSubmit.disabled = !ready;
+        // The reason must reach a MOUSE user too: Chrome shows no tooltip on a
+        // disabled button, so "why is Send dead?" had no visible answer anywhere
+        // (round-10 UX P2-9). The hint below is the visible one; this is the
+        // accessible name for the disabled control.
+        btnSubmit.setAttribute(
+            'aria-label',
+            ready ? 'Send (Enter)' : 'Send (unavailable: configure a provider in Settings)',
+        );
         btnSubmit.title = ready
             ? 'Send (Enter)'
             : 'Configure a provider (Settings → AI Providers) before sending prompts.';

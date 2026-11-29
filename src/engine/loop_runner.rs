@@ -1398,6 +1398,7 @@ impl AgentLoopRunner {
                                         perm_id: perm_id.clone(),
                                         tool: tool_name.clone(),
                                         approved: false,
+                                        always_allow: false,
                                         reason: Some("stopped".to_string()),
                                     }).await;
                                     return Err("Stopped while awaiting approval.".to_string());
@@ -1405,7 +1406,11 @@ impl AgentLoopRunner {
                                 d = tokio::time::timeout(Duration::from_secs(120), perm_rx) => d,
                             };
                             let approved = match &decision {
-                                Ok(Ok(true)) => true,
+                                Ok(Ok(a)) => a.approved,
+                                _ => false,
+                            };
+                            let always_allow = match &decision {
+                                Ok(Ok(a)) => a.always_allow,
                                 _ => false,
                             };
                             let timed_out = matches!(&decision, Err(_));
@@ -1428,6 +1433,7 @@ impl AgentLoopRunner {
                                 perm_id,
                                 tool: tool_name.clone(),
                                 approved,
+                                always_allow,
                                 reason,
                             }).await;
 
