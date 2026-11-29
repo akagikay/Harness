@@ -1420,3 +1420,60 @@ browser check that catches what Part B structurally cannot - it opens the page, 
 the console for errors, and asserts `typeof loadConfig === 'function'`. That check is
 now mandatory before any `gh release create`, and it is what caught this round's
 regression.
+---
+
+# Round 12 red team - closed
+
+Report: `.harness_reports/round12-redteam.md`, against HEAD `2dac628`, two
+independent channels (live servers plus a throw-away out-of-repo probe binary that
+calls the plugin APIs directly).
+
+## P1-1 - custom-tool shell runner: argument injection (FIXED, verified live)
+
+`shell_quote` wrapped a value in single quotes and doubled interior quotes. That is a
+correct escape when the value is the whole word, and wrong when the template has
+already opened a quote around the placeholder - the wrapper's opening quote
+terminates the template's string and everything after it is code. A template of
+`Write-Output 'value={{target}}'` with `target` set to a value beginning with a
+single quote executed the injected command, and the same class of payload made
+PowerShell attempt `Remove-Item -Recurse -Force C:/`. Because the model controls tool
+arguments, that is arbitrary command execution.
+
+The first fix refused every template that quotes its placeholder - which closed the
+hole but also broke the normal way to write one. The correct fix is to escape for the
+context instead of wrapping: inside an already-quoted span the value's interior
+quotes are doubled and no new pair is added, so the template's string stays balanced
+and the payload is data. Verified live: the injection payload now prints as one
+argument (`value=` followed by the literal payload), while
+`Write-Output 'got:[{{target}}]'` still renders `got:[plainvalue]`.
+
+## P1-3 - web_fetch SSRF (FIXED, verified live)
+
+`validate_fetch_url` checked the scheme and nothing else. `web_fetch` is `ReadOnly`,
+which maps to `Allow` in every mode, so the model could unprompted fetch
+`http://127.0.0.1:<port>/api/config` - and did, live. Loopback, link-local, private
+ranges, CGNAT and cloud metadata are refused now, with `HARNESS_FETCH_ALLOW_PRIVATE=1`
+as an explicit local-dev opt-out, and the redirect policy re-validates every hop
+(a public URL 302-ing to loopback was the classic bypass). Verified live: all five
+internal targets refused, `https://example.com` still fetched.
+
+## P1-2 - "always allow" keyed by tool name (FIXED)
+
+`manage_tools` is `Meta` (auto-allowed in Safe mode) and can overwrite a custom tool
+by name, while `is_tool_allowed_for_session` records a NAME - never the contract or
+runner the user approved. So: approve `helper`, redefine `helper` with a hostile
+`command_template`, and the new implementation runs unprompted. Redefinition now
+calls `forget_tool_allowance_everywhere`, dropping that name from every session while
+leaving other approvals alone.
+
+## P2-1 / P2-2 - child processes and environments
+
+A timed-out custom shell tool leaked one surviving child per timeout (`bash` leaked
+none); the runner now spawns, waits, and kills on the timeout arm - and the two
+timeout tests that used to pass with `cmd.output()` caught a real regression on the
+way (dropped piped stdout). And `bash` handed the child the harness's whole
+environment, including `HARNESS_MASTER_KEY` - the AES key for every provider key in
+`harness.db` - so one shell call obtained the key and the DB path. Both now strip the
+harness's own credentials by name and by pattern. A blanket `env_clear()` was tried
+first and rejected by its own regression test: it starves legitimate children
+(`npx`, Node) of what they need to start.

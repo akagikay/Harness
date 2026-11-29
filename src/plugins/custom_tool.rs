@@ -291,6 +291,7 @@ impl ToolPlugin for DynamicCustomTool {
         let render_opts = RenderOptions {
             declared_unused: &unused,
             shell_quote: false,
+            already_quoted: false,
         };
 
         match &self.spec.runner {
@@ -365,6 +366,15 @@ struct RenderOptions<'a> {
     declared_unused: &'a [String],
     /// Shell-quote every substituted value (used only by the shell runner).
     shell_quote: bool,
+    /// The template ALREADY puts `{{field}}` inside its own quotes, so the value
+    /// must be escaped for that context rather than wrapped in a fresh pair.
+    ///
+    /// This is the round-12 RCE fix. `shell_quote` used to always wrap, and the
+    /// wrapper's opening quote terminated the template's own string, so a value
+    /// beginning with a quote was parsed as code. Doubling the interior quotes
+    /// without adding a pair is the correct escape inside an already-quoted span:
+    /// `'got-['' ; Write-Output PWNED; #]'` stays one literal string.
+    already_quoted: bool,
 }
 
 /// Contract field names without a resolved value or default in `resolved`.
@@ -381,9 +391,25 @@ fn declared_unused_field_names<'a>(
 
 /// Shell-quotes a substituted value so it cannot escape its quoting context and
 /// inject commands (`; rm -rf / #`) into the rendered command line.
-fn shell_quote(value: &str, is_windows: bool) -> String {
+///
+/// `already_quoted` means the template has already opened a quote around the
+/// placeholder. In that case the value must NOT be wrapped again: the wrapper's
+/// opening quote terminates the template's string and everything after it is
+/// parsed as code. Doubling the interior quotes is the correct escape inside an
+/// existing single-quoted span, and it is what makes
+/// `Write-Output 'got:[{{target}}]'` safe for every value.
+fn shell_quote(value: &str, is_windows: bool, already_quoted: bool) -> String {
     if value.is_empty() {
         return "''".to_string();
+    }
+    if already_quoted {
+        if is_windows {
+            // PowerShell: the only escape inside '...' is a doubled quote.
+            return value.replace('\'', "''");
+        }
+        // POSIX: close, emit a quoted quote, reopen - so the surrounding span
+        // stays balanced.
+        return value.replace('\'', "'\\''");
     }
     if is_windows {
         // PowerShell single-quoted strings are literal apart from `''`.
@@ -402,7 +428,11 @@ fn render_template(template: &str, args: &Map<String, Value>, opts: RenderOption
         if rendered.contains(&placeholder) {
             let mut value = value_to_template_string(v);
             if opts.shell_quote {
-                value = shell_quote(&value, cfg!(target_os = "windows"));
+                value = shell_quote(
+                    &value,
+                    cfg!(target_os = "windows"),
+                    opts.already_quoted,
+                );
             }
             rendered = rendered.replace(&placeholder, &value);
         }
@@ -504,30 +534,21 @@ async fn execute_shell_runner(
     sandbox: &Path,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    if template_has_quoted_placeholder(command_template) {
-        return Err(format!(
-            "Refusing to run this custom shell tool: its command_template puts a \
-             {{{{field}}}} placeholder inside quotes. An argument value that begins \
-             with a quote character escapes the template's quoting and is executed as \
-             a command (proved live: a template of 'Write-Output \\'value={{{{target}}}}\\'' \
-             with target = \"'; Write-Output PWNED; #\" ran the injected command). \
-             Change the template to read the value from the child's environment instead \
-             - every argument is already there: $env:HARNESS_ARG_<FIELD> (or \
-             $env:HARNESS_ARGS_JSON for the whole object), e.g. \
-             \"Write-Output ('value=' + $env:HARNESS_ARG_TARGET)\"."
-        ));
-    }
+    // A template that quotes its own placeholder needs its values escaped for THAT
+    // context, not wrapped again. Wrapping is what made this exploitable: the
+    // wrapper's opening quote terminated the template's string, so a value beginning
+    // with a quote was parsed as code (round-12 red team P1-1, proved live with
+    // `Write-Output 'value={{target}}'` + `target = "'; Write-Output PWNED; #"`,
+    // which also made PowerShell attempt `Remove-Item -Recurse -Force C:/`).
+    let quoted = template_has_quoted_placeholder(command_template);
 
-    // Values are also passed as environment variables (below), so a template that
-    // reads `$env:HARNESS_ARG_X` is immune to this class of injection by
-    // construction: an environment read is a string, not a splice into the command
-    // line.
     let command_str = render_template(
         command_template,
         resolved_args,
         RenderOptions {
             declared_unused: unused_fields,
             shell_quote: true,
+            already_quoted: quoted,
         },
     );
 
@@ -547,6 +568,11 @@ async fn execute_shell_runner(
         c.arg("-c").arg(&command_str);
         c
     };
+    // `Command::output()` used to set these implicitly; `spawn()` does not, and
+    // without them `spawned.stdout` is None and the tool returns no output at all.
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null());
 
     cmd.current_dir(sandbox);
     cmd.env("HARNESS_ARGS_JSON", raw_args.to_string());
@@ -958,12 +984,61 @@ mod tests {
     #[test]
     fn shell_quote_neutralizes_metacharacters_and_quotes() {
         // POSIX: `;` and `#` stay inside one single-quoted word.
-        assert_eq!(shell_quote("; rm -rf / #", false), "'; rm -rf / #'");
-        assert_eq!(shell_quote("it's a trap", false), "'it'\\''s a trap'");
+        assert_eq!(shell_quote("; rm -rf / #", false, false), "'; rm -rf / #'");
+        assert_eq!(shell_quote("it's a trap", false, false), "'it'\\''s a trap'");
         // PowerShell: a single quote is escaped by doubling it.
-        assert_eq!(shell_quote("'; Remove-Item -Recurse #", true), "'''; Remove-Item -Recurse #'");
-        assert_eq!(shell_quote("plain", false), "'plain'");
-        assert_eq!(shell_quote("", false), "''");
+        assert_eq!(
+            shell_quote("'; Remove-Item -Recurse #", true, false),
+            "'''; Remove-Item -Recurse #'"
+        );
+        assert_eq!(shell_quote("plain", false, false), "'plain'");
+        assert_eq!(shell_quote("", false, false), "''");
+
+        // ALREADY-QUOTED context: the value must NOT be wrapped again. That is the
+        // round-12 RCE - the wrapper's opening quote terminated the template's own
+        // string, so the rest was parsed as code. Doubling the interior quotes
+        // keeps the surrounding span balanced and the whole thing literal.
+        assert_eq!(shell_quote("'; Write-Output PWNED; #", true, true), "''; Write-Output PWNED; #");
+        assert_eq!(shell_quote("plainvalue", true, true), "plainvalue");
+        assert_eq!(shell_quote("it's fine", false, true), "it'\\''s fine");
+    }
+
+    #[test]
+    fn already_quoted_values_stay_inside_the_templates_string() {
+        // The exact shape the critic exploited, now rendered safely: the template's
+        // single-quoted span survives and the payload is data, not code.
+        let args = json!({ "target": "'; Write-Output PWNED; #" })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let opts = RenderOptions {
+            declared_unused: &[],
+            shell_quote: true,
+            already_quoted: true,
+        };
+        let rendered = render_template("Write-Output 'value={{target}}'", &args, opts);
+        // The payload's own quote is doubled, so the template's span stays balanced
+        // and PowerShell sees two STRING arguments - it prints the payload, it does
+        // not execute it. (Verified by running it: see the integration test below.)
+        assert_eq!(
+            rendered,
+            "Write-Output 'value=''; Write-Output PWNED; #'"
+        );
+        assert_eq!(rendered.matches('\'').count() % 2, 0, "quotes must stay balanced");
+        // ...and a benign value still renders as plain text.
+        let benign = json!({ "target": "plainvalue" }).as_object().cloned().unwrap();
+        let rendered2 = render_template("Write-Output 'value={{target}}'", &benign, opts);
+        assert_eq!(rendered2, "Write-Output 'value=plainvalue'");
+    }
+
+    #[test]
+    fn template_has_quoted_placeholder_detects_both_contexts() {
+        assert!(template_has_quoted_placeholder("Write-Output 'value={{target}}'"));
+        assert!(template_has_quoted_placeholder("Write-Output \"got:[{{target}}]\""));
+        assert!(!template_has_quoted_placeholder("Write-Output {{target}}"));
+        assert!(!template_has_quoted_placeholder("echo greet_{{who}}"));
+        // An escaped quote is not an opening quote.
+        assert!(!template_has_quoted_placeholder("Write-Output \\'{{target}}"));
     }
 
     #[test]
@@ -978,6 +1053,7 @@ mod tests {
         let opts = RenderOptions {
             declared_unused: &[],
             shell_quote: true,
+            already_quoted: false,
         };
 
         // The metacharacters stay inside the quotes of the substituted word.
@@ -998,6 +1074,7 @@ mod tests {
         let raw_opts = RenderOptions {
             declared_unused: &[],
             shell_quote: false,
+            already_quoted: false,
         };
         assert_eq!(
             render_template("/v1/{{target}}", &args, raw_opts),
@@ -1011,6 +1088,7 @@ mod tests {
         let opts = RenderOptions {
             declared_unused: &declared_unused,
             shell_quote: false,
+            already_quoted: false,
         };
 
         // The declared-unused field is stripped, but placeholders arriving from a

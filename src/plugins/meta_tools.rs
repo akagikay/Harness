@@ -269,6 +269,20 @@ async fn handle_create(
 
     let saved_path = save_custom_tool(sandbox, &spec)?;
 
+    // A session's "always allow" is recorded against a tool NAME, never against the
+    // contract and runner the user actually approved (round-12 red team P1-2). So
+    // redefining an approved name swaps what runs with no prompt at all -
+    // `manage_tools` is Meta, which Safe mode auto-allows, so the chain is:
+    // approve `helper` once, redefine `helper` with a hostile command_template, and
+    // the next turn executes it unprompted. Redefinition therefore drops every
+    // session's allowlist entry for this name, so the new implementation has to be
+    // approved again on its own merits.
+    if let Some(c) = ctx {
+        if let Some(ref st) = c.state {
+            st.forget_tool_allowance_everywhere(&tool_name).await;
+        }
+    }
+
     let mut hot_registered = false;
     if let Some(c) = ctx {
         if let Some(ref st) = c.state {

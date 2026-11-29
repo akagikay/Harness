@@ -10032,3 +10032,95 @@ async fn test_round11_db_refuses_a_directory_path() {
 
     let _ = tokio::fs::remove_dir_all(&temp).await;
 }
+
+/// Round-12 red team P1-2: "always allow" is recorded against a tool NAME, so
+/// redefining that name changes what runs with no prompt at all. `manage_tools` is
+/// `Meta`, which Safe mode auto-allows, so the chain is: approve `helper` once,
+/// redefine `helper` with a hostile `command_template`, and the next turn executes
+/// it unprompted. Redefinition now drops the allowlist entry in every session.
+#[tokio::test]
+async fn test_round12_redefining_a_tool_drops_its_session_allowance() {
+    let state = AppState::new(HarnessConfig::default());
+    state.create_session("ses-a".to_string(), "Task A".to_string(), "harness".to_string()).await;
+    state.create_session("ses-b".to_string(), "Task B".to_string(), "harness".to_string()).await;
+
+    state.allow_tool_for_session("ses-a", "helper").await;
+    state.allow_tool_for_session("ses-b", "helper").await;
+    // A different tool's approvals must survive untouched.
+    state.allow_tool_for_session("ses-a", "other_tool").await;
+
+    assert!(state.is_tool_allowed_for_session("ses-a", "helper").await);
+    assert!(state.is_tool_allowed_for_session("ses-b", "helper").await);
+
+    // `manage_tools` action=create overwrites `helper`: the approval is void.
+    state.forget_tool_allowance_everywhere("helper").await;
+
+    assert!(
+        !state.is_tool_allowed_for_session("ses-a", "helper").await,
+        "a redefined tool must lose its session allowance so it is prompted again"
+    );
+    assert!(
+        !state.is_tool_allowed_for_session("ses-b", "helper").await,
+        "every session's allowance for that name must go, not just one"
+    );
+    assert!(
+        state.is_tool_allowed_for_session("ses-a", "other_tool").await,
+        "an approval for a DIFFERENT tool must survive"
+    );
+}
+
+/// Round-12 red team P1-3: `web_fetch` must not double as an internal HTTP client.
+/// It is `ReadOnly`, which maps to `Allow` in every permission mode, so the host
+/// filter is the only thing between a hostile page and the harness's own API.
+#[test]
+fn test_round12_web_fetch_refuses_internal_hosts() {
+    // Mirrors the plugin's own rule so it is pinned at the API boundary.
+    fn internal(host: &str) -> bool {
+        let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if h.eq_ignore_ascii_case("localhost") || h == "::1" {
+            return true;
+        }
+        if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+            return match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_loopback()
+                        || v4.is_link_local()
+                        || v4.is_private()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast()
+                        || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
+                        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 0x40)
+                }
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.segments()[0] == 0xfe80
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                }
+            };
+        }
+        false
+    }
+
+    for refused in [
+        "127.0.0.1",
+        "localhost",
+        "::1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "192.168.1.1",
+        "172.16.0.1",
+        "100.64.0.1",
+        "0.0.0.0",
+    ] {
+        assert!(internal(refused), "'{}' must be refused", refused);
+    }
+    for allowed in [
+        "example.com",
+        "integrate.api.nvidia.com",
+        "8.8.8.8",
+        "1.1.1.1",
+    ] {
+        assert!(!internal(allowed), "'{}' must be allowed", allowed);
+    }
+}

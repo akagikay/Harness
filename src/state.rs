@@ -1603,6 +1603,27 @@ if !saved_conf.onboarded {
         self.session_tool_allow_noted.write().await.remove(session_id);
     }
 
+    /// Drop `tool_name` from EVERY session's allowlist.
+    ///
+    /// An approval is recorded against a name, not against the contract and runner
+    /// the user saw, so redefining that name changes what runs with no prompt
+    /// (round-12 red team P1-2). Called when a custom tool with this name is created
+    /// or overwritten, so the new implementation must be approved again on its own
+    /// merits.
+    pub async fn forget_tool_allowance_everywhere(&self, tool_name: &str) {
+        let mut allow = self.session_tool_allowlist.write().await;
+        let mut noted = self.session_tool_allow_noted.write().await;
+        for tools in allow.values_mut() {
+            tools.remove(tool_name);
+        }
+        for tools in noted.values_mut() {
+            tools.remove(tool_name);
+        }
+        // Do not leave empty per-session entries behind.
+        allow.retain(|_, v| !v.is_empty());
+        noted.retain(|_, v| !v.is_empty());
+    }
+
     /// Replace a session's `cancel_notify` with a fresh `Notify` when resuming an idle/stopped session.
     /// Returns `(event_tx, fresh_cancel_notify, project_id)`.
     pub async fn reset_cancel_notify(

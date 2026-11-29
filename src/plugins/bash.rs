@@ -89,6 +89,42 @@ async fn execute_shell(
         c
     };
 
+    // The child must not inherit the harness's own credentials. Round 12 measured it
+    // live: a single `bash` call read `HARNESS_MASTER_KEY` (the AES key for every
+    // provider key in harness.db) straight out of `$env:`, along with
+    // `MODEL_API_KEY`, `MODEL_API_BASE` and `HARNESS_AUTH_TOKEN` - so one shell call
+    // obtains both the key and the DB path and can decrypt the lot. The tool's own
+    // description says it is "NOT sandboxed, full privileges", which is honest about
+    // reading files; it never mentioned that every credential arrives for free.
+    //
+    // A blanket `env_clear()` was tried for MCP and rejected - it starves legitimate
+    // children (`npx`, Node) of what they need to start - so this is the same
+    // targeted denylist instead: the harness's own secrets leave, the environment a
+    // shell actually needs (PATH, SystemRoot, TEMP, USERPROFILE) stays.
+    const SECRET_ENV: &[&str] = &[
+        "HARNESS_AUTH_TOKEN",
+        "HARNESS_MASTER_KEY",
+        "MODEL_API_KEY",
+        "MODEL_API_BASE",
+        "TINYFISH_API_KEY",
+    ];
+    for name in SECRET_ENV {
+        cmd.env_remove(name);
+    }
+    for (name, _) in std::env::vars() {
+        let upper = name.to_ascii_uppercase();
+        let looks_secret = upper.ends_with("API_KEY")
+            || upper.ends_with("_TOKEN")
+            || upper.ends_with("SECRET")
+            || upper.ends_with("PASSWORD")
+            || upper.ends_with("_CREDENTIAL")
+            || upper.ends_with("CREDENTIALS");
+        let is_lookup = upper == "PATH" || upper == "PATHEXT" || upper.contains("SYSTEMROOT");
+        if looks_secret && !is_lookup {
+            cmd.env_remove(&name);
+        }
+    }
+
     cmd.current_dir(sandbox)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

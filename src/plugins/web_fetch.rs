@@ -337,12 +337,45 @@ mod harness_tests {
         for ok in [
             "https://example.com",
             "http://example.com/docs?a=1#frag",
-            "https://127.0.0.1:8080/health",
+            // A public host is enough; `127.0.0.1` used to be in this list, which
+            // is exactly the SSRF round 12 found live: `web_fetch` is ReadOnly, so
+            // it maps to Allow in every mode and fetched the harness's own API.
+            "https://integrate.api.nvidia.com/v1/models",
         ] {
             let parsed = validate_fetch_url(ok)
                 .unwrap_or_else(|e| panic!("'{}' should be accepted: {}", ok, e));
             assert_eq!(parsed.scheme(), ok.split(':').next().unwrap());
         }
+
+        // Internal targets are refused unless the operator opts in.
+        for internal in [
+            "http://127.0.0.1:8080/health",
+            "http://localhost:11434/v1/models",
+            "http://[::1]:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://100.64.0.1/",
+        ] {
+            let err = validate_fetch_url(internal)
+                .expect_err(&format!("'{}' must be refused", internal));
+            assert!(
+                err.contains("Refusing to fetch"),
+                "'{}' must be refused as internal, got: {}",
+                internal,
+                err
+            );
+        }
+
+        // ...and the opt-out restores them.
+        std::env::set_var("HARNESS_FETCH_ALLOW_PRIVATE", "1");
+        let allowed = validate_fetch_url("http://127.0.0.1:8080/health");
+        std::env::remove_var("HARNESS_FETCH_ALLOW_PRIVATE");
+        assert!(
+            allowed.is_ok(),
+            "HARNESS_FETCH_ALLOW_PRIVATE=1 must allow a loopback target for local dev"
+        );
 
         for rejected in [
             "",
