@@ -3944,6 +3944,15 @@ button:disabled {
     cursor: not-allowed;
 }
 
+/* The modal focus trap moves focus into these buttons programmatically, so a
+   `:focus-visible` ring is the only thing that tells a keyboard user where they
+   are. Without it the trap works but is invisible. */
+.permission-card .perm-btn:focus-visible,
+.permission-card .perm-btn:focus {
+    outline: 2px solid var(--border-focus, rgba(96, 165, 250, 0.85));
+    outline-offset: 2px;
+}
+
 /* The "not sandboxed" notice under the privileged-shell switch. It must read as a
    warning, not as another settings row, because this toggle is a security boundary. */
 .settings-warning-card {

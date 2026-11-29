@@ -7476,9 +7476,20 @@ function handleArtifactCreated(data, isReplay) {
 
 // Permission Card
 function renderPermissionPrompt(permId, tool, description, args, isReplay = false) {
+    // One card per prompt id, ALWAYS. The replay path used to fall through and
+    // build a second element with the same DOM id, so the decision handler's
+    // getElementById updated only the first while the duplicate kept live buttons
+    // whose Approve 404s - the exact dead end this reconciliation was written to
+    // remove.
     const existing = document.getElementById(`perm-${permId}`);
     if (existing) {
-        if (!isReplay) return existing;
+        if (isReplay) {
+            // Already on screen (the live event arrived first): just make sure
+            // the badge reflects it and reconcile liveness.
+            markPendingPermission(permId, tool);
+            reconcileReplayedPermission(existing, permId, tool);
+        }
+        return existing;
     }
 
     const card = document.createElement('div');
@@ -7524,10 +7535,12 @@ async function reconcileReplayedPermission(card, permId, tool) {
     let live = [];
     try {
         const res = await fetch('/api/permissions');
-        if (res.ok) {
-            const body = await res.json();
-            live = Array.isArray(body.pending) ? body.pending : [];
-        }
+        // A non-2xx says nothing about whether the agent is waiting. Declaring
+        // the prompt dead on a 401 (auth enabled) or a 500 left a frozen agent
+        // with an unanswerable card - the opposite of what this check is for.
+        if (!res.ok) return;
+        const body = await res.json();
+        live = Array.isArray(body.pending) ? body.pending : [];
     } catch (_) {
         // Unknown: leave the prompt as-is rather than claiming it is dead.
         return;
@@ -8145,18 +8158,47 @@ function updateModelPillDisplay() {
     }
 }
 
-/// True when a model is configured AND (mock mode, or a credential that is not a
-/// redaction placeholder). Without one of these, every turn dies at the model call,
-/// so the composer must say so instead of implying the agent is ready.
+/// True when a model call can actually be made.
+///
+/// The answer comes from the SERVER, not from the config snapshot: every config
+/// response redacts stored keys to `__harness_redacted__`, so deriving readiness
+/// locally treated every configured install as "no key" and disabled its own
+/// composer ("No model configured - add a provider in Settings" on a working
+/// server). Only mock mode may be decided locally, and only as an override while
+/// the server's answer is unknown.
+let composerReadyFromServer = null;
 function isComposerReady() {
+    if (composerReadyFromServer !== null) return composerReadyFromServer;
     if (!currentConfig) return false;
     if (currentConfig.mock_mode === true) return true;
+    // Fallback for the brief window before the first status response: a local
+    // endpoint or a key really present. A redaction placeholder is not a key.
     const hasModel = Boolean(String(currentConfig.model || '').trim());
-    const hasKey = Boolean(String(currentConfig.api_key || '').trim())
+    const base = String(currentConfig.api_base || '');
+    const localBase = base.includes('localhost') || base.includes('127.0.0.1');
+    const hasRealKey = Boolean(String(currentConfig.api_key || '').trim())
         && currentConfig.api_key !== '__harness_redacted__';
     const hasProviderKey = (currentConfig.custom_providers || []).some(p =>
         p.enabled !== false && String(p.api_key || '').trim() && p.api_key !== '__harness_redacted__');
-    return hasModel && (hasKey || hasProviderKey);
+    const hasLocalProvider = (currentConfig.custom_providers || []).some(p =>
+        p.enabled !== false && String(p.api_base || '').includes('localhost'));
+    if (localBase && hasModel) return true;
+    return hasModel && (hasRealKey || hasProviderKey || hasLocalProvider);
+}
+
+/// Ask the server whether a turn can run, and remember its answer.
+async function refreshComposerReadiness() {
+    try {
+        const res = await fetch('/api/security/status');
+        if (!res.ok) return;
+        const body = await res.json();
+        if (typeof body.provider_configured === 'boolean') {
+            composerReadyFromServer = body.provider_configured;
+            updateComposerReadiness();
+        }
+    } catch (_) {
+        // Leave the last answer in place rather than flipping the composer.
+    }
 }
 
 /// Reflect readiness on the composer and the suggestion chips.
@@ -12509,6 +12551,7 @@ async function onboardingNext() {
             }
             const id = (document.getElementById('onboarding-preset')?.value || 'custom') + '-' + Date.now().toString(36);
             if (!currentConfig) { currentConfig = await (await fetch('/api/config')).json(); }
+            refreshComposerReadiness();
             if (!currentConfig.custom_providers) currentConfig.custom_providers = [];
             currentConfig.custom_providers.push({
                 id, name: (document.getElementById('onboarding-preset')?.value || 'Custom'),
@@ -12634,6 +12677,7 @@ async function finishOnboarding(skipped = false) {
     // Refresh everything the wizard may have changed.
     try {
         currentConfig = await (await fetch('/api/config')).json();
+        refreshComposerReadiness();
         if (typeof renderConfiguredProviders === 'function') renderConfiguredProviders();
         if (typeof fetchProjects === 'function') await fetchProjects();
         if (typeof fetchRemoteModels === 'function') fetchRemoteModels();

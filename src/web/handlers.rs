@@ -5867,6 +5867,11 @@ pub async fn security_status(State(state): State<AppState>) -> Json<serde_json::
         "update_pin_version": conf.update_pin_version.clone(),
         "remote_root_allowlist": conf.remote_root_allowlist.clone(),
         "max_active_subagents": conf.max_active_subagents,
+        // Whether a model call can actually be made. The client cannot work this
+        // out itself: every config response redacts stored keys to
+        // `__harness_redacted__`, so deriving readiness locally treated every
+        // configured install as "no key" and disabled its own composer.
+        "provider_configured": crate::config::has_usable_provider(&conf),
     }))
 }
 

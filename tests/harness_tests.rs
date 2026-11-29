@@ -8997,3 +8997,89 @@ async fn test_an_empty_session_request_creates_an_idle_conversation() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// Round-10 UX P0: the composer gate locked out every CONFIGURED install.
+///
+/// The client derived readiness from `currentConfig.api_key`, but every config
+/// response redacts stored keys to `__harness_redacted__` - so a fully configured,
+/// working server always looked "keyless" to the UI and the composer disabled
+/// itself with "No model configured". Readiness now comes from the server
+/// (`provider_configured` in `/api/security/status`), which knows about top-level
+/// keys, custom providers, and keyless local endpoints.
+#[tokio::test]
+async fn test_provider_readiness_comes_from_the_server() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-gate-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 1) Nothing configured -> not ready.
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.api_base = "https://example.invalid/v1".to_string();
+    cfg.api_key = String::new();
+    cfg.model = "test/model".to_string();
+    let state = AppState::new(cfg);
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let status: Value = client
+        .get(format!("{base}/api/security/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["provider_configured"], false,
+        "an install with no key and no local endpoint is not ready"
+    );
+    srv.abort();
+
+    // 2) A configured key -> ready, and the config response still redacts it
+    //    (which is exactly why the client cannot decide this for itself).
+    let mut cfg2 = HarnessConfig::default();
+    cfg2.sandbox_root = temp_dir.clone();
+    cfg2.api_base = "https://example.invalid/v1".to_string();
+    cfg2.api_key = "sk-a-real-looking-key".to_string();
+    cfg2.model = "test/model".to_string();
+    let state2 = AppState::new(cfg2);
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        axum::serve(listener2, build_router(state2)).await.unwrap();
+    });
+    let base2 = format!("http://{addr2}");
+    let redacted: Value = client
+        .get(format!("{base2}/api/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        redacted["api_key"], "__harness_redacted__",
+        "the config response redacts the stored key, so the client MUST ask the server"
+    );
+    let status2: Value = client
+        .get(format!("{base2}/api/security/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status2["provider_configured"], true,
+        "a configured install must report itself ready"
+    );
+    srv2.abort();
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
