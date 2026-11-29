@@ -809,21 +809,17 @@ Current status: **244 unit + 93 integration, all green.**
 
 **Everything verified live in a real browser or against a running server before the commit.**
 
-### Remaining backlog (ordered)
-1. **UX P0-2** approvals still lost on reload in some paths, and the 120s timeout label is
-   now honest but the card can still linger; retest after the round-9 changes.
-2. **a11y**: no focus trap in any modal (25 Tabs escape into the whole app) and sub-AA
-   contrast on `--text-dim` (2.2:1) and the active settings tab (2.04:1).
-3. **Red-team M4 residual**: a nearest-ancestor browse oracle remains in the picker's
-   non-strict fallback (it resolves to an existing ancestor before the allowlist check).
-4. **QA P2 cluster remainder**: `missing_roots` is still discarded by the client
-   (`src/remote.rs`), the prompt lists `mcp_google_ai_search_search` twice, and a client
-   can still write `db_path`.
-5. **Red-team L1-L4**: quarantine suffix collisions (1000 attempts then startup aborts),
-   the alternating-pin install loop, a missing `Host` bypassing the rebinding guard, and
-   `get_artifact` skipping the secret denylist.
-6. **A release**: v1.1.5 shipped before all of this; the working tree is 15 commits ahead
-   and needs v1.1.6.
+### Remaining backlog (ordered) - all six round-9 items are now CLOSED
+1. ~~UX P0-2~~ **fixed** (approval replay + terminal close, `51ae6eb`).
+2. ~~a11y~~ **fixed** (modal focus trap + AA contrast, `368b4c4`; permission-card focus ring, `c1b5dd4`; the global `:focus-visible` + reduced-motion remainder is round-10 P2-2 below).
+3. ~~Red-team M4 residual~~ **fixed** (`fde35d5`, no ancestor outside the allowlist is ever named).
+4. ~~QA P2 cluster~~ **fixed** (`fde35d5` for `missing_roots` and the duplicate prompt entry; `db_path` preserved in `merge_config_update`).
+5. ~~Red-team L1-L4~~ **fixed** (`981cb22`).
+6. ~~A release~~ v1.1.5 shipped; v1.1.6 is due after round 20.
+
+The live backlog is now the round-10 list: the seven UX items recorded immediately
+below this section, plus whatever the round-10 QA critic (relaunched after an HTTP
+429 killed the first run) and rounds 11-20 report.
 ## Round 10 e2e report - `3b15137`
 
 The e2e critic's first two P0s were both already fixed by the delivery that landed
@@ -926,3 +922,33 @@ enumerate pending approvals. Both routes are now on `build_server_router`.
 the full posture payload; covered by a regression test.
 
 244 unit + 101 integration, all green at this point.
+
+## Round 10 UX report - `c1b5dd4`, `6123ac3` (rest open)
+
+### Fixed
+
+| Reported | Fix |
+|---|---|
+| P0-1 the round-9 composer gate locks out every configured install (`api_key` is redacted to `__harness_redacted__`, so the client always concluded "no provider") | Readiness now comes from the server: `/api/security/status` returns `provider_configured` from the existing `has_usable_provider`, and the client refreshes it when the config lands. Verified live in BOTH directions: a configured provider whose key is redacted enables the composer (send enabled, 0/4 chips disabled, no hint); an unconfigured one still refuses with the explanation. `c1b5dd4` |
+| P1-1 a replayed approval was falsely declared dead on any non-2xx (401 with auth on, or a 500) - it stripped the buttons and claimed "the agent moved on" while the agent was frozen on that prompt | A non-2xx now leaves the card alone. `c1b5dd4` |
+| P1-2 a replayed approval rendered as TWO cards with the same DOM id, so the decision handler updated one while the duplicate kept live buttons whose Approve 404s | One card per id, always. `c1b5dd4` |
+| P2-3 Escape closed six overlays but not Project Settings, the file browser or the automation run log | All of them close on Escape now (the workspace file viewer is included), and each is only touched while actually open so Escape is never swallowed. `6123ac3` |
+| P2-4 a stale `collapsed` class made the "Show sidebar" button a no-op at 1000px/420px | Drawer-band and base `collapsed` rules are scoped to `:not(.open)`, and `syncSidebarToggleLabel` drops the stale class whenever the sidebar is a drawer. `6123ac3` |
+| P2-2 (part) no focus ring on the permission card's Approve/Deny/always-allow buttons, which the focus trap moves focus into programmatically | Focus ring added. `c1b5dd4` |
+
+### A bug I introduced while fixing P2-3, caught during live verification
+
+The Escape handler was first nested INSIDE the drawer's own keydown handler, which
+registered a fresh document keydown listener on every keypress. Live verification
+caught it; it now sits beside that handler. Worth remembering: this is the second
+time this round that a live check contradicted what the code "obviously" did
+(the first was the browse-403 that was really a sandbox-root write).
+
+### Still open from this report (ordered)
+1. **P2-1 (inverse mismatch remains): the readiness gate tests presence, not operability.** A bogus key still yields ready, then ~12s of dead air (one retry in `openai_client.rs`, one in `loop_runner.rs`) and a fatal error. The keyless-local case is now correct (the server answers it), but "configured but broken" is not. Needs either a probe or honest wording that says the model may be unreachable.
+2. **P2-2 (rest): 12 `outline: none` rules and no `prefers-reduced-motion` guard** (the pulsing approval badge at `style.css:5885` runs forever). One global `:focus-visible` rule plus a reduced-motion block closes both.
+3. **P2-5: a failed turn draws no end-of-turn footer, and orphaned tool pills still read "Stopped" when they errored** (round-9 P1-2, half-fixed) - a model that died mid-tool is reported as user-stopped.
+4. **P2-6: the approval badge hides a live blocked agent in another session.** `__pendingPerms` is global but cleared whenever the user merely opens another session (`loadHistoricalSession`), so a frozen agent waiting for approval in session A shows no badge while the user reads session B. Seed from `GET /api/permissions` when a session is opened.
+5. **P2-7: onboarding copy still describes the pre-sandbox world** - step 3 says a `Project` folder was created "next to the harness executable", and `default_projects()` still `create_dir_all`s that folder beside the executable on every launch before the relocation moves the pointer, leaving litter in the build-output tree (verified live by the critic).
+6. **P2-8: a replayed `PermissionDecided` loses "always allow"** (`alwaysAllow=false` unconditionally), so it renders "Approved" instead of "Approved - always allowed".
+7. **P2-9: the composer's refusal reason is invisible to a mouse user** - the explanation lives in the disabled button's `title` (Chrome shows no tooltip on disabled controls) and the chips get `pointer-events: none`.
