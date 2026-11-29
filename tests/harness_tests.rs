@@ -8846,3 +8846,96 @@ async fn test_a_missing_host_header_is_refused_on_a_loopback_bind() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// The approval flow, end to end, for the first time ever (round-10 e2e blocker).
+///
+/// MockClient only ever called `sys_info`, which no policy can gate, so a
+/// `PermissionRequested` could never fire without a real provider key. That meant
+/// the most safety-critical flow in the product - prompt, approve, run, complete -
+/// had ZERO coverage, and an operator could not exercise it either. The mock now
+/// calls `bash` when it is registered, which is the one built-in an operator can
+/// put behind `bash_policy: ask`.
+#[tokio::test]
+async fn test_a_permission_prompt_blocks_the_run_until_it_is_answered() {
+    use deepseek_harness_rs::db::HarnessDb;
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-perm-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    // The shell is opt-in and gated: this is the only built-in that can raise a
+    // prompt without a real provider.
+    cfg.allow_privileged_shell = true;
+    cfg.permissions.mode = deepseek_harness_rs::config::PermissionMode::Safe;
+    cfg.permissions.bash_policy = PermissionLevel::Ask;
+    let state = AppState::with_db(cfg, HarnessDb::open_in_memory().unwrap());
+
+    let session_id = "ses-r10-perm".to_string();
+    state
+        .create_session_with_options(
+            session_id.clone(),
+            "run a shell command".into(),
+            "project".into(),
+            None,
+            None,
+            None,
+            "running",
+        )
+        .await;
+
+    let registry = state.get_registry_snapshot().await;
+    assert!(
+        registry.get_contract("bash").is_some(),
+        "bash must be registered for this test to exercise the approval path"
+    );
+
+    let (tx, mut rx) = mpsc::channel::<HarnessEvent>(64);
+    let runner = AgentLoopRunner::new(
+        session_id.clone(),
+        "run a shell command".into(),
+        {
+            let mut c = state.config.read().await.clone();
+            c.mock_mode = true;
+            c
+        },
+        registry,
+        Arc::new(MockClient),
+        Some(state.clone()),
+    );
+    let runner_state = state.clone();
+    let runner_handle = tokio::spawn(async move { runner.run_with_messages(tx).await });
+
+    // 1) The run must BLOCK on a prompt, and that prompt must be observable.
+    let mut perm_id = String::new();
+    for _ in 0..80 {
+        if let Ok(HarnessEvent::PermissionRequested { perm_id: id, .. }) = rx.try_recv() {
+            perm_id = id;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!perm_id.is_empty(), "the run must raise a permission prompt");
+    let pending = runner_state.pending_permission_snapshots().await;
+    assert_eq!(pending.len(), 1, "exactly one prompt outstanding: {pending:?}");
+    assert_eq!(pending[0]["tool"], "bash");
+    assert!(
+        !runner_handle.is_finished(),
+        "the run must be BLOCKED while the prompt is unanswered"
+    );
+
+    // 2) Answering it releases the run.
+    assert!(runner_state.resolve_permission(&perm_id, true).await);
+    let result = tokio::time::timeout(Duration::from_secs(20), runner_handle)
+        .await
+        .expect("the run must finish once the prompt is answered")
+        .expect("runner task panicked");
+    assert!(result.is_ok(), "an approved turn must complete: {result:?}");
+    assert!(
+        runner_state.pending_permission_snapshots().await.is_empty(),
+        "answering the prompt must clear it"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

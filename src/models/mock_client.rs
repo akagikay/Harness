@@ -21,11 +21,50 @@ impl ModelAdapter for MockClient {
         let has_tool_results = messages.iter().any(|m| m.role == "tool");
 
         if !has_tool_results {
-            // Step 1: Simulate thinking and calling a tool
+            // Step 1: Simulate thinking and calling a tool.
+            //
+            // `bash` is called when it is actually registered, because it is the
+            // one built-in tool that an operator can gate behind an approval
+            // (`allow_privileged_shell` + `bash_policy: ask`). A mock that only
+            // ever calls `sys_info` can never raise a `PermissionRequested`, which
+            // meant the most safety-critical flow in the product - approve, deny,
+            // always-allow, Stop mid-approval - had ZERO end-to-end coverage and
+            // could not be exercised by a test or by an operator without a real
+            // provider key. When bash is not registered, fall back to sys_info so
+            // the default mock path is unchanged.
+            // The tools schema is a bare JSON array of `{type, function:{name,...}}` entries
+            // (`PluginRegistry::get_tools_schema_for_mode`), so look at the array
+            // directly rather than a nested `tools` key.
+            let tool_names: Vec<String> = _tools
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|t| {
+                            t.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wants_shell = tool_names.iter().any(|n| n == "bash");
+            let (tool_name, thought) = if wants_shell {
+                (
+                    "bash",
+                    "Invoking 'bash' to verify the harness can drive a shell.\n",
+                )
+            } else {
+                (
+                    "sys_info",
+                    "Invoking 'sys_info' to verify hardware specs and harness RSS memory footprint.\n",
+                )
+            };
             let thoughts = [
                 "Analyzing user request and available workspace tools...\n",
                 "DeepSeek Harness initialized in high-efficiency Rust runtime.\n",
-                "Invoking 'sys_info' to verify hardware specs and harness RSS memory footprint.\n",
+                thought,
             ];
 
             for t in thoughts {
@@ -37,8 +76,8 @@ impl ModelAdapter for MockClient {
                 id: "call_mock_1".into(),
                 r#type: "function".into(),
                 function: ToolFunctionCall {
-                    name: "sys_info".into(),
-                    arguments: "{}".into(),
+                    name: tool_name.into(),
+                    arguments: "{\"command\":\"echo mock\"}".into(),
                 },
             };
 
