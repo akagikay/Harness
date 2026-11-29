@@ -3374,6 +3374,8 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     font-weight: 600;
 }
 
+/* The picker's footer: one row into provider management. It used to also name the
+   active provider and its context window, which the hover panel already says. */
 .model-picker-footer {
     border-top: 1px solid rgba(255, 255, 255, 0.08);
     padding-top: 4px;
@@ -3406,12 +3408,6 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     gap: 6px;
     min-width: 0;
 }
-
-.model-footer-sep {
-    color: var(--text-dim);
-}
-
-.footer-dim { color: var(--text-muted); }
 
 /* Cascading Thinking Effort Submenu */
 .thinking-effort-submenu {
@@ -5578,6 +5574,41 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     color: #93c5fd;
     font-weight: 500;
 }
+/* A model row that also carries a thinking-level chevron (chat-picker shape). */
+.ui-select-option.cb-model-row {
+    padding-right: 6px;
+}
+.cb-row-chevron {
+    flex-shrink: 0;
+    margin-left: auto;
+    padding: 0 6px;
+    color: var(--text-muted);
+    font-size: 0.66rem;
+    line-height: 1;
+    cursor: pointer;
+}
+.ui-select-option.cb-model-row:hover .cb-row-chevron {
+    color: #93c5fd;
+}
+/* The per-row submenu lives inside the combobox menu but is positioned fixed. */
+.cb-effort-submenu {
+    position: fixed;
+    z-index: 260;
+    min-width: 150px;
+}
+.cb-effort-submenu .submenu-header {
+    padding: 6px 10px 4px;
+    font-size: 0.72rem;
+    color: var(--text-dim);
+}
+/* The current "model - thinking" pick, shown under the combobox like the chat pill. */
+.cb-selection-label {
+    display: inline-block;
+    margin-top: 2px;
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+}
+.cb-selection-label.hidden { display: none !important; }
 .ui-select.compact .ui-select-trigger {
     padding: 5px 8px;
     font-size: 0.75rem;

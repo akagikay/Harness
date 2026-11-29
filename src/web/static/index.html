@@ -577,15 +577,17 @@
             <div class="model-hover-detail-meta">Hover a model to view context length &amp; capabilities</div>
         </div>
 
+<!-- The active-provider / context line used to live here. It duplicated what the
+             hover panel above already says - and stated a context window nothing
+             knew about - so it is gone; only the way into provider management
+             remains. -->
         <div class="model-picker-footer">
-            <button type="button" class="model-footer-action" id="btn-open-providers-modal" title="Manage AI Providers &amp; Multi-Provider Keys">
+            <button type="button" class="model-footer-action" id="btn-open-providers-modal" title="Manage AI Providers & Multi-Provider Keys">
                 <span class="model-footer-left">
                     <span class="dot-live"></span>
-                    <span id="label-active-provider-name">NVIDIA NIM</span>
-                    <span class="model-footer-sep">·</span>
-                    <span id="label-model-ctx-summary" class="footer-dim">128k ctx</span>
+                    <span>Manage providers</span>
                 </span>
-                <span class="model-row-chevron">›</span>
+                <span class="model-row-chevron">></span>
             </button>
         </div>
     </div>
@@ -982,23 +984,11 @@
                                      "Test Connection" lists the provider's models. -->
                                 <div class="ui-combobox" id="edit-provider-model-combobox">
                                     <input type="text" id="edit-provider-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="e.g. deepseek/deepseek-r1">
-                                    <button type="button" class="ui-combobox-chevron" id="btn-edit-provider-model-dropdown" title="Show available models" aria-label="Show available models">▾</button>
+                                    <button type="button" class="ui-combobox-chevron" id="btn-edit-provider-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
                                     <div class="ui-combobox-menu hidden" id="edit-provider-model-menu"></div>
                                 </div>
-                            </div>
-                            <div class="form-group">
-                                <div class="label-with-action">
-                                    <label for="edit-provider-effort-trigger">Thinking Level</label>
-                                    <span id="edit-provider-reasoning-badge" class="reasoning-mode-badge"></span>
-                                </div>
-                                <div class="ui-select" id="edit-provider-reasoning-select" data-value="high">
-                                    <input type="hidden" id="edit-provider-effort" value="high">
-                                    <button type="button" class="ui-select-trigger" id="edit-provider-effort-trigger" aria-haspopup="listbox" aria-expanded="false">
-                                        <span class="ui-select-label">High</span>
-                                        <span class="ui-select-chevron">▾</span>
-                                    </button>
-                                    <div class="ui-select-menu hidden" role="listbox"></div>
-                                </div>
+                                <input type="hidden" id="edit-provider-effort" value="high">
+                                <span class="cb-selection-label hidden" id="edit-provider-model-selection"></span>
                             </div>
                             <div class="editor-actions">
                                 <button type="button" class="btn-secondary" id="btn-test-provider-connection">⚡ Test Connection</button>
@@ -2124,33 +2114,19 @@
                 </div>
                 <div class="form-group">
                     <div class="label-with-action">
-                        <label for="onboarding-model">Default Model</label>
+                        <label for="onboarding-model">Default Model & Thinking</label>
                         <button type="button" class="btn-text-action" id="btn-onboarding-fetch-models">↻ Fetch models</button>
                     </div>
-                    <!-- The same searchable combobox the Settings page uses: the model
-                         list is fetched from the provider once a URL + key are entered,
-                         so the user picks instead of guessing a model id. -->
+                    <!-- One control, like the chat's model pill: pick the model, and the
+                         chevron on its row opens the thinking levels. -->
                     <div class="ui-combobox" id="onboarding-model-combobox">
                         <input type="text" id="onboarding-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="Pick a model, or type its name">
-                        <button type="button" class="ui-combobox-chevron" id="btn-onboarding-model-dropdown" title="Show available models" aria-label="Show available models">▾</button>
+                        <button type="button" class="ui-combobox-chevron" id="btn-onboarding-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
                         <div class="ui-combobox-menu hidden" id="onboarding-model-menu"></div>
                     </div>
-                    <span class="form-hint" id="onboarding-model-hint">The list fills in once the URL and key are entered. Typing a name still works.</span>
-                </div>
-                <div class="form-group">
-                    <div class="label-with-action">
-                        <label for="onboarding-effort-trigger">Thinking Level</label>
-                        <span id="onboarding-reasoning-badge" class="reasoning-mode-badge"></span>
-                    </div>
-                    <div class="ui-select" id="onboarding-reasoning-select" data-value="high">
-                        <input type="hidden" id="onboarding-effort" value="high">
-                        <button type="button" class="ui-select-trigger" id="onboarding-effort-trigger" aria-haspopup="listbox" aria-expanded="false">
-                            <span class="ui-select-label">High</span>
-                            <span class="ui-select-chevron">▾</span>
-                        </button>
-                        <div class="ui-select-menu hidden" role="listbox"></div>
-                    </div>
-                    <span class="form-hint">How hard the model thinks before answering, when the model supports it.</span>
+                    <input type="hidden" id="onboarding-effort" value="high">
+                    <span class="cb-selection-label hidden" id="onboarding-model-selection"></span>
+                    <span class="form-hint" id="onboarding-model-hint">The list fills in once the URL and key are entered. Use a row's chevron to set the thinking level. Typing a name still works.</span>
                 </div>
                 <div id="onboarding-provider-status" style="font-size:0.8rem;"></div>
                 <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">

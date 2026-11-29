@@ -25,6 +25,9 @@ let lastCurrentContextTokens = 0;
 
 // Remote and cached models state
 let allRemoteModels = [];
+// Windows the app GUESSED (the reasoning endpoint, the local table). Kept apart
+// from `modelContextCache`, which holds only windows a provider actually reported.
+let inferredContextCache = new Map();
 let allProviderModelGroups = [];
 let activeCtxMinFilter = 0;
 const activeCapFilters = new Set();
@@ -1015,6 +1018,11 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
     const menu = document.getElementById(menuId);
     const chevron = document.getElementById(chevronId);
     if (!input || !menu) return;
+    // `effort: true` adds a per-row chevron opening the thinking levels, so model +
+    // thinking are one control (the chat picker's shape). `getEffort`/`onEffort`
+    // read and set the level.
+    const effort = Boolean(opts.effort);
+    const chosenModelId = () => input.value.trim();
 
     // Inside a modal the absolutely-positioned menu is clipped by the card's
     // `overflow: hidden`, so the onboarding / provider-editor comboboxes position
@@ -1055,6 +1063,8 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
             return matchesModelSearch(filterStr, item.value, item.label, item.meta);
         });
         menu.innerHTML = '';
+        const staleSub = menu.querySelector('.cb-effort-submenu');
+        if (staleSub) staleSub.remove();
         if (items.length === 0) {
             menu.innerHTML = '<div class="ui-combobox-empty">No matching items</div>';
             return;
@@ -1062,12 +1072,23 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
         items.slice(0, 60).forEach(item => {
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = `ui-select-option${item.value === input.value.trim() ? ' active' : ''}`;
+            const isChosen = item.value === input.value.trim();
+            btn.className = `ui-select-option${isChosen ? ' active' : ''}${effort ? ' cb-model-row' : ''}`;
+            btn.dataset.value = item.value;
             btn.innerHTML = `
                 <span class="ui-select-label">${escapeHtml(item.label || item.value)}</span>
                 ${item.meta ? `<span class="ui-combobox-item-meta">${escapeHtml(item.meta)}</span>` : ''}
+                ${effort ? '<span class="cb-row-chevron" title="Choose the thinking level">&#9656;</span>' : ''}
             `;
             btn.addEventListener('click', (e) => {
+                const chevron = e.target.closest('.cb-row-chevron');
+                if (chevron && effort) {
+                    // The chevron opens the thinking levels beside the row, exactly
+                    // like the chat's model picker - one control, not two fields.
+                    e.stopPropagation();
+                    showComboboxEffortSubmenu(menu, btn, item.value);
+                    return;
+                }
                 e.stopPropagation();
                 input.value = item.value;
                 menu.classList.add('hidden');
@@ -1075,6 +1096,64 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
             });
             menu.appendChild(btn);
         });
+    };
+
+    /// Per-row thinking-effort submenu for a model combobox (chat-picker behaviour).
+    const showComboboxEffortSubmenu = (hostMenu, rowEl, modelId) => {
+        let sub = hostMenu.querySelector('.cb-effort-submenu');
+        // The provider's own reasoning description wins over the local table, the
+        // same precedence the Settings combobox uses.
+        const spec = (typeof opts.getSpec === 'function' ? opts.getSpec(modelId) : null)
+            || getModelReasoningSpec(modelId);
+        if (!effort || !spec || spec.support !== 'configurable' || !Array.isArray(spec.levels) || spec.levels.length === 0) {
+            if (sub) sub.remove();
+            return;
+        }
+        if (!sub) {
+            sub = document.createElement('div');
+            sub.className = 'popover-menu thinking-effort-submenu cb-effort-submenu';
+            sub.setAttribute('role', 'menu');
+            sub.setAttribute('aria-label', 'Thinking effort');
+            hostMenu.appendChild(sub);
+        }
+        const chosenEffort = (typeof opts.getEffort === 'function' ? opts.getEffort() : '') || 'high';
+        const forThisModel = chosenModelId() === modelId;
+        sub.innerHTML = '<div class="submenu-header"><span>Thinking effort</span></div>';
+        const list = document.createElement('div');
+        list.className = 'popover-list';
+        spec.levels.forEach(lvl => {
+            const isChosen = forThisModel && lvl === chosenEffort;
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `popover-item${isChosen ? ' active' : ''}`;
+            b.setAttribute('data-effort', lvl);
+            b.innerHTML = `<span class="popover-item-title">${escapeHtml(formatReasoningLevelLabel(lvl))}</span>${isChosen ? '<span class="popover-item-check">&#10003;</span>' : ''}`;
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                input.value = modelId;
+                if (typeof opts.onEffort === 'function') opts.onEffort(modelId, lvl);
+                menu.classList.add('hidden');
+            });
+            list.appendChild(b);
+        });
+        sub.appendChild(list);
+
+        const rowRect = rowEl.getBoundingClientRect();
+        const menuRect = hostMenu.getBoundingClientRect();
+        sub.classList.remove('hidden');
+        const subW = sub.offsetWidth || 185;
+        const subH = sub.offsetHeight || 180;
+        let left = menuRect.right + 6;
+        if (left + subW > window.innerWidth - 8) {
+            left = Math.max(8, menuRect.left - subW - 6);
+        }
+        let top = rowRect.top - 6;
+        if (top + subH > window.innerHeight - 8) {
+            top = Math.max(8, window.innerHeight - subH - 8);
+        }
+        sub.style.left = `${left}px`;
+        sub.style.top = `${Math.max(8, top)}px`;
+        sub.style.bottom = '';
     };
 
     input.addEventListener('focus', () => {
@@ -1178,14 +1257,24 @@ document.addEventListener('DOMContentLoaded', () => {
     );
 
     // Onboarding's model picker: the same combobox, filled from the provider the
-    // wizard is pointed at, plus a thinking level that follows the chosen model.
+    // wizard is pointed at. One control - the row chevron sets the thinking level.
     initCombobox(
         'onboarding-model',
         'onboarding-model-menu',
         'btn-onboarding-model-dropdown',
         onboardingModelItems,
         () => refreshOnboardingReasoningUi(),
-        { fixed: true }
+        {
+            fixed: true,
+            effort: true,
+            getEffort: () => (document.getElementById('onboarding-effort') || {}).value || 'high',
+            getSpec: onboardingModelSpec,
+            onEffort: (modelId, level) => {
+                const el = document.getElementById('onboarding-effort');
+                if (el) el.value = level;
+                refreshOnboardingReasoningUi();
+            },
+        }
     );
 
     // The custom-provider editor's model picker, filled by "Test Connection".
@@ -1195,7 +1284,20 @@ document.addEventListener('DOMContentLoaded', () => {
         'btn-edit-provider-model-dropdown',
         () => providerEditorModelItems(),
         () => refreshProviderEditorReasoningUi(),
-        { fixed: true }
+        {
+            fixed: true,
+            effort: true,
+            getEffort: () => (document.getElementById('edit-provider-effort') || {}).value || 'high',
+            getSpec: (id) => {
+                const m = providerEditorModelChoices.find(x => x.id === id);
+                return (m && m.reasoning) || getModelReasoningSpec(id);
+            },
+            onEffort: (modelId, level) => {
+                const el = document.getElementById('edit-provider-effort');
+                if (el) el.value = level;
+                refreshProviderEditorReasoningUi();
+            },
+        }
     );
 
     // A combobox menu is position:fixed inside a modal, so it can cover other
@@ -8093,7 +8195,9 @@ async function checkModelCapabilities(modelId) {
         if (caps && caps.reasoning) modelReasoningCache.set(id, caps.reasoning);
         if (caps && caps.modalities) modelModalitiesCache.set(id, caps.modalities);
         if (caps && typeof caps.max_context_tokens === 'number' && caps.max_context_tokens > 0) {
-            modelContextCache.set(id, caps.max_context_tokens);
+            // An estimate, not a fact (this endpoint has no provider metadata):
+            // keep it out of `modelContextCache`, which decides what the UI states.
+            inferredContextCache.set(id, caps.max_context_tokens);
         }
         renderModelActiveCapsBar();
         renderComposerAttachments();
@@ -8104,10 +8208,16 @@ async function checkModelCapabilities(modelId) {
 }
 
 function renderModelActiveCapsBar() {
+    // The picker footer that showed the active provider and a context window was
+    // removed (it duplicated the hover panel and stated windows nothing knew), so
+    // this has nowhere to draw any more.
     const activeId = (currentConfig && currentConfig.model) || '';
     if (!activeId || !labelModelCtxSummary) return;
     const ctx = getCachedOrInferredModelContextWindow(activeId);
-    labelModelCtxSummary.textContent = `${formatTokenCount(ctx)} ctx`;
+    labelModelCtxSummary.textContent = formatModelContextLabel(activeId);
+    labelModelCtxSummary.title = knownModelContextWindow(activeId)
+        ? `${ctx.toLocaleString()} tokens`
+        : 'Context window not reported by this provider';
 }
 
 function inferFallbackModelContextWindow(modelId) {
@@ -8128,12 +8238,40 @@ function getCachedOrInferredModelContextWindow(modelId) {
     const id = (modelId || '').trim();
     if (!id) return 128000;
     if (modelContextCache.has(id)) return modelContextCache.get(id);
+    if (inferredContextCache.has(id)) return inferredContextCache.get(id);
     const remoteMatch = allRemoteModels.find(m => m.id === id);
     if (remoteMatch && typeof remoteMatch.max_context_tokens === 'number' && remoteMatch.max_context_tokens > 0) {
         modelContextCache.set(id, remoteMatch.max_context_tokens);
         return remoteMatch.max_context_tokens;
     }
     return inferFallbackModelContextWindow(id);
+}
+
+/// The context window ONLY when it is actually known - the provider said so, or a
+/// previous answer was cached. `null` means "unknown".
+///
+/// `getCachedOrInferredModelContextWindow` guesses 128k for anything it does not
+/// recognise, and the picker presented that guess as a fact on every row and in the
+/// footer ("128.0k", "128k ctx"), which is a number the model may not have at all.
+/// Places that display a window to the user use this instead and say "ctx ?" when
+/// nothing is known; the inferred value is still used for the internal compaction
+/// maths, where a working number is better than none.
+function knownModelContextWindow(modelId) {
+    const id = (modelId || '').trim();
+    if (!id) return null;
+    if (modelContextCache.has(id)) return modelContextCache.get(id);
+    const remoteMatch = allRemoteModels.find(m => m.id === id);
+    if (remoteMatch && typeof remoteMatch.max_context_tokens === 'number' && remoteMatch.max_context_tokens > 0) {
+        modelContextCache.set(id, remoteMatch.max_context_tokens);
+        return remoteMatch.max_context_tokens;
+    }
+    return null;
+}
+
+/// "128.0k" when known, "ctx ?" when not - what the UI shows.
+function formatModelContextLabel(modelId) {
+    const known = knownModelContextWindow(modelId);
+    return known ? `${formatTokenCount(known)} ctx` : 'ctx ?';
 }
 
 async function resolveModelContextWindow(modelId) {
@@ -8152,7 +8290,10 @@ async function resolveModelContextWindow(modelId) {
             if (spec && spec.support) modelReasoningCache.set(id, spec);
             if (spec && spec.modalities) modelModalitiesCache.set(id, spec.modalities);
             if (spec && typeof spec.max_context_tokens === 'number' && spec.max_context_tokens > 0) {
-                modelContextCache.set(id, spec.max_context_tokens);
+                // A GUESS, kept out of `modelContextCache` on purpose: that cache is
+                // what `knownModelContextWindow` reads to decide whether the UI may
+                // state a window, and an inferred number must never be stated as fact.
+                inferredContextCache.set(id, spec.max_context_tokens);
                 return spec.max_context_tokens;
             }
         }
@@ -8213,7 +8354,10 @@ async function resolveModelReasoningSpec(modelId) {
         if (res.ok) {
             const spec = await res.json();
             if (spec && typeof spec.max_context_tokens === 'number' && spec.max_context_tokens > 0) {
-                modelContextCache.set(id, spec.max_context_tokens);
+                // An estimate for the compaction budget, never a stated fact: it
+                // must not land in `modelContextCache`, which is what the UI reads
+                // to decide whether it may show a context window at all.
+                inferredContextCache.set(id, spec.max_context_tokens);
             }
             if (spec && spec.modalities) {
                 modelModalitiesCache.set(id, spec.modalities);
@@ -8346,7 +8490,12 @@ function updateModelPillDisplay() {
     renderReasoningUiForModel(activeModel, effort);
     const maxCtx = getCachedOrInferredModelContextWindow(activeModel);
     if (labelModelCtxSummary) {
-        labelModelCtxSummary.textContent = `${formatTokenCount(maxCtx)} ctx`;
+        // The footer must not state a window nothing knows about: an unknown model
+        // reads "ctx ?" rather than a guessed 128k.
+        labelModelCtxSummary.textContent = formatModelContextLabel(activeModel);
+        labelModelCtxSummary.title = knownModelContextWindow(activeModel)
+            ? `${maxCtx.toLocaleString()} tokens`
+            : 'Context window not reported by this provider';
     }
     if (btnModelDropdown) {
         const provId = orchOn ? (orch.provider_id || currentConfig.provider) : currentConfig.provider;
@@ -8712,7 +8861,7 @@ function renderFilteredModels(preserveScroll = true) {
             showModelHoverDetail(`
                 <div class="model-hover-detail-top">
                     <span>Orchestrator Mode (${orchOn ? 'Enabled' : 'Disabled'})</span>
-                    <span class="tag-ctx">${escapeHtml(formatTokenCount(orchCtx))} max ctx</span>
+                    <span class="tag-ctx">${knownModelContextWindow(orch.model || activeModelId) ? `${escapeHtml(formatTokenCount(orchCtx))} max ctx` : 'max ctx not reported'}</span>
                 </div>
                 <div class="model-hover-detail-meta">
                     <span>Lead: ${escapeHtml(orchModelName)}</span>
@@ -8784,9 +8933,8 @@ function renderFilteredModels(preserveScroll = true) {
             const idLower = m.id.toLowerCase();
             const spec = m.reasoning || getModelReasoningSpec(m.id);
             const mods = m.modalities || getModelModalityCaps(m.id) || {};
-            const ctxTokens = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
-                ? m.max_context_tokens
-                : getCachedOrInferredModelContextWindow(m.id);
+            const ctxKnown = knownModelContextWindow(m.id);
+            const ctxTokens = ctxKnown || 0;
             const isExperimental = Boolean(m.experimental) || idLower.includes('google-search-model');
             const hasSubmenu = spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0;
 
@@ -8803,8 +8951,11 @@ function renderFilteredModels(preserveScroll = true) {
             let badgeHtml = '';
             if (isExperimental) {
                 badgeHtml = `<span class="model-row-badge experimental">Experimental</span>`;
+            } else if (ctxKnown) {
+                badgeHtml = `<span class="model-row-badge">${escapeHtml(formatTokenCount(ctxKnown))}</span>`;
             } else {
-                badgeHtml = `<span class="model-row-badge">${escapeHtml(formatTokenCount(ctxTokens))}</span>`;
+                // Nothing knows this model's window: say so instead of inventing 128k.
+                badgeHtml = `<span class="model-row-badge ctx-unknown" title="Context window not reported by this provider">ctx ?</span>`;
             }
 
             const rightHtml = hasSubmenu
@@ -8833,7 +8984,7 @@ function renderFilteredModels(preserveScroll = true) {
                 showModelHoverDetail(`
                     <div class="model-hover-detail-top">
                         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.id)}</span>
-                        <span class="tag-ctx">${ctxTokens.toLocaleString()} tokens (${escapeHtml(formatTokenCount(ctxTokens))})</span>
+                        <span class="tag-ctx">${ctxKnown ? `${ctxKnown.toLocaleString()} tokens (${escapeHtml(formatTokenCount(ctxKnown))})` : 'context window not reported'}</span>
                     </div>
                     <div class="model-hover-detail-meta">
                         <span>${escapeHtml(group.provider_name || provId)}</span>
@@ -9077,7 +9228,7 @@ window.switchProvider = async function(pId) {
                 : `HTTP ${res.status}`);
         }
         currentConfig = await res.json();
-        labelActiveProviderName.textContent = p.name;
+        if (labelActiveProviderName) labelActiveProviderName.textContent = p.name;
         const shortModel = (currentConfig.model || p.default_model).split('/').pop();
         if (labelActiveModel) labelActiveModel.textContent = shortModel;
         if (cfgApiBase) cfgApiBase.value = currentConfig.api_base || '';
@@ -9110,12 +9261,6 @@ window.switchProvider = async function(pId) {
 /// only surfaced on the first prompt. "Test Connection" lists the provider's
 /// models and the field offers them in a searchable combobox now.
 let providerEditorModelChoices = [];
-const PROVIDER_EDITOR_REASONING_SCOPE = {
-    selectId: 'edit-provider-reasoning-select',
-    badgeId: 'edit-provider-reasoning-badge',
-    labelId: null,
-    titleBtnId: null,
-};
 
 function providerEditorModelItems() {
     return providerEditorModelChoices.map(m => {
@@ -9130,11 +9275,32 @@ function providerEditorModelItems() {
 
 function refreshProviderEditorReasoningUi() {
     const modelEl = document.getElementById('edit-provider-model');
-    const modelId = modelEl ? modelEl.value.trim() : '';
-    if (!modelId) return;
     const effortInput = document.getElementById('edit-provider-effort');
-    const current = (effortInput && effortInput.value) || 'high';
-    renderReasoningUiForModel(modelId, current, PROVIDER_EDITOR_REASONING_SCOPE);
+    const label = document.getElementById('edit-provider-model-selection');
+    if (!modelEl || !effortInput) return;
+    const modelId = modelEl.value.trim();
+    if (modelId) {
+        const spec = (providerEditorModelChoices.find(m => m.id === modelId) || {}).reasoning
+            || getModelReasoningSpec(modelId);
+        if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length) {
+            if (!spec.levels.includes(effortInput.value)) {
+                effortInput.value = spec.default_level && spec.levels.includes(spec.default_level)
+                    ? spec.default_level
+                    : spec.levels[spec.levels.length - 1];
+            }
+        } else {
+            effortInput.value = 'high';
+        }
+    }
+    const text = modelWithEffortLabel(
+        modelId,
+        effortInput.value,
+        (providerEditorModelChoices.find(m => m.id === modelId) || {}).reasoning
+    );
+    if (label) {
+        label.textContent = text;
+        label.classList.toggle('hidden', !text);
+    }
 }
 
 async function loadProviderEditorModelChoices() {
@@ -12935,13 +13101,6 @@ function onboardingBack() {
 /// to guess, so the first prompt failed on a typo. It is the same searchable
 /// combobox Settings uses now, filled from the provider's own /models endpoint.
 let onboardingModelChoices = [];
-// Which reasoning controls the wizard drives (see renderReasoningUiForModel).
-const ONBOARDING_REASONING_SCOPE = {
-    selectId: 'onboarding-reasoning-select',
-    badgeId: 'onboarding-reasoning-badge',
-    labelId: null,
-    titleBtnId: null,
-};
 
 function onboardingProviderDraft() {
     return {
@@ -12951,7 +13110,7 @@ function onboardingProviderDraft() {
 }
 
 function onboardingModelMeta(modelId) {
-    const spec = getModelReasoningSpec(modelId);
+    const spec = onboardingModelSpec(modelId);
     if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length) {
         return spec.levels.join('/');
     }
@@ -12960,19 +13119,61 @@ function onboardingModelMeta(modelId) {
     return 'Standard';
 }
 
+/// The reasoning description for a listed model: the provider's own field first,
+/// then the built-in table. Same precedence the Settings combobox uses.
+function onboardingModelSpec(modelId) {
+    const m = onboardingModelChoices.find(x => x.id === modelId);
+    if (m && m.reasoning) return m.reasoning;
+    return getModelReasoningSpec(modelId);
+}
+
 function onboardingModelItems() {
     const list = onboardingModelChoices.length > 0 ? onboardingModelChoices : [];
     return list.map(m => ({ value: m.id, label: m.id, meta: onboardingModelMeta(m.id) }));
 }
 
-/// Re-apply the thinking-level control to whatever model is currently chosen.
-function refreshOnboardingReasoningUi() {
+/// "model - Level", exactly what the chat's model pill shows.
+function modelWithEffortLabel(modelId, effort, spec) {
+    if (!modelId) return '';
+    const s = spec || getModelReasoningSpec(modelId);
+    if (s.support !== 'configurable' || !Array.isArray(s.levels) || !s.levels.length) {
+        return modelId;
+    }
+    const lvl = effort || s.default_level || 'high';
+    return `${modelId}  ·  ${formatReasoningLevelLabel(lvl)}`;
+}
+
+/// Keep the hidden effort valid for the chosen model and show the pick.
+function syncOnboardingModelDisplay() {
     const modelEl = document.getElementById('onboarding-model');
-    const modelId = modelEl ? modelEl.value.trim() : '';
-    if (!modelId) return;
     const effortInput = document.getElementById('onboarding-effort');
-    const current = (effortInput && effortInput.value) || 'high';
-    renderReasoningUiForModel(modelId, current, ONBOARDING_REASONING_SCOPE);
+    const label = document.getElementById('onboarding-model-selection');
+    if (!modelEl || !effortInput) return;
+    const modelId = modelEl.value.trim();
+    if (modelId) {
+        // The provider's own description, the same one the row submenu used - the
+        // local table disagreed with the submenu and reset the level on every sync.
+        const spec = onboardingModelSpec(modelId);
+        if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length) {
+            if (!spec.levels.includes(effortInput.value)) {
+                effortInput.value = spec.default_level && spec.levels.includes(spec.default_level)
+                    ? spec.default_level
+                    : spec.levels[spec.levels.length - 1];
+            }
+        } else {
+            effortInput.value = 'high';
+        }
+    }
+    const text = modelWithEffortLabel(modelId, effortInput.value, onboardingModelSpec(modelId));
+    if (label) {
+        label.textContent = text;
+        label.classList.toggle('hidden', !text);
+    }
+}
+
+/// Re-apply the thinking level to whatever model is currently chosen.
+function refreshOnboardingReasoningUi() {
+    syncOnboardingModelDisplay();
 }
 
 /// Ask the provider which models it has, and offer them in the combobox.

@@ -76,6 +76,21 @@ impl From<(StatusCode, String)> for ApiError {
     }
 }
 
+/// Fallback for the many `?`-sites that raise a bare `StatusCode` (`.ok_or(StatusCode::NOT_FOUND)?`).
+///
+/// The message comes from the status code's canonical reason, so a 404 reads
+/// "Not Found" rather than nothing - this exists so that no handler has to keep
+/// returning a body-less status, not as the preferred way to explain an error.
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        let message = status
+            .canonical_reason()
+            .unwrap_or("Request failed")
+            .to_string();
+        ApiError { status, message }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
@@ -179,15 +194,18 @@ pub async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSum
 pub async fn get_session_history(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<HarnessEvent>>, StatusCode> {
+) -> Result<Json<Vec<HarnessEvent>>, ApiError> {
     if !state.ensure_session_loaded(&id).await {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
     }
     let lock = state.sessions.read().await;
     if let Some(session) = lock.get(&id) {
         Ok(Json(session.history.clone()))
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            "Session not found".to_string(),
+        )))
     }
 }
 
@@ -933,7 +951,7 @@ pub async fn create_session(
 pub async fn stream_session_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let lock = state.sessions.read().await;
     let session = lock.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     let rx = session.event_tx.subscribe();
@@ -1017,7 +1035,7 @@ pub async fn decide_permission(
     State(state): State<AppState>,
     Path(perm_id): Path<String>,
     Json(payload): Json<PermissionDecisionRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     // "Approve & always allow" records an in-memory allowlist entry for the
     // session, so a chatty tool (bash) is not re-prompted on every call.
     let always_allow_tool = if payload.approved && payload.always_allow {
@@ -1096,7 +1114,7 @@ pub async fn decide_permission(
             }
         }
     }
-    Err(StatusCode::NOT_FOUND)
+    Err(ApiError::from((StatusCode::NOT_FOUND, "Permission request not found".to_string())))
 }
 
 static METRICS_SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
@@ -2055,13 +2073,13 @@ pub async fn save_mcp_server(
 pub async fn delete_mcp_server(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     {
         let mut conf = state.config.write().await;
         let orig_len = conf.mcp_servers.len();
         conf.mcp_servers.retain(|s| s.id != id);
         if conf.mcp_servers.len() == orig_len {
-            return Err(StatusCode::NOT_FOUND);
+            return Err(ApiError::from((StatusCode::NOT_FOUND, "MCP server not found".to_string())));
         }
     }
     state.bump_config_revision().await;
@@ -2073,7 +2091,7 @@ pub async fn delete_mcp_server(
 pub async fn test_mcp_server_endpoint(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<crate::plugins::mcp::McpTestResult>, StatusCode> {
+) -> Result<Json<crate::plugins::mcp::McpTestResult>, ApiError> {
     let server_cfg = {
         let conf = state.config.read().await;
         conf.mcp_servers.iter().find(|s| s.id == id).cloned()
@@ -2090,7 +2108,10 @@ pub async fn test_mcp_server_endpoint(
             }
             Ok(Json(res))
         }
-        None => Err(StatusCode::NOT_FOUND),
+        None => Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            "MCP server not found".to_string(),
+        ))),
     }
 }
 
@@ -2103,7 +2124,7 @@ pub struct ActivateProviderRequest {
 pub async fn activate_provider(
     State(state): State<AppState>,
     Json(payload): Json<ActivateProviderRequest>,
-) -> Result<Json<HarnessConfig>, StatusCode> {
+) -> Result<Json<HarnessConfig>, ApiError> {
     let mut conf = state.config.write().await;
     let mut selected_info: Option<(String, String, String, String)> = None;
 
@@ -2138,7 +2159,7 @@ pub async fn activate_provider(
         out.redact_secrets();
         Ok(Json(out))
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::from((StatusCode::NOT_FOUND, "Provider not found".to_string())))
     }
 }
 
@@ -2327,7 +2348,9 @@ pub struct RemoteModelItem {
     pub provider_name: String,
     pub reasoning: ModelReasoningSpec,
     pub modalities: ModelModalityCaps,
-    pub max_context_tokens: usize,
+    /// The window the PROVIDER reported, or `null` when nobody knows. Guessing here
+    /// made the picker state a context length as fact for every unrecognised model.
+    pub max_context_tokens: Option<usize>,
     #[serde(default)]
     pub experimental: bool,
 }
@@ -2340,7 +2363,7 @@ pub fn built_in_experimental_models() -> Vec<RemoteModelItem> {
         provider_name: "Built-in Experimental".to_string(),
         reasoning: infer_model_reasoning_spec(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None),
         modalities: infer_model_modalities(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None),
-        max_context_tokens: infer_model_context_window(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None),
+        max_context_tokens: Some(infer_model_context_window(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None)),
         experimental: true,
     }]
 }
@@ -2355,6 +2378,11 @@ pub struct ModelReasoningResponse {
     #[serde(flatten)]
     pub reasoning: ModelReasoningSpec,
     pub modalities: ModelModalityCaps,
+    /// The app's BEST ESTIMATE for the compaction budget, not a fact about the
+    /// model. The model-list endpoints report `max_context_tokens: null` when no
+    /// provider said anything, and the UI shows "ctx ?" there; this endpoint has no
+    /// provider metadata to consult, so a number is all it can offer - consumers
+    /// must treat it as an estimate and never display it as a known window.
     pub max_context_tokens: usize,
     pub experimental: bool,
 }
@@ -2517,7 +2545,9 @@ async fn fetch_models_for_provider(
                 provider_name: provider_name.clone(),
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
-                max_context_tokens: caps.max_context_tokens,
+                // Only what the provider said. The inferred window stays available
+                // to the compaction budget through `effective_max_context_tokens`.
+                max_context_tokens: crate::models::capabilities::reported_model_context_window(Some(item)),
                 experimental: is_google_search_model(id),
             });
         }
@@ -2630,7 +2660,9 @@ pub async fn list_all_provider_models(
                         provider_name: p_clone.name.clone(),
                         reasoning: caps.reasoning,
                         modalities: caps.modalities,
-                        max_context_tokens: caps.max_context_tokens,
+                        // Synthesised from the provider's configured model: no window
+                        // was reported, so none is claimed.
+                        max_context_tokens: None,
                         experimental: is_google_search_model(&p_clone.default_model),
                     });
                 }
@@ -2675,7 +2707,7 @@ pub async fn list_all_provider_models(
                             provider_name: p_clone.name.clone(),
                             reasoning: caps.reasoning,
                             modalities: caps.modalities,
-                            max_context_tokens: caps.max_context_tokens,
+                            max_context_tokens: None,
                             experimental: is_google_search_model(&p_clone.default_model),
                         });
                     }
@@ -2717,7 +2749,7 @@ pub async fn list_all_provider_models(
                 },
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
-                max_context_tokens: caps.max_context_tokens,
+                max_context_tokens: None,
                 experimental: is_google_search_model(&conf.model),
             });
         }
@@ -2875,11 +2907,32 @@ async fn resolve_project_folder(
         .await
         .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
         .unwrap_or_else(|_| std::path::PathBuf::from(normalize_display_path(&resolved)));
-    // A folder the operator already granted stays granted even when it cannot be
-    // canonicalized any more (it was since deleted): refusing to write it back
-    // would make every later edit of that project impossible.
-    if grandfathered.iter().any(|g| g == &norm) {
+    // A folder the operator already granted stays granted. The comparison is on the
+    // CANONICAL target where one can still be resolved, so a reparse point (or any
+    // other spelling) cannot impersonate a granted folder: round-11 LOW-3 matched
+    // the raw input string instead, which re-granted a path the caller had deleted
+    // and re-created, and would let a different spelling of an out-of-floor directory
+    // slip through. When the folder no longer exists the raw spelling is the only
+    // thing left to compare, so that stays as the fallback.
+    let already_granted = grandfathered.iter().any(|g| g == &norm)
+        || grandfathered.iter().any(|g| {
+            std::fs::canonicalize(g)
+                .map(|c| c == resolved || c == norm)
+                .unwrap_or(false)
+        });
+    if already_granted {
         return Ok(norm);
+    }
+    // A reparse point is never a NEW grant: the directory it points at can be
+    // re-aimed afterwards, which is exactly how round-11 CRITICAL-1 escaped.
+    if is_reparse_point(&resolved) {
+        return Err(json_api_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "Refusing to use '{}': a link or junction cannot be a project folder.",
+                resolved.display()
+            ),
+        ));
     }
     ensure_within_operator_floor(state, &resolved, grandfathered).await?;
     if let Err(e) = tokio::fs::create_dir_all(&resolved).await {
@@ -3269,18 +3322,18 @@ pub async fn delete_project(
 pub async fn stop_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if state.stop_session(&id).await {
         Ok(Json(serde_json::json!({ "session_id": id, "status": "stopped" })))
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())))
     }
 }
 
 pub async fn compact_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     match state.compact_session_memory(&id).await {
         Some((events_compacted, before_tokens, after_tokens, messages_folded)) => {
             // Compaction rewrote history/messages/checkpoints; persist or a restart
@@ -3295,7 +3348,7 @@ pub async fn compact_session(
                 "messages_folded": messages_folded
             })))
         }
-        None => Err(StatusCode::NOT_FOUND),
+        None => Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string()))),
     }
 }
 
@@ -3525,7 +3578,7 @@ pub async fn send_session_message(
 pub async fn get_session_queue(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let queue = state
         .list_queued_prompts(&id)
         .await
@@ -3833,11 +3886,11 @@ pub async fn update_session_meta_handler(
 pub async fn delete_session_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if state.delete_session(&id).await {
         Ok(Json(serde_json::json!({ "status": "deleted", "id": id })))
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())))
     }
 }
 
@@ -3932,7 +3985,7 @@ pub async fn delete_server(
 pub async fn set_active_server(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let mut found = false;
     {
         let mut conf = state.config.write().await;
@@ -3945,7 +3998,7 @@ pub async fn set_active_server(
         }
     }
     if !found {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Server not found".to_string())));
     }
     state.bump_config_revision().await;
     state.persist_config().await;
@@ -3955,7 +4008,7 @@ pub async fn set_active_server(
 pub async fn check_server_health(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let srv = {
         let conf = state.config.read().await;
         conf.servers.iter().find(|s| s.id == id).cloned()
@@ -4346,7 +4399,7 @@ pub async fn start_server_run(
 pub async fn stream_server_run_events(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let (rx, snapshot, initial_done) = {
         let runs = state.server_runs.read().await;
         let h = runs.get(&run_id).ok_or(StatusCode::NOT_FOUND)?;
@@ -4476,7 +4529,7 @@ fn terminal_finished(
 pub async fn stop_server_run(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = {
         let mut runs = state.server_runs.write().await;
         let h = runs.get_mut(&run_id).ok_or(StatusCode::NOT_FOUND)?;
@@ -4502,7 +4555,7 @@ pub async fn steer_server_run(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
     Json(payload): Json<SteerServerRunRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let inbox = {
         let runs = state.server_runs.read().await;
         let h = runs.get(&run_id).ok_or(StatusCode::NOT_FOUND)?;
@@ -4942,7 +4995,7 @@ pub struct SwarmStateResponse {
 pub async fn get_session_swarm(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<SwarmStateResponse>, StatusCode> {
+) -> Result<Json<SwarmStateResponse>, ApiError> {
     let swarm = state
         .get_session_swarm(&id)
         .await
@@ -5049,7 +5102,7 @@ pub async fn post_session_swarm(
 pub async fn stop_subagent(
     State(state): State<AppState>,
     Path((id, sub_id)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let swarm = state
         .get_session_swarm(&id)
         .await
@@ -5077,7 +5130,7 @@ pub async fn stop_subagent(
             "status": "stopped"
         })))
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::from((StatusCode::NOT_FOUND, "Session or subagent not found".to_string())))
     }
 }
 
@@ -5158,6 +5211,34 @@ fn normalize_relative_path(raw: &str) -> Result<PathBuf, ApiError> {
 /// Canonicalization is what makes this hold, not string matching: `..\..`, a
 /// trailing dot, a junction and `\\?\C:\foo` all canonicalize to the same real
 /// path, so the `starts_with` check answers about the actual target.
+/// True when `path` is a reparse point: a symlink, or a Windows junction.
+///
+/// A reparse point at a granted path can be re-aimed later, so the grant it
+/// represents is not stable. Round-11 CRITICAL-1: a project folder granted inside
+/// the floor was replaced with a junction to a directory outside it, and because
+/// `fs_allowed_roots` re-canonicalizes project paths on every request, the
+/// filesystem endpoints then followed the junction - browsing, renaming and
+/// recursively DELETING files outside the sandbox. A normal directory always
+/// canonicalizes to itself, so refusing reparse points costs nothing legitimate.
+fn is_reparse_point(path: &FsPath) -> bool {
+    #[cfg(windows)]
+    {
+        // FILE_ATTRIBUTE_REPARSE_POINT (0x400) covers symlinks, junctions and
+        // mount points; `std` has no dedicated API, but the attributes are exposed.
+        use std::os::windows::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta.file_attributes() & 0x400 != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
 async fn fs_allowed_roots(state: &AppState) -> Vec<PathBuf> {
     let conf = state.config.read().await;
     // The operator's floor first: the sandbox the binary was pointed at, plus every
@@ -5170,13 +5251,32 @@ async fn fs_allowed_roots(state: &AppState) -> Vec<PathBuf> {
     // floor (`ensure_within_operator_floor`). What is stored is therefore only
     // ever a root the operator already accepted, and reading it here keeps the
     // file browser working for projects created before the floor existed.
+    //
+    // Project and extra folders are skipped when they are reparse points: the
+    // grant was made about the directory that existed then, and a link placed at
+    // that path afterwards must not silently redefine where the workspace is.
+    // The operator's own floor entries are not filtered - an operator who points
+    // `--sandbox` at a symlinked directory has chosen that.
     let mut roots: Vec<PathBuf> = Vec::new();
-    for base in std::iter::once(&conf.sandbox_root)
-        .chain(conf.remote_root_allowlist.iter())
-        .chain(conf.projects.iter().map(|p| &p.path))
-        .chain(conf.projects.iter().flat_map(|p| p.extra_paths.iter()))
-    {
-        if let Ok(canon) = tokio::fs::canonicalize(base).await {
+    // Owned paths: the tuple is (folder, granted by the operator rather than stored
+    // in the database), and borrowing across the chain makes the iterator's item
+    // lifetime impossible to unify.
+    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    entries.push((conf.sandbox_root.clone(), true));
+    for root in &conf.remote_root_allowlist {
+        entries.push((root.clone(), true));
+    }
+    for project in &conf.projects {
+        entries.push((project.path.clone(), false));
+        for extra in &project.extra_paths {
+            entries.push((extra.clone(), false));
+        }
+    }
+    for (base, operator_granted) in entries {
+        if !operator_granted && is_reparse_point(&base) {
+            continue;
+        }
+        if let Ok(canon) = tokio::fs::canonicalize(&base).await {
             if !roots.iter().any(|r| r == &canon) {
                 roots.push(canon);
             }
@@ -6347,7 +6447,7 @@ pub async fn save_automation(
 pub async fn delete_automation(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let removed = {
         let mut conf = state.config.write().await;
         let before = conf.automations.len();
@@ -6355,7 +6455,7 @@ pub async fn delete_automation(
         conf.automations.len() != before
     };
     if !removed {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Automation not found".to_string())));
     }
     state.bump_config_revision().await;
     state.persist_config().await;

@@ -251,6 +251,33 @@ fn has_delimited_token(s: &str, token: &str) -> bool {
 }
 
 /// Infer a model's context window (in tokens) from live API metadata first, falling back to model family.
+/// The context window a PROVIDER actually reported for a model, if it did.
+///
+/// `infer_model_context_window` guesses for anything it does not recognise, and
+/// that guess used to be serialised into `/api/models/*` as if the provider had
+/// said it - so the picker showed "128.0k" for models whose window nobody knows.
+/// A guess is still the right number for the internal compaction budget, so it
+/// stays available through `infer_model_context_window`; this is what the API
+/// reports, and it is `None` whenever the answer is not a fact.
+pub fn reported_model_context_window(api_item: Option<&Value>) -> Option<usize> {
+    let item = api_item?;
+    let candidates = [
+        item.get("context_length"),
+        item.get("max_context_length"),
+        item.get("context_window"),
+        item.get("max_model_len"),
+        item.get("input_token_limit"),
+        item.get("max_input_tokens"),
+        item.get("top_provider").and_then(|tp| tp.get("context_length")),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some(len) = parse_plausible_context_len(cand) {
+            return Some(len);
+        }
+    }
+    None
+}
+
 pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> usize {
     if let Some(item) = api_item {
         let candidates = [
