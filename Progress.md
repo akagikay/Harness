@@ -824,3 +824,28 @@ Current status: **244 unit + 93 integration, all green.**
    `get_artifact` skipping the secret denylist.
 6. **A release**: v1.1.5 shipped before all of this; the working tree is 15 commits ahead
    and needs v1.1.6.
+## Round 10 e2e report - `3b15137`
+
+The e2e critic's first two P0s were both already fixed by the delivery that landed
+while it was testing (`0b8e116` for the approval flow, `d2944fd` for the sandbox).
+Both were re-verified live against the current build before closing:
+
+| Reported | Status at HEAD |
+|---|---|
+| P0-1 bash never reaches the model, approval flow dead | **Fixed and verified live**: a mock turn now raises `PermissionRequested` for `bash`, `GET /api/permissions` shows it, approve -> the tool runs -> `SessionCompleted`, deny -> the run completes with a denial error, and a regression test asserts the run BLOCKS on the prompt |
+| P0-2 the sandbox contains nothing | **Fixed and verified live**: with `--sandbox X` the active project resolves to `X\Project` and the directory is created |
+| P1-3 `/api/security/status` drops half its payload | **Fixed and verified live**: all five new fields are returned (`permission_mode`, `privileged_shell`, `update_pin_version`, `remote_root_allowlist`, `max_active_subagents`) on both routers |
+| P1 `POST /api/sessions` with an empty prompt auto-starts a live turn | **Fixed in `3b15137`**: an empty request creates an idle conversation with zero history events; a real prompt still runs the full turn. Verified live and covered by a regression test |
+
+Also verified working by the critic: the full mock turn sequence, privileged-shell
+enable/disable reflected in `/api/tools` immediately (17->18->17),
+`/api/security/permissions` accepting both `safe` and `ask`, the server-owned
+config hardening, and history survival across a restart.
+
+### Process note from this round (worth keeping)
+The critic's sandbox was **hijacked by a concurrent session** that started its own
+harness on the same port with the same sandbox and db paths, turning every `/api/*`
+call into a 401. I hit the identical collision independently while re-verifying: a
+port I had used was taken over by another critic's *release* build, which made a
+fixed bug look unfixed. **Rule adopted: verification uses ports outside the
+critics' assigned range (839x) so a cluster can never be mistaken for mine.**
