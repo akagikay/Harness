@@ -712,6 +712,17 @@ async function checkForHarnessUpdate() {
 function showToast(message, type = 'info', duration = 4200) {
     const container = document.getElementById('toast-container');
     if (!container) return;
+    // Identical messages stack: four suggestion chips firing the same refusal
+    // produced four copies of one toast (round 12, reported live). One message, one
+    // toast - a repeat just refreshes the timer of the one already showing.
+    const same = [...container.querySelectorAll('.toast-item')].find(
+        t => (t.querySelector('.toast-msg') || {}).textContent === String(message || '')
+    );
+    if (same) {
+        clearTimeout(same._toastTimer);
+        same._toastTimer = setTimeout(() => same.remove(), duration);
+        return;
+    }
     const toast = document.createElement('div');
     toast.className = `toast-item ${type}`;
     const icons = { info: 'ℹ', success: '✓', error: '✕', warning: '⚠' };
@@ -726,7 +737,10 @@ function showToast(message, type = 'info', duration = 4200) {
     };
     if (closeBtn) closeBtn.addEventListener('click', dismiss);
     container.appendChild(toast);
-    if (duration > 0) setTimeout(dismiss, duration);
+    if (duration > 0) {
+        clearTimeout(toast._toastTimer);
+        toast._toastTimer = setTimeout(dismiss, duration);
+    }
 }
 
 let activeDialogResolver = null;
@@ -8697,14 +8711,19 @@ function isComposerReady() {
     const hasModel = Boolean(String(currentConfig.model || '').trim());
     const base = String(currentConfig.api_base || '');
     const localBase = base.includes('localhost') || base.includes('127.0.0.1');
+    // A stored provider whose key is REDACTED is still a configured provider:
+    // every config response replaces keys with `__harness_redacted__`, so treating
+    // a placeholder as "no key" reported "no provider" on every non-local install.
+    // This is only the pre-response window (`refreshComposerReadiness` answers in
+    // milliseconds), so erring toward ready is right: the cost of a wrong `true` is
+    // one legible send failure, the cost of a wrong `false` is a dead composer.
+    const hasStoredProvider = (currentConfig.custom_providers || []).some(p =>
+        p.enabled !== false && String(p.api_base || '').trim().length > 0);
     const hasRealKey = Boolean(String(currentConfig.api_key || '').trim())
         && currentConfig.api_key !== '__harness_redacted__';
-    const hasProviderKey = (currentConfig.custom_providers || []).some(p =>
-        p.enabled !== false && String(p.api_key || '').trim() && p.api_key !== '__harness_redacted__');
-    const hasLocalProvider = (currentConfig.custom_providers || []).some(p =>
-        p.enabled !== false && String(p.api_base || '').includes('localhost'));
     if (localBase && hasModel) return true;
-    return hasModel && (hasRealKey || hasProviderKey || hasLocalProvider);
+    if (hasModel && hasStoredProvider) return true;
+    return hasModel && hasRealKey;
 }
 
 /// Ask the server whether a turn can run, and remember its answer.
@@ -10503,6 +10522,14 @@ async function loadConfig() {
         allServers = Array.isArray(currentConfig.servers) ? currentConfig.servers : [];
         updateModelPillDisplay();
         updateComposerReadiness();
+        // Ask the SERVER whether a turn can run, and do it on every load. Without
+        // this call `composerReadyFromServer` stayed null on a fresh page, so
+        // `isComposerReady()` fell through to the local fallback - which cannot
+        // tell a stored key from `__harness_redacted__` and therefore reported
+        // "No model configured" on a working install with any remote provider
+        // (round 12, reported live). The fallback exists for the milliseconds
+        // before this answer arrives, not as a substitute for it.
+        refreshComposerReadiness();
         renderServerPopover();
         renderConfiguredServers();
         syncOrchestratorControls();

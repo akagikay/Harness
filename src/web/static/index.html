@@ -152,11 +152,10 @@
                         <span class="arrow-down">⌵</span>
                     </div>
 
-                    <!-- Live Resource Telemetry Pill (Compact) -->
-                    <div class="telemetry-pill" id="telemetry-pill" title="Process RSS (see Settings → Memory & Runtime for CPU & Host RAM)">
-                        <span class="dot-live"></span>
-                        <span id="stat-rss">-- MB</span>
-                    </div>
+                    <!-- The live RAM pill used to sit in the top nav. Moved to Settings
+                         (round 12): it is a runtime statistic, not a control, and the top
+                         bar is where the model, the server and the token budget belong.
+                         The same numbers, still live, are in Settings ▸ Memory & Runtime. -->
 
                     <!-- Context Utilization & Token Analytics Pill (Compact) -->
                     <div class="telemetry-pill ctx-token-pill" id="btn-token-analytics" title="Token Breakdown, Cache Hit Rate & Context Compaction">

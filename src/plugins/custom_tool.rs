@@ -449,6 +449,53 @@ fn to_env_var_name(field_name: &str) -> String {
     format!("HARNESS_ARG_{}", suffix)
 }
 
+/// True when any `{{field}}` placeholder sits inside a quoted span of the
+/// template.
+///
+/// `shell_quote` wraps a value in `'...'` and doubles interior quotes. That is a
+/// correct escape when the value is the WHOLE word, and it is not correct when the
+/// template has already opened a quote around the placeholder: the wrapper's
+/// opening quote terminates the template's string, and everything after it is
+/// parsed as code. Round 12 proved this live - a template of
+/// `Write-Output 'value={{target}}'` with `target = "'; Write-Output PWNED; #"`
+/// executed the injected command, and the same class of payload made PowerShell
+/// attempt `Remove-Item -Recurse -Force C:/`.
+///
+/// The model controls tool arguments, so this is arbitrary command execution.
+/// There is no escape that is safe in an arbitrary quoting position, so the
+/// template is refused instead, and the operator is pointed at the mechanism that
+/// already works and is immune to this: the value is set in the child's
+/// environment as `$env:HARNESS_ARG_<FIELD>` (and `$env:HARNESS_ARGS_JSON`), which
+/// is a string read rather than a splice into the command line.
+fn template_has_quoted_placeholder(template: &str) -> bool {
+    let bytes = template.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == '\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if (in_single || in_double) && c == '{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 async fn execute_shell_runner(
     command_template: &str,
     resolved_args: &Map<String, Value>,
@@ -457,8 +504,24 @@ async fn execute_shell_runner(
     sandbox: &Path,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    // Substituted values are shell-quoted so an argument can never break out of
-    // the template and inject additional commands into `sh -c` / PowerShell.
+    if template_has_quoted_placeholder(command_template) {
+        return Err(format!(
+            "Refusing to run this custom shell tool: its command_template puts a \
+             {{{{field}}}} placeholder inside quotes. An argument value that begins \
+             with a quote character escapes the template's quoting and is executed as \
+             a command (proved live: a template of 'Write-Output \\'value={{{{target}}}}\\'' \
+             with target = \"'; Write-Output PWNED; #\" ran the injected command). \
+             Change the template to read the value from the child's environment instead \
+             - every argument is already there: $env:HARNESS_ARG_<FIELD> (or \
+             $env:HARNESS_ARGS_JSON for the whole object), e.g. \
+             \"Write-Output ('value=' + $env:HARNESS_ARG_TARGET)\"."
+        ));
+    }
+
+    // Values are also passed as environment variables (below), so a template that
+    // reads `$env:HARNESS_ARG_X` is immune to this class of injection by
+    // construction: an environment read is a string, not a splice into the command
+    // line.
     let command_str = render_template(
         command_template,
         resolved_args,
@@ -490,40 +553,79 @@ async fn execute_shell_runner(
     for (k, v) in resolved_args {
         cmd.env(to_env_var_name(k), value_to_template_string(v));
     }
+    // A timed-out custom shell tool used to leak its child: round 12 measured one
+    // new surviving marker shell per timeout, against zero for the built-in `bash`
+    // tool. `output()` owns the child and drops it when the timeout future is
+    // dropped, so `kill_on_drop(true)` is enough to reap it on POSIX; on Windows
+    // the job object is not used, so the process is killed explicitly below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.kill_on_drop(true);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: a timed-out tool's powershell child should not flash a
+        // console window at the operator.
+        cmd.creation_flags(0x0000_0100);
+    }
 
-    match timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let code = output.status.code().unwrap_or(-1);
+    // `output()` owns the child and drops it when the timeout future is dropped,
+    // so `kill_on_drop(true)` above reaps it on POSIX. On Windows there is no job
+    // object, so the child is spawned and waited explicitly, and killed on the
+    // timeout arm.
+    let mut spawned = cmd.spawn().map_err(|e| format!("Failed to spawn custom shell command: {}", e))?;
+    let mut out_pipe = spawned.stdout.take();
+    let mut err_pipe = spawned.stderr.take();
 
-            if output.status.success() {
-                let mut res = String::new();
-                if !stdout.is_empty() {
-                    res.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !res.is_empty() {
-                        res.push_str("\n--- stderr ---\n");
-                    }
-                    res.push_str(&stderr);
-                }
-                if res.is_empty() {
-                    res.push_str("(Custom shell tool completed with exit code 0 and no output)");
-                }
-                Ok(res)
-            } else {
-                Err(format!(
-                    "Custom shell tool failed with exit code {}\nStdout:\n{}\nStderr:\n{}",
-                    code, stdout, stderr
-                ))
-            }
+    let waited = timeout(Duration::from_secs(timeout_secs), spawned.wait()).await;
+    let status = match waited {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(format!("Failed to wait on custom shell command: {}", e)),
+        Err(_) => {
+            let _ = spawned.kill().await;
+            let _ = spawned.wait().await;
+            return Err(format!(
+                "Custom shell tool timed out after {} seconds.",
+                timeout_secs
+            ));
         }
-        Ok(Err(e)) => Err(format!("Failed to spawn custom shell command: {}", e)),
-        Err(_) => Err(format!(
-            "Custom shell tool timed out after {} seconds.",
-            timeout_secs
-        )),
+    };
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(p) = out_pipe.as_mut() {
+        use tokio::io::AsyncReadExt;
+        let _ = p.read_to_end(&mut stdout).await;
+    }
+    if let Some(p) = err_pipe.as_mut() {
+        use tokio::io::AsyncReadExt;
+        let _ = p.read_to_end(&mut stderr).await;
+    }
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let code = status.code().unwrap_or(-1);
+
+    if status.success() {
+        let mut res = String::new();
+        if !stdout.is_empty() {
+            res.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            if !res.is_empty() {
+                res.push_str("\n--- stderr ---\n");
+            }
+            res.push_str(&stderr);
+        }
+        if res.is_empty() {
+            res.push_str("(Custom shell tool completed with exit code 0 and no output)");
+        }
+        Ok(res)
+    } else {
+        Err(format!(
+            "Custom shell tool failed with exit code {}\nStdout:\n{}\nStderr:\n{}",
+            code, stdout, stderr
+        ))
     }
 }
 

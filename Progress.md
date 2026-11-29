@@ -1375,3 +1375,48 @@ mandatory after every `app.js` edit and BEFORE believing any browser result.
 A shell-level brace counter was tried and abandoned: this codebase's regex literals
 contain braces, so a valid `app.js` reports an imbalance of 3 and the check is worse
 than useless.
+
+---
+
+# v1.1.8 - the composer reported "no model configured" on a working install
+
+Reported live from v1.1.7: the model pill showed a model and the model list
+populated, but the composer read "No model configured - add a provider in Settings
+to start.", Send was disabled, and four identical "Configure a provider" toasts
+stacked up.
+
+**Root cause.** `loadConfig()` called `updateComposerReadiness()` - the *local*
+check - but never `refreshComposerReadiness()`, the one that asks the server. So
+`composerReadyFromServer` stayed `null` on a fresh page and `isComposerReady()` fell
+through to the local fallback, which cannot tell a stored key from
+`__harness_redacted__` (every config response redacts keys) and so reported "no
+provider" for every non-local install. The fallback exists for the milliseconds
+before the server answers; nothing ever asked the server.
+
+Fixed on both sides: `loadConfig()` now calls `refreshComposerReadiness()`, and the
+fallback treats a stored enabled provider as configured rather than requiring a
+non-redacted key.
+
+Also in this release: identical toasts no longer stack (four copies of one message
+became one), and the live RAM pill moved out of the top nav into Settings ▸ Memory &
+Runtime where CPU, RSS and host RAM were already shown and still are.
+
+## The pre-release gate, and why it now exists
+
+v1.1.6 shipped a `SyntaxError` in `app.js` that left the entire client dead, and the
+verification done before publishing it looked like it passed - because the assertions
+(`hasCfgModelSelection`, `ctx ?`, `separateEffortSelect`) are all also true of the
+static HTML shell. `cargo test` could not catch it: `app.js` is `include_str!`'d, so
+Rust never parses it.
+
+`tools/prerelease-check.ps1` is the gate. Part B is 44 assertions over HTTP against a
+real configured server: the assets are complete and define every function the UI
+boots on, readiness is true with a provider configured, no model states an invented
+context window, every error path is JSON with a message, a junction planted at a
+granted project folder is refused on all three filesystem endpoints and the
+out-of-floor canary survives, a downgrade is refused, and a spawned MCP child gets
+neither the harness's secrets nor a stripped environment. Part A is the manual
+browser check that catches what Part B structurally cannot - it opens the page, reads
+the console for errors, and asserts `typeof loadConfig === 'function'`. That check is
+now mandatory before any `gh release create`, and it is what caught this round's
+regression.

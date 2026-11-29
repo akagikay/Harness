@@ -14,9 +14,60 @@ use super::ToolPlugin;
 /// partially and reported back with a visible truncation notice.
 const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// True when a host must not be fetched without an explicit opt-out.
+///
+/// The scheme check below was the only gate, so `web_fetch` would happily GET
+/// `http://127.0.0.1:<port>/api/config` - and it did, live, in round 12: the tool
+/// is `ReadOnly`, which maps to `Allow` in EVERY permission mode, so the model
+/// reached the harness's own HTTP API (config, `/api/permissions`, session
+/// history, the workspace tree) with no prompt anywhere, port-swept loopback, and
+/// from a cloud VM could reach `169.254.169.254`. A redirect is followed by
+/// default and the target was never re-checked either.
+///
+/// Loopback and link-local are always refused; private ranges are refused too,
+/// because "internal" is exactly what an SSRF is for. An operator running the
+/// harness against a local provider can opt in with `HARNESS_FETCH_ALLOW_PRIVATE=1`.
+fn host_is_internal(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let lower = h.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower == "::1" {
+        return true;
+    }
+    // Parse as an IP when it is one; anything else (a public DNS name) is allowed.
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_private()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    // 169.254.169.254 and friends.
+                    || v4.octets()[0] == 169 && v4.octets()[1] == 254
+                    // 100.64.0.0/10 carrier-grade NAT.
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 0x40)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] == 0xfe80) // link-local
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
+            }
+        };
+    }
+    false
+}
+
+fn private_hosts_allowed() -> bool {
+    std::env::var("HARNESS_FETCH_ALLOW_PRIVATE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+        .unwrap_or(false)
+}
+
 /// Validate a fetch target URL: only http/https may be requested, which keeps
 /// local files (`file:`), plaintext/credentialed schemes (`ftp:`, `data:`) and
-/// SSRF attempts through internal service schemes out of the tool.
+/// SSRF attempts through internal service schemes out of the tool - and the host
+/// must not be loopback, link-local or private unless the operator opted in.
 fn validate_fetch_url(url_str: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url_str).map_err(|_| {
         format!(
@@ -25,12 +76,27 @@ fn validate_fetch_url(url_str: &str) -> Result<reqwest::Url, String> {
         )
     })?;
     match parsed.scheme() {
-        "http" | "https" => Ok(parsed),
-        other => Err(format!(
-            "Invalid URL '{}': scheme '{}:' is not supported, only http/https may be fetched",
-            url_str, other
-        )),
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Invalid URL '{}': scheme '{}:' is not supported, only http/https may be fetched",
+                url_str, other
+            ))
+        }
     }
+    if !private_hosts_allowed() {
+        if let Some(host) = parsed.host_str() {
+            if host_is_internal(host) {
+                return Err(format!(
+                    "Refusing to fetch '{}': '{}' is a loopback, link-local or private address, \
+                     and web_fetch must not read the machine this harness runs on or the \
+                     network it is inside. Set HARNESS_FETCH_ALLOW_PRIVATE=1 to allow it.",
+                    url_str, host
+                ));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// Read at most `cap` bytes of a response body (streamed, so a malicious
@@ -153,11 +219,41 @@ impl ToolPlugin for WebFetchPlugin {
         let purpose = args.get("purpose").and_then(|v| v.as_str()).unwrap_or("Extract relevant technical content");
 
         // Reject non-http(s) targets before any network call happens (no
-        // file://, ftp://, data: or other local/secret-reading schemes).
+        // file://, ftp://, data: or other local/secret-reading schemes), and reject
+        // loopback / link-local / private hosts unless the operator opted in.
         let target_url = validate_fetch_url(url_str)?;
 
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            // A redirect is a second request the caller never named: `http://public/`
+            // 302-ing to `http://127.0.0.1:<port>/api/config` is the classic SSRF
+            // bypass. Bounded, and every hop is re-validated by the policy below.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                // Clone the target before deciding: `attempt.url()` borrows the
+                // attempt, and `attempt.error(...)` consumes it.
+                let url = attempt.url().clone();
+                let scheme = url.scheme().to_string();
+                if scheme != "http" && scheme != "https" {
+                    return attempt.error(format!(
+                        "redirect to unsupported scheme '{}:'",
+                        scheme
+                    ));
+                }
+                if !private_hosts_allowed() {
+                    if let Some(host) = url.host_str() {
+                        if host_is_internal(host) {
+                            return attempt.error(format!(
+                                "redirect to '{}' ({}), a loopback, link-local or private address",
+                                url, host
+                            ));
+                        }
+                    }
+                }
+                attempt.follow()
+            }))
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
