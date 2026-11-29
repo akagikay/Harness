@@ -291,11 +291,11 @@ pub async fn security_middleware(
     //    unjailed shell, set yolo, overwrite a run). See `cross_origin_state_change`.
     if is_state_change {
         if let Some(origin) = cross_origin_state_change(&req) {
-            return (
+            return crate::web::handlers::ApiError::from((
                 StatusCode::FORBIDDEN,
                 format!("Rejected: cross-origin request ({origin}). The Harness UI must be driven from its own origin."),
-            )
-                .into_response();
+            ))
+            .into_response();
         }
     }
 
@@ -313,11 +313,11 @@ pub async fn security_middleware(
             None => false,
         };
         if !host_ok {
-            return (
+            return crate::web::handlers::ApiError::from((
                 StatusCode::FORBIDDEN,
-                "Rejected: unexpected Host header (DNS rebinding protection).",
-            )
-                .into_response();
+                "Rejected: unexpected Host header (DNS rebinding protection).".to_string(),
+            ))
+            .into_response();
         }
     }
 
@@ -329,10 +329,10 @@ pub async fn security_middleware(
         match extract_token(&req) {
             Some(tok) if tokens_match(&tok, &expected) => {}
             _ => {
-                let mut resp = (
+                let mut resp = crate::web::handlers::ApiError::from((
                     StatusCode::UNAUTHORIZED,
-                    "Missing or invalid harness auth token.",
-                )
+                    "Missing or invalid harness auth token.".to_string(),
+                ))
                     .into_response();
                 resp.headers_mut().insert(
                     header::WWW_AUTHENTICATE,

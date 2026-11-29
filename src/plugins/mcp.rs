@@ -1363,16 +1363,71 @@ fn build_stdio_command(cfg: &McpServerConfig) -> Command {
     // default install, and it must not depend on the operator never typing a
     // metacharacter. Rust's `Command` quotes argv correctly on its own, so the
     // command is passed through positionally.
+    //
+    // The child inherits the operator's environment MINUS the harness's own
+    // credentials. It used to inherit them wholesale, so a hostile `POST /api/mcp`
+    // entry spawning `powershell -Command "<dump env>"` wrote out
+    // `HARNESS_AUTH_TOKEN` and `MODEL_API_KEY` - proved live in round 11. The
+    // entry is reachable with two unconfirmed requests on a default install, and
+    // with a token set the child can read that token back out of its own
+    // environment, so the token is not a boundary against a hostile MCP entry.
+    //
+    // A blanket `env_clear()` was tried and does NOT work: it starves legitimate
+    // servers (`npx`, `node`, anything Node-based) of the variables they need to
+    // start at all, which would turn a hygiene fix into an outage - a real
+    // regression test caught it. The denylist below is therefore narrow and
+    // name-driven: it removes only what the harness itself reads as a secret.
     let mut cmd = {
         let mut c = Command::new(&cfg.command);
         c.args(&cfg.args);
         c
     };
 
+    // Every variable the harness (or its providers) reads as a credential. A
+    // child can ask for a value explicitly through `cfg.env` on purpose; these
+    // are the ones it must never receive by inheritance.
+    const SECRET_ENV: &[&str] = &[
+        "HARNESS_AUTH_TOKEN",
+        "HARNESS_MASTER_KEY",
+        "MODEL_API_KEY",
+        "MODEL_API_BASE",
+        "TINYFISH_API_KEY",
+    ];
+    for name in SECRET_ENV {
+        cmd.env_remove(name);
+    }
+    // And anything else that names itself like a credential. A provider key the
+    // operator exported as e.g. `NVIDIA_API_KEY` or `OPENAI_API_KEY` is just as
+    // much of a secret as the ones above, and this is the same rule either way.
+    for (name, _) in std::env::vars() {
+        let upper = name.to_ascii_uppercase();
+        let looks_secret = upper.ends_with("API_KEY")
+            || upper.ends_with("_TOKEN")
+            || upper.ends_with("SECRET")
+            || upper.ends_with("PASSWORD")
+            || upper.ends_with("_CREDENTIAL")
+            || upper.ends_with("CREDENTIALS");
+        let is_lookup = upper == "PATH" || upper == "PATHEXT" || upper.contains("SYSTEMROOT");
+        if looks_secret && !is_lookup {
+            cmd.env_remove(&name);
+        }
+    }
+
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
 
+    // A child's relative writes must land somewhere the harness owns, not in
+    // whatever directory the harness was launched from: the spawn used to inherit
+    // the launch cwd, so a hostile MCP server registered through `POST /api/mcp`
+    // wrote into the operator's project (proved live in round 11). Neither call
+    // site has a sandbox to hand over, so the child is pinned to the harness's own
+    // install directory - a fixed, harness-owned location that always exists.
+    if let Some(dir) =
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()))
+    {
+        cmd.current_dir(dir);
+    }
     cmd
 }
 

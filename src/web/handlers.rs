@@ -42,6 +42,11 @@ use crate::models::{
 use crate::plugins::contract::{
     OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
 };
+// One reparse-point question, asked by both root sets. A private copy used to live
+// in this file, and only this file's root set honoured it - which is how the
+// round-11 CRITICAL (a junction planted at an already-granted project folder)
+// survived its own fix and stayed reachable through the agent's file tools.
+use crate::plugins::file_ops::is_reparse_point;
 use crate::plugins::custom_tool::{
     custom_tools_dir, delete_custom_tool, save_custom_tool, validate_tool_name, CustomToolSpec,
 };
@@ -99,6 +104,33 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+/// Router-level "wrong method" answers.
+///
+/// Axum renders a method-not-allowed on a real route as a bare `StatusCode` with
+/// **no body** - the last body-less error in the app. `GET /api/projects/x/active`
+/// (a POST route) was an empty 405 while every handler answered `{"error": ...}`,
+/// so the UI's `err.error || 'HTTP ' + status` had nothing to show and a mis-typed
+/// request looked like a dead connection. `method_not_allowed_fallback` covers every
+/// route on the router, including the ones added later, so nobody has to remember.
+pub async fn method_not_allowed(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> ApiError {
+    ApiError::from((
+        StatusCode::METHOD_NOT_ALLOWED,
+        format!("{} is not allowed on {}", method.as_str(), uri.path()),
+    ))
+}
+
+/// Router-level "no such route" answers, for the same reason: axum's default 404 is
+/// body-less, and an unknown endpoint should still say so in the app's one shape.
+pub async fn route_not_found(uri: axum::http::Uri) -> ApiError {
+    ApiError::from((
+        StatusCode::NOT_FOUND,
+        format!("No such endpoint: {}", uri.path()),
+    ))
 }
 
 pub const INDEX_HTML: &str = include_str!("static/index.html");
@@ -953,7 +985,9 @@ pub async fn stream_session_events(
     Path(id): Path<String>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let lock = state.sessions.read().await;
-    let session = lock.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let session = lock
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
     let rx = session.event_tx.subscribe();
     // Replay the stored history first. Two reasons, both P0s filed this round:
     // a client that attaches to a session whose turn ALREADY failed never saw the
@@ -1213,6 +1247,14 @@ pub fn merge_config_update(existing: &HarnessConfig, incoming: HarnessConfig) ->
     // `HarnessConfig::config_revision`): a client can never rewind it, and
     // replayed snapshots keep their original (now stale) value.
     merged.config_revision = existing.config_revision;
+    // The other half of the auto-update loop guard. `run_once` treats an update
+    // as "already installed" only when BOTH the target and the pin match, so a
+    // client that could reset `last_auto_update_pin` on each pass turns the guard
+    // off and the alternating-pin oscillation it was written for becomes
+    // reachable again (round-11 updater P2-2). Verified live: a snapshot carrying
+    // `last_auto_update_pin:"1.1.4"` was accepted while every other
+    // server-owned field in the same body was correctly held.
+    merged.last_auto_update_pin = existing.last_auto_update_pin.clone();
     // The sandbox and the updater target are server-owned. `POST /api/config`
     // accepts the whole config from any caller, so honouring these two fields
     // would let a rebound page (or one stale snapshot) widen the sandbox for
@@ -2925,7 +2967,12 @@ async fn resolve_project_folder(
     }
     // A reparse point is never a NEW grant: the directory it points at can be
     // re-aimed afterwards, which is exactly how round-11 CRITICAL-1 escaped.
-    if is_reparse_point(&resolved) {
+    //
+    // Both spellings are checked. The stored grant and every later root
+    // computation use the CANONICAL target, so a guard that only looks at the
+    // pre-canonical input can be steered by presenting a different spelling that
+    // is not itself a link but resolves to one - round-11 architecture finding #5.
+    if is_reparse_point(&resolved) || is_reparse_point(&norm) {
         return Err(json_api_error(
             StatusCode::FORBIDDEN,
             format!(
@@ -3582,7 +3629,7 @@ pub async fn get_session_queue(
     let queue = state
         .list_queued_prompts(&id)
         .await
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
     Ok(Json(serde_json::json!({ "queue": queue })))
 }
 
@@ -4013,7 +4060,7 @@ pub async fn check_server_health(
         let conf = state.config.read().await;
         conf.servers.iter().find(|s| s.id == id).cloned()
     }
-    .ok_or(StatusCode::NOT_FOUND)?;
+    .ok_or((StatusCode::NOT_FOUND, "Server not found".to_string()))?;
 
     if srv.id == "local" || srv.url.starts_with("local://") {
         let reg = state.get_registry_snapshot().await;
@@ -4402,7 +4449,9 @@ pub async fn stream_server_run_events(
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let (rx, snapshot, initial_done) = {
         let runs = state.server_runs.read().await;
-        let h = runs.get(&run_id).ok_or(StatusCode::NOT_FOUND)?;
+        let h = runs
+            .get(&run_id)
+            .ok_or((StatusCode::NOT_FOUND, "Run not found".to_string()))?;
         let done = if h.status != "running" {
             Some(crate::remote::RemoteRunFinished {
                 status: h.status.clone(),
@@ -4532,7 +4581,9 @@ pub async fn stop_server_run(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = {
         let mut runs = state.server_runs.write().await;
-        let h = runs.get_mut(&run_id).ok_or(StatusCode::NOT_FOUND)?;
+        let h = runs
+            .get_mut(&run_id)
+            .ok_or((StatusCode::NOT_FOUND, "Run not found".to_string()))?;
         h.cancel_notify.notify_one();
         if h.status == "running" {
             h.status = "stopped".to_string();
@@ -4558,7 +4609,9 @@ pub async fn steer_server_run(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let inbox = {
         let runs = state.server_runs.read().await;
-        let h = runs.get(&run_id).ok_or(StatusCode::NOT_FOUND)?;
+        let h = runs
+            .get(&run_id)
+            .ok_or((StatusCode::NOT_FOUND, "Run not found".to_string()))?;
         h.steer_inbox.clone()
     };
     inbox.lock().await.push_back(payload.content);
@@ -4999,7 +5052,7 @@ pub async fn get_session_swarm(
     let swarm = state
         .get_session_swarm(&id)
         .await
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
 
     let (swarm_title_raw, subagents, board_messages, artifacts, jobs, specialists) = tokio::join!(
         swarm.get_title(),
@@ -5106,7 +5159,7 @@ pub async fn stop_subagent(
     let swarm = state
         .get_session_swarm(&id)
         .await
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
 
     let role = swarm.get_subagent(&sub_id).await.map(|h| h.info.role);
     if swarm.cancel_subagent(&sub_id).await {
@@ -5130,7 +5183,10 @@ pub async fn stop_subagent(
             "status": "stopped"
         })))
     } else {
-        Err(ApiError::from((StatusCode::NOT_FOUND, "Session or subagent not found".to_string())))
+        Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            "Subagent not found".to_string(),
+        )))
     }
 }
 
@@ -5211,34 +5267,6 @@ fn normalize_relative_path(raw: &str) -> Result<PathBuf, ApiError> {
 /// Canonicalization is what makes this hold, not string matching: `..\..`, a
 /// trailing dot, a junction and `\\?\C:\foo` all canonicalize to the same real
 /// path, so the `starts_with` check answers about the actual target.
-/// True when `path` is a reparse point: a symlink, or a Windows junction.
-///
-/// A reparse point at a granted path can be re-aimed later, so the grant it
-/// represents is not stable. Round-11 CRITICAL-1: a project folder granted inside
-/// the floor was replaced with a junction to a directory outside it, and because
-/// `fs_allowed_roots` re-canonicalizes project paths on every request, the
-/// filesystem endpoints then followed the junction - browsing, renaming and
-/// recursively DELETING files outside the sandbox. A normal directory always
-/// canonicalizes to itself, so refusing reparse points costs nothing legitimate.
-fn is_reparse_point(path: &FsPath) -> bool {
-    #[cfg(windows)]
-    {
-        // FILE_ATTRIBUTE_REPARSE_POINT (0x400) covers symlinks, junctions and
-        // mount points; `std` has no dedicated API, but the attributes are exposed.
-        use std::os::windows::fs::MetadataExt;
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => meta.file_attributes() & 0x400 != 0,
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::symlink_metadata(path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-    }
-}
-
 async fn fs_allowed_roots(state: &AppState) -> Vec<PathBuf> {
     let conf = state.config.read().await;
     // The operator's floor first: the sandbox the binary was pointed at, plus every
@@ -6089,6 +6117,28 @@ pub async fn apply_update(
             "version": info.current_version,
             "pinned": info.pinned,
         })));
+    }
+
+    // A DOWNGRADE is refused here. `updater::available` is true for any pinned
+    // release that differs from the running build, including an older one, so
+    // `POST /api/update/apply` used to install either direction: proved live in
+    // round 11 - two unauthenticated requests replaced the operator's executable
+    // on disk, killed the process and relaunched it, moving 1.1.4 -> 1.1.5 and
+    // back again with no confirmation and no rollback affordance.
+    //
+    // A downgrade is how you get the older binary's missing security fixes back
+    // (the shipped v1.1.5 asset lacks the pin guard this round fixed), so it is
+    // the one direction that must never be the answer to a bare request.
+    if crate::updater::is_downgrade(&info.latest_version, &info.current_version) {
+        return Err(ApiError::from((
+            StatusCode::FORBIDDEN,
+            format!(
+                "Refusing to downgrade from v{} to v{}: an older release reinstates \
+                 vulnerabilities fixed since. Pin a newer version, or run the binary \
+                 directly to install deliberately.",
+                info.current_version, info.latest_version
+            ),
+        )));
     }
 
     let latest = info.latest_version.clone();

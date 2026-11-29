@@ -2,8 +2,11 @@ pub mod handlers;
 pub mod security;
 
 use axum::{
+    body::Body,
     extract::DefaultBodyLimit,
+    http::header,
     middleware,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Router,
 };
@@ -13,6 +16,50 @@ use std::sync::Arc;
 
 use crate::state::AppState;
 use security::HttpSecurity;
+
+/// Rewrite the residual `text/plain` error responses into the app's one shape.
+///
+/// The middleware rejections in [`security`] used to answer `text/plain`, and so
+/// does axum's `Json` extractor: a malformed body on `POST /api/providers/active`
+/// is a 400 whose body reads "Failed to parse the request body as JSON: ..." with
+/// `content-type: text/plain`, so a client doing `JSON.parse` on the response
+/// throws instead of reading the message. An extractor's rejection is not
+/// reachable from inside a handler, so the envelope is applied here instead
+/// (round-11 architecture finding #3).
+///
+/// Only 4xx/5xx `text/plain` bodies are touched, and only after buffering them:
+/// a successful response, an SSE stream and a binary download are passed through
+/// byte-for-byte.
+async fn json_error_envelope(resp: Response) -> Response {
+    let status = resp.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return resp;
+    }
+    let is_plain = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.starts_with("text/plain"))
+        .unwrap_or(false);
+    if !is_plain {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return Response::from_parts(parts, Body::empty()),
+    };
+    let raw = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message = if raw.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("Request failed")
+            .to_string()
+    } else {
+        raw
+    };
+    handlers::ApiError::from((status, message)).into_response()
+}
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -117,6 +164,15 @@ pub fn build_router(state: AppState) -> Router {
             security::security_middleware,
         ))
         .layer(middleware::from_fn(security::security_headers))
+        // Body-less 404/405 finish the one-error-shape work: axum's defaults
+        // answer both with an empty body, so the client's
+        // `err.error || 'HTTP ' + status` had nothing to fall back to.
+        .method_not_allowed_fallback(handlers::method_not_allowed)
+        .fallback(handlers::route_not_found)
+        // Outermost, so it sees the final body. The `Json` extractor's rejection
+        // is not reachable from a handler, and axum renders it as `text/plain`
+        // (round-11 architecture finding #3).
+        .layer(middleware::map_response(json_error_envelope))
         .with_state(state)
 }
 
@@ -151,6 +207,15 @@ pub fn build_server_router(state: AppState) -> Router {
             security::security_middleware,
         ))
         .layer(middleware::from_fn(security::security_headers))
+        // Body-less 404/405 finish the one-error-shape work: axum's defaults
+        // answer both with an empty body, so the client's
+        // `err.error || 'HTTP ' + status` had nothing to fall back to.
+        .method_not_allowed_fallback(handlers::method_not_allowed)
+        .fallback(handlers::route_not_found)
+        // Outermost, so it sees the final body. The `Json` extractor's rejection
+        // is not reachable from a handler, and axum renders it as `text/plain`
+        // (round-11 architecture finding #3).
+        .layer(middleware::map_response(json_error_envelope))
         .with_state(state)
 }
 

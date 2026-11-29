@@ -6,12 +6,63 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use sysinfo::{Pid, System};
 
+/// Validate an `owner/repo` shape before it is used to build a GitHub API URL.
+///
+/// `HARNESS_UPDATE_REPO` is read verbatim from the environment and persisted, so
+/// anyone who can set an env var or write the `app_config` row chose which
+/// repository the harness installs its binary from - the release JSON supplies
+/// the `browser_download_url`. The host is pinned to `api.github.com`, so this is
+/// not a host pivot, but the repository must at least be well-formed
+/// (round-11 updater P2-7).
+fn is_valid_repo_slug(slug: &str) -> bool {
+    let s = slug.trim();
+    if s.is_empty() || s.starts_with('/') || s.ends_with('/') || s.contains("//") {
+        return false;
+    }
+    let mut parts = s.splitn(2, '/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("");
+    if owner.is_empty() || repo.is_empty() {
+        return false;
+    }
+    // GitHub owner names: alphanumerics and single hyphens.
+    let owner_ok = !owner.starts_with('-')
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    // Repo names additionally allow `_` and `.`.
+    let repo_ok = !repo.starts_with('-')
+        && !repo.starts_with('.')
+        && repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    owner_ok && repo_ok
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = HarnessConfig::default();
     let mut mode = std::env::var("HARNESS_MODE").unwrap_or_else(|_| "standalone".to_string());
 
     let args: Vec<String> = std::env::args().collect();
+    // The update repository is read verbatim from the environment and persisted,
+    // so it decides which repository a self-update installs its binary from. An
+    // operator who typos it should hear about it at startup rather than discover
+    // it as a mysterious 502 from the updater (round-11 updater P2-7).
+    //
+    // `HarnessConfig::default()` above has ALREADY read the variable into
+    // `config.update_repo`, so removing the env var is not enough - the config
+    // field has to be reset too, or the bad value is what the updater uses.
+    let bad_repo = std::env::var("HARNESS_UPDATE_REPO")
+        .ok()
+        .filter(|v| !v.trim().is_empty() && !is_valid_repo_slug(v));
+    if let Some(bad) = bad_repo {
+        eprintln!(
+            "Invalid HARNESS_UPDATE_REPO '{}': expected owner/repo such as akagikay/Harness. \
+             Falling back to akagikay/Harness.",
+            bad
+        );
+        std::env::remove_var("HARNESS_UPDATE_REPO");
+        config.update_repo = deepseek_harness_rs::updater::DEFAULT_REPO.to_string();
+    }
     // Version/help must exit before any server startup.
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("harness {}", env!("CARGO_PKG_VERSION"));
@@ -58,8 +109,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--port" if i + 1 < args.len() => {
-                if let Ok(p) = args[i + 1].parse::<u16>() {
-                    config.port = p;
+                // An unparseable or out-of-range port used to be silently dropped,
+                // so the server bound the 8080 default instead of the port that was
+                // asked for - "Listening on : http://127.0.0.1:8080" after
+                // `--port 99999`. Fail loudly before any listener exists.
+                match args[i + 1].parse::<u16>() {
+                    Ok(p) => config.port = p,
+                    Err(_) => {
+                        eprintln!(
+                            "Invalid --port '{}': expected a number in 1..=65535.",
+                            args[i + 1]
+                        );
+                        std::process::exit(2);
+                    }
                 }
                 i += 1;
             }
@@ -86,7 +148,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--update-pin" if i + 1 < args.len() => {
-                config.update_pin_version = args[i + 1].clone();
+                // `--update-pin --update` used to swallow the next flag and then
+                // have the loop skip it, silently starting a server on 8080 with
+                // the cwd as its sandbox. Validate at parse time instead of at
+                // check time, so the mistake is reported where it was made.
+                let pin = args[i + 1].clone();
+                if pin.starts_with('-') {
+                    eprintln!(
+                        "Invalid --update-pin '{}': expected a version such as 1.2.3, not another flag.",
+                        pin
+                    );
+                    std::process::exit(2);
+                }
+                if !pin.is_empty()
+                    && !deepseek_harness_rs::updater::is_valid_version_pin(&pin)
+                {
+                    eprintln!(
+                        "Invalid --update-pin '{}': expected a dotted version such as 1.2.3 (optionally v-prefixed).",
+                        pin
+                    );
+                    std::process::exit(2);
+                }
+                config.update_pin_version = pin;
                 i += 1;
             }
             "--check-update" => {

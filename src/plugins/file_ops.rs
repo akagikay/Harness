@@ -27,6 +27,47 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// True when `path` is a reparse point: a symlink, or a Windows junction.
+///
+/// A reparse point at a granted path can be re-aimed later, so the grant it
+/// represents is not stable. Round-11 CRITICAL-1: a project folder granted inside
+/// the operator's floor was replaced with a junction to a directory outside it,
+/// and because the root sets re-canonicalize stored project paths on every
+/// request, the filesystem endpoints then followed the junction - browsing,
+/// renaming and recursively DELETING files outside the sandbox. A normal directory
+/// always canonicalizes to itself, so refusing reparse points costs nothing
+/// legitimate.
+///
+/// This lives here, in the plugin layer, because there are TWO root sets that
+/// must agree on this question: `crate::web::fs_allowed_roots` (the HTTP file
+/// endpoints) and `crate::state::AppState::resolve_session_roots` (the tool layer -
+/// `read_file`/`write_file`/`edit_file`/`delete_file` inside the agent loop). A
+/// private copy in the web module answered only half of it, which is exactly how
+/// the round-11 CRITICAL survived its own first fix.
+///
+/// `symlink_metadata` deliberately does NOT follow the link: the attributes of the
+/// link itself are what we want, and they are readable even when the target is
+/// not. An unreadable path is therefore reported as "not a reparse point" - a path
+/// that cannot be read is not a link that can be re-aimed.
+pub fn is_reparse_point(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // FILE_ATTRIBUTE_REPARSE_POINT (0x400) covers symlinks, junctions and
+        // mount points; `std` has no dedicated API, but the attributes are exposed.
+        use std::os::windows::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta.file_attributes() & 0x400 != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
 /// Returns `true` when `candidate` is `sandbox` itself or lives underneath it.
 ///
 /// Lexical normalization is the primary gate. When both paths exist on disk the

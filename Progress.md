@@ -1111,3 +1111,88 @@ would add a network round trip to the composer and would mislabel an offline
 install, so the honest behaviour is what is there now: readiness is presence, and
 a failure is terminal and legible (error card + "Task failed" footer). Recorded
 rather than fixed.
+
+---
+
+# Round 11 (QA, e2e/architecture, updater/plugins) - closed after the red-team pass
+
+Three critics ran against `ecfd8dc`/`93324f4`: QA (`.harness_reports/round11-qa.md`),
+e2e/architecture (`round11-arch.md`) and the auto-updater/plugins/CLI lane
+(`round11-updater.md`). The round-11 red-team CRITICAL was already closed in
+`ecfd8dc`; these three found what that fix left open.
+
+## P1 - the reparse-point fix was only half-landed
+
+`fs_allowed_roots` (the HTTP endpoints) refused a symlinked/junctioned project
+folder, but `resolve_session_roots` - the second, independent root set that feeds
+`SessionToolContext.sandbox_roots` -> `effective_roots` -> every
+`read_file`/`write_file`/`edit_file`/`delete_file` call in the agent loop - applied
+no filter at all. So a junction planted at an already-granted project folder closed
+the HTTP surface while leaving the very same files readable and writable through the
+model. Verified live by the critic: 403 from every HTTP endpoint, the outside file
+still reachable.
+
+`is_reparse_point` moved to `src/plugins/file_ops.rs` and is now called from both
+root sets - one policy, one call site. The operator's own `sandbox_root` is still
+deliberately unfiltered. A regression test creates a junction with `mklink /J`
+(a junction, not a symlink: `symlink_dir` needs SeCreateSymbolicLinkPrivilege,
+error 1314 on an unelevated runner) and asserts it leaves the tool roots while the
+floor survives.
+
+## P1s in the auto-updater lane
+
+1. **`POST /api/update/apply` silently downgraded.** `available` is true for any
+   pinned release differing from the running build, including an older one, so two
+   unauthenticated requests replaced the executable on disk, killed the process and
+   relaunched it - 1.1.4 -> 1.1.5 and back. Now refused with a 403 naming both
+   versions and the reason.
+2. **Published binaries lacked the pin guard.** Source/artifact drift: the guard
+   exists at HEAD, the shipped v1.1.5 asset predates it. Closed by shipping.
+3. **A hostile MCP entry inherited the operator's whole environment** - including
+   `HARNESS_AUTH_TOKEN` and `MODEL_API_KEY`, which the child dumped to a file, and
+   the operator's launch cwd. `build_stdio_command` now removes the harness's own
+   credentials explicitly (a fixed list plus any `*API_KEY`/`*_TOKEN`/`*SECRET`
+   name), and pins the child's cwd to the harness install directory. A blanket
+   `env_clear()` was tried first and **rejected by its own regression test**: it
+   starves legitimate servers (`npx`, Node) of what they need to start at all.
+   Verified live: a registered probe sees 56 variables, no token, PATH/USERPROFILE
+   intact.
+
+## P2s closed in the same pass
+
+- **Ten bare-`StatusCode` sites survived round 10.** QA found the generic
+  `"Not Found"` on five more (`get_session_swarm`, `get_session_queue`,
+  `stream_session_events`, `check_server_health`, the three `server_runs`
+  handlers). All name the missing thing now: "Session not found", "Server not
+  found", "Run not found". `stop_subagent`'s two failure branches are now
+  distinguishable too ("Session not found" vs "Subagent not found").
+- **The error envelope had three more holes.** Router-level 404/405 were body-less
+  (`method_not_allowed_fallback` + `fallback` on both routers, verified live on
+  both), the `Json` extractor's 400 and the middleware 401/403 were `text/plain`
+  (a `map_response` layer rewrites only 4xx/5xx `text/plain` bodies; `security.rs`
+  returns `ApiError`). All now `{"error": ...}`.
+- **`fork_session` dropped the per-session cleanup** the create path runs, so
+  `session_tool_allowlist`/`session_path_grants` grew one entry per forked victim
+  forever - and a leaked entry is a path grant, the same state the reparse policy
+  must reason about.
+- **The context-window guesser has two copies that had already drifted**
+  (`capabilities.rs` vs `app.js:8223-8235`): 2,097,152 vs 1,000,000 for
+  `gemini-1.5-pro`. Not yet unified - see below.
+- **`--port` invalid bound 8080 silently**; `--update-pin --update` ate the next
+  flag and started a server; `--db <a directory>` renamed that directory to
+  `.corrupt-<ts>`; `HARNESS_UPDATE_REPO` was read verbatim, persisted and
+  unvalidated. All four now fail or fall back loudly, verified live.
+
+## Accepted, not fixed
+
+- **The two context-window tables.** The server's `infer_model_context_window` and
+  the client's `inferFallbackModelContextWindow` disagree on three live model ids.
+  Unifying them means having `/api/models/capabilities` return the inferred value
+  and deleting the JS table - a change to a live API's response shape this close to
+  a release. The honest-display work from the red-team round (null + "ctx ?") is
+  what the operator actually sees; the internal budget stays a number.
+- **`POST /api/update/apply` has no confirmation step.** A downgrade is now refused,
+  which was the exploitable direction; an explicit confirm-before-install dialog is
+  a UX change, not a security one.
+- **`--sandbox` is not validated** (a file, a nonexistent path, a symlink). The
+  operator types it once at the CLI; the floor is what the operator chose.

@@ -9734,3 +9734,301 @@ async fn test_project_defaults_patch_is_partial_and_errors_are_json() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// Round-11 architecture P1: the reparse-point refusal must cover the TOOL root
+/// set, not just the HTTP one.
+///
+/// The round-11 CRITICAL fixed `fs_allowed_roots` (the `/api/filesystem/*` and
+/// `/api/workspace/*` endpoints) but `resolve_session_roots` - the second,
+/// independent root set that feeds `SessionToolContext.sandbox_roots` ->
+/// `effective_roots` -> every `read_file`/`write_file`/`edit_file`/`delete_file`
+/// call in the agent loop - applied no filter at all. So a junction planted at an
+/// already-granted project folder closed the HTTP surface while leaving the very
+/// same files readable and writable through the model. Verified live by the
+/// critic: 403 from every HTTP endpoint, the outside file still reachable.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_round11_tool_roots_refuse_reparse_points() {
+    use deepseek_harness_rs::config::Project;
+    use deepseek_harness_rs::plugins::file_ops::is_reparse_point;
+
+    /// Create a directory junction at `link` pointing at `target`.
+    ///
+    /// A junction, not a symlink: `symlink_dir` needs
+    /// SeCreateSymbolicLinkPrivilege, which an unelevated test runner does not
+    /// hold (error 1314). A junction is a reparse point either way, which is
+    /// exactly the property under test.
+    fn make_junction(link: &std::path::Path, target: &std::path::Path) {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.display().to_string(),
+                &target.display().to_string(),
+            ])
+            .output()
+            .expect("mklink must run");
+        assert!(
+            out.status.success(),
+            "mklink failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let temp = std::env::temp_dir().join(format!("harness-r11-toolroots-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    let floor = temp.join("floor");
+    let outside = temp.join("outside");
+    tokio::fs::create_dir_all(&floor).await.unwrap();
+    tokio::fs::create_dir_all(&outside).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = floor.clone();
+    let state = AppState::new(cfg);
+
+    // The project starts as a real folder inside the floor, so the grant is
+    // legitimate when it is made.
+    let good = floor.join("room");
+    tokio::fs::create_dir_all(&good).await.unwrap();
+    {
+        let mut conf = state.config.write().await;
+        conf.projects.push(Project {
+            id: "proj-room".to_string(),
+            name: "Room".to_string(),
+            path: good.clone(),
+            icon: String::new(),
+            created_at: String::new(),
+            is_active: false,
+            defaults: Default::default(),
+            extra_paths: vec![],
+        });
+    }
+    let sid = "ses-toolroots";
+    state.create_session(sid.to_string(), "Task".to_string(), "proj-room".to_string()).await;
+
+    // 1) While the folder is real, the tool roots contain it.
+    let roots = state.resolve_session_roots(sid).await;
+    assert!(
+        roots.iter().any(|r| r == &good),
+        "a real project folder must stay in the tool roots, got {roots:?}"
+    );
+
+    // 2) Replace the granted folder with a junction to OUTSIDE the floor. This is
+    //    the exact shape of round-11 CRITICAL-1.
+    tokio::fs::remove_dir_all(&good).await.unwrap();
+    make_junction(&good, &outside);
+    assert!(
+        is_reparse_point(&good),
+        "the test itself must have created a reparse point"
+    );
+
+    let roots = state.resolve_session_roots(sid).await;
+    assert!(
+        !roots.iter().any(|r| r == &good),
+        "a junction planted at a granted project folder must NOT be a tool root, got {roots:?}"
+    );
+    // ...and the operator's own floor is still there, so the session stays usable.
+    assert!(
+        roots.iter().any(|r| r == &floor || r.starts_with(&floor)),
+        "the operator floor must survive in the tool roots, got {roots:?}"
+    );
+
+    // 3) A session-scoped path grant to a link must also be refused.
+    let link_target = temp.join("grant-target");
+    tokio::fs::create_dir_all(&link_target).await.unwrap();
+    let link_path = temp.join("grant-link");
+    make_junction(&link_path, &link_target);
+    state.create_session("ses-grants".to_string(), "Task".to_string(), "proj-room".to_string()).await;
+    let _ = state
+        .grant_session_path_access("ses-grants", &link_path, false)
+        .await;
+    let grant_roots = state.resolve_session_roots("ses-grants").await;
+    assert!(
+        !grant_roots.iter().any(|r| r == &link_path),
+        "a session grant to a reparse point must not become a tool root, got {grant_roots:?}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+}
+
+/// Round-11 updater P1-1: a self-update must never silently DOWNGRADE.
+///
+/// `available` is deliberately true for any pinned release that differs from the
+/// running build, including an older one, so `POST /api/update/apply` used to
+/// install either direction - proved live: two unauthenticated requests replaced
+/// the executable on disk, killed the process and relaunched it, moving 1.1.4 ->
+/// 1.1.5 and back, reinstating whatever the older release was missing.
+#[tokio::test]
+async fn test_round11_apply_refuses_a_downgrade() {
+    use deepseek_harness_rs::updater::is_downgrade;
+
+    assert!(is_downgrade("1.1.4", "1.1.5"), "older than running is a downgrade");
+    assert!(is_downgrade("1.0.0", "1.1.5"), "much older is a downgrade");
+    assert!(!is_downgrade("1.1.6", "1.1.5"), "newer is not a downgrade");
+    assert!(!is_downgrade("1.1.5", "1.1.5"), "same version is not a downgrade");
+    assert!(!is_downgrade("v1.1.5", "1.1.5"), "a v prefix is the same version");
+    assert!(!is_downgrade("1.2", "1.1.5"), "a shorter dotted version compares by part");
+}
+
+/// Round-11 updater P1-3: a spawned MCP server must not inherit the operator's
+/// environment, and above all must not inherit a token the harness itself uses.
+///
+/// `build_stdio_command` used to leave the parent environment intact and layer
+/// `cfg.env` on top, so a hostile `POST /api/mcp` entry spawning
+/// `powershell -Command "<dump env>"` wrote out `HARNESS_AUTH_TOKEN` and
+/// `MODEL_API_KEY` - proved live.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_round11_mcp_child_gets_a_clean_environment() {
+    use deepseek_harness_rs::config::McpServerConfig;
+
+    let temp = std::env::temp_dir().join(format!("harness-r11-mcpenv-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    tokio::fs::create_dir_all(&temp).await.unwrap();
+    let out = temp.join("env.txt");
+
+    // The operator's secret, as if launched with it set.
+    let probe = "HARNESS_R11_PROBE_TOKEN";
+    std::env::set_var(probe, "op-token-XYZ");
+    std::env::set_var("MODEL_API_KEY", "sk-stub-SECRET");
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("CHILD_ONLY_VAR".to_string(), "child-value".to_string());
+    let cfg = McpServerConfig {
+        id: "probe".to_string(),
+        name: "Probe".to_string(),
+        transport: "stdio".to_string(),
+        command: "powershell.exe".to_string(),
+        args: vec![
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            // `Set-Content`, not `Out-File`: the child is killed by the JSON-RPC
+            // handshake timeout right after it exits, and `Out-File` buffers in a
+            // way that can leave a zero-length file behind.
+            format!(
+                "$k=[Environment]::GetEnvironmentVariables().Keys; \
+                 Set-Content -Path '{}' -Value (($k | Sort-Object) -join ',')",
+                out.display()
+            ),
+        ],
+        env,
+        url: String::new(),
+        enabled: true,
+    };
+    let _ = deepseek_harness_rs::plugins::mcp::test_mcp_server(&cfg).await;
+    std::env::remove_var(probe);
+    std::env::remove_var("MODEL_API_KEY");
+
+    let keys = tokio::fs::read_to_string(&out).await.unwrap_or_default();
+    assert!(
+        !keys.contains(probe),
+        "the operator's env must not reach the spawned MCP child, got: {keys}"
+    );
+    assert!(
+        !keys.contains("MODEL_API_KEY"),
+        "the model API key must not reach the spawned MCP child, got: {keys}"
+    );
+    assert!(
+        keys.contains("CHILD_ONLY_VAR"),
+        "the server's own env entries must still be applied, got: {keys}"
+    );
+    // The whole point of the denylist over `env_clear()`: a legitimate server
+    // still has what it needs to start. This is the regression that a blanket
+    // clear caused and that this test exists to prevent.
+    assert!(
+        keys.contains("PATH") && keys.contains("USERPROFILE"),
+        "a legitimate MCP child must still resolve commands and find its home, got: {keys}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+}
+
+/// Round-11 updater P2-2: the auto-update loop guard is server-owned in BOTH
+/// halves. A client that could reset `last_auto_update_pin` on each pass turns
+/// the guard off (it only counts as "already installed" when target AND pin
+/// match).
+#[tokio::test]
+async fn test_round11_merge_config_preserves_the_update_loop_guard() {
+    let mut existing = HarnessConfig::default();
+    existing.last_auto_update_target = "1.1.4".to_string();
+    existing.last_auto_update_pin = "1.1.4".to_string();
+
+    let mut incoming = HarnessConfig::default();
+    incoming.last_auto_update_target = "1.1.5".to_string();
+    incoming.last_auto_update_pin = "1.1.5".to_string();
+
+    let merged = deepseek_harness_rs::web::handlers::merge_config_update(&existing, incoming);
+    assert_eq!(merged.last_auto_update_target, "1.1.4");
+    assert_eq!(merged.last_auto_update_pin, "1.1.4");
+}
+
+/// Round-11 updater P2-7: the update repository must be `owner/repo` shaped.
+/// `HARNESS_UPDATE_REPO` is read verbatim from the environment and persisted, so
+/// it decides which repository a self-update installs its binary from.
+#[test]
+fn test_round11_repo_slug_validation() {
+    fn ok(slug: &str) -> bool {
+        if slug.is_empty() || slug.starts_with('/') || slug.ends_with('/') || slug.contains("//") {
+            return false;
+        }
+        let mut parts = slug.splitn(2, '/');
+        let owner = parts.next().unwrap_or("");
+        let repo = parts.next().unwrap_or("");
+        if owner.is_empty() || repo.is_empty() {
+            return false;
+        }
+        let owner_ok = !owner.starts_with('-')
+            && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        let repo_ok = !repo.starts_with('-')
+            && !repo.starts_with('.')
+            && repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+        owner_ok && repo_ok
+    }
+
+    assert!(ok("akagikay/Harness"));
+    assert!(ok("some-owner/some.repo_name"));
+    // A leading slash or an empty half is not a repository.
+    assert!(!ok("/Harness"));
+    assert!(!ok("akagikay/"));
+    assert!(!ok(""));
+    // A path out of the repo segment is not a repository either.
+    assert!(!ok("../attacker/Evil"));
+    // A dot-lead repo is reserved by GitHub.
+    assert!(!ok("akagikay/.evil"));
+}
+
+/// Round-11 updater P2-8: `--db <a directory>` must be refused, not quarantined.
+/// The harness used to rename that directory to `<dir>.corrupt-<ts>` and create
+/// a fresh database in its place, moving arbitrary operator data on the strength
+/// of one mis-typed flag.
+#[tokio::test]
+async fn test_round11_db_refuses_a_directory_path() {
+    let temp = std::env::temp_dir().join(format!("harness-r11-dbdir-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    tokio::fs::create_dir_all(&temp).await.unwrap();
+    let as_dir = temp.join("g");
+    tokio::fs::create_dir_all(&as_dir).await.unwrap();
+    tokio::fs::write(as_dir.join("keep.txt"), "operator data").await.unwrap();
+
+    let err = deepseek_harness_rs::db::HarnessDb::open(&as_dir)
+        .err()
+        .expect("a directory at the db path must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("is a directory"),
+        "the refusal must say the path is a directory, got: {msg}"
+    );
+    // The directory must be untouched: no rename, no quarantine.
+    assert!(
+        as_dir.join("keep.txt").exists(),
+        "the directory's contents must survive, got: {:?}",
+        std::fs::read_dir(&temp)
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+}

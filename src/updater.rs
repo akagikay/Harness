@@ -156,6 +156,21 @@ pub fn current_exe_name() -> String {
         })
 }
 
+/// True when `candidate` is STRICTLY OLDER than `current`, i.e. installing it
+/// would be a downgrade.
+///
+/// `available` is deliberately true for any pinned release that differs from the
+/// running build, so `POST /api/update/apply` needs this to refuse the
+/// older-than-running direction (round-11 updater P1-1: two unauthenticated
+/// requests replaced the executable and relaunched the process twice, moving
+/// 1.1.4 -> 1.1.5 and back, reinstating whatever the older release was missing).
+pub fn is_downgrade(candidate: &str, current: &str) -> bool {
+    if normalize_version(candidate) == normalize_version(current) {
+        return false;
+    }
+    !is_newer(candidate, current)
+}
+
 /// Compare dotted versions; `true` when `candidate` is newer than `current`.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     fn parts(v: &str) -> Vec<u64> {

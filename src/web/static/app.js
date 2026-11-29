@@ -9264,7 +9264,14 @@ let providerEditorModelChoices = [];
 
 function providerEditorModelItems() {
     return providerEditorModelChoices.map(m => {
-        const spec = getModelReasoningSpec(m.id);
+        // Prefer the spec the provider reported for THIS model, exactly as the
+        // main picker does (`m.reasoning || getModelReasoningSpec(m.id)`). Falling
+        // straight to the client heuristic labelled a reasoning model "Standard"
+        // whenever its id did not contain the word "reasoning" - the heuristic's
+        // test is a substring match, so "alpha-reasoner" missed it - which
+        // contradicted both the server's own answer and the onboarding picker's
+        // row for the same model.
+        const spec = m.reasoning || getModelReasoningSpec(m.id);
         let meta = 'Standard';
         if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length) {
             meta = spec.levels.join('/');

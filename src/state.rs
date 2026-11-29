@@ -1336,12 +1336,33 @@ if !saved_conf.onboarded {
     }
 
     /// Every workspace folder a session may access (project folders, primary first).
+    ///
+    /// **Reparse points are refused here too.** `web::fs_allowed_roots` has skipped
+    /// a symlinked/junctioned project folder since round-11 CRITICAL-1, but this is
+    /// a SECOND, independent root set - and it is the one the agent's
+    /// `read_file`/`write_file`/`edit_file`/`delete_file` tools actually use
+    /// (`effective_roots` in `plugins::file_ops`). A junction planted at an
+    /// already-granted project folder therefore closed the HTTP endpoints while
+    /// leaving the same files reachable through the model. Verified live by the
+    /// round-11 architecture critic: 403 from every HTTP endpoint, the outside
+    /// file still readable and writable through the tool layer.
+    ///
+    /// The reasoning is identical to the HTTP side: a project folder is database
+    /// state an API caller can re-point, and a link placed at that path afterwards
+    /// must not silently redefine where the workspace is. The operator's own floor
+    /// - `sandbox_root` - is not filtered, because pointing `--sandbox` at a
+    /// symlinked directory is a legitimate operator choice.
     pub async fn resolve_session_roots(&self, session_id: &str) -> Vec<PathBuf> {
+        use crate::plugins::file_ops::is_reparse_point;
         let project_id = self.session_project_id(session_id).await;
         let conf = self.config.read().await;
         let mut roots = if let Some(pid) = project_id {
             if let Some(proj) = conf.projects.iter().find(|p| p.id == pid) {
-                let owned = proj.all_paths();
+                let owned: Vec<PathBuf> = proj
+                    .all_paths()
+                    .into_iter()
+                    .filter(|p| !is_reparse_point(p))
+                    .collect();
                 if !owned.is_empty() {
                     owned
                 } else {
@@ -1359,6 +1380,12 @@ if !saved_conf.onboarded {
         // "absolute path outside project folders" - the grant is real state, so
         // it has to reach the tools.
         for granted in self.session_path_grants(session_id).await {
+            // A session grant is no more stable than a project folder: it is state
+            // an API caller or a prompt can create, and it is exactly as
+            // re-aimable. Round-11 architecture finding #1.
+            if is_reparse_point(&granted) {
+                continue;
+            }
             if !roots.iter().any(|r| r == &granted) {
                 roots.push(granted);
             }
@@ -2112,6 +2139,15 @@ if !saved_conf.onboarded {
                     lock.remove(&victim);
                     let mut boards = self.swarm_boards.write().await;
                     boards.remove(&victim);
+                    // The cleanup the CREATE path runs and this copy used to drop:
+                    // without it, `session_tool_allowlist` and `session_path_grants`
+                    // gain one entry per forked victim forever, and the 100-session
+                    // memory cap buys nothing. It is worse than a leak on its own -
+                    // a leaked PATH GRANT is exactly the state the reparse-point
+                    // policy has to be able to reason about. Round-11 architecture
+                    // finding #4.
+                    drop(boards);
+                    self.forget_session_scoped_state(&victim).await;
                 }
             }
 

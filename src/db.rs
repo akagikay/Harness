@@ -141,6 +141,19 @@ impl HarnessDb {
         // Preflight BEFORE the first open: a 0-byte or non-SQLite file is quarantined
         // without ever being opened, which is also what preserves its `-wal`/`-shm`
         // siblings (opening in WAL mode checkpoints and deletes them).
+        //
+        // A DIRECTORY at the db path is refused, not quarantined: `--db
+        // C:\...\g` used to make the harness rename that directory to
+        // `g.corrupt-<timestamp>` and start a fresh database in its place
+        // (round-11 updater P2-8), which silently moves arbitrary operator data
+        // on the strength of one mis-typed flag. Quarantine is for corrupt
+        // database FILES.
+        if path.is_dir() {
+            return Err(format!(
+                "Database path {} is a directory. Point --db at a file name.",
+                path.display()
+            ));
+        }
         if let Some(reason) = preflight_db_file(path) {
             match quarantine_corrupt_db(path) {
                 Some(q) => {
