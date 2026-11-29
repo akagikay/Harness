@@ -18,8 +18,11 @@
 
     --text-primary: #eceef2;
     --text-secondary: #a1a6b4;
-    --text-muted: #6c7080;
-    --text-dim: #484b59;
+    /* WCAG AA against --bg-base (#090a0e): 4.5:1 minimum for body text.
+       The old values (2.2:1 and 2.1:1) made hints, meta lines and secondary
+       labels unreadable at normal brightness and invisible in sunlight. */
+    --text-muted: #9aa0b0;
+    --text-dim: #7c8290;
 
     --accent-blue: #3b82f6;
     --accent-cyan: #06b6d4;

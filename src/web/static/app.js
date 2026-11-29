@@ -790,6 +790,41 @@ function openUiDialog({ title = 'Confirm', message = '', mode = 'confirm', defau
         };
         document.addEventListener('keydown', onKey);
 
+// Modal focus trap (a11y). Without it, Tab from an open modal walks straight out
+// into the app behind it: a keyboard user lands on the sidebar and sessions they
+// cannot see, and 25 Tabs later is somewhere unrelated. This is a document-level
+// listener so every modal - including ones added later - is covered without each
+// open/close path having to remember it.
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const modal = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')]
+        .filter(m => m.offsetParent !== null)
+        .pop();
+    if (!modal) return;
+    const focusable = [...modal.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )].filter(el => el.offsetParent !== null && !el.hasAttribute('aria-hidden'));
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    const insideModal = active && modal.contains(active);
+    if (!insideModal) {
+        // Focus escaped (or never entered): pull it back in rather than letting
+        // the user wander behind the overlay.
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+    }
+    if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+    } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+    }
+});
+
         btnOk.onclick = accept;
         btnCancel.onclick = dismiss;
         if (btnClose) btnClose.onclick = dismiss;
@@ -3494,10 +3529,35 @@ function renderFileViewerContent() {
 // ==========================================================================
 let activeSettingsTab = 'memory';
 
+/// Move focus into a freshly opened modal so the trap below has something to
+/// contain and a screen reader announces the dialog instead of the page behind it.
+function focusModal(modal) {
+    if (!modal) return;
+    const target = modal.querySelector(
+        'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [href]'
+    );
+    (target || modal).focus?.();
+}
+
+// Any modal that becomes visible gets focus, so the trap has something to contain
+// and each open path does not have to remember to call focusModal itself.
+const __modalObserver = new MutationObserver((records) => {
+    for (const r of records) {
+        if (r.attributeName !== 'class') continue;
+        const el = r.target;
+        if (!el.classList || !el.classList.contains('modal-backdrop')) continue;
+        if (el.classList.contains('hidden') || el.offsetParent === null) continue;
+        if (document.activeElement && el.contains(document.activeElement)) continue;
+        focusModal(el);
+    }
+});
+document.querySelectorAll('.modal-backdrop').forEach(m => __modalObserver.observe(m, { attributes: true, attributeFilter: ['class'] }));
+
 function openSettingsModal(tabName = 'memory') {
     closeAllPopovers();
     if (settingsSaveFeedback) settingsSaveFeedback.textContent = '';
     if (configModal) configModal.classList.remove('hidden');
+    focusModal(configModal);
     switchSettingsTab(tabName);
 }
 
@@ -7415,9 +7475,11 @@ function handleArtifactCreated(data, isReplay) {
 }
 
 // Permission Card
-function renderPermissionPrompt(permId, tool, description, args) {
+function renderPermissionPrompt(permId, tool, description, args, isReplay = false) {
     const existing = document.getElementById(`perm-${permId}`);
-    if (existing) return existing;
+    if (existing) {
+        if (!isReplay) return existing;
+    }
 
     const card = document.createElement('div');
     card.id = `perm-${permId}`;
@@ -7450,7 +7512,40 @@ function renderPermissionPrompt(permId, tool, description, args) {
         card.scrollIntoView();
     }
     markPendingPermission(permId, tool);
+    if (isReplay) reconcileReplayedPermission(card, permId, tool);
     return card;
+}
+
+/// A replayed prompt must not look live if the agent is no longer waiting: the
+/// waiter lives in server memory, so a reload after the turn ended (or a restart)
+/// would otherwise show buttons that return 404 - a user-blaming dead end. Ask the
+/// server which prompts are actually outstanding and mark the rest honestly.
+async function reconcileReplayedPermission(card, permId, tool) {
+    let live = [];
+    try {
+        const res = await fetch('/api/permissions');
+        if (res.ok) {
+            const body = await res.json();
+            live = Array.isArray(body.pending) ? body.pending : [];
+        }
+    } catch (_) {
+        // Unknown: leave the prompt as-is rather than claiming it is dead.
+        return;
+    }
+    const stillWaiting = live.some(p => p.perm_id === permId);
+    if (stillWaiting) return;
+    card.removeAttribute('data-pending');
+    card.removeAttribute('role');
+    card.setAttribute('aria-live', 'off');
+    card.setAttribute('data-decided', '1');
+    const head = card.querySelector('.permission-card-head span:last-child');
+    if (head) head.textContent = `This approval is no longer pending (${tool || 'tool'})`;
+    const actions = card.querySelector('.permission-card-actions');
+    if (actions) {
+        actions.innerHTML =
+            '<span style="font-size: 0.78rem; color: var(--text-dim);">The agent moved on - no decision is needed.</span>';
+    }
+    clearPendingPermission(permId);
 }
 
 /// Track how many approvals are outstanding, and reflect them in the document
