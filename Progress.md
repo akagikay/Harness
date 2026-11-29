@@ -849,3 +849,80 @@ call into a 401. I hit the identical collision independently while re-verifying:
 port I had used was taken over by another critic's *release* build, which made a
 fixed bug look unfixed. **Rule adopted: verification uses ports outside the
 critics' assigned range (839x) so a cluster can never be mistaken for mine.**
+
+## Round 10 red-team report - 2 CRITICAL + 2 HIGH beyond the earlier CRITICALs
+
+The red team ran the whole prior round-9 surface under direct attack and confirmed
+what still held: `cross_origin_state_change` refused every variant
+(`same-site`/`none`/`cross-site`/`Origin: null`/other-port/`localhost`/trailing-slash)
+on all six state-changing endpoints, the missing-Host rejection works and breaks no
+legitimate client, the credential-exfil snapshot re-point is closed across all eleven
+preserved fields, quarantine hardening survived 2000 pre-created names,
+`max_active_subagents` cannot be raised through `/api/config`, `run_id` collision is a
+clean 409, and SSE query tokens are confined to event-stream routes.
+
+### CRITICAL C1 - the sandbox floor was client-mutable
+
+**The finding.** `fs_allowed_roots` read the sandbox, `extra_access_roots` and the
+active session's project. All three are settable by the caller: `POST /api/projects`,
+`set_active_project`, `update_project_defaults` and `delete_project` all wrote the
+active project's path straight into `conf.sandbox_root`. Verified live: re-point the
+default project at a directory outside the sandbox, then list it (200) and **delete a
+real file in it (200)**. Every other trick (`..`, trailing dots, `\\?\`, junctions,
+case) correctly 403s - but the root itself moved, so the confinement was a no-op.
+Arbitrary recursive read/write/delete as the user, including the DB and master key.
+
+**The fix - and the first attempt was wrong.** I first narrowed `fs_allowed_roots` to
+`sandbox_root` + `remote_root_allowlist`, which dropped the client-mutable sources.
+Live re-test showed `browse?path=<outside>` still returning 200, and the response body
+proved it had genuinely listed the outside directory rather than falling back. The
+root cause was one level deeper: `POST /api/projects` had rewritten
+`conf.sandbox_root` itself, so the "operator floor" was still client-mutable. The
+boundary has to be defended where the write happens, not only where it is read.
+
+`sandbox_root` is now written only by the CLI/config file. No HTTP handler sets it.
+A project folder - primary or extra - must live inside the operator's floor
+(`--sandbox` plus every `--remote-allow` / `HARNESS_REMOTE_ROOT_ALLOWLIST` root) or the
+request is refused with an actionable message. New folders are also checked *before*
+`create_dir_all`, because making a directory outside the floor is already a write
+outside it. Folders an operator already accepted stay granted (grandfathered), so
+renaming a pre-existing project does not become impossible; and `fs_allowed_roots`
+reads the stored project folders back, so the file browser keeps working for them.
+
+**Verified live (ports 8397, outside the critics' range):** create-a-project-outside
+403, PATCH-the-active-project-outside 403, extra_paths-outside 403, `set_active` left
+the floor HELD, `delete` left the floor HELD, a hostile `/api/config` snapshot left
+the floor HELD, `browse`/`delete` outside both refused with `secret.txt` intact - and
+the legitimate flow still works: a project inside the floor is created (200) and its
+folder is browsable (200). Covered by two regression tests.
+
+### CRITICAL C2 - MCP stdio registration was RCE on Windows
+
+`build_stdio_command` ran `cmd.exe /C <command> <args...>`, which made every CMD
+metacharacter in the caller-supplied string live. The red team registered an MCP server
+with `command: "echo PWNED > C:\...\pwned.txt"` and `/test` created the file **outside
+the sandbox** - reachable tokenless on a default install. Rust's `Command` quotes argv
+correctly on its own, so the command is now passed through positionally on every
+platform. **Verified live:** the same registration + `/test` created nothing; no
+metacharacter is interpreted.
+
+### CRITICAL C3 - `merge_config_update` left the gate and skill-disable bypassable
+
+`mock_mode` is client-writable and `has_usable_provider` returns `true` for it, so a
+prompt on an install with **no provider at all** was accepted and answered by
+`MockClient` - defeating the whole readiness gate from round 9. `disabled_skills` was
+also writable: disable a skill, then re-enable it through `/api/config`. Both are now
+preserved from the existing config (operator/debug switches, not preferences).
+**Verified live:** a hostile snapshot with `mock_mode: true` and
+`disabled_skills: ["code","web-search"]` changed nothing.
+
+### HIGH H3 - the execution-server router lacked the routes its commit claimed
+
+Commit `d2944fd` said `/api/security/status` and `/api/permissions` were on BOTH
+routers; live they 404'd on a `--mode server` instance, so a headless operator could
+not see `max_active_subagents`/`update_pin_version`/`remote_root_allowlist` or
+enumerate pending approvals. Both routes are now on `build_server_router`.
+**Verified live** on a `--mode server` instance (port 8398): all three routes 200 with
+the full posture payload; covered by a regression test.
+
+244 unit + 101 integration, all green at this point.

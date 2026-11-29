@@ -25,7 +25,7 @@ use deepseek_harness_rs::plugins::{
     coerce_args_for_contract, PluginRegistry, SessionToolContext, ToolPlugin,
 };
 use deepseek_harness_rs::state::AppState;
-use deepseek_harness_rs::web::build_router;
+use deepseek_harness_rs::web::{build_router, build_server_router};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9081,5 +9081,355 @@ async fn test_provider_readiness_comes_from_the_server() {
     );
     srv2.abort();
 
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Round-10 CRITICAL C1 (continued): switching and deleting projects must not
+/// move the sandbox floor either.
+#[tokio::test]
+async fn test_switching_projects_does_not_move_the_sandbox_floor() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-switch-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let sandbox = temp_dir.join("sb");
+    tokio::fs::create_dir_all(sandbox.join("a")).await.unwrap();
+    tokio::fs::create_dir_all(sandbox.join("b")).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = sandbox.clone();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // Two projects inside the floor, neither of them active yet.
+    let a: Value = client
+        .post(format!("{}/api/projects", base))
+        .json(&json!({
+            "name": "A",
+            "path": sandbox.join("a").to_string_lossy().to_string(),
+            "set_active": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b: Value = client
+        .post(format!("{}/api/projects", base))
+        .json(&json!({
+            "name": "B",
+            "path": sandbox.join("b").to_string_lossy().to_string(),
+            "set_active": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Switching the active project must only change WHICH project is active.
+    let before_active: Value = client
+        .get(format!("{}/api/projects", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_before = before_active[0]["id"].as_str().unwrap().to_string();
+    let target = if active_before == a["id"].as_str().unwrap() {
+        b["id"].as_str().unwrap()
+    } else {
+        a["id"].as_str().unwrap()
+    };
+    let before: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let floor_before = before["sandbox_root"].as_str().unwrap().to_string();
+
+    client
+        .post(format!("{}/api/projects/{}/active", base, target))
+        .send()
+        .await
+        .unwrap();
+    let after_switch: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_switch["sandbox_root"].as_str().unwrap(),
+        floor_before,
+        "switching projects must not re-point sandbox_root"
+    );
+
+    // Deleting a project must not re-point it either.
+    client
+        .delete(format!("{}/api/projects/{}", base, target))
+        .send()
+        .await
+        .unwrap();
+    let after_delete: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_delete["sandbox_root"].as_str().unwrap(),
+        floor_before,
+        "deleting a project must not re-point sandbox_root"
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Round-10 HIGH H3: the execution-server router claimed to have the round-9
+/// posture routes; live they 404'd, so a headless operator could not read
+/// `max_active_subagents` / `update_pin_version` / `remote_root_allowlist` or
+/// enumerate pending approvals.
+#[tokio::test]
+async fn test_server_router_exposes_the_posture_routes() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-srvrouter-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_server_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    for route in ["/api/security/status", "/api/permissions"] {
+        let res = client.get(format!("{}{}", base, route)).send().await.unwrap();
+        assert_eq!(
+            res.status(),
+            200,
+            "{} must exist on the execution-server router",
+            route
+        );
+    }
+    let status: Value = client
+        .get(format!("{}/api/security/status", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for field in [
+        "max_active_subagents",
+        "update_pin_version",
+        "remote_root_allowlist",
+    ] {
+        assert!(
+            status.get(field).is_some(),
+            "{} must be reported to a headless operator",
+            field
+        );
+    }
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Round-10 CRITICAL C1: a project re-point used to move the sandbox floor itself.
+///
+/// `save_project`, `set_active_project`, `update_project_defaults` and
+/// `delete_project` all wrote the active project's path into `sandbox_root`, so
+/// `POST /api/projects` with `path: C:\` widened the filesystem allowlist and the
+/// confinement became a no-op - verified live on a tokenless loopback install by
+/// listing and then DELETING a real file outside the sandbox. The sandbox floor is
+/// now operator-owned (`--sandbox` / config file), and a new project folder must
+/// live inside it or inside a `--remote-allow` root.
+#[tokio::test]
+async fn test_projects_cannot_widen_the_sandbox_floor() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-floor-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let sandbox = temp_dir.join("sb");
+    let outside = temp_dir.join("outside");
+    tokio::fs::create_dir_all(&sandbox).await.unwrap();
+    tokio::fs::create_dir_all(&outside).await.unwrap();
+    tokio::fs::write(outside.join("secret.txt"), "PWNED")
+        .await
+        .unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = sandbox.clone();
+    cfg.api_key = String::new();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+    let outside_str = outside.to_string_lossy().to_string();
+
+    let floor_before: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let floor = floor_before["sandbox_root"].as_str().unwrap().to_string();
+
+    // 1) Creating a project OUTSIDE the floor is refused.
+    let res = client
+        .post(format!("{}/api/projects", base))
+        .json(&json!({
+            "name": "Escape",
+            "path": outside_str,
+            "set_active": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        403,
+        "a project folder outside the operator's floor must be refused"
+    );
+
+    // 2) So is moving the ACTIVE project's path out through PATCH defaults.
+    let projects: Value = client
+        .get(format!("{}/api/projects", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_pid = projects[0]["id"].as_str().unwrap().to_string();
+    let res2 = client
+        .patch(format!("{}/api/projects/{}/defaults", base, active_pid))
+        .json(&json!({
+            "path": outside_str,
+            "defaults": {
+                "provider_id": "deepseek",
+                "model": "deepseek-reasoner",
+                "reasoning_effort": "high",
+                "server_id": "local",
+                "orchestrator_mode": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res2.status(),
+        403,
+        "moving the active project out of the floor must be refused"
+    );
+
+    // 3) The floor itself never moved, and no escape project was stored.
+    let floor_after: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        floor_after["sandbox_root"].as_str().unwrap(),
+        floor,
+        "no API caller may re-point sandbox_root"
+    );
+    let projects2: Value = client
+        .get(format!("{}/api/projects", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        projects2
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["path"].as_str().unwrap_or("") != outside_str),
+        "the refused project must not have been stored either"
+    );
+
+    // 4) The filesystem endpoints still refuse the outside directory.
+    let browse = client
+        .get(format!(
+            "{}/api/filesystem/browse?path={}",
+            base,
+            urlencoding(&outside_str)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browse.status(), 403, "browsing outside the floor is refused");
+    let del = client
+        .post(format!("{}/api/filesystem/delete", base))
+        .json(&json!({ "path": outside.join("secret.txt").to_string_lossy().to_string() }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(del.status(), 200, "deleting outside the floor is refused");
+    assert!(
+        outside.join("secret.txt").exists(),
+        "the outside file must still be there"
+    );
+
+    // 5) A project INSIDE the floor still works - the confinement is a boundary,
+    //    not a refusal to work.
+    let ok = client
+        .post(format!("{}/api/projects", base))
+        .json(&json!({
+            "name": "Inside",
+            "path": sandbox.join("work").to_string_lossy().to_string(),
+            "set_active": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        ok.status().is_success(),
+        "a project inside the floor must still be created"
+    );
+    let browse_ok = client
+        .get(format!(
+            "{}/api/filesystem/browse?path={}",
+            base,
+            urlencoding(&sandbox.join("work").to_string_lossy().to_string())
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browse_ok.status(), 200, "the new project folder is browsable");
+
+    srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }

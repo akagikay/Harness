@@ -4408,11 +4408,18 @@ select.form-input {
     .mobile-sidebar-toggle {
         display: block;
     }
+    /* In drawer mode the panel is shown/hidden with `.open`, NOT with `.collapsed`:
+       a user who collapses at a wide viewport and then narrows the window keeps the
+       `collapsed` class, and this rule (width + pointer-events: auto) pinned the
+       drawer on screen while the correctly relabelled "Show sidebar" button - which
+       toggles `open`, which was already absent - did nothing. Collapsed therefore
+       means "off-canvas" here, exactly like the closed drawer state. */
     .sidebar.collapsed {
         width: min(280px, 86vw);
-        opacity: 1;
+        opacity: 0;
         transform: translateX(-100%);
-        pointer-events: auto;
+        pointer-events: none;
+        visibility: hidden;
     }
     .inspector-pane:not(.collapsed) {
         width: min(400px, 96vw);

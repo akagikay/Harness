@@ -1354,14 +1354,16 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn build_stdio_command(cfg: &McpServerConfig) -> Command {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/C").arg(&cfg.command);
-        for a in &cfg.args {
-            c.arg(a);
-        }
-        c
-    } else {
+    // Spawn argv directly on every platform.
+    //
+    // Windows used to run `cmd.exe /C <command> <args...>`, which made every CMD
+    // metacharacter in the caller-supplied string live: a registered MCP server
+    // with `command: "echo PWNED > C:\...\pwned.txt"` executed that redirection on
+    // `POST /api/test`. That is remote code execution reachable tokenless on a
+    // default install, and it must not depend on the operator never typing a
+    // metacharacter. Rust's `Command` quotes argv correctly on its own, so the
+    // command is passed through positionally.
+    let mut cmd = {
         let mut c = Command::new(&cfg.command);
         c.args(&cfg.args);
         c

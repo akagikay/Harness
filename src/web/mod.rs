@@ -124,6 +124,11 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_server_router(state: AppState) -> Router {
     Router::new()
         .route("/api/server/info", get(handlers::server_info))
+        // The one place an operator most needs the posture summary: a headless
+        // execution server has no UI, so these were 404ing there while the round-9
+        // commit that added them claimed both routers had them.
+        .route("/api/security/status", get(handlers::security_status))
+        .route("/api/permissions", get(handlers::list_pending_permissions))
         .route("/api/server/runs", post(handlers::start_server_run))
         .route("/api/server/runs/:run_id/events", get(handlers::stream_server_run_events))
         .route("/api/server/runs/:run_id/stop", post(handlers::stop_server_run))

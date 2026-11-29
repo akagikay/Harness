@@ -1207,6 +1207,14 @@ pub fn merge_config_update(existing: &HarnessConfig, incoming: HarnessConfig) ->
     merged.host = existing.host.clone();
     merged.port = existing.port.clone();
     merged.max_active_subagents = existing.max_active_subagents;
+    // `mock_mode` flips `has_usable_provider` to true, so a client-writable
+    // `mock_mode` defeated the whole readiness gate: a prompt on an install with
+    // no provider at all was accepted and answered by MockClient. It is an
+    // operator/debug switch (and a CLI flag), not a preference.
+    merged.mock_mode = existing.mock_mode;
+    // Which skills are enabled is an operator decision; a snapshot must not be
+    // able to re-enable one the operator disabled (or vice versa).
+    merged.disabled_skills = existing.disabled_skills.clone();
     merged
 }
 
@@ -2761,6 +2769,71 @@ pub struct SaveProjectRequest {
     pub extra_paths: Vec<String>,
 }
 
+/// Resolve a caller-supplied project folder to a canonical path, confined to the
+/// operator's floor.
+///
+/// Every project folder - the primary path and every extra path - goes through
+/// here, because these were the one way to widen the sandbox floor: the check
+/// runs BEFORE the `create_dir_all`, since making a directory outside the
+/// workspace is already a write outside it.
+async fn resolve_project_folder(
+    state: &AppState,
+    raw: &str,
+    grandfathered: &[PathBuf],
+) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(json_api_error(
+            StatusCode::BAD_REQUEST,
+            "Path cannot be empty.",
+        ));
+    }
+    // Normalize a bare drive letter, e.g. "D:" -> "D:\"
+    let p = if trimmed.len() == 2
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+    {
+        std::path::PathBuf::from(format!("{}\\", trimmed))
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    let resolved = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(p)
+    };
+    if resolved.is_file() {
+        return Err(json_api_error(
+            StatusCode::BAD_REQUEST,
+            format!("'{}' is a file, not a directory.", resolved.display()),
+        ));
+    }
+    let norm = tokio::fs::canonicalize(&resolved)
+        .await
+        .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
+        .unwrap_or_else(|_| std::path::PathBuf::from(normalize_display_path(&resolved)));
+    // A folder the operator already granted stays granted even when it cannot be
+    // canonicalized any more (it was since deleted): refusing to write it back
+    // would make every later edit of that project impossible.
+    if grandfathered.iter().any(|g| g == &norm) {
+        return Ok(norm);
+    }
+    ensure_within_operator_floor(state, &resolved, grandfathered).await?;
+    if let Err(e) = tokio::fs::create_dir_all(&resolved).await {
+        return Err(json_api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Failed to create project folder '{}': {}",
+                resolved.display(),
+                e
+            ),
+        ));
+    }
+    Ok(norm)
+}
+
 pub async fn save_project(
     State(state): State<AppState>,
     Json(payload): Json<SaveProjectRequest>,
@@ -2774,127 +2847,77 @@ pub async fn save_project(
         return Err(json_api_error(StatusCode::BAD_REQUEST, "Project workspace path cannot be empty."));
     }
 
-    // Normalize bare drive e.g. "D:" -> "D:\"
-    let raw_path = if trimmed_path.len() == 2
-        && trimmed_path.as_bytes()[1] == b':'
-        && trimmed_path.as_bytes()[0].is_ascii_alphabetic()
-    {
-        std::path::PathBuf::from(format!("{}\\", trimmed_path))
-    } else {
-        std::path::PathBuf::from(trimmed_path)
-    };
-
-    let resolved_path = if raw_path.is_absolute() {
-        raw_path
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join(raw_path)
-    };
-
-    if resolved_path.is_file() {
-        return Err(json_api_error(
-            StatusCode::BAD_REQUEST,
-            format!("'{}' is a file, not a directory.", resolved_path.display()),
-        ));
-    }
-
-    if let Err(e) = tokio::fs::create_dir_all(&resolved_path).await {
-        return Err(json_api_error(
-            StatusCode::BAD_REQUEST,
-            format!("Failed to create project folder '{}': {}", resolved_path.display(), e),
-        ));
-    }
-
-    let final_path_str = tokio::fs::canonicalize(&resolved_path)
-        .await
-        .map(|p| normalize_display_path(&p))
-        .unwrap_or_else(|_| normalize_display_path(&resolved_path));
-    let path_buf = std::path::PathBuf::from(&final_path_str);
-
-    let mut conf = state.config.write().await;
-    let id = match payload.id.filter(|s| !s.trim().is_empty()) {
-        Some(explicit_id) => {
-            // Reject reserved ids (e.g. `__conversations__`) and blank ids.
-            validate_explicit_project_id(&explicit_id)
-                .map_err(|(code, msg)| json_api_error(code, msg))?;
-            explicit_id
-        }
-        None => {
-            let base_slug: String = clean_name
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .split('-')
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("-");
-            let seed = if base_slug.is_empty() {
-                format!("proj_{}", chrono::Utc::now().timestamp_millis())
-            } else {
-                base_slug
-            };
-            let mut candidate = seed.clone();
-            let mut suffix = 2usize;
-            while conf.projects.iter().any(|p| p.id == candidate)
-                || candidate == crate::config::CONVERSATIONS_PROJECT_ID
-            {
-                candidate = format!("{}-{}", seed, suffix);
-                suffix += 1;
+    // The id is resolved BEFORE the path: updating an existing project may write
+    // back the folder it already owns, and that folder has to be known here so
+    // `ensure_within_operator_floor` can treat it as already granted.
+    let id = {
+        let conf = state.config.write().await;
+        match payload.id.filter(|s| !s.trim().is_empty()) {
+            Some(explicit_id) => {
+                // Reject reserved ids (e.g. `__conversations__`) and blank ids.
+                validate_explicit_project_id(&explicit_id)
+                    .map_err(|(code, msg)| json_api_error(code, msg))?;
+                explicit_id
             }
-            candidate
+            None => {
+                let base_slug: String = clean_name
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let seed = if base_slug.is_empty() {
+                    format!("proj_{}", chrono::Utc::now().timestamp_millis())
+                } else {
+                    base_slug
+                };
+                let mut candidate = seed.clone();
+                let mut suffix = 2usize;
+                while conf.projects.iter().any(|p| p.id == candidate)
+                    || candidate == crate::config::CONVERSATIONS_PROJECT_ID
+                {
+                    candidate = format!("{}-{}", seed, suffix);
+                    suffix += 1;
+                }
+                candidate
+            }
         }
     };
+    let grandfathered: Vec<PathBuf> = {
+        let conf = state.config.read().await;
+        conf.projects
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| vec![p.path.clone()])
+            .unwrap_or_default()
+    };
+    // One confined entry point for every project folder, primary or extra. The
+    // floor check runs BEFORE anything is created: a `create_dir_all` outside the
+    // floor is already a write outside the workspace.
+    let path_buf = resolve_project_folder(&state, trimmed_path, &grandfathered).await?;
+    let final_path_str = normalize_display_path(&path_buf);
 
     let icon = payload.icon.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "â‰¡Æ’Ã´Ã¼".to_string());
     let set_active = payload.set_active.unwrap_or(true);
 
-    // Resolve and validate additional folders (created if missing).
+    // Resolve and validate additional folders (created if missing). Each one goes
+    // through the same confined resolver as the primary path: `extra_paths` was
+    // the identical widening trick.
     let mut extra_paths: Vec<std::path::PathBuf> = Vec::new();
     for raw in &payload.extra_paths {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             continue;
         }
-        let candidate = {
-            let p = if trimmed.len() == 2
-                && trimmed.as_bytes()[1] == b':'
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            {
-                std::path::PathBuf::from(format!("{}\\", trimmed))
-            } else {
-                std::path::PathBuf::from(trimmed)
-            };
-            if p.is_absolute() {
-                p
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                    .join(p)
-            }
-        };
-        if candidate.is_file() {
-            return Err(json_api_error(
-                StatusCode::BAD_REQUEST,
-                format!("'{}' is a file, not a directory.", candidate.display()),
-            ));
-        }
-        if let Err(e) = tokio::fs::create_dir_all(&candidate).await {
-            return Err(json_api_error(
-                StatusCode::BAD_REQUEST,
-                format!("Failed to create folder '{}': {}", candidate.display(), e),
-            ));
-        }
-        let resolved = tokio::fs::canonicalize(&candidate)
-            .await
-            .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
-            .unwrap_or(candidate);
+        let resolved = resolve_project_folder(&state, raw, &grandfathered).await?;
         if resolved != path_buf && !extra_paths.iter().any(|existing| existing == &resolved) {
             extra_paths.push(resolved);
         }
     }
 
+    let mut conf = state.config.write().await;
     let existing_defaults = conf
         .projects
         .iter()
@@ -2922,7 +2945,11 @@ pub async fn save_project(
 
     if set_active {
         conf.active_project_id = id.clone();
-        conf.sandbox_root = path_buf.clone();
+        // `sandbox_root` is NOT synced from the project path here. It is the
+        // operator's floor (`--sandbox` / the config file) and writing it from a
+        // project save is what let a project re-point widen the whole filesystem
+        // allowlist. Which project is active is `active_project_id`; the working
+        // root of a session is resolved from the project (`resolve_sandbox`).
         for p in &mut conf.projects {
             p.is_active = p.id == id;
         }
@@ -2957,7 +2984,8 @@ pub async fn set_active_project(
 
     if let Some(p) = conf.projects.iter().find(|p| p.id == id).cloned() {
         conf.active_project_id = id.clone();
-        conf.sandbox_root = p.path.clone();
+        // Switching projects must not move the operator's sandbox floor - see
+        // `save_project`. The session's own working root comes from the project.
         for proj in &mut conf.projects {
             proj.is_active = proj.id == id;
         }
@@ -2991,48 +3019,21 @@ pub async fn set_active_project(
 ///
 /// Missing folders are created (matching project creation), relative paths resolve
 /// against the process cwd, and the primary project path is never duplicated.
+/// Resolve the additional folders of a project, confined to the operator's floor.
+///
+/// `grandfathered` are the folders this project already holds: they stay granted
+/// so an unrelated edit (a rename) does not have to re-justify them.
 async fn resolve_extra_paths(
+    state: &AppState,
     raw_paths: &[String],
+    grandfathered: &[PathBuf],
 ) -> Result<Vec<std::path::PathBuf>, (StatusCode, Json<serde_json::Value>)> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     for raw in raw_paths {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             continue;
         }
-        let candidate = {
-            let p = if trimmed.len() == 2
-                && trimmed.as_bytes()[1] == b':'
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            {
-                std::path::PathBuf::from(format!("{}\\", trimmed))
-            } else {
-                std::path::PathBuf::from(trimmed)
-            };
-            if p.is_absolute() {
-                p
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                    .join(p)
-            }
-        };
-        if candidate.is_file() {
-            return Err(json_api_error(
-                StatusCode::BAD_REQUEST,
-                format!("'{}' is a file, not a directory.", candidate.display()),
-            ));
-        }
-        if let Err(e) = tokio::fs::create_dir_all(&candidate).await {
-            return Err(json_api_error(
-                StatusCode::BAD_REQUEST,
-                format!("Failed to create folder '{}': {}", candidate.display(), e),
-            ));
-        }
-        let resolved = tokio::fs::canonicalize(&candidate)
-            .await
-            .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
-            .unwrap_or(candidate);
+        let resolved = resolve_project_folder(state, raw, grandfathered).await?;
         if !out.iter().any(|existing| existing == &resolved) {
             out.push(resolved);
         }
@@ -3058,53 +3059,33 @@ pub async fn update_project_defaults(
     Json(payload): Json<UpdateProjectDefaultsRequest>,
 ) -> Result<Json<ProjectSummary>, (StatusCode, Json<serde_json::Value>)> {
     let mut validated_new_path: Option<std::path::PathBuf> = None;
+    // The folders this project already owns stay granted (see
+    // `ensure_within_operator_floor`), so editing a name never re-justifies a path.
+    let grandfathered: Vec<std::path::PathBuf> = {
+        let conf = state.config.read().await;
+        match conf.projects.iter().find(|p| p.id == id) {
+            Some(p) => std::iter::once(p.path.clone())
+                .chain(p.extra_paths.iter().cloned())
+                .collect(),
+            None => Vec::new(),
+        }
+    };
     if let Some(ref raw_p) = payload.path {
         let trimmed = raw_p.trim();
         if !trimmed.is_empty() {
-            let p_buf = if trimmed.len() == 2
-                && trimmed.as_bytes()[1] == b':'
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            {
-                std::path::PathBuf::from(format!("{}\\", trimmed))
-            } else {
-                std::path::PathBuf::from(trimmed)
-            };
-            let resolved = if p_buf.is_absolute() {
-                p_buf
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                    .join(p_buf)
-            };
-            if resolved.is_file() {
-                return Err(json_api_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("'{}' is a file, not a directory.", resolved.display()),
-                ));
-            }
-            if let Err(e) = tokio::fs::create_dir_all(&resolved).await {
-                return Err(json_api_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("Failed to access/create project directory '{}': {}", resolved.display(), e),
-                ));
-            }
-            let norm = tokio::fs::canonicalize(&resolved)
-                .await
-                .map(|p| std::path::PathBuf::from(normalize_display_path(&p)))
-                .unwrap_or_else(|_| std::path::PathBuf::from(normalize_display_path(&resolved)));
-            validated_new_path = Some(norm);
+            validated_new_path =
+                Some(resolve_project_folder(&state, trimmed, &grandfathered).await?);
         }
     }
 
     // Additional folders, when supplied, replace the current list. `None` keeps them.
     let validated_extra_paths = match payload.extra_paths.as_deref() {
-        Some(raw) => Some(resolve_extra_paths(raw).await?),
+        Some(raw) => Some(resolve_extra_paths(&state, raw, &grandfathered).await?),
         None => None,
     };
 
     let updated = {
         let mut conf = state.config.write().await;
-        let is_active_proj = conf.active_project_id == id;
         let mut found_proj = None;
         if let Some(p) = conf.projects.iter_mut().find(|p| p.id == id) {
             if let Some(ref n) = payload.name {
@@ -3132,11 +3113,10 @@ pub async fn update_project_defaults(
             p.defaults = payload.defaults;
             found_proj = Some(p.clone());
         }
-        if is_active_proj {
-            if let Some(ref np) = validated_new_path {
-                conf.sandbox_root = np.clone();
-            }
-        }
+        // No `sandbox_root` write here, even for the active project: the floor belongs
+    // to the operator (`--sandbox`), and syncing it from a project path was the
+    // round-10 CRITICAL C1 widening. A path change is validated against the floor
+    // above; the session's working root is resolved from the project itself.
         found_proj
     };
     if let Some(proj) = updated {
@@ -3183,9 +3163,9 @@ pub async fn delete_project(
         if conf.active_project_id == id {
             if let Some(first) = conf.projects.first() {
                 let first_id = first.id.clone();
-                let first_path = first.path.clone();
                 conf.active_project_id = first_id;
-                conf.sandbox_root = first_path;
+                // No `sandbox_root` write: deleting a project must not be able to
+                // re-point the operator's workspace at the surviving project.
                 if let Some(first_mut) = conf.projects.first_mut() {
                     first_mut.is_active = true;
                 }
@@ -5075,25 +5055,23 @@ fn normalize_relative_path(raw: &str) -> Result<PathBuf, (StatusCode, String)> {
 /// path, so the `starts_with` check answers about the actual target.
 async fn fs_allowed_roots(state: &AppState) -> Vec<PathBuf> {
     let conf = state.config.read().await;
+    // The operator's floor first: the sandbox the binary was pointed at, plus every
+    // root granted with `--remote-allow` / `HARNESS_REMOTE_ROOT_ALLOWLIST`. Both
+    // come from the CLI or the config file, so no API caller can widen them.
+    //
+    // The project folders follow, and they GRANT nothing on their own: a project
+    // path is settable through `POST /api/projects` and
+    // `PATCH /api/projects/:id/defaults`, and both now refuse a path outside the
+    // floor (`ensure_within_operator_floor`). What is stored is therefore only
+    // ever a root the operator already accepted, and reading it here keeps the
+    // file browser working for projects created before the floor existed.
     let mut roots: Vec<PathBuf> = Vec::new();
-    for base in std::iter::once(&conf.sandbox_root).chain(conf.extra_access_roots.iter()) {
+    for base in std::iter::once(&conf.sandbox_root)
+        .chain(conf.remote_root_allowlist.iter())
+        .chain(conf.projects.iter().map(|p| &p.path))
+        .chain(conf.projects.iter().flat_map(|p| p.extra_paths.iter()))
+    {
         if let Ok(canon) = tokio::fs::canonicalize(base).await {
-            if !roots.iter().any(|r| r == &canon) {
-                roots.push(canon);
-            }
-        }
-    }
-    // The active session's project folders are part of "where the user works".
-    let active_session = {
-        let lock = state.sessions.read().await;
-        lock.values()
-            .find(|s| matches!(s.status.as_str(), "running"))
-            .or_else(|| lock.values().next())
-            .map(|s| s.id.clone())
-    };
-    if let Some(sid) = active_session {
-        let sandbox = state.resolve_session_sandbox(&sid).await;
-        if let Ok(canon) = tokio::fs::canonicalize(&sandbox).await {
             if !roots.iter().any(|r| r == &canon) {
                 roots.push(canon);
             }
@@ -5105,6 +5083,97 @@ async fn fs_allowed_roots(state: &AppState) -> Vec<PathBuf> {
         roots.push(conf.sandbox_root.clone());
     }
     roots
+}
+
+/// The roots the OPERATOR granted, and only those: the sandbox the binary was
+/// pointed at plus `--remote-allow` / `HARNESS_REMOTE_ROOT_ALLOWLIST` entries.
+///
+/// Deliberately narrower than `fs_allowed_roots`: a project folder is database
+/// state an API caller can re-point, so it must never be the thing that decides
+/// whether a NEW folder is allowed.
+async fn operator_floor_roots(state: &AppState) -> Vec<PathBuf> {
+    let conf = state.config.read().await;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for base in std::iter::once(&conf.sandbox_root).chain(conf.remote_root_allowlist.iter()) {
+        if let Ok(canon) = tokio::fs::canonicalize(base).await {
+            if !roots.iter().any(|r| r == &canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(conf.sandbox_root.clone());
+    }
+    roots
+}
+
+/// A project folder (primary or extra) must live inside the operator's floor.
+///
+/// Round-10 CRITICAL C1: the floor itself was client-mutable. `save_project`,
+/// `set_active_project`, `update_project_defaults` and `delete_project` all wrote
+/// the active project's path into `conf.sandbox_root`, so re-pointing a project at
+/// `C:\` widened the filesystem allowlist itself and the confinement became a
+/// no-op - verified live on a tokenless loopback install by listing and then
+/// DELETING a real file outside the sandbox. `sandbox_root` is now written only by
+/// the CLI/config file, and a new project path is checked against it here.
+///
+/// `grandfathered` lists paths an operator already accepted (a project's stored
+/// folder or extra folders). They stay granted, so editing the name of a project
+/// that predates the floor does not become impossible.
+async fn ensure_within_operator_floor(
+    state: &AppState,
+    path: &FsPath,
+    grandfathered: &[PathBuf],
+) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
+    let roots = operator_floor_roots(state).await;
+    // A folder that does not exist yet cannot be canonicalized; canonicalize the
+    // nearest existing ancestor instead and re-attach the remainder.
+    let mut probe = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = tokio::fs::canonicalize(&probe).await {
+            let mut resolved = canon;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            if grandfathered.iter().any(|g| g == &resolved) {
+                return Ok(resolved);
+            }
+            if roots.iter().any(|root| resolved.starts_with(root)) {
+                return Ok(resolved);
+            }
+            return Err(json_api_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "Refusing to use '{}': outside the Harness workspace ({}). \
+                     Restart the harness with --sandbox <dir> or --remote-allow <dir> to work there.",
+                    path.display(),
+                    roots
+                        .iter()
+                        .map(|r| r.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        match probe.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                if !probe.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    Err(json_api_error(
+        StatusCode::FORBIDDEN,
+        format!(
+            "Refusing to use '{}': outside the Harness workspace. \
+             Restart the harness with --sandbox <dir> or --remote-allow <dir> to work there.",
+            path.display()
+        ),
+    ))
 }
 
 /// Refuse `path` when it does not live inside one of `roots`.

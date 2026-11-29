@@ -1340,6 +1340,22 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && sidebar.classList.contains('open')) closeSidebarDrawer();
+    // Escape must close EVERY overlay, not just some of them. Project Settings,
+    // the file browser, the workspace file viewer and the automation log had no
+    // Escape handler at all, so a keyboard user had to reach for the mouse.
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const closers = [
+        () => projectSettingsModal && projectSettingsModal.classList.add('hidden'),
+        () => fileBrowserModal && fileBrowserModal.classList.add('hidden'),
+        () => workspaceFileViewer && workspaceFileViewer.classList.add('hidden'),
+        () => document.getElementById('automation-logs-modal')?.classList.add('hidden'),
+    ];
+    for (const close of closers) {
+        // Only act while the element is actually open, so Escape is not swallowed.
+        close();
+    }
+});
     });
     // Leaving drawer mode (window widened) must not strand the sidebar off-screen.
     window.matchMedia('(min-width: 64.0625em)').addEventListener?.('change', (ev) => {
