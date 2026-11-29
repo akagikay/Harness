@@ -991,6 +991,24 @@ The provider's rate limiter killed two of them on spawn (HTTP 429 again - it has
 happened three times, always to a *burst* of spawns, never to a single relaunch), so
 they will be relaunched one at a time after the others report.
 
+### Field request, closed in `f642bd9` (while the critics were blocked)
+
+The onboarding "Default Model" field - and the custom-provider editor's - were
+free-text boxes, so the user guessed a model id and only learned it was wrong on the
+first prompt. Both are the same searchable combobox the Settings page uses now, filled
+from the provider that is actually typed in (`POST /api/models/remote` with the
+wizard's own URL + key; typing a name still works when a provider lists nothing), plus
+a Thinking Level selector driven by the same model-aware reasoning spec as Settings.
+The chosen level is saved with the provider instead of silently defaulting to High.
+The menus are positioned against the viewport rather than the field, because the
+absolutely-positioned versions are clipped by a modal card's `overflow: hidden`.
+
+Verified live in a real browser (fresh sandbox, onboarding end to end): the list fills
+with the provider's models, opens inside the viewport, scrolls, filters as you type,
+closes when another field is clicked, and both the model and the thinking level land in
+the saved config after the wizard finishes. The provider editor in Settings gets the
+same controls.
+
 ## Round 10 UX report - `c1b5dd4`, `6123ac3` (rest open)
 
 ### Fixed
