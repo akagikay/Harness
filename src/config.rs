@@ -905,6 +905,15 @@ pub struct HarnessConfig {
     /// auto-install the same release twice in a row).
     #[serde(default)]
     pub last_auto_update_target: String,
+    /// The `update_pin_version` that was in force for the attempt recorded in
+    /// `last_auto_update_target`.
+    ///
+    /// The loop guard originally compared only the target, so alternating the pin
+    /// between two old releases produced a "new" target on every pass and the
+    /// harness installed forever (downgrade, upgrade, downgrade...). Comparing the
+    /// pin too means a deliberate pin change is honoured once and then settles.
+    #[serde(default)]
+    pub last_auto_update_pin: String,
     /// Monotonic revision of the config row, bumped by every endpoint that
     /// mutates it (`activate_provider`, `save_mcp_server`, `save_server`,
     /// `set_active_server`, `save_automation`, `save_skill`, the path-access
@@ -1026,6 +1035,7 @@ impl Default for HarnessConfig {
             extra_access_roots: Vec::new(),
             remote_root_allowlist: Vec::new(),
             last_auto_update_target: String::new(),
+            last_auto_update_pin: String::new(),
             onboarded: false,
             config_revision: 0,
         }

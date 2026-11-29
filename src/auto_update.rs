@@ -143,9 +143,17 @@ async fn run_once(
 
     // Never re-install the same target forever: a release whose binary reports
     // an older internal version than its tag would otherwise loop endlessly.
+    //
+    // The guard is also what stops an *alternating* pin from oscillating the
+    // install: flipping `update_pin_version` between two old tags used to rewrite
+    // `last_auto_update_target` on every pass, so each pass saw a "new" target and
+    // downloaded and installed - downgrade, upgrade, downgrade, forever. The
+    // marker is only treated as new when the pin itself is unchanged since the
+    // last install, so a deliberate change is still honoured once and then stops.
     let already_installed = {
         let conf = state.config.read().await;
         conf.last_auto_update_target == info.latest_version
+            && conf.last_auto_update_pin == pin
     };
     if already_installed {
         state
@@ -164,6 +172,7 @@ async fn run_once(
     {
         let mut conf = state.config.write().await;
         conf.last_auto_update_target = info.latest_version.clone();
+        conf.last_auto_update_pin = pin.to_string();
         drop(conf);
         state.persist_config().await;
     }

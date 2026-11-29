@@ -8807,3 +8807,42 @@ async fn test_the_folder_picker_does_not_leak_out_of_workspace_paths() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&workspace);
 }
+
+/// L3 (round-9 red team): the rebinding guard passed any request with no `Host`
+/// header at all. The code claimed HTTP/2 leniency, but HTTP/2 carries
+/// `:authority` and axum/hyper does not surface it as `Host`, so the leniency
+/// removed the guard for raw clients instead of helping browsers.
+#[tokio::test]
+async fn test_a_missing_host_header_is_refused_on_a_loopback_bind() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp_dir = std::env::temp_dir().join(format!("harness-r9-nohost-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.host = "127.0.0.1".to_string();
+    cfg.auth_token = String::new();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+    // A raw HTTP/1.1 request with no Host header at all.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /api/config HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        text.contains("403"),
+        "a request with no Host must be refused on a loopback bind, got: {}",
+        text.lines().next().unwrap_or("")
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

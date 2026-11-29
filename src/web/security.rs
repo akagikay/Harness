@@ -303,10 +303,14 @@ pub async fn security_middleware(
     if security.require_loopback_host {
         // `is_loopback_host` parses the value (brackets, port, IP), so a raw
         // `Host` of `127.0.0.1.evil.com:80` is rejected as it must be.
+        // A missing `Host` used to pass silently. The comment claimed HTTP/2 leniency,
+        // but HTTP/2 carries `:authority` and axum/hyper does not surface it as
+        // `Host`, so the leniency bought nothing and simply removed the guard for
+        // any raw client that omits the header. A request with no Host at all on a
+        // loopback bind is refused.
         let host_ok = match req.headers().get(header::HOST).and_then(|h| h.to_str().ok()) {
             Some(host) => is_loopback_host(host),
-            // HTTP/1.1 requires Host; be lenient for HTTP/2 (`:authority`) tests.
-            None => true,
+            None => false,
         };
         if !host_ok {
             return (

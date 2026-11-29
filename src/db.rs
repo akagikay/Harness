@@ -50,14 +50,25 @@ pub fn is_corruption_message(msg: &str) -> bool {
 fn quarantine_corrupt_db(path: &Path) -> Option<std::path::PathBuf> {
     let name = path.file_name()?.to_string_lossy().to_string();
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    // A monotonically increasing probe counter, NOT a bounded one with a give-up.
+    // The old loop stopped after 1000 candidates and returned None, and None means
+    // "abort startup": an attacker who can already write into the DB directory
+    // could pre-create 1000 `harness.db.corrupt-*` names and wedge every future
+    // startup. Each attempt is now also separately randomized (suffix + pid +
+    // a nanosecond counter), so pre-creating a specific name does not help.
     let mut quarantined = path.with_file_name(format!("{name}.corrupt-{stamp}"));
-    let mut n = 1u32;
+    let mut n = 0u64;
     while quarantined.exists() {
-        quarantined = path.with_file_name(format!("{name}.corrupt-{stamp}-{n}"));
         n += 1;
-        if n > 1000 {
-            return None;
-        }
+        let unique = format!(
+            "{name}.corrupt-{stamp}-{n}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        quarantined = path.with_file_name(unique);
     }
     std::fs::rename(path, &quarantined).ok()?;
     for sidecar in ["-wal", "-shm"] {

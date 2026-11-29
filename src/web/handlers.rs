@@ -5228,6 +5228,16 @@ pub async fn get_artifact(
         .unwrap_or(trimmed);
 
     let rel = normalize_relative_path(stripped)?;
+    // The secret denylist applied by every other file surface: an artifact named
+    // after the master key or the DB (or a renamed copy) must never be readable,
+    // even though it sits inside `.harness_artifacts`. The workspace explorer and
+    // the folder picker both filter these; this endpoint was the one that did not.
+    if is_sensitive_picker_entry(&rel.to_string_lossy()) || is_harness_secret_name(&rel.to_string_lossy()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Refusing to serve a credential file as an artifact".to_string(),
+        ));
+    }
     let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
     let artifacts_root = sandbox.join(".harness_artifacts");
     let target = resolve_contained_path(&artifacts_root, &rel).await?;
