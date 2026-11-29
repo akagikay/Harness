@@ -1284,3 +1284,30 @@ identical flow succeeded earlier in the same session against the pre-keyboard
 build, which points at the test harness rather than the code). A focused browser
 pass on those two is still owed; they are code-reviewed and covered by the
 listener wiring, not by a driven repro.
+
+---
+
+# v1.1.6 shipped
+
+`gh release create v1.1.6` with all seven assets (three binaries, three
+`*-windows-x64.zip` archives, `SHA256SUMS`), then every asset was re-downloaded from
+GitHub and re-hashed: seven for seven match, `SHA256SUMS` parses with no CR bytes,
+and each zip provably wraps its own published binary.
+
+Closing round 11 means the eleven-review-round loop has fixed, in this release alone:
+the reparse-point escape in **both** root sets, the silent-update downgrade, the MCP
+credential inheritance, five more bare-`StatusCode` sites, three more error-envelope
+holes, the `fork_session` cleanup drop, four CLI hazards, the modal focus trap, the
+combobox keyboard, three dishonest context surfaces, the inspector-drawer Escape, the
+Settings two-control split, and the dead chevron.
+
+## Still owed (recorded, not shipped as done)
+
+- The combobox **arrow-key row highlight** and the **stale-prefill clearing** were
+  not driven end to end live: the browser client stopped bootstrapping in the final
+  session (the page kept showing static HTML defaults while `curl` against the same
+  server returned correct data), so those two rest on the listener wiring plus code
+  review. One focused browser pass closes them.
+- The two **context-window tables** (`capabilities.rs` vs `app.js`) still disagree on
+  three live model ids. Unifying them means changing a live API's response shape;
+  the honest-display behaviour that replaced the guessed numbers shipped instead.
