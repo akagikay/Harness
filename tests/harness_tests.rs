@@ -8939,3 +8939,61 @@ async fn test_a_permission_prompt_blocks_the_run_until_it_is_answered() {
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// Round-10 e2e P1: `POST /api/sessions` with an empty prompt auto-started a live
+/// turn. "New Project Chat" posts no prompt, so every new chat carried a phantom
+/// `UserMessage{content:""}` plus a wasted model call, and the session history began
+/// with a turn the user never asked for. An empty request must create an IDLE
+/// conversation.
+#[tokio::test]
+async fn test_an_empty_session_request_creates_an_idle_conversation() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-empty-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // No work at all: the session must exist, be idle, and have no turn.
+    let created: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let history: Vec<Value> = client
+        .get(format!("{base}/api/sessions/{sid}/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        history.is_empty(),
+        "an empty request must not record any turn events: {history:?}"
+    );
+    let status = {
+        let lock = state.sessions.read().await;
+        lock.get(&sid).map(|s| s.status.clone()).unwrap_or_default()
+    };
+    assert!(
+        status != "running",
+        "no work means no running turn, got status '{status}'"
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

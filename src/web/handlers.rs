@@ -797,6 +797,12 @@ pub async fn create_session(
     if runner_task.trim().is_empty() && !payload.attachments.is_empty() {
         runner_task = "Analyze the attached file(s).".to_string();
     }
+    // An empty request creates an IDLE conversation, not a run. "New Project Chat"
+    // posts no prompt, and firing a turn there produced a `UserMessage{content:""}`
+    // followed by the model being nudged for an answer it never had - one wasted
+    // model call on every new chat, and a session whose history starts with a
+    // phantom turn.
+    let has_work = !runner_task.trim().is_empty();
 
     // Unique per allocation: concurrent creators must not share a millisecond id.
     let session_id = crate::state::unique_session_id(&state).await;
@@ -841,30 +847,41 @@ pub async fn create_session(
             .await;
     }
 
-    let (_, prior_messages, steer_inbox) = state
-        .begin_turn_with_command_and_attachments(
-            &session_id,
-            &prompt,
-            payload.attachments.clone(),
-            slash_cmd.as_deref(),
-            slash_args.as_deref(),
-        )
-        .await
-        .expect("newly created session must exist");
+    // Only open a turn when there is something to run: beginning one used to record
+    // an empty `UserMessage` and consume a turn id even for "New Project Chat".
+    let (_, prior_messages, steer_inbox) = if has_work {
+        state
+            .begin_turn_with_command_and_attachments(
+                &session_id,
+                &prompt,
+                payload.attachments.clone(),
+                slash_cmd.as_deref(),
+                slash_args.as_deref(),
+            )
+            .await
+            .expect("newly created session must exist")
+    } else {
+        (0, Vec::new(), Arc::new(TokioMutex::new(VecDeque::new())))
+    };
 
     let use_mock = payload.mock.unwrap_or(config.mock_mode);
-    spawn_session_turn(
-        state,
-        session_id.clone(),
-        runner_task,
-        payload.attachments,
-        project_id,
-        prior_messages,
-        steer_inbox,
-        bcast_tx,
-        cancel_notify,
-        use_mock,
-    );
+    if has_work {
+        spawn_session_turn(
+            state,
+            session_id.clone(),
+            runner_task,
+            payload.attachments,
+            project_id,
+            prior_messages,
+            steer_inbox,
+            bcast_tx,
+            cancel_notify,
+            use_mock,
+        );
+    } else {
+        // Nothing to run: leave the session idle and ready for the composer.
+        state.update_session_status(&session_id, "completed").await;
+    }
 
     Ok(Json(CreateTaskResponse { session_id }))
 }
