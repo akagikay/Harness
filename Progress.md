@@ -1009,6 +1009,54 @@ closes when another field is clicked, and both the model and the thinking level 
 the saved config after the wizard finishes. The provider editor in Settings gets the
 same controls.
 
+## Round 11 red team - closed in `ecfd8dc`
+
+One CRITICAL, one MEDIUM, one LOW. Report: `.harness_reports/round11-redteam.md`.
+
+### CRITICAL - a granted project path could be swapped for a reparse point afterwards
+`ensure_within_operator_floor` resolves and `starts_with`-checks a path **when it is
+granted**; nothing re-validated it afterwards, and `fs_allowed_roots` re-canonicalizes
+stored project paths on every request. So a junction created later at a granted path
+redirected the whole filesystem surface: the critic reproduced browse, rename and
+**recursive delete** over a directory outside the sandbox. The initial grant was
+correctly refused while the path was a junction - the hole was the missing
+re-validation at use time.
+
+Fixed by refusing reparse points where they matter: a project or extra folder that is a
+symlink or junction is not granted (at grant time and when the roots are rebuilt), and
+the operator's own floor entries are deliberately not filtered, since pointing
+`--sandbox` at a symlinked directory is a legitimate choice. The same patch closes the
+LOW next to it: the grandfathering comparison now compares canonical targets instead of
+raw strings, so a deleted directory cannot be re-granted by spelling.
+
+### MEDIUM - ten handlers still had no error body
+The round-10 "one error shape" work missed every `Result<_, StatusCode>` handler: axum
+renders those with **no body**, so `POST /api/providers/active` on an unknown id was a
+body-less 404 while its siblings answered `{"error": ...}`. They all return `ApiError`
+now, with `From<StatusCode>` so the many `.ok_or(StatusCode::NOT_FOUND)?` sites keep
+compiling unchanged.
+
+### What held
+Floor immutability across all four project handlers plus `--remote-allow` /
+`extra_access_roots`; provider additivity (re-pointing an existing id is a no-op, a
+case-differing id gets an emptied key, duplicate ids never merge); `__harness_redacted__`
+everywhere; MCP argv-direct (a bare metacharacter command created no file); 64/64
+cross-origin state-change refusals; foreign-Host 403; all eleven preserved config fields
+unchanged after a 200; `mock_mode`/`disabled_skills`/`permissions` not client-writable.
+`run_id` 409 was code-confirmed but not reproduced live.
+
+### Two field-reported UI defects closed in the same commit
+1. The onboarding / provider-editor model fields are **one control** now, shaped like
+   the chat's model pill: the list comes from the provider that is actually typed in and
+   each row's chevron opens the thinking levels beside it. The separate "Thinking Level"
+   field is gone.
+2. The model picker **stated context windows nobody knew**: the server inferred 128k for
+   unrecognised models and serialised it as fact, so every row showed "128.0k". The
+   model-list endpoints now report `null` and the UI shows "ctx ?"; the compaction budget
+   still gets a number, which is why guesses live in a separate client cache from windows
+   a provider actually reported. The picker's redundant "active provider - ctx" footer was
+   removed (only "Manage providers" remains).
+
 ## Round 10 UX report - `c1b5dd4`, `6123ac3` (rest open)
 
 ### Fixed
