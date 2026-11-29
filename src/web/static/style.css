@@ -118,7 +118,7 @@ body.dark-theme {
     z-index: 25;
 }
 
-.sidebar.collapsed {
+.sidebar.collapsed:not(.open) {
     width: 0;
     opacity: 0;
     border-right: none;
@@ -4410,11 +4410,13 @@ select.form-input {
     }
     /* In drawer mode the panel is shown/hidden with `.open`, NOT with `.collapsed`:
        a user who collapses at a wide viewport and then narrows the window keeps the
-       `collapsed` class, and this rule (width + pointer-events: auto) pinned the
-       drawer on screen while the correctly relabelled "Show sidebar" button - which
-       toggles `open`, which was already absent - did nothing. Collapsed therefore
-       means "off-canvas" here, exactly like the closed drawer state. */
-    .sidebar.collapsed {
+       `collapsed` class, and an unscoped `.sidebar.collapsed` rule - later in the
+       file than `.sidebar.open`, and with `pointer-events: auto` - pinned the drawer
+       off-screen AND left it clickable, so the correctly relabelled "Show sidebar"
+       button (which toggles `open`, and `open` was already absent) did nothing at
+       all. Collapsed therefore means "closed drawer" here, and it is scoped to
+       `:not(.open)` so a stale class can never hide a drawer that IS open. */
+    .sidebar.collapsed:not(.open) {
         width: min(280px, 86vw);
         opacity: 0;
         transform: translateX(-100%);
@@ -4488,8 +4490,10 @@ select.form-input {
     }
     /* Collapse must reflow the layout, not just translate the panel off-screen:
        a `transform` leaves the measured width intact, so the app kept reserving
-       300px for a sidebar the user had collapsed. */
-    .sidebar.collapsed {
+       300px for a sidebar the user had collapsed. Scoped to `:not(.open)` for the
+       same reason as the 64em band: in drawer mode `collapsed` is meaningless, and
+       an unscoped rule made the OPEN drawer zero-width and unopenable. */
+    .sidebar.collapsed:not(.open) {
         width: 0;
         min-width: 0;
         padding: 0;

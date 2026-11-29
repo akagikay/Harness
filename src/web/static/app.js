@@ -1313,6 +1313,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // "Collapse Sidebar" label lied on every phone and at 1000px.
     const syncSidebarToggleLabel = () => {
         const drawer = sidebarIsDrawer();
+        // `collapsed` is a wide-viewport concept. A user who collapsed at a wide
+        // viewport and then narrowed the window kept the class, and in drawer mode it
+        // meant the panel stayed off-screen AND inert - so "Show sidebar", which
+        // toggles `open`, appeared to do nothing. Drop it here: `open` is the only
+        // state that governs the drawer. (The CSS drawer rules are scoped to
+        // `:not(.open)` as well, so a stale class can never hide an open drawer.)
+        if (drawer) sidebar.classList.remove('collapsed');
         const isOpen = drawer
             ? sidebar.classList.contains('open')
             : !sidebar.classList.contains('collapsed');
@@ -1340,22 +1347,27 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && sidebar.classList.contains('open')) closeSidebarDrawer();
+    });
     // Escape must close EVERY overlay, not just some of them. Project Settings,
     // the file browser, the workspace file viewer and the automation log had no
     // Escape handler at all, so a keyboard user had to reach for the mouse.
-document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    const closers = [
-        () => projectSettingsModal && projectSettingsModal.classList.add('hidden'),
-        () => fileBrowserModal && fileBrowserModal.classList.add('hidden'),
-        () => workspaceFileViewer && workspaceFileViewer.classList.add('hidden'),
-        () => document.getElementById('automation-logs-modal')?.classList.add('hidden'),
-    ];
-    for (const close of closers) {
-        // Only act while the element is actually open, so Escape is not swallowed.
-        close();
-    }
-});
+    // (This lives OUTSIDE the drawer handler above on purpose: nesting it there
+    // registered a fresh document listener on every keypress.)
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        // Only overlays that are actually open are touched, so Escape is never
+        // swallowed by one that is already closed.
+        const overlays = [
+            projectSettingsModal,
+            fileBrowserModal,
+            workspaceFileViewer,
+            document.getElementById('automation-logs-modal'),
+        ];
+        for (const overlay of overlays) {
+            if (overlay && !overlay.classList.contains('hidden')) {
+                overlay.classList.add('hidden');
+            }
+        }
     });
     // Leaving drawer mode (window widened) must not strand the sidebar off-screen.
     window.matchMedia('(min-width: 64.0625em)').addEventListener?.('change', (ev) => {
