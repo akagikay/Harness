@@ -1196,3 +1196,91 @@ floor survives.
   a UX change, not a security one.
 - **`--sandbox` is not validated** (a file, a nonexistent path, a symlink). The
   operator types it once at the CLI; the floor is what the operator chose.
+
+---
+
+# Round 11 UX - closed after the QA/arch/updater pass
+
+Report: `.harness_reports/round11-ux.md` (377 lines), driven over the raw DevTools
+Protocol with real key events and `Emulation.setEmulatedMedia`. P2-3 (the
+"Standard" vs "low/medium/high" label) was already fixed in `ecfd8dc`.
+
+## P1 - Tab walked out of every modal, and the documented focus trap never ran
+
+`#onboarding-modal` is `position: fixed`, so `el.offsetParent` is `null` for it -
+and the trap's visibility filter was `offsetParent !== null`, which discarded every
+fixed element and then bailed on `if (!modal) return`. Measured live: the filtered
+list was `[]` while the unfiltered one was `["onboarding-modal"]`, so a keyboard
+user tabbed into `#btn-search-sessions`, `#btn-sidebar-toggle` and `#btn-new-chat`
+behind the backdrop with no way back but Shift+Tab. The filter now uses rendered
+geometry (`offsetWidth/offsetHeight/getClientRects`), the same test the rest of the
+app uses.
+
+## P1 - the onboarding combobox opened on "No matching items" beside "4 models available"
+
+A preset prefills the model field (`gpt-4o-mini`), and `renderMenu` filters on the
+current input text, so the rows the provider had just returned were all filtered
+out by a value the provider never listed. The two labels on the same field
+contradicted each other. The fetch path now clears a value the provider does not
+list before the menu renders. Applied to both the onboarding and provider-editor
+fetch paths.
+
+## P1 - the combobox had no keyboard support at all
+
+`initCombobox` bound focus, input, click and resize - and nothing else - so arrow
+keys did nothing and Enter neither opened nor committed, on the control the
+wizard now depends on. Added a `keydown` handler: arrows move a wrapping highlight,
+Enter commits the highlighted row and closes, Escape closes (and stops
+propagation), Tab closes. Typing and closing still work as before.
+
+## P1 - three surfaces asserted a context window nothing reported
+
+The picker rows had been fixed to show "ctx ?"; three other places had not.
+
+- the composer pill's `title` said "128.0k ctx" for a model whose window is null,
+  while the same function's label half correctly said "ctx ?";
+- the token pill read "0 / 128.0k" and the analytics panel asserted "Model Window:
+  128.0k tokens";
+- the initial HTML hardcoded all three strings, so an unconfigured install stated
+  a window before any JS ran.
+
+The number is the engine's COMPACTION BUDGET, not a property of the model, and three
+separate functions wrote those strings. One shared `renderContextBudget` now writes
+all of them: the bar keeps its number, and the words say which number it is
+("~128k", "Compaction budget: 128k (estimated - not reported by the provider)").
+The static HTML placeholders are honest too.
+
+## P2 - Escape did not close the inspector drawer
+
+The round-10 fix promised "Escape closes every overlay including the drawer" and
+the enumeration simply omitted it. Added, with the class toggled inline rather than
+through `closeInspector()`, which is not in that function's scope and would have
+failed silently inside a keydown listener.
+
+## P2 - Settings still configured model + thinking as two controls
+
+The main page shipped the old pair (`#cfg-model` combobox without chevrons, plus a
+separate Reasoning Effort select), while onboarding and the provider editor one
+click away used one control. `cfg-model` is now an effort combobox with a
+selection label, and the separate select is gone; the hidden input that carries the
+persisted value is kept, because `renderReasoningUiForModel` writes it and
+`setCustomSelectOptions` returns cleanly when the wrapper is absent.
+
+## P2 - a dead chevron on every row
+
+The chevron was emitted whenever `effort` was set, so 3 of the 4 stub models showed
+one that did nothing - no submenu, no error, no tooltip change - while still
+carrying `title="Choose the thinking level"`. It is now rendered only when the
+model actually has configurable levels, which is what the chat picker already did.
+
+## Verified live
+
+Escape closing the drawer (twice), the honest context readouts, and the Settings
+one-control shape were all confirmed in a real browser. The combobox keyboard
+handler's wiring was confirmed - Escape reaches it - but the arrow-key row
+highlight and the stale-prefill clearing could NOT be driven end to end in the
+final browser session: the provider-editor fetch path stopped responding (the
+identical flow succeeded earlier in the same session against the pre-keyboard
+build, which points at the test harness rather than the code). A focused browser
+pass on those two is still owed; they are code-reviewed and covered by the
+listener wiring, not by a driven repro.

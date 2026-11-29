@@ -800,13 +800,20 @@ function openUiDialog({ title = 'Confirm', message = '', mode = 'confirm', defau
 // open/close path having to remember it.
 document.addEventListener('keydown', (e) => {
     if (e.key !== 'Tab') return;
+    // `offsetParent` is NOT a visibility test: it is `null` for every
+    // `position: fixed` element, and every modal in this app is fixed. Round-11 UX
+    // P1-5 measured the consequence live - this filter discarded the onboarding
+    // modal, so the trap bailed on `if (!modal) return` and Tab walked straight out
+    // into the invisible sidebar behind the backdrop. Use the same
+    // actually-rendered test the rest of the app uses instead.
     const modal = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')]
-        .filter(m => m.offsetParent !== null)
+        .filter(m => m.offsetWidth > 0 || m.offsetHeight > 0 || m.getClientRects().length > 0)
         .pop();
     if (!modal) return;
     const focusable = [...modal.querySelectorAll(
         'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    )].filter(el => el.offsetParent !== null && !el.hasAttribute('aria-hidden'));
+    )].filter(el => el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)
+        .filter(el => !el.hasAttribute('aria-hidden'));
     if (focusable.length === 0) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
@@ -1073,16 +1080,31 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
             const btn = document.createElement('button');
             btn.type = 'button';
             const isChosen = item.value === input.value.trim();
+            // A chevron is only a real control when the model actually has
+            // reasoning levels. Round-11 UX P2-4: the chevron was emitted for
+            // every row, so 3 of the 4 stub models showed one that did nothing -
+            // no submenu, no error, no tooltip change - while still carrying
+            // `title="Choose the thinking level"`.
+            let rowHasEffort = false;
+            if (effort) {
+                const spec = (typeof opts.getSpec === 'function' && opts.getSpec(item.value))
+                    || getModelReasoningSpec(item.value);
+                rowHasEffort = !!spec
+                    && spec.support === 'configurable'
+                    && Array.isArray(spec.levels)
+                    && spec.levels.length > 0;
+            }
             btn.className = `ui-select-option${isChosen ? ' active' : ''}${effort ? ' cb-model-row' : ''}`;
             btn.dataset.value = item.value;
+            btn.dataset.hasEffort = rowHasEffort ? '1' : '';
             btn.innerHTML = `
                 <span class="ui-select-label">${escapeHtml(item.label || item.value)}</span>
                 ${item.meta ? `<span class="ui-combobox-item-meta">${escapeHtml(item.meta)}</span>` : ''}
-                ${effort ? '<span class="cb-row-chevron" title="Choose the thinking level">&#9656;</span>' : ''}
+                ${rowHasEffort ? '<span class="cb-row-chevron" title="Choose the thinking level">&#9656;</span>' : ''}
             `;
             btn.addEventListener('click', (e) => {
                 const chevron = e.target.closest('.cb-row-chevron');
-                if (chevron && effort) {
+                if (chevron && effort && btn.dataset.hasEffort === '1') {
                     // The chevron opens the thinking levels beside the row, exactly
                     // like the chat's model picker - one control, not two fields.
                     e.stopPropagation();
@@ -1092,10 +1114,25 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
                 e.stopPropagation();
                 input.value = item.value;
                 menu.classList.add('hidden');
+                unplaceMenu();
                 if (onSelectFn) onSelectFn(item.value, item);
             });
             menu.appendChild(btn);
         });
+    };
+
+    /// Move the keyboard highlight to `next` rows down (or up), wrapping.
+    const moveHighlight = (delta) => {
+        const rows = [...menu.querySelectorAll('.ui-select-option')];
+        if (rows.length === 0) return null;
+        const current = rows.findIndex(r => r === menu._cbActive);
+        let idx = current < 0 ? (delta > 0 ? 0 : rows.length - 1) : current + delta;
+        if (idx < 0) idx = rows.length - 1;
+        if (idx >= rows.length) idx = 0;
+        menu._cbActive = rows[idx];
+        rows.forEach(r => r.classList.toggle('active', r === menu._cbActive));
+        rows[idx].scrollIntoView({ block: 'nearest' });
+        return rows[idx];
     };
 
     /// Per-row thinking-effort submenu for a model combobox (chat-picker behaviour).
@@ -1184,13 +1221,90 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
         });
     }
     menu.addEventListener('click', (e) => e.stopPropagation());
+    // Keyboard. Round-11 UX P1-4: the combobox bound focus, input, click and
+    // resize - and nothing else - so arrow keys did nothing and Enter neither
+    // opened nor committed. Every other listbox in the app (the chat picker's
+    // search box, the custom-select) handles these, and the combobox is the one
+    // the onboarding and provider editor now rely on as a single control.
+    input.addEventListener('keydown', (e) => {
+        const isOpen = !menu.classList.contains('hidden');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!isOpen) {
+                // Open with the whole list, as focusing does - not filtered by a
+                // partially typed id, which is what the chevron is for.
+                renderMenu('');
+                placeMenu();
+                menu.classList.remove('hidden');
+            }
+            moveHighlight(e.key === 'ArrowDown' ? 1 : -1);
+            return;
+        }
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            if (isOpen && menu._cbActive) {
+                const chosen = menu._cbActive;
+                input.value = chosen.dataset.value || input.value;
+                menu.classList.add('hidden');
+                unplaceMenu();
+                menu._cbActive = null;
+                const item = getItemsFn().find(i => i.value === chosen.dataset.value);
+                if (onSelectFn) onSelectFn(chosen.dataset.value, item);
+            } else if (!isOpen) {
+                renderMenu('');
+                placeMenu();
+                menu.classList.remove('hidden');
+            }
+            return;
+        }
+        if (e.key === 'Escape') {
+            if (isOpen) {
+                e.preventDefault();
+                e.stopPropagation();
+                menu.classList.add('hidden');
+                unplaceMenu();
+                menu._cbActive = null;
+            }
+            return;
+        }
+        if (e.key === 'Tab') {
+            // Committing on blur: leaving the field closes the menu, and Escape
+            // is the only way to keep focus without picking - which is what the
+            // document-level handler above does for modals.
+            menu.classList.add('hidden');
+            unplaceMenu();
+            menu._cbActive = null;
+        }
+    });
     window.addEventListener('resize', () => {
         if (!menu.classList.contains('hidden')) placeMenu();
     });
 }
 
+/// The Settings model control's "model · level" label.
+///
+/// The separate Reasoning Effort select is gone (round-11 UX P2-2), so the level
+/// that was set through a row's chevron has to be visible somewhere on the control
+/// itself - otherwise picking a level changes state with no feedback.
+function refreshCfgModelSelectionLabel(modelId) {
+    const label = document.getElementById('cfg-model-selection');
+    if (!label) return;
+    const model = (modelId !== undefined && modelId !== null ? modelId : (cfgModel ? cfgModel.value : '')).trim();
+    if (!model) {
+        label.classList.add('hidden');
+        label.textContent = '';
+        return;
+    }
+    const spec = getModelReasoningSpec(model);
+    const effort = (cfgReasoningEffort && cfgReasoningEffort.value) || 'high';
+    const level = (spec && spec.support === 'configurable')
+        ? formatReasoningLevelLabel(effort)
+        : null;
+    label.textContent = level ? `${model} ▸ ${level}` : model;
+    label.classList.remove('hidden');
+}
+
 function formatReasoningLevelLabel(level) {
-    const map = {
         minimal: 'Minimal',
         low: 'Low',
         medium: 'Medium',
@@ -1239,6 +1353,27 @@ document.addEventListener('DOMContentLoaded', () => {
         (selectedId) => {
             refreshReasoningControlsForModel(selectedId, false);
             syncModelContextWindowIfAuto(selectedId);
+            refreshCfgModelSelectionLabel(selectedId);
+        },
+        {
+            // One control (round-11 UX P2-2): the thinking level sits on each row's
+            // chevron, exactly as the onboarding and provider-editor pickers do, so
+            // Settings no longer configures the same pair in a different shape from
+            // the screen one click away.
+            fixed: true,
+            effort: true,
+            getEffort: () => (cfgReasoningEffort && cfgReasoningEffort.value) || 'high',
+            getSpec: (id) => {
+                const m = (allRemoteModels.find(x => x.id === id)) || {};
+                return m.reasoning || getModelReasoningSpec(id);
+            },
+            onEffort: (modelId, level) => {
+                if (cfgReasoningEffort) {
+                    cfgReasoningEffort.value = level;
+                    cfgReasoningEffort.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                refreshCfgModelSelectionLabel(modelId);
+            },
         }
     );
 
@@ -1544,9 +1679,29 @@ document.addEventListener('DOMContentLoaded', () => {
             fileBrowserModal,
             workspaceFileViewer,
             document.getElementById('automation-logs-modal'),
+            // Round-11 UX P2-1: the inspector drawer had no Escape path even
+            // though the round-10 fix promised "Escape closes every overlay
+            // including the drawer" - the enumeration above simply omitted it.
+            document.getElementById('inspector-pane'),
         ];
         for (const overlay of overlays) {
-            if (overlay && !overlay.classList.contains('hidden')) {
+            if (!overlay) continue;
+            // The drawer signals "open" with the absence of `collapsed`, and
+            // visible geometry, not `hidden` - so it is tested separately from
+            // the modals above. The class is toggled inline rather than through
+            // `closeInspector()`: that function is not in scope from here, and a
+            // ReferenceError inside a keydown listener fails silently.
+            if (overlay === document.getElementById('inspector-pane')) {
+                if (!overlay.classList.contains('collapsed')) {
+                    overlay.classList.add('collapsed');
+                    const drawerBtn = document.getElementById('btn-toggle-drawer');
+                    if (drawerBtn) drawerBtn.classList.remove('active');
+                    const dot = document.getElementById('inspector-activity-dot');
+                    if (dot) dot.classList.remove('hidden');
+                }
+                continue;
+            }
+            if (!overlay.classList.contains('hidden')) {
                 overlay.classList.add('hidden');
             }
         }
@@ -8324,16 +8479,9 @@ function applyResolvedContextWindow(maxCtx) {
         }
     }
     const effectiveMax = currentConfig?.memory?.max_context_tokens || validMax;
-    const current = lastCurrentContextTokens || 0;
-    const pct = effectiveMax > 0 ? Math.min(100, Math.round((current / effectiveMax) * 1000) / 10) : 0;
-
-    if (statCtxTokens) statCtxTokens.textContent = `${formatTokenCount(current)} / ${formatTokenCount(effectiveMax)}`;
-    if (statCtxPct) statCtxPct.textContent = `${pct}%`;
-    if (labelModelCtxSummary) labelModelCtxSummary.textContent = `${formatTokenCount(effectiveMax)} ctx`;
-    if (analyticsCtxUtilText) analyticsCtxUtilText.textContent = `${current.toLocaleString()} / ${formatTokenCount(effectiveMax)} (${pct}%)`;
-    if (analyticsModelWindowHint) {
-        analyticsModelWindowHint.textContent = `Model Window: ${formatTokenCount(effectiveMax)} tokens · Automatic prompt caching active`;
-    }
+    // The one honest writer, shared with `updateTokenUsageDisplay` and
+    // `applyMemoryCompactedStats` (round-11 UX P1-3).
+    renderContextBudget(lastCurrentContextTokens || 0, effectiveMax);
 }
 
 async function syncModelContextWindowIfAuto(modelId) {
@@ -8489,6 +8637,13 @@ function updateModelPillDisplay() {
     const effort = orchOn ? (orch.thinking_effort || currentConfig.reasoning_effort || 'high') : (currentConfig.reasoning_effort || 'high');
     renderReasoningUiForModel(activeModel, effort);
     const maxCtx = getCachedOrInferredModelContextWindow(activeModel);
+    // The tooltip must not state a window nobody reported. Round-11 UX P1-2:
+    // the pill's `title` read "128.0k ctx" for a model whose window is null,
+    // while this label half of the same function correctly said "ctx ?". Say so
+    // instead of guessing.
+    const ctxPhrase = knownModelContextWindow(activeModel)
+        ? `${formatTokenCount(maxCtx)} ctx`
+        : 'ctx not reported';
     if (labelModelCtxSummary) {
         // The footer must not state a window nothing knows about: an unknown model
         // reads "ctx ?" rather than a guessed 128k.
@@ -8502,8 +8657,8 @@ function updateModelPillDisplay() {
         const provObj = (currentConfig.custom_providers || []).find(p => p.id === provId);
         const provLabel = provObj ? provObj.name : (provId || 'Default');
         btnModelDropdown.title = orchOn
-            ? `Orchestrator: ${activeModel} (${effort}) · ${formatTokenCount(maxCtx)} ctx\nProvider: ${provLabel}\nSubagent: ${(orch.subagent_model || 'inherit')} on ${(orch.subagent_server_id || 'local')}`
-            : `Model: ${activeModel} (${effort}) · ${formatTokenCount(maxCtx)} ctx\nProvider: ${provLabel}`;
+            ? `Orchestrator: ${activeModel} (${effort}) · ${ctxPhrase}\nProvider: ${provLabel}\nSubagent: ${(orch.subagent_model || 'inherit')} on ${(orch.subagent_server_id || 'local')}`
+            : `Model: ${activeModel} (${effort}) · ${ctxPhrase}\nProvider: ${provLabel}`;
     }
 }
 
@@ -9329,6 +9484,19 @@ async function loadProviderEditorModelChoices() {
         if (!res.ok) throw new Error((await res.text()) || `Status ${res.status}`);
         const models = await res.json();
         providerEditorModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        // Same stale-prefill trap as onboarding (round-11 UX P1-1): a value left
+        // in the model field that this provider does not list would filter the
+        // fresh rows out of existence, showing "No matching items" beside a
+        // successful fetch.
+        const editorModel = document.getElementById('edit-provider-model');
+        if (editorModel && providerEditorModelChoices.length > 0) {
+            const current = (editorModel.value || '').trim();
+            const stillListed = providerEditorModelChoices.some(m => m.id === current);
+            if (current && !stillListed) {
+                editorModel.value = '';
+                editorModel.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        }
         refreshProviderEditorReasoningUi();
         return providerEditorModelChoices;
     } catch (e) {
@@ -12051,6 +12219,45 @@ function formatTokenCount(num) {
     return num.toLocaleString();
 }
 
+/// One place that writes the context readouts (token pill, analytics panel).
+///
+/// `max` is the COMPACTION BUDGET the engine uses, not necessarily a property of
+/// the model: it is `effective_max_context_tokens`, which guesses 128k for
+/// anything unrecognised. Round-11 UX P1-3 measured the consequence live - the
+/// pill read "0 / 128.0k" and the analytics panel asserted "Model Window: 128.0k
+/// tokens" for a model whose window nothing had reported - and three separate
+/// functions wrote those strings, so fixing one left the others lying.
+///
+/// The bar still needs a number; the WORDS now say which number it is.
+function renderContextBudget(current, max) {
+    const modelId = (currentConfig && currentConfig.model) || '';
+    const known = knownModelContextWindow(modelId);
+    const cur = current || 0;
+    const pct = max > 0 ? Math.min(100, Math.round((cur / max) * 1000) / 10) : 0;
+    const shown = known ? formatTokenCount(max) : `~${formatTokenCount(max)}`;
+    const shownPlain = known ? formatTokenCount(max) : `${formatTokenCount(max)} (estimated - not reported by the provider)`;
+
+    if (statCtxTokens) statCtxTokens.textContent = `${formatTokenCount(cur)} / ${shown}`;
+    if (statCtxPct) statCtxPct.textContent = `${pct}%`;
+    if (labelModelCtxSummary) {
+        labelModelCtxSummary.textContent = known ? `${formatTokenCount(max)} ctx` : 'ctx ? (estimated)';
+    }
+    if (analyticsCtxUtilText) {
+        analyticsCtxUtilText.textContent = `${cur.toLocaleString()} / ${shown} (${pct}%)`;
+    }
+    if (analyticsModelWindowHint) {
+        analyticsModelWindowHint.textContent = known
+            ? `Model Window: ${shownPlain} · Automatic prompt caching active`
+            : `Compaction budget: ${shownPlain} · Automatic prompt caching active`;
+    }
+    if (analyticsCtxProgress) {
+        analyticsCtxProgress.style.width = `${Math.min(100, pct)}%`;
+        if (pct >= 85) analyticsCtxProgress.style.background = 'var(--accent-red)';
+        else if (pct >= 65) analyticsCtxProgress.style.background = 'var(--accent-amber)';
+        else analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), #60a5fa)';
+    }
+}
+
 function updateTokenUsageDisplay(data) {
     if (!data) return;
     const current = data.current_context_tokens || 0;
@@ -12060,19 +12267,7 @@ function updateTokenUsageDisplay(data) {
     const cost = data.estimated_cost_usd || 0.0;
     const cacheHit = data.cache_hit_rate_pct || 0.0;
 
-    if (statCtxTokens) statCtxTokens.textContent = `${formatTokenCount(current)} / ${formatTokenCount(max)}`;
-    if (statCtxPct) statCtxPct.textContent = `${pct}%`;
-
-    if (analyticsCtxUtilText) analyticsCtxUtilText.textContent = `${current.toLocaleString()} / ${formatTokenCount(max)} (${pct}%)`;
-    if (analyticsModelWindowHint) {
-        analyticsModelWindowHint.textContent = `Model Window: ${formatTokenCount(max)} tokens · Automatic prompt caching active`;
-    }
-    if (analyticsCtxProgress) {
-        analyticsCtxProgress.style.width = `${Math.min(100, pct)}%`;
-        if (pct >= 85) analyticsCtxProgress.style.background = 'var(--accent-red)';
-        else if (pct >= 65) analyticsCtxProgress.style.background = 'var(--accent-amber)';
-        else analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), #60a5fa)';
-    }
+    renderContextBudget(current, max);
     if (analyticsPromptTokens) analyticsPromptTokens.textContent = (data.prompt_tokens || 0).toLocaleString();
     if (analyticsCompletionTokens) analyticsCompletionTokens.textContent = (data.completion_tokens || 0).toLocaleString();
     if (analyticsCachedTokens) analyticsCachedTokens.textContent = (data.cached_tokens || 0).toLocaleString();
@@ -12088,18 +12283,7 @@ function applyMemoryCompactedStats(data) {
     lastCurrentContextTokens = after;
     const pct = max > 0 ? Math.min(100, Math.round((after / max) * 1000) / 10) : 0;
 
-    if (statCtxTokens) statCtxTokens.textContent = `${formatTokenCount(after)} / ${formatTokenCount(max)}`;
-    if (statCtxPct) statCtxPct.textContent = `${pct}%`;
-    if (analyticsCtxUtilText) analyticsCtxUtilText.textContent = `${after.toLocaleString()} / ${formatTokenCount(max)} (${pct}%)`;
-    if (analyticsModelWindowHint) {
-        analyticsModelWindowHint.textContent = `Model Window: ${formatTokenCount(max)} tokens · Automatic prompt caching active`;
-    }
-    if (analyticsCtxProgress) {
-        analyticsCtxProgress.style.width = `${Math.min(100, pct)}%`;
-        if (pct >= 85) analyticsCtxProgress.style.background = 'var(--accent-red)';
-        else if (pct >= 65) analyticsCtxProgress.style.background = 'var(--accent-amber)';
-        else analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), #60a5fa)';
-    }
+    renderContextBudget(after, max);
 }
 
 function appendMemoryCompactedPill(data) {
@@ -13208,6 +13392,20 @@ async function loadOnboardingModelChoices({ force = false, silent = false } = {}
         }
         const models = await res.json();
         onboardingModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        // A preset prefills the model field (`gpt-4o-mini`), and that value then
+        // filters the very list the provider just returned. Round-11 UX P1-1: with
+        // the hint reading "4 models available" and the field still holding the
+        // preset default, opening the dropdown showed "No matching items" - the
+        // two labels directly contradicting each other. Seed the EMPTY filter so
+        // the rows match the hint; the operator can still type to narrow.
+        if (modelEl && onboardingModelChoices.length > 0) {
+            const presetValue = (modelEl.value || '').trim();
+            const stillListed = onboardingModelChoices.some(m => m.id === presetValue);
+            if (presetValue && !stillListed) {
+                modelEl.value = '';
+                modelEl.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        }
         if (hint) {
             hint.textContent = onboardingModelChoices.length > 0
                 ? `${onboardingModelChoices.length} model${onboardingModelChoices.length === 1 ? '' : 's'} available - pick one, or type a name.`

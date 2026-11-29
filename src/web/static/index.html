@@ -161,7 +161,7 @@
                     <!-- Context Utilization & Token Analytics Pill (Compact) -->
                     <div class="telemetry-pill ctx-token-pill" id="btn-token-analytics" title="Token Breakdown, Cache Hit Rate & Context Compaction">
                         <span class="token-glyph">◈</span>
-                        <span id="stat-ctx-tokens">0 / 128k</span>
+                        <span id="stat-ctx-tokens">ctx ?</span>
                         <span class="telemetry-sep">·</span>
                         <span class="token-pct-badge" id="stat-ctx-pct">0%</span>
                     </div>
@@ -920,24 +920,26 @@
                                 </div>
                                 <div class="ui-combobox" id="cfg-model-combobox">
                                     <input type="text" id="cfg-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="nvidia/nemotron-3-nano-omni-30b-a3b-reasoning">
-                                    <button type="button" class="ui-combobox-chevron" id="btn-cfg-model-dropdown" title="Show available models" aria-label="Show available models">▾</button>
+                                    <button type="button" class="ui-combobox-chevron" id="btn-cfg-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
                                     <div class="ui-combobox-menu hidden" id="cfg-model-menu"></div>
                                 </div>
+                                <!-- One control, like onboarding and the provider editor
+                                     (round-11 UX P2-2). The thinking level lives on each
+                                     model row's chevron; this label states what is set. -->
+                                <span class="cb-selection-label hidden" id="cfg-model-selection"></span>
                             </div>
 
                             <div class="form-group">
                                 <div class="label-with-action">
-                                    <label for="cfg-reasoning-effort-trigger">Reasoning Effort</label>
+                                    <label>Thinking</label>
                                     <span id="cfg-reasoning-capability-badge" class="reasoning-mode-badge"></span>
                                 </div>
-                                <div class="ui-select" id="cfg-reasoning-select" data-value="high">
-                                    <input type="hidden" id="cfg-reasoning-effort" value="high">
-                                    <button type="button" class="ui-select-trigger" id="cfg-reasoning-effort-trigger" aria-haspopup="listbox" aria-expanded="false">
-                                        <span class="ui-select-label">High</span>
-                                        <span class="ui-select-chevron">▾</span>
-                                    </button>
-                                    <div class="ui-select-menu hidden" role="listbox"></div>
-                                </div>
+                                <p class="form-hint" id="cfg-thinking-hint">Set on the model above: each row's chevron picks the level for that model.</p>
+                                <!-- Kept for persistence and for `renderReasoningUiForModel`,
+                                     which writes it. The visible control that used to sit
+                                     here is gone - it configured the same value in a
+                                     different shape from the editor one screen away. -->
+                                <input type="hidden" id="cfg-reasoning-effort" value="high">
                             </div>
                         </div>
 
@@ -1945,7 +1947,7 @@
             <div class="token-meter-section">
                 <div class="meter-labels">
                     <span>Context Utilization</span>
-                    <strong id="analytics-ctx-util-text">0 / 128k (0.0%)</strong>
+                    <strong id="analytics-ctx-util-text">0 / ctx ? (0.0%)</strong>
                 </div>
                 <div class="token-progress-track">
                     <div class="token-progress-bar" id="analytics-ctx-progress" style="width: 0%;"></div>
@@ -1980,7 +1982,7 @@
             </div>
 
             <div class="token-analytics-footer-hint">
-                <span id="analytics-model-window-hint">Model Window: 128k tokens · Automatic prompt caching active</span>
+                <span id="analytics-model-window-hint">Context window not reported by the active provider</span>
             </div>
         </div>
     </div>
