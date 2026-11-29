@@ -1311,3 +1311,46 @@ Settings two-control split, and the dead chevron.
 - The two **context-window tables** (`capabilities.rs` vs `app.js`) still disagree on
   three live model ids. Unifying them means changing a live API's response shape;
   the honest-display behaviour that replaced the guessed numbers shipped instead.
+
+---
+
+# Round 12 opener - a CRITICAL I introduced, found by my own verification
+
+Two app.js SyntaxErrors shipped during the round-11 UX pass, and **v1.1.6 was
+published with the first one**, which left the entire client dead: every function
+undefined, the UI a static HTML shell. `cargo test` could not catch either -
+app.js is `include_str!`'d, so Rust never parses it.
+
+The two failures, both mine:
+1. `formatReasoningLevelLabel` lost its `const map = {` while I inserted a function
+   above it, orphaning the object literal.
+2. A duplicate `const active` in the focus-trap scope.
+
+**The lesson is process, not code.** My browser "verification" during the broken
+window was reading the static HTML shell - `hasCfgModelSelection: true`,
+`ctx ?`, `separateEffortSelect: false` are all in the HTML and were true whether or
+not the JS ran. So the checks passed against a dead app. The guard that works is the
+only JavaScript engine available here: **open the page, assert
+`typeof loadConfig === 'function'` and zero console errors**, and run it after
+EVERY app.js edit before believing any browser result. (A shell-level brace counter
+was tried and abandoned: this codebase's regex literals contain braces, so a valid
+app.js reports an imbalance of 3 and the check is worse than useless.)
+
+## The real root cause of round-11 UX P1-5
+
+The focus trap "did not run" was NOT the `offsetParent` filter the critic
+diagnosed - though that filter was genuinely broken too (`offsetParent` is null for
+every fixed element, so every modal was discarded).
+
+The listener had been pasted **into the middle of `openUiDialog`'s
+`return new Promise((resolve) => {` executor**, between the `onKey` registration and
+the `btnOk.onclick` lines that belong to that same executor. It therefore only ran
+when a `ui-dialog` was opened - never in normal use. The trap advertised by its own
+comment had been dead code since the day it was written, which is why Tab escaped
+the modal at HEAD `93324f4` and why fixing the filter changed nothing.
+
+Both are fixed: the trap is top-level code now (verified live - a real Tab key press
+wraps from the last control in an open Settings modal back to the first, and never
+reaches the sidebar), the visibility filter uses rendered geometry, and the modal
+selection prefers the one containing the active element so two open overlays cannot
+hand focus to the wrong one.

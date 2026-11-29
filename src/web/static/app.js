@@ -793,49 +793,7 @@ function openUiDialog({ title = 'Confirm', message = '', mode = 'confirm', defau
         };
         document.addEventListener('keydown', onKey);
 
-// Modal focus trap (a11y). Without it, Tab from an open modal walks straight out
-// into the app behind it: a keyboard user lands on the sidebar and sessions they
-// cannot see, and 25 Tabs later is somewhere unrelated. This is a document-level
-// listener so every modal - including ones added later - is covered without each
-// open/close path having to remember it.
-document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab') return;
-    // `offsetParent` is NOT a visibility test: it is `null` for every
-    // `position: fixed` element, and every modal in this app is fixed. Round-11 UX
-    // P1-5 measured the consequence live - this filter discarded the onboarding
-    // modal, so the trap bailed on `if (!modal) return` and Tab walked straight out
-    // into the invisible sidebar behind the backdrop. Use the same
-    // actually-rendered test the rest of the app uses instead.
-    const modal = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')]
-        .filter(m => m.offsetWidth > 0 || m.offsetHeight > 0 || m.getClientRects().length > 0)
-        .pop();
-    if (!modal) return;
-    const focusable = [...modal.querySelectorAll(
-        'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    )].filter(el => el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)
-        .filter(el => !el.hasAttribute('aria-hidden'));
-    if (focusable.length === 0) return;
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const active = document.activeElement;
-    const insideModal = active && modal.contains(active);
-    if (!insideModal) {
-        // Focus escaped (or never entered): pull it back in rather than letting
-        // the user wander behind the overlay.
-        e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-        return;
-    }
-    if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-    } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
-    }
-});
-
-        btnOk.onclick = accept;
+btnOk.onclick = accept;
         btnCancel.onclick = dismiss;
         if (btnClose) btnClose.onclick = dismiss;
         modal.onclick = (e) => { if (e.target === modal) dismiss(); };
@@ -857,6 +815,58 @@ document.addEventListener('keydown', (e) => {
         }, 10);
     });
 }
+
+// Modal focus trap (a11y). Without it, Tab from an open modal walks straight out
+// into the app behind it: a keyboard user lands on the sidebar and sessions they
+// cannot see, and 25 Tabs later is somewhere unrelated. This is a document-level
+// listener so every modal - including ones added later - is covered without each
+// open/close path having to remember it.
+//
+// This block used to sit INSIDE `openUiDialog`'s `return new Promise((resolve) =>`
+// executor, pasted between the `onKey` registration and the `btnOk.onclick` lines
+// that belong to the same executor. It therefore only ran when a `ui-dialog` was
+// opened - i.e. never in normal use - so the trap advertised by the comment above
+// had been dead code since it was written. Verified live in round 11: Tab from the
+// last control of an open Settings modal landed on `#btn-search-sessions` in the
+// invisible sidebar, and the fix to the visibility filter changed nothing because
+// the listener was not registered at all. It is top-level code now.
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    // `offsetParent` is NOT a visibility test: it is `null` for every
+    // `position: fixed` element, and every modal in this app is fixed. Use the
+    // same actually-rendered test the rest of the app uses instead.
+    const isVisible = (el) => el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
+    const open = [...document.querySelectorAll('.modal-backdrop:not(.hidden)')].filter(isVisible);
+    // Trap into the modal the user is actually IN. Taking the last in DOM order is
+    // wrong when two overlays are open at once: it traps focus into whichever the
+    // backdrop happens to sit above, which is how a Settings dialog can hand focus
+    // to the onboarding wizard behind it. Prefer the modal containing the active
+    // element, and fall back to the topmost.
+    const active = document.activeElement;
+    const modal = open.find(m => active && m.contains(active)) || open[open.length - 1];
+    if (!modal) return;
+    const focusable = [...modal.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )].filter(isVisible).filter(el => !el.hasAttribute('aria-hidden'));
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const insideModal = active && modal.contains(active);
+    if (!insideModal) {
+        // Focus escaped (or never entered): pull it back in rather than letting
+        // the user wander behind the overlay.
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+    }
+    if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+    } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+    }
+});
 
 function uiConfirm(message, opts = {}) {
     return openUiDialog({
@@ -1305,6 +1315,7 @@ function refreshCfgModelSelectionLabel(modelId) {
 }
 
 function formatReasoningLevelLabel(level) {
+    const map = {
         minimal: 'Minimal',
         low: 'Low',
         medium: 'Medium',
