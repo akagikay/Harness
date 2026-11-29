@@ -1010,11 +1010,44 @@ function matchesModelSearch(query, ...fields) {
     });
 }
 
-function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn) {
+function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts = {}) {
     const input = document.getElementById(inputId);
     const menu = document.getElementById(menuId);
     const chevron = document.getElementById(chevronId);
     if (!input || !menu) return;
+
+    // Inside a modal the absolutely-positioned menu is clipped by the card's
+    // `overflow: hidden`, so the onboarding / provider-editor comboboxes position
+    // it against the viewport instead (the same trick positionModelPopover uses).
+    const fixed = Boolean(opts.fixed);
+    const placeMenu = () => {
+        if (!fixed) return;
+        const r = input.getBoundingClientRect();
+        const vh = window.innerHeight;
+        const spaceBelow = vh - r.bottom - 12;
+        const spaceAbove = r.top - 12;
+        const maxH = Math.max(140, Math.min(230, Math.max(spaceBelow, spaceAbove)));
+        menu.style.position = 'fixed';
+        menu.style.left = `${Math.round(r.left)}px`;
+        menu.style.width = `${Math.round(r.width)}px`;
+        menu.style.maxHeight = `${maxH}px`;
+        if (spaceBelow >= 140 || spaceBelow >= spaceAbove) {
+            menu.style.top = `${Math.round(r.bottom + 5)}px`;
+            menu.style.bottom = 'auto';
+        } else {
+            menu.style.bottom = `${Math.round(vh - r.top + 5)}px`;
+            menu.style.top = 'auto';
+        }
+    };
+    const unplaceMenu = () => {
+        if (!fixed) return;
+        menu.style.position = '';
+        menu.style.left = '';
+        menu.style.width = '';
+        menu.style.top = '';
+        menu.style.bottom = '';
+        menu.style.maxHeight = '';
+    };
 
     const renderMenu = (filterStr = '') => {
         const items = getItemsFn().filter(item => {
@@ -1047,10 +1080,12 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn) {
     input.addEventListener('focus', () => {
         closeAllCustomDropdowns(input.parentElement);
         renderMenu(input.value);
+        placeMenu();
         menu.classList.remove('hidden');
     });
     input.addEventListener('input', () => {
         renderMenu(input.value);
+        placeMenu();
         menu.classList.remove('hidden');
     });
     if (chevron) {
@@ -1060,14 +1095,19 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn) {
             closeAllCustomDropdowns(isHidden ? input.parentElement : null);
             if (isHidden) {
                 renderMenu('');
+                placeMenu();
                 menu.classList.remove('hidden');
                 input.focus();
             } else {
                 menu.classList.add('hidden');
+                unplaceMenu();
             }
         });
     }
     menu.addEventListener('click', (e) => e.stopPropagation());
+    window.addEventListener('resize', () => {
+        if (!menu.classList.contains('hidden')) placeMenu();
+    });
 }
 
 function formatReasoningLevelLabel(level) {
@@ -1136,6 +1176,42 @@ document.addEventListener('DOMContentLoaded', () => {
         ],
         null
     );
+
+    // Onboarding's model picker: the same combobox, filled from the provider the
+    // wizard is pointed at, plus a thinking level that follows the chosen model.
+    initCombobox(
+        'onboarding-model',
+        'onboarding-model-menu',
+        'btn-onboarding-model-dropdown',
+        onboardingModelItems,
+        () => refreshOnboardingReasoningUi(),
+        { fixed: true }
+    );
+
+    // The custom-provider editor's model picker, filled by "Test Connection".
+    initCombobox(
+        'edit-provider-model',
+        'edit-provider-model-menu',
+        'btn-edit-provider-model-dropdown',
+        () => providerEditorModelItems(),
+        () => refreshProviderEditorReasoningUi(),
+        { fixed: true }
+    );
+
+    // A combobox menu is position:fixed inside a modal, so it can cover other
+    // fields. Clicks inside a `.modal-card` never reach the document-level
+    // closeAllPopovers (the card stops propagation), so dismiss it here. `mousedown`
+    // as well as `click`, because a native <select> only fires `click` once a value
+    // is chosen - until then the menu would sit on top of it.
+    const dismissOpenComboboxMenus = (e) => {
+        document.querySelectorAll('.ui-combobox-menu:not(.hidden)').forEach(menu => {
+            if (menu.contains(e.target)) return;
+            if (e.target.closest && e.target.closest('.ui-combobox')) return;
+            menu.classList.add('hidden');
+        });
+    };
+    document.addEventListener('click', dismissOpenComboboxMenus);
+    document.addEventListener('mousedown', dismissOpenComboboxMenus);
 
     if (cfgModel) {
         cfgModel.addEventListener('change', () => {
@@ -2069,6 +2145,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnDismissProviderEditor) btnDismissProviderEditor.addEventListener('click', hideAddProviderForm);
     if (btnSaveCustomProvider) btnSaveCustomProvider.addEventListener('click', saveCustomProvider);
     if (btnTestProviderConnection) btnTestProviderConnection.addEventListener('click', testProviderConnection);
+    const peFetchBtn = document.getElementById('btn-edit-provider-fetch-models');
+    if (peFetchBtn) peFetchBtn.addEventListener('click', loadProviderEditorModelChoices);
+    const peModelInput = document.getElementById('edit-provider-model');
+    if (peModelInput) {
+        peModelInput.addEventListener('change', refreshProviderEditorReasoningUi);
+        peModelInput.addEventListener('blur', refreshProviderEditorReasoningUi);
+    }
 
     // MCP & Google AI Search Actions
     if (btnSaveGoogleMcp) btnSaveGoogleMcp.addEventListener('click', saveGoogleMcpConfig);
@@ -8144,9 +8227,23 @@ async function resolveModelReasoningSpec(modelId) {
     return getModelReasoningSpec(id);
 }
 
-function renderReasoningUiForModel(modelId, requestedEffort) {
+/// Render the reasoning ("thinking level") control for a model.
+///
+/// `scope` names WHICH controls to drive. Without it the Settings page's own
+/// controls are used; the onboarding wizard and the provider editor pass their
+/// own ids so the same model-aware behaviour (which levels a model supports)
+/// applies there too.
+function renderReasoningUiForModel(modelId, requestedEffort, scope = null) {
     const spec = getModelReasoningSpec(modelId);
     const badgeMeta = getDefaultReasoningBadgeMeta(spec);
+    const target = scope || {
+        selectId: 'cfg-reasoning-select',
+        badgeId: 'cfg-reasoning-capability-badge',
+        labelId: null,
+        titleBtnId: 'btn-model-dropdown',
+    };
+    const badgeEl = target.badgeId ? document.getElementById(target.badgeId) : null;
+    const titleBtn = target.titleBtnId ? document.getElementById(target.titleBtnId) : null;
 
     let effectiveEffort = requestedEffort || spec.default_level || 'high';
 
@@ -8157,50 +8254,59 @@ function renderReasoningUiForModel(modelId, requestedEffort) {
                 : spec.levels[spec.levels.length - 1];
         }
 
-        if (labelReasoningEffort) {
-            labelReasoningEffort.textContent = formatReasoningLevelLabel(effectiveEffort);
-            labelReasoningEffort.classList.remove('hidden');
+        if (target.labelId) {
+            const labelEl = document.getElementById(target.labelId);
+            if (labelEl) {
+                labelEl.textContent = formatReasoningLevelLabel(effectiveEffort);
+                labelEl.classList.remove('hidden');
+            }
         }
-        if (btnModelDropdown) {
-            btnModelDropdown.title = `Model & thinking effort (${spec.levels.map(formatReasoningLevelLabel).join(', ')})`;
+        if (titleBtn) {
+            titleBtn.title = `Model & thinking effort (${spec.levels.map(formatReasoningLevelLabel).join(', ')})`;
         }
-        if (cfgReasoningCapabilityBadge) {
-            cfgReasoningCapabilityBadge.className = 'reasoning-mode-badge configurable';
-            cfgReasoningCapabilityBadge.textContent = badgeMeta.text;
+        if (badgeEl) {
+            badgeEl.className = 'reasoning-mode-badge configurable';
+            badgeEl.textContent = badgeMeta.text;
         }
 
         setCustomSelectOptions(
-            'cfg-reasoning-select',
+            target.selectId,
             spec.levels.map(lvl => ({ value: lvl, label: formatReasoningLevelLabel(lvl) })),
             effectiveEffort,
             null
         );
     } else if (spec.support === 'fixed') {
-        if (labelReasoningEffort) {
-            labelReasoningEffort.textContent = '';
-            labelReasoningEffort.classList.add('hidden');
+        if (target.labelId) {
+            const labelEl = document.getElementById(target.labelId);
+            if (labelEl) {
+                labelEl.textContent = '';
+                labelEl.classList.add('hidden');
+            }
         }
-        if (btnModelDropdown) {
-            btnModelDropdown.title = 'Select model (fixed always-on reasoning)';
+        if (titleBtn) {
+            titleBtn.title = 'Select model (fixed always-on reasoning)';
         }
-        if (cfgReasoningCapabilityBadge) {
-            cfgReasoningCapabilityBadge.className = 'reasoning-mode-badge fixed';
-            cfgReasoningCapabilityBadge.textContent = 'Fixed (Always On)';
+        if (badgeEl) {
+            badgeEl.className = 'reasoning-mode-badge fixed';
+            badgeEl.textContent = 'Fixed (Always On)';
         }
-        setCustomSelectOptions('cfg-reasoning-select', [], effectiveEffort, 'Fixed (always on)');
+        setCustomSelectOptions(target.selectId, [], effectiveEffort, 'Fixed (always on)');
     } else {
-        if (labelReasoningEffort) {
-            labelReasoningEffort.textContent = '';
-            labelReasoningEffort.classList.add('hidden');
+        if (target.labelId) {
+            const labelEl = document.getElementById(target.labelId);
+            if (labelEl) {
+                labelEl.textContent = '';
+                labelEl.classList.add('hidden');
+            }
         }
-        if (btnModelDropdown) {
-            btnModelDropdown.title = 'Select model';
+        if (titleBtn) {
+            titleBtn.title = 'Select model';
         }
-        if (cfgReasoningCapabilityBadge) {
-            cfgReasoningCapabilityBadge.className = 'reasoning-mode-badge unsupported';
-            cfgReasoningCapabilityBadge.textContent = 'Not Exposed';
+        if (badgeEl) {
+            badgeEl.className = 'reasoning-mode-badge unsupported';
+            badgeEl.textContent = 'Not Exposed';
         }
-        setCustomSelectOptions('cfg-reasoning-select', [], effectiveEffort, 'Not exposed by model');
+        setCustomSelectOptions(target.selectId, [], effectiveEffort, 'Not exposed by model');
     }
 
     return effectiveEffort;
@@ -8998,6 +9104,69 @@ window.switchProvider = async function(pId) {
     }
 };
 
+/// The models the provider editor is currently pointed at.
+///
+/// The editor's "Default Model" field used to be a free-text box too, so a typo
+/// only surfaced on the first prompt. "Test Connection" lists the provider's
+/// models and the field offers them in a searchable combobox now.
+let providerEditorModelChoices = [];
+const PROVIDER_EDITOR_REASONING_SCOPE = {
+    selectId: 'edit-provider-reasoning-select',
+    badgeId: 'edit-provider-reasoning-badge',
+    labelId: null,
+    titleBtnId: null,
+};
+
+function providerEditorModelItems() {
+    return providerEditorModelChoices.map(m => {
+        const spec = getModelReasoningSpec(m.id);
+        let meta = 'Standard';
+        if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length) {
+            meta = spec.levels.join('/');
+        } else if (spec.support === 'fixed') meta = 'Fixed';
+        return { value: m.id, label: m.id, meta };
+    });
+}
+
+function refreshProviderEditorReasoningUi() {
+    const modelEl = document.getElementById('edit-provider-model');
+    const modelId = modelEl ? modelEl.value.trim() : '';
+    if (!modelId) return;
+    const effortInput = document.getElementById('edit-provider-effort');
+    const current = (effortInput && effortInput.value) || 'high';
+    renderReasoningUiForModel(modelId, current, PROVIDER_EDITOR_REASONING_SCOPE);
+}
+
+async function loadProviderEditorModelChoices() {
+    const base = (document.getElementById('edit-provider-base')?.value || '').trim();
+    const key = (document.getElementById('edit-provider-key')?.value || '').trim();
+    if (!base) {
+        showToast('Enter an API Base URL first.', 'warning');
+        return [];
+    }
+    const fetchBtn = document.getElementById('btn-edit-provider-fetch-models');
+    const originalLabel = fetchBtn ? fetchBtn.textContent : '';
+    if (fetchBtn) { fetchBtn.disabled = true; fetchBtn.textContent = 'Fetching...'; }
+    try {
+        const res = await fetch('/api/models/remote', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_base: base, api_key: key })
+        });
+        if (!res.ok) throw new Error((await res.text()) || `Status ${res.status}`);
+        const models = await res.json();
+        providerEditorModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        refreshProviderEditorReasoningUi();
+        return providerEditorModelChoices;
+    } catch (e) {
+        providerEditorModelChoices = [];
+        showToast(`Could not list models: ${e.message}`, 'error');
+        return [];
+    } finally {
+        if (fetchBtn) { fetchBtn.disabled = false; fetchBtn.textContent = originalLabel; }
+    }
+}
+
 async function testProviderConnection() {
     const apiBase = editProviderBase.value.trim();
     const apiKey = editProviderKey.value.trim();
@@ -9024,6 +9193,9 @@ async function testProviderConnection() {
         providerTestStatus.textContent = `✓ Connected successfully! Found ${models.length} remote models.`;
         btnTestProviderConnection.textContent = `✓ ${models.length} Models`;
         if (!editProviderModel.value && models.length > 0) editProviderModel.value = models[0].id;
+        // The same list fills the model combobox.
+        providerEditorModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        refreshProviderEditorReasoningUi();
     } catch (e) {
         providerTestStatus.className = 'provider-test-status error';
         providerTestStatus.textContent = `✕ Connection failed: ${e.message}`;
@@ -9101,6 +9273,11 @@ async function saveCustomProvider() {
     }
     if (!currentConfig) return;
     if (!currentConfig.custom_providers) currentConfig.custom_providers = [];
+    // The thinking level chosen beside the model travels with the provider: this
+    // provider is about to become the active one, so its effort is what the next
+    // prompt will use.
+    const editorEffort = document.getElementById('edit-provider-effort');
+    if (editorEffort && editorEffort.value) currentConfig.reasoning_effort = editorEffort.value;
 
     const existingIdx = currentConfig.custom_providers.findIndex(x => x.id === id);
     const newProv = { id, name, api_base: base, api_key: key, default_model: defaultModel, is_active: true };
@@ -12674,6 +12851,10 @@ async function onboardingNext() {
             currentConfig.api_base = base;
             currentConfig.api_key = key;
             if (model) currentConfig.model = model;
+            // The thinking level chosen beside the model is part of the provider
+            // setup, not an afterthought: it decides how the first prompt behaves.
+            const effortInput = document.getElementById('onboarding-effort');
+            if (effortInput && effortInput.value) currentConfig.reasoning_effort = effortInput.value;
             try {
                 const result = await saveCurrentConfig();
                 if (result.ok) {
@@ -12748,6 +12929,95 @@ function onboardingBack() {
     renderOnboardingStep();
 }
 
+/// The models offered by whatever the wizard's own URL + key point at.
+///
+/// The onboarding "Default Model" field used to be a free-text box the user had
+/// to guess, so the first prompt failed on a typo. It is the same searchable
+/// combobox Settings uses now, filled from the provider's own /models endpoint.
+let onboardingModelChoices = [];
+// Which reasoning controls the wizard drives (see renderReasoningUiForModel).
+const ONBOARDING_REASONING_SCOPE = {
+    selectId: 'onboarding-reasoning-select',
+    badgeId: 'onboarding-reasoning-badge',
+    labelId: null,
+    titleBtnId: null,
+};
+
+function onboardingProviderDraft() {
+    return {
+        base: (document.getElementById('onboarding-api-base')?.value || '').trim(),
+        key: (document.getElementById('onboarding-api-key')?.value || '').trim(),
+    };
+}
+
+function onboardingModelMeta(modelId) {
+    const spec = getModelReasoningSpec(modelId);
+    if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length) {
+        return spec.levels.join('/');
+    }
+    if (spec.support === 'fixed') return 'Fixed';
+    if (spec.support === 'none') return 'No reasoning';
+    return 'Standard';
+}
+
+function onboardingModelItems() {
+    const list = onboardingModelChoices.length > 0 ? onboardingModelChoices : [];
+    return list.map(m => ({ value: m.id, label: m.id, meta: onboardingModelMeta(m.id) }));
+}
+
+/// Re-apply the thinking-level control to whatever model is currently chosen.
+function refreshOnboardingReasoningUi() {
+    const modelEl = document.getElementById('onboarding-model');
+    const modelId = modelEl ? modelEl.value.trim() : '';
+    if (!modelId) return;
+    const effortInput = document.getElementById('onboarding-effort');
+    const current = (effortInput && effortInput.value) || 'high';
+    renderReasoningUiForModel(modelId, current, ONBOARDING_REASONING_SCOPE);
+}
+
+/// Ask the provider which models it has, and offer them in the combobox.
+async function loadOnboardingModelChoices({ force = false, silent = false } = {}) {
+    const { base, key } = onboardingProviderDraft();
+    const hint = document.getElementById('onboarding-model-hint');
+    if (!base) {
+        if (!silent && hint) {
+            hint.textContent = 'Enter an API Base URL first - then the models it offers can be listed.';
+        }
+        return [];
+    }
+    const fetchBtn = document.getElementById('btn-onboarding-fetch-models');
+    const originalLabel = fetchBtn ? fetchBtn.textContent : '';
+    if (fetchBtn) { fetchBtn.disabled = true; fetchBtn.textContent = 'Fetching...'; }
+    try {
+        const res = await fetch('/api/models/remote', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_base: base, api_key: key })
+        });
+        if (!res.ok) {
+            const detail = await res.text().catch(() => '');
+            throw new Error(detail || `Status ${res.status}`);
+        }
+        const models = await res.json();
+        onboardingModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        if (hint) {
+            hint.textContent = onboardingModelChoices.length > 0
+                ? `${onboardingModelChoices.length} model${onboardingModelChoices.length === 1 ? '' : 's'} available - pick one, or type a name.`
+                : 'This provider listed no models - type the model name you want.';
+        }
+        refreshOnboardingReasoningUi();
+        return onboardingModelChoices;
+    } catch (e) {
+        onboardingModelChoices = [];
+        if (hint) {
+            hint.textContent = `Could not list models (${e.message}). You can still type the model name.`;
+        }
+        return [];
+    } finally {
+        if (fetchBtn) { fetchBtn.disabled = false; fetchBtn.textContent = originalLabel; }
+    }
+}
+
 /// "Test key": actually call the provider before the wizard is allowed to finish.
 ///
 /// The wizard used to accept any typed key, so a typo (or an expired key) only
@@ -12785,12 +13055,22 @@ async function onboardingTestKey() {
             status.style.color = '#3fb950';
         }
         if (btn) btn.textContent = 'Key works';
+        // The same response feeds the model combobox, so the user picks from what
+        // this provider actually offers instead of typing an id.
+        onboardingModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        const hint = document.getElementById('onboarding-model-hint');
+        if (hint) {
+            hint.textContent = onboardingModelChoices.length > 0
+                ? `${onboardingModelChoices.length} model${onboardingModelChoices.length === 1 ? '' : 's'} available - pick one, or type a name.`
+                : 'This provider listed no models - type the model name you want.';
+        }
         // Adopt the first available model when the user left the field empty,
         // exactly like the Settings card does.
         if (count > 0 && !model) {
             const modelEl = document.getElementById('onboarding-model');
             if (modelEl) modelEl.value = models[0].id;
         }
+        refreshOnboardingReasoningUi();
         return true;
     } catch (e) {
         if (status) {
@@ -12837,6 +13117,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (presetSel) presetSel.addEventListener('change', onboardingPresetChanged);
     const testBtn = document.getElementById('btn-onboarding-test-key');
     if (testBtn) testBtn.addEventListener('click', onboardingTestKey);
+    const obFetchBtn = document.getElementById('btn-onboarding-fetch-models');
+    if (obFetchBtn) obFetchBtn.addEventListener('click', () => loadOnboardingModelChoices());
+    // Entering (or changing) the URL or key re-lists the models: the combobox must
+    // reflect the provider that is actually typed in, so it is fetched on change
+    // rather than only when the user presses "Test key".
+    let obFetchTimer = null;
+    const scheduleOnboardingModelFetch = () => {
+        if (obFetchTimer) clearTimeout(obFetchTimer);
+        obFetchTimer = setTimeout(() => { loadOnboardingModelChoices({ silent: true }); }, 900);
+    };
+    ['onboarding-api-base', 'onboarding-api-key'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('change', scheduleOnboardingModelFetch);
+    });
+    const obModelInput = document.getElementById('onboarding-model');
+    if (obModelInput) {
+        obModelInput.addEventListener('change', refreshOnboardingReasoningUi);
+        obModelInput.addEventListener('blur', refreshOnboardingReasoningUi);
+    }
     const modal = document.getElementById('onboarding-modal');
     if (modal) {
         // Escape dismisses the wizard (it can be completed later from Settings).
