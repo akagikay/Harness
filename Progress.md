@@ -923,6 +923,74 @@ the full posture payload; covered by a regression test.
 
 244 unit + 101 integration, all green at this point.
 
+## Round 10 QA report - `50af02c`
+
+The QA critic ran the whole product as a user on a fresh install. Its P0 was a
+regression I introduced in round 9, and it took the primary user journey with it.
+
+### P0 - a provider could never be created
+`merge_config_update` preserved the whole `custom_providers` list and no route
+could add one, so the Settings provider card's write was silently dropped: the
+toast said "Provider saved", the list came back empty, `POST /api/providers/active`
+404'd, and every real turn ended with `Error{fatal, "No model provider configured"}`.
+Providers are **additive** through the snapshot now - a new id arrives with its own
+key (`restore_secrets` already blanks the placeholder for an unknown id), while
+everything the operator already stored survives verbatim. Verified live: a provider
+added through the snapshot persists and activates, and an EXISTING provider's
+`api_base` still cannot be re-pointed, so the round-9 exfiltration path stays closed.
+Documented flow (`builtin_skills.rs`) works again.
+
+### P1 - onboarding swallowed the sandbox-floor refusal
+The wizard PATCHed the project path and discarded the response, so a new user who
+typed a folder outside `--sandbox` "completed" onboarding with a project that was
+never set and was never told. The refusal is shown on the step now and the wizard
+stays there. Verified live: outside folder -> still on step 3 with the server's
+actionable message; inside folder -> closes and the project path is the chosen one.
+
+### P1 - a never-run session was persisted as `completed`
+The two creation endpoints disagreed (`completed` vs `idle`), so an empty
+conversation was reported in the sidebar and after a restart as a finished run.
+Both write `idle` now. Verified live.
+
+### P2 cluster (all fixed, all verified live)
+- Every new project got a **mojibake icon** (a double-encoded literal).
+- The **workspace file tree stopped following the active project** when the sandbox
+  floor became operator-owned, so the inspector showed the bare sandbox while the
+  agent's files landed in the project. Harness-owned data (custom tools, skills,
+  artifacts) still resolves to the operator's sandbox - my first attempt pointed
+  everything at the active project and immediately broke two tests, which is how the
+  distinction got caught. `resolve_browsing_root` is the browsing split.
+- `PATCH /api/projects/:id/defaults` had **no partial semantics**: omitting
+  `defaults` was a 422 and sending `{}` silently reset every project setting with a
+  200. Optional now; omitted means unchanged.
+- The **folder picker advertised eleven roots the confinement refuses** (Home,
+  Desktop, Downloads, Documents, every drive letter), so each click produced a red
+  error. Favourites come from the allowlist; drives appear only when something
+  reachable lives on them.
+- **404s returned an empty body** and DELETE returned a bare text string while every
+  other endpoint returned `{"error": ...}`. One JSON shape across the whole HTTP
+  surface now (`ApiError`, with `From<(StatusCode, String)>` so every existing `?`
+  site keeps working).
+
+Also confirmed working by the critic: fresh-run onboarding, project CRUD inside the
+floor, grandfathering of pre-floor projects, restart persistence of
+sessions/projects/automations/logs, a complete mock turn over SSE, and the failure
+path (a human sentence, no 500, no hang).
+
+## Round 10 closed
+
+All four critics reported and every finding is either fixed or recorded as accepted:
+e2e (`26e4fdc`, `3b15137`), UX (`c1b5dd4`, `6123ac3`, `a8df7d2`), red-team (`7938ebd`),
+QA (`50af02c`). Release build is clean at HEAD (one pre-existing dead-code warning,
+`resolve_path` in `src/plugins/file_ops.rs:74`).
+
+## Round 11 - launched
+
+Four critics launched against the round-10 surface: red team, UX, QA, e2e/architecture.
+The provider's rate limiter killed two of them on spawn (HTTP 429 again - it has now
+happened three times, always to a *burst* of spawns, never to a single relaunch), so
+they will be relaunched one at a time after the others report.
+
 ## Round 10 UX report - `c1b5dd4`, `6123ac3` (rest open)
 
 ### Fixed
