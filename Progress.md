@@ -1354,3 +1354,24 @@ wraps from the last control in an open Settings modal back to the first, and nev
 reaches the sidebar), the visibility filter uses rendered geometry, and the modal
 selection prefers the one containing the active element so two open overlays cannot
 hand focus to the wrong one.
+
+---
+
+# v1.1.7 shipped - supersedes v1.1.6
+
+v1.1.6 shipped a SyntaxError in `app.js` that left the entire client dead. Found by
+the browser boot check; 7/7 assets re-downloaded and re-hashed clean, and v1.1.6 is
+annotated on GitHub as superseded.
+
+**The process lesson, which is the real finding:** `cargo test` cannot see a
+JavaScript SyntaxError, because `app.js` is `include_str!`'d - Rust never parses it.
+And a browser "verification" performed against the static HTML shell looks like it
+passes, because `hasCfgModelSelection`, `ctx ?` and `separateEffortSelect: false` are
+all in the HTML and are true whether or not the JS runs. The only guard that works in
+this environment is the browser itself: open the page, assert
+`typeof loadConfig === 'function'` and zero console errors. That check is now
+mandatory after every `app.js` edit and BEFORE believing any browser result.
+
+A shell-level brace counter was tried and abandoned: this codebase's regex literals
+contain braces, so a valid `app.js` reports an imbalance of 3 and the check is worse
+than useless.
