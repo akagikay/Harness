@@ -8375,17 +8375,23 @@ function renderModelActiveCapsBar() {
         : 'Context window not reported by this provider';
 }
 
-function inferFallbackModelContextWindow(modelId) {
-    const id = String(modelId || '').toLowerCase();
-    if (!id) return 128000;
-    if (id.includes('google-search-model')) return 32768;
-    if (id.includes('gemini-2') || id.includes('gemini-1.5') || id.includes('gemini-3')) return 1000000;
-    if (id.includes('claude')) return 200000;
-    if (id.includes('o1') || id.includes('o3') || id.includes('o4') || id.includes('gpt-5')) return 200000;
-    if (id.includes('qwen')) return 131072;
-    if (id.includes('llama-3.1') || id.includes('llama-3.2') || id.includes('llama-3.3') || id.includes('llama-4')) return 128000;
-    if (id.includes('nemotron') || id.includes('deepseek') || id.includes('gpt-4') || id.includes('gpt-oss')) return 128000;
-    if (id.includes('gemma-3-12b') || id.includes('gemma-2')) return 32768;
+/// The last-resort context budget when nothing has answered yet.
+///
+/// This used to be a SECOND, independently-maintained guess table, and it had
+/// already drifted from the server's `infer_model_context_window` on three live
+/// model ids (round-11 architecture finding #2): `google/gemini-1.5-pro` was
+/// 1,000,000 here against the server's 2,097,152, `qwen3-coder-480b-a35b` was
+/// 131,072 against 262,144, and `nemotron-3-super` was 128,000 against 262,144.
+/// Because this ran synchronously, the wrong number was what the operator saw on
+/// first paint, before the server's answer arrived.
+///
+/// The table is therefore gone. The client no longer guesses per model at all:
+/// it returns the same neutral default every path already used, the honest
+/// labelling in `renderContextBudget` marks it as an estimate, and the real number
+/// arrives a moment later from `/api/models/reasoning` - which is the ONLY source
+/// of a window number now. Two tables that can disagree is strictly worse than one
+/// default that is explicitly provisional.
+function inferFallbackModelContextWindow(_modelId) {
     return 128000;
 }
 
