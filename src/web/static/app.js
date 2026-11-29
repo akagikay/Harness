@@ -12546,6 +12546,16 @@ function renderOnboardingStep() {
     if (backEl) backEl.disabled = s === 1;
     const nextEl = document.getElementById('btn-onboarding-next');
     if (nextEl) nextEl.textContent = s === onboardingState.total ? 'Finish' : 'Continue';
+    // A refusal shown on this step must not linger into the next visit.
+    if (s === 3) {
+        const errEl = document.getElementById('onboarding-path-error');
+        if (errEl && errEl.textContent) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+        }
+        const hintEl = document.getElementById('onboarding-project-hint');
+        if (hintEl) hintEl.classList.remove('hidden');
+    }
 }
 
 function onboardingPresetChanged() {
@@ -12615,12 +12625,40 @@ async function onboardingNext() {
                     const body = { defaults: active.defaults || {} };
                     if (newPath) body.path = newPath;
                     if (extras.length) body.extra_paths = extras;
-                    await fetch('/api/projects/' + encodeURIComponent(active.id) + '/defaults', {
+                    const res = await fetch('/api/projects/' + encodeURIComponent(active.id) + '/defaults', {
                         method: 'PATCH',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(body)
                     });
-                } catch (_) { /* non-fatal */ }
+                    if (!res.ok) {
+                        // Round-10 QA P1: this response used to be discarded, so a new
+                        // user who typed a folder outside the Harness workspace
+                        // "completed" onboarding with a project that was never set - and
+                        // nothing in the UI ever said so. The server's message is
+                        // actionable (it names the granted roots and how to add one), so
+                        // show it and keep the user on the step, exactly like step 2.
+                        let msg = 'Could not set the project folder.';
+                        try {
+                            const parsed = await res.json();
+                            if (parsed && parsed.error) msg = parsed.error;
+                        } catch (_) {}
+                        const errEl = document.getElementById('onboarding-path-error');
+                        if (errEl) {
+                            errEl.textContent = msg;
+                            errEl.classList.remove('hidden');
+                        }
+                        const hintEl = document.getElementById('onboarding-project-hint');
+                        if (hintEl) hintEl.classList.add('hidden');
+                        return;
+                    }
+                } catch (e) {
+                    const errEl = document.getElementById('onboarding-path-error');
+                    if (errEl) {
+                        errEl.textContent = 'Could not set the project folder: ' + e.message;
+                        errEl.classList.remove('hidden');
+                    }
+                    return;
+                }
             }
         }
         await finishOnboarding();

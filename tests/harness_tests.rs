@@ -7426,6 +7426,19 @@ async fn test_workspace_explorer_never_serves_the_master_key() {
     config.sandbox_root = temp_dir.clone();
     config.host = "127.0.0.1".to_string();
     config.auth_token = String::new();
+    // The explorer browses the ACTIVE project's folder (see `resolve_browsing_root`),
+    // so the default project must point at the workspace under test.
+    config.projects = vec![deepseek_harness_rs::config::Project {
+        id: "project".to_string(),
+        name: "Project".to_string(),
+        path: temp_dir.clone(),
+        icon: "\u{1F4C1}".to_string(),
+        created_at: chrono::Local::now().to_rfc3339(),
+        is_active: true,
+        defaults: deepseek_harness_rs::config::ProjectDefaults::default(),
+        extra_paths: Vec::new(),
+    }];
+    config.active_project_id = "project".to_string();
     let state = AppState::new(config);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9429,6 +9442,294 @@ async fn test_projects_cannot_widen_the_sandbox_floor() {
         .await
         .unwrap();
     assert_eq!(browse_ok.status(), 200, "the new project folder is browsable");
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Round-10 QA P0: a NEW provider must be addable through the config snapshot.
+///
+/// `merge_config_update` preserved the whole `custom_providers` list, so the
+/// Settings provider card's write was silently dropped: the toast said "Provider
+/// saved", the list came back empty, and every real turn ended with
+/// `Error{fatal, "No model provider configured"}`. Providers are additive now -
+/// and the credential-exfiltration closure still holds, because an EXISTING
+/// provider can neither be re-pointed nor removed through the snapshot.
+#[tokio::test]
+async fn test_a_new_provider_can_be_added_and_an_existing_one_cannot_be_repointed() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-prov-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // 1) Add a provider the way Settings does: GET the snapshot, push the entry, POST it back.
+    let mut snapshot: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shipped = snapshot["custom_providers"].as_array().unwrap().len();
+    snapshot["custom_providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "qa-newprov",
+            "name": "QA Provider",
+            "api_base": "http://127.0.0.1:1/v1",
+            "api_key": "sk-qa",
+            "default_model": "qa-model-1",
+            "is_active": false,
+            "enabled": true
+        }));
+    let saved: Value = client
+        .post(format!("{}/api/config", base))
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        saved["custom_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "qa-newprov"),
+        "a new provider must survive the settings save"
+    );
+    // ...and it must really be stored, not just echoed back.
+    let reloaded: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded["custom_providers"].as_array().unwrap().len(),
+        shipped + 1,
+        "the new provider must be persisted"
+    );
+
+    // 2) The documented flow continues: activate it.
+    let act = client
+        .post(format!("{}/api/providers/active", base))
+        .json(&json!({ "provider_id": "qa-newprov" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        act.status(),
+        200,
+        "activating a stored provider must work"
+    );
+
+    // 3) The exfil closure still holds: an EXISTING provider cannot be re-pointed.
+    //    (Re-read first: activating a provider bumps the revision, and a stale
+    //    snapshot is refused by design - that guard is what we must not defeat.)
+    let current: Value = client
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target = current["custom_providers"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut evil = current.clone();
+    for p in evil["custom_providers"].as_array_mut().unwrap().iter_mut() {
+        if p["id"] == target {
+            p["api_base"] = json!("http://attacker.invalid/v1");
+        }
+    }
+    let after_evil: Value = client
+        .post(format!("{}/api/config", base))
+        .json(&evil)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_evil["custom_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == target)
+            .map(|p| p["api_base"].as_str().unwrap_or("").to_string())
+            .unwrap_or_default()
+            != "http://attacker.invalid/v1",
+        "an existing provider's endpoint must not be re-pointable through a snapshot"
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Round-10 QA P1: an empty `POST /api/sessions` must persist `idle`, not
+/// `completed` - the two creation endpoints disagreed, so a conversation that had
+/// never run was reported in the sidebar (and after a restart) as a finished run.
+#[tokio::test]
+async fn test_an_empty_session_is_persisted_as_idle() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-idle-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let created: Value = client
+        .post(format!("{}/api/sessions", base))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let sessions: Value = client
+        .get(format!("{}/api/sessions", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let status = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sid)
+        .and_then(|s| s["status"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        status, "idle",
+        "a never-run session must be idle, not completed"
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Round-10 QA P2 cluster: `PATCH /api/projects/:id/defaults` must have partial
+/// semantics (omitting `defaults` used to be a 422, and sending `{}` silently reset
+/// every project setting with a 200), the workspace tree must follow the active
+/// project, and every 404 must carry a JSON error body.
+#[tokio::test]
+async fn test_project_defaults_patch_is_partial_and_errors_are_json() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-r10-patch-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let work = temp_dir.join("sb").join("work");
+    tokio::fs::create_dir_all(&work).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.join("sb");
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // The explorer browses the active project, so point it at the folder under test.
+    client
+        .post(format!("{}/api/projects", base))
+        .json(&json!({ "name": "Proj", "path": work.to_string_lossy().to_string(), "set_active": true }))
+        .send()
+        .await
+        .unwrap();
+    let projects: Value = client
+        .get(format!("{}/api/projects", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid = projects[0]["id"].as_str().unwrap().to_string();
+    tokio::fs::write(work.join("notes.txt"), "hello").await.unwrap();
+
+    // 1) The unscoped workspace tree follows the ACTIVE project.
+    let tree: Value = client
+        .get(format!("{}/api/workspace/tree", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root = tree["root"].as_str().unwrap_or_default().to_string();
+    assert!(
+        root.contains("work"),
+        "the unscoped workspace tree must show the active project, got {root}"
+    );
+
+    // 2) A rename with NO `defaults` field at all must be accepted.
+    let renamed: Value = client
+        .patch(format!("{}/api/projects/{}/defaults", base, pid))
+        .json(&json!({ "name": "Renamed Only" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["name"], "Renamed Only");
+
+    // 3) Every 404 carries a JSON error body.
+    for (method, url) in [
+        ("POST", format!("{}/api/projects/nope/active", base)),
+        ("DELETE", format!("{}/api/projects/zzz", base)),
+    ] {
+        let resp = client
+            .request(method.parse::<reqwest::Method>().unwrap(), &url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        let body: Value = resp.json().await.unwrap();
+        assert!(
+            body.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "a 404 must return {{\"error\": ...}}, got {body}"
+        );
+    }
 
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;

@@ -19,7 +19,9 @@ use sysinfo::{Pid, System};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc, Mutex as TokioMutex};
 
-use crate::config::{HarnessConfig, PermissionLevel, PermissionsConfig, SkillDefinition};
+use crate::config::{
+    CustomProvider, HarnessConfig, PermissionLevel, PermissionsConfig, SkillDefinition,
+};
 use crate::engine::context::{format_attachments_as_text, ChatAttachment, ChatMessage};
 use crate::engine::events::HarnessEvent;
 use crate::engine::loop_runner::AgentLoopRunner;
@@ -45,6 +47,44 @@ use crate::plugins::custom_tool::{
 };
 use crate::plugins::{is_builtin_tool_name, PluginRegistry};
 use crate::state::{AppState, QueuedPrompt};
+
+/// One error body shape for the whole HTTP surface: `{"error": "<message>"}`.
+///
+/// Handlers used to declare `ApiError`, which axum renders as a bare
+/// `text/plain` body - so `DELETE /api/projects/zzz` answered with the raw string
+/// `Project not found` while every other endpoint answered `{"error": ...}`, and a
+/// 404 with an empty body made the UI's `err.error || 'HTTP ' + status` show nothing
+/// but a status code. `From<ApiError>` keeps every existing
+/// `.ok_or((StatusCode::NOT_FOUND, "x".to_string()))?` and `?` site working unchanged.
+/// One error body shape for the whole HTTP surface: `{"error": "<message>"}`.
+///
+/// Handlers used to declare `(StatusCode, String)`, which axum renders as a bare
+/// `text/plain` body - so `DELETE /api/projects/zzz` answered with the raw string
+/// `Project not found` while every other endpoint answered `{"error": ...}`, and a
+/// 404 with an empty body made the UI's `err.error || 'HTTP ' + status` show nothing
+/// but a status code. `From<(StatusCode, String)>` keeps every existing
+/// `.ok_or((StatusCode::NOT_FOUND, "x".to_string()))?` and `?` site working unchanged.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl From<(StatusCode, String)> for ApiError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        ApiError { status, message }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
 
 pub const INDEX_HTML: &str = include_str!("static/index.html");
 pub const STYLE_CSS: &str = include_str!("static/style.css");
@@ -880,7 +920,11 @@ pub async fn create_session(
         );
     } else {
         // Nothing to run: leave the session idle and ready for the composer.
-        state.update_session_status(&session_id, "completed").await;
+        // Round-10 QA P1: this used to write "completed", so an empty conversation
+        // was persisted - and reported in the sidebar after a restart - as a run that
+        // had finished. The dedicated creation endpoint already writes "idle"; both
+        // entry points must agree about the same thing.
+        state.update_session_status(&session_id, "idle").await;
     }
 
     Ok(Json(CreateTaskResponse { session_id }))
@@ -1194,7 +1238,29 @@ pub fn merge_config_update(existing: &HarnessConfig, incoming: HarnessConfig) ->
     // `Authorization: Bearer <real key>` there. Each of these has its own
     // dedicated mutating endpoint, so preserving them here costs the UI nothing.
     merged.api_base = existing.api_base.clone();
-    merged.custom_providers = existing.custom_providers.clone();
+    // Providers are ADDITIVE through the snapshot. Everything the operator already
+    // stored survives verbatim - a snapshot can neither re-point nor delete an
+    // existing provider - which is what keeps the exfiltration path above closed.
+    //
+    // A provider whose id is NOT stored yet is a NEW one and is accepted here: it
+    // arrives with its own key (see `restore_secrets`, which blanks the placeholder
+    // for an unknown id rather than inventing a real one), so adding it exfiltrates
+    // nothing of the user's. Round-10 QA P0: preserving the whole list unconditionally
+    // made the Settings provider card silently drop every new provider - the toast
+    // said "Provider saved", the list came back empty, and every real turn ended with
+    // `Error{fatal, "No model provider configured"}`. That is the documented flow in
+    // `builtin_skills.rs` (POST /api/config with a new entry, then POST
+    // /api/providers/active).
+    let stored_providers = existing.custom_providers.clone();
+    let new_providers: Vec<CustomProvider> = merged
+        .custom_providers
+        .iter()
+        .filter(|p| !p.id.trim().is_empty() && !stored_providers.iter().any(|e| e.id == p.id))
+        .cloned()
+        .collect();
+    let mut providers = stored_providers;
+    providers.extend(new_providers);
+    merged.custom_providers = providers;
     merged.servers = existing.servers.clone();
     merged.mcp_servers = existing.mcp_servers.clone();
     merged.search = existing.search.clone();
@@ -1288,7 +1354,7 @@ pub fn validate_explicit_project_id(id: &str) -> Result<(), (StatusCode, String)
 pub async fn update_config(
     State(state): State<AppState>,
     Json(mut new_conf): Json<HarnessConfig>,
-) -> Result<Json<HarnessConfig>, (StatusCode, String)> {
+) -> Result<Json<HarnessConfig>, ApiError> {
     new_conf.display_verbosity =
         crate::config::normalize_display_verbosity(&new_conf.display_verbosity);
     new_conf.send_mode = crate::config::normalize_send_mode(&new_conf.send_mode);
@@ -1309,15 +1375,13 @@ pub async fn update_config(
         // so without this a page that was open before an automation/provider/MCP
         // change would silently revert it (see `config_revision`).
         if new_conf.config_revision < existing.config_revision {
-            return Err((
-                StatusCode::CONFLICT,
+            return Err(ApiError::from((                StatusCode::CONFLICT,
                 format!(
                     "Settings changed since this page loaded (config revision {} is older than the \
                      current {}). Reload the settings and re-apply your change so nothing is \
                      reverted.",
                     new_conf.config_revision, existing.config_revision
-                ),
-            ));
+                ),)));
         }
         // Restore any secrets the client echoed back as redacted placeholders.
         new_conf.restore_secrets(&existing);
@@ -1367,7 +1431,8 @@ mod handlers_config_merge_tests {
         // A "settings save" from a page that was open before the bump.
         snapshot.display_verbosity = "verbose".to_string();
         let res = update_config(State(state.clone()), Json(snapshot)).await;
-        let (status, message) = res.expect_err("a stale snapshot must be rejected");
+        let err = res.expect_err("a stale snapshot must be rejected");
+        let (status, message) = (err.status, err.message);
         assert_eq!(status, StatusCode::CONFLICT, "stale snapshot must return 409");
         assert!(
             message.contains("revision") || message.contains("changed"),
@@ -2150,7 +2215,7 @@ pub async fn create_custom_tool(
     State(state): State<AppState>,
     Query(query): Query<SessionScopedQuery>,
     Json(payload): Json<serde_json::Value>,
-) -> Result<(StatusCode, Json<ToolContractApiItem>), (StatusCode, String)> {
+) -> Result<(StatusCode, Json<ToolContractApiItem>), ApiError> {
     let spec = CustomToolSpec::from_json_value(payload)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let tool_name = spec.contract.name.clone();
@@ -2158,10 +2223,8 @@ pub async fn create_custom_tool(
     let is_builtin = is_builtin_tool_name(&tool_name)
         || state.registry.read().await.is_builtin(&tool_name);
     if is_builtin {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Cannot overwrite built-in tool '{}'.", tool_name),
-        ));
+        return Err(ApiError::from((            StatusCode::BAD_REQUEST,
+            format!("Cannot overwrite built-in tool '{}'.", tool_name),)));
     }
 
     let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
@@ -2185,17 +2248,15 @@ pub async fn delete_custom_tool_handler(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Query(query): Query<SessionScopedQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let trimmed = name.trim().to_string();
     validate_tool_name(&trimmed).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let is_builtin = is_builtin_tool_name(&trimmed)
         || state.registry.read().await.is_builtin(&trimmed);
     if is_builtin {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Cannot delete built-in tool '{}'.", trimmed),
-        ));
+        return Err(ApiError::from((            StatusCode::BAD_REQUEST,
+            format!("Cannot delete built-in tool '{}'.", trimmed),)));
     }
 
     let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
@@ -2212,10 +2273,8 @@ pub async fn delete_custom_tool_handler(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     if !file_existed && !unregistered {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Custom tool '{}' not found.", trimmed),
-        ));
+        return Err(ApiError::from((            StatusCode::NOT_FOUND,
+            format!("Custom tool '{}' not found.", trimmed),)));
     }
 
     Ok(Json(serde_json::json!({
@@ -2228,7 +2287,7 @@ pub async fn validate_tool_args(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let trimmed = name.trim();
     let reg = state.get_registry_snapshot().await;
     let contract = reg.get_contract(trimmed).ok_or_else(|| {
@@ -2382,7 +2441,7 @@ async fn fetch_models_for_provider(
     provider_name: String,
     api_base: String,
     api_key: String,
-) -> Result<Vec<RemoteModelItem>, (StatusCode, String)> {
+) -> Result<Vec<RemoteModelItem>, ApiError> {
     let base = api_base.trim().trim_end_matches('/');
     if base.is_empty() {
         return Ok(Vec::new());
@@ -2423,14 +2482,12 @@ async fn fetch_models_for_provider(
             }
             _ => StatusCode::BAD_GATEWAY,
         };
-        return Err((
-            out_status,
+        return Err(ApiError::from((            out_status,
             format!(
                 "{} rejected the request: {}",
                 provider_name,
                 crate::plugins::web_search::redact_provider_error(status, &body)
-            ),
-        ));
+            ),)));
     }
 
     let val = resp
@@ -2468,7 +2525,7 @@ async fn fetch_models_for_provider(
 pub async fn list_remote_models(
     State(state): State<AppState>,
     Query(params): Query<ListModelsQuery>,
-) -> Result<Json<Vec<RemoteModelItem>>, (StatusCode, String)> {
+) -> Result<Json<Vec<RemoteModelItem>>, ApiError> {
     resolve_models(state, params.api_base, params.api_key).await
 }
 
@@ -2477,7 +2534,7 @@ pub async fn list_remote_models(
 pub async fn list_remote_models_post(
     State(state): State<AppState>,
     Json(body): Json<ListModelsBody>,
-) -> Result<Json<Vec<RemoteModelItem>>, (StatusCode, String)> {
+) -> Result<Json<Vec<RemoteModelItem>>, ApiError> {
     resolve_models(state, body.api_base, body.api_key).await
 }
 
@@ -2485,7 +2542,7 @@ async fn resolve_models(
     state: AppState,
     api_base: Option<String>,
     api_key: Option<String>,
-) -> Result<Json<Vec<RemoteModelItem>>, (StatusCode, String)> {
+) -> Result<Json<Vec<RemoteModelItem>>, ApiError> {
     let conf = state.config.read().await.clone();
     let api_base = api_base
         .filter(|s| !s.trim().is_empty())
@@ -2603,7 +2660,8 @@ pub async fn list_all_provider_models(
                         models,
                     }
                 }
-                Err((_, err_msg)) => {
+                Err(e) => {
+                    let err_msg = e.message;
                     let mut fallback = Vec::new();
                     if !p_clone.default_model.trim().is_empty() {
                         let caps = resolve_model_capabilities(&p_clone.default_model, None);
@@ -2900,7 +2958,7 @@ pub async fn save_project(
     let path_buf = resolve_project_folder(&state, trimmed_path, &grandfathered).await?;
     let final_path_str = normalize_display_path(&path_buf);
 
-    let icon = payload.icon.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "â‰¡Æ’Ã´Ã¼".to_string());
+    let icon = payload.icon.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "\u{1F4C1}".to_string());
     let set_active = payload.set_active.unwrap_or(true);
 
     // Resolve and validate additional folders (created if missing). Each one goes
@@ -2978,7 +3036,7 @@ pub async fn save_project(
 pub async fn set_active_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ProjectSummary>, StatusCode> {
+) -> Result<Json<ProjectSummary>, (StatusCode, Json<serde_json::Value>)> {
     let mut conf = state.config.write().await;
     let mut target_summary = None;
 
@@ -3011,7 +3069,12 @@ pub async fn set_active_project(
 
     match target_summary {
         Some(sum) => Ok(Json(sum)),
-        None => Err(StatusCode::NOT_FOUND),
+        // One error shape everywhere: a bare `StatusCode` produced a 404 with NO body,
+        // so the UI's `err.error || 'HTTP ' + status` showed nothing but "HTTP 404".
+        None => Err(json_api_error(
+            StatusCode::NOT_FOUND,
+            "Project not found".to_string(),
+        )),
     }
 }
 
@@ -3046,7 +3109,14 @@ pub struct UpdateProjectDefaultsRequest {
     pub name: Option<String>,
     pub icon: Option<String>,
     pub path: Option<String>,
-    pub defaults: crate::config::ProjectDefaults,
+    /// Project model/reasoning/server/orchestrator settings.
+    ///
+    /// Optional, and omitted means "unchanged". Round-10 QA P2: this used to be a
+    /// mandatory whole object, so a client that only wanted to rename a project
+    /// (or any script) got a `422 missing field defaults`, and a client that did
+    /// send an object had to echo the FULL object or the endpoint silently reset
+    /// every setting it left out with a `200 OK`.
+    pub defaults: Option<crate::config::ProjectDefaults>,
     /// Additional folders the agent may read/write in this project.
     /// `None` leaves the current list untouched; `Some` replaces it.
     #[serde(default)]
@@ -3110,7 +3180,11 @@ pub async fn update_project_defaults(
                     .cloned()
                     .collect();
             }
-            p.defaults = payload.defaults;
+            // A supplied `defaults` object replaces the project's settings wholesale (the
+            // Settings UI always sends the full object); an omitted one keeps them.
+            if let Some(d) = payload.defaults {
+                p.defaults = d;
+            }
             found_proj = Some(p.clone());
         }
         // No `sandbox_root` write here, even for the active project: the floor belongs
@@ -3146,18 +3220,18 @@ pub async fn update_project_defaults(
 pub async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let fallback_id = {
         let mut conf = state.config.write().await;
         if conf.projects.len() <= 1 {
-            return Err((StatusCode::BAD_REQUEST, "Cannot delete the only remaining project.".to_string()));
+            return Err(ApiError::from((StatusCode::BAD_REQUEST, "Cannot delete the only remaining project.".to_string())));
         }
 
         let orig_len = conf.projects.len();
         conf.projects.retain(|p| p.id != id);
 
         if conf.projects.len() == orig_len {
-            return Err((StatusCode::NOT_FOUND, "Project not found".to_string()));
+            return Err(ApiError::from((StatusCode::NOT_FOUND, "Project not found".to_string())));
         }
 
         if conf.active_project_id == id {
@@ -3245,7 +3319,7 @@ pub async fn send_session_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<SendMessageRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let mode = payload
         .mode
         .as_deref()
@@ -3253,14 +3327,12 @@ pub async fn send_session_message(
         .trim()
         .to_ascii_lowercase();
     if mode != "queue" && mode != "steer" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Invalid mode '{}': expected 'queue' or 'steer'", mode),
-        ));
+        return Err(ApiError::from((            StatusCode::BAD_REQUEST,
+            format!("Invalid mode '{}': expected 'queue' or 'steer'", mode),)));
     }
 
     if !state.ensure_session_loaded(&id).await {
-        return Err((StatusCode::NOT_FOUND, "Session not found".to_string()));
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
     }
 
     let conf = { state.config.read().await.clone() };
@@ -3274,10 +3346,8 @@ pub async fn send_session_message(
     );
 
     if prompt.is_empty() && slash_cmd.is_none() && payload.attachments.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Message content, attachments, or slash command cannot be empty".to_string(),
-        ));
+        return Err(ApiError::from((            StatusCode::BAD_REQUEST,
+            "Message content, attachments, or slash command cannot be empty".to_string(),)));
     }
 
     let use_mock = payload.mock.unwrap_or(conf.mock_mode);
@@ -3318,7 +3388,7 @@ pub async fn send_session_message(
                     .await
                     .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
             } else if !state.push_steer(&id, steer_text.clone()).await {
-                return Err((StatusCode::NOT_FOUND, "Session not found".to_string()));
+                return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
             }
             return Ok(Json(serde_json::json!({
                 "status": "steered",
@@ -3463,7 +3533,7 @@ pub async fn get_session_queue(
 pub async fn delete_queued_prompt(
     State(state): State<AppState>,
     Path((id, queue_id)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let queue = state
         .remove_queued_prompt(&id, &queue_id)
         .await
@@ -3487,7 +3557,7 @@ pub async fn delete_queued_prompt(
 pub async fn steer_queued_prompt(
     State(state): State<AppState>,
     Path((id, queue_id)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let (item, queue) = state
         .promote_queued_to_steer(&id, &queue_id)
         .await
@@ -3519,7 +3589,7 @@ pub async fn undo_session_turn(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<UndoSessionRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = state.ensure_session_loaded(&id).await;
     let (restored_prompt, history) = state
         .undo_to_turn(&id, payload.turn_id)
@@ -3547,7 +3617,7 @@ pub async fn fork_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Bytes,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = state.ensure_session_loaded(&id).await;
     let payload: ForkSessionRequest = if body.is_empty() {
         ForkSessionRequest::default()
@@ -3580,10 +3650,10 @@ pub async fn rename_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<RenameSessionRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let title = payload.title.trim().to_string();
     if title.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Title cannot be empty".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Title cannot be empty".to_string())));
     }
 
     if state.rename_session(&id, title.clone()).await {
@@ -3593,7 +3663,10 @@ pub async fn rename_session(
             "title": title
         })))
     } else {
-        Err((StatusCode::NOT_FOUND, format!("Session '{}' not found", id)))
+        Err(ApiError::from((
+                StatusCode::NOT_FOUND,
+                format!("Session '{}' not found", id),
+            )))
     }
 }
 
@@ -3705,13 +3778,13 @@ pub async fn update_session_meta_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<UpdateSessionMetaRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if !state.ensure_session_loaded(&id).await {
-        return Err((StatusCode::NOT_FOUND, format!("Session '{}' not found", id)));
+        return Err(ApiError::from((StatusCode::NOT_FOUND, format!("Session '{}' not found", id))));
     }
     if let Some(ref t) = payload.title {
         if t.trim().is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "Title cannot be empty".to_string()));
+            return Err(ApiError::from((StatusCode::BAD_REQUEST, "Title cannot be empty".to_string())));
         }
     }
     let title_opt = payload.title.map(|s| s.trim().to_string());
@@ -3747,7 +3820,10 @@ pub async fn update_session_meta_handler(
             "reasoning_effort": payload.reasoning_effort
         })))
     } else {
-        Err((StatusCode::NOT_FOUND, format!("Session '{}' not found", id)))
+        Err(ApiError::from((
+                StatusCode::NOT_FOUND,
+                format!("Session '{}' not found", id),
+            )))
     }
 }
 
@@ -3782,7 +3858,7 @@ pub async fn list_servers(State(state): State<AppState>) -> Json<serde_json::Val
 pub async fn save_server(
     State(state): State<AppState>,
     Json(mut srv): Json<crate::config::ServerNodeConfig>,
-) -> Result<Json<crate::config::ServerNodeConfig>, (StatusCode, String)> {
+) -> Result<Json<crate::config::ServerNodeConfig>, ApiError> {
     srv.id = srv.id.trim().to_string();
     srv.name = srv.name.trim().to_string();
     srv.url = srv.url.trim().trim_end_matches('/').to_string();
@@ -3793,7 +3869,7 @@ pub async fn save_server(
         srv.name = srv.id.clone();
     }
     if srv.url.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Server URL cannot be empty".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Server URL cannot be empty".to_string())));
     }
 
     {
@@ -3827,16 +3903,16 @@ pub async fn save_server(
 pub async fn delete_server(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if id == "local" {
-        return Err((StatusCode::BAD_REQUEST, "Cannot delete the built-in local server.".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Cannot delete the built-in local server.".to_string())));
     }
     {
         let mut conf = state.config.write().await;
         let orig = conf.servers.len();
         conf.servers.retain(|s| s.id != id);
         if conf.servers.len() == orig {
-            return Err((StatusCode::NOT_FOUND, format!("Server '{}' not found", id)));
+            return Err(ApiError::from((StatusCode::NOT_FOUND, format!("Server '{}' not found", id))));
         }
         if conf.active_server_id == id {
             conf.active_server_id = "local".to_string();
@@ -4038,7 +4114,7 @@ pub fn resolve_remote_run_roots(
 pub async fn start_server_run(
     State(state): State<AppState>,
     Json(payload): Json<crate::remote::RemoteRunRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let run_id = payload.run_id.clone();
     let session_id = payload.session_id.clone();
     // Release runs that finished more than 10 minutes ago (late SSE reconnects
@@ -4079,10 +4155,8 @@ pub async fn start_server_run(
         // still `"running"`, finds no terminal status, and spins forever. A
         // collision is now a 409 instead of a silent hijack.
         if runs.contains_key(&run_id) {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("run_id '{}' is already in use on this server", run_id),
-            ));
+            return Err(ApiError::from((                StatusCode::CONFLICT,
+                format!("run_id '{}' is already in use on this server", run_id),)));
         }
         runs.insert(
             run_id.clone(),
@@ -4468,69 +4542,71 @@ pub struct BrowseResponse {
     pub notice: Option<String>,
 }
 
-fn collect_drives_and_favorites() -> (Vec<String>, Vec<FavoritePath>) {
+/// Drives on this machine, plus the picker's favourites.
+///
+/// The favourites used to be fixed OS folders (cwd, Home, Downloads, Desktop,
+/// Documents), which the round-9/10 confinement then refused on every click: the
+/// picker advertised eleven roots it could not open, so a user who clicked *Desktop*
+/// or *Home* got a red error each time. They are now derived from what the caller may
+/// actually reach - the operator's floor plus every granted project folder - so every
+/// entry opens.
+async fn collect_drives_and_favorites(state: &AppState) -> (Vec<String>, Vec<FavoritePath>) {
+    // `fs_allowed_roots` takes the config lock itself, so read it before taking it here.
+    let roots = fs_allowed_roots(state).await;
+
+    // Drives are offered only when something reachable lives on them. Listing every
+    // mounted drive was the same "advertise what we refuse" problem the favourites
+    // had: clicking an empty drive letter just produced a 403.
     let mut drives = Vec::new();
     for letter in b'A'..=b'Z' {
         let drive = format!("{}:\\", letter as char);
-        if std::path::Path::new(&drive).exists() {
+        if !std::path::Path::new(&drive).exists() {
+            continue;
+        }
+        let prefix = std::path::PathBuf::from(&drive);
+        if roots.iter().any(|r| r.starts_with(&prefix)) {
             drives.push(drive);
         }
     }
 
-    let mut favorites = Vec::new();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let cwd_norm = normalize_display_path(&cwd);
-    favorites.push(FavoritePath {
-        name: "Workspace".to_string(),
-        path: cwd_norm,
-        icon: "ðŸš€".to_string(),
-    });
+    let conf = state.config.read().await;
 
-    let projects_dir = cwd.join("projects");
-    if projects_dir.exists() {
+    let mut favorites: Vec<FavoritePath> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |name: String, path: &std::path::PathBuf, icon: &str| {
+        let display = normalize_display_path(path);
+        if display.is_empty() || seen.iter().any(|s| s == &display) {
+            return;
+        }
+        seen.push(display.clone());
         favorites.push(FavoritePath {
-            name: "Projects".to_string(),
-            path: normalize_display_path(&projects_dir),
-            icon: "ðŸ ".to_string(),
+            name,
+            path: display,
+            icon: icon.to_string(),
         });
+    };
+
+    // The operator's own workspace first, then every project folder (its extras
+    // included, since those are reachable too), then any explicitly granted root.
+    push("Workspace".to_string(), &conf.sandbox_root, "\u{1F680}");
+    for proj in &conf.projects {
+        push(proj.name.clone(), &proj.path, "\u{1F4C1}");
+        for extra in &proj.extra_paths {
+            let label = extra
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| proj.name.clone());
+            push(label, extra, "\u{1F4C2}");
+        }
     }
-
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let home_p = std::path::PathBuf::from(&home);
-        if home_p.exists() {
-            favorites.push(FavoritePath {
-                name: "Home".to_string(),
-                path: normalize_display_path(&home_p),
-                icon: "ðŸ“¥".to_string(),
-            });
-        }
-
-        let downloads = home_p.join("Downloads");
-        if downloads.exists() {
-            favorites.push(FavoritePath {
-                name: "Downloads".to_string(),
-                path: normalize_display_path(&downloads),
-                icon: "ðŸ–¥".to_string(),
-            });
-        }
-
-        let desktop = home_p.join("Desktop");
-        if desktop.exists() {
-            favorites.push(FavoritePath {
-                name: "Desktop".to_string(),
-                path: normalize_display_path(&desktop),
-                icon: "ðŸ–¥ï¸".to_string(),
-            });
-        }
-
-        let docs = home_p.join("Documents");
-        if docs.exists() {
-            favorites.push(FavoritePath {
-                name: "Documents".to_string(),
-                path: normalize_display_path(&docs),
-                icon: "ðŸ“„".to_string(),
-            });
-        }
+    for root in &roots {
+        push(
+            root.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Granted root".to_string()),
+            root,
+            "\u{1F517}",
+        );
     }
 
     (drives, favorites)
@@ -4752,7 +4828,7 @@ pub async fn browse_filesystem(
         _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     });
 
-    let (drives, favorites) = collect_drives_and_favorites();
+    let (drives, favorites) = collect_drives_and_favorites(&state).await;
 
     Ok(Json(BrowseResponse {
         current_path: current_path_str,
@@ -4939,10 +5015,10 @@ pub async fn post_session_swarm(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<SwarmPostRequest>,
-) -> Result<Json<SwarmMessage>, (StatusCode, String)> {
+) -> Result<Json<SwarmMessage>, ApiError> {
     let content = payload.content.trim().to_string();
     if content.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Message content cannot be empty".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Message content cannot be empty".to_string())));
     }
 
     let swarm = state
@@ -5010,6 +5086,10 @@ const MAX_ARTIFACT_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES: usize = 200 * 1024;
 const MAX_WORKSPACE_TREE_ENTRIES: usize = 500;
 
+/// The operator's floor: the sandbox the binary was pointed at.
+///
+/// This is what harness-owned data (custom tools, skills, artifacts) is stored
+/// under, so it must NOT follow the active project.
 async fn resolve_sandbox(state: &AppState, session_id: Option<&str>) -> PathBuf {
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         return state.resolve_session_sandbox(sid).await;
@@ -5017,10 +5097,32 @@ async fn resolve_sandbox(state: &AppState, session_id: Option<&str>) -> PathBuf 
     state.config.read().await.sandbox_root.clone()
 }
 
-fn normalize_relative_path(raw: &str) -> Result<PathBuf, (StatusCode, String)> {
+/// What the user is currently looking at: the session's project when one is
+/// selected, else the ACTIVE project's folder, else the operator's sandbox.
+///
+/// Round-10 QA P2: the workspace file tree used `resolve_sandbox`, which stopped
+/// following the active project when the sandbox floor became operator-owned, so
+/// the inspector showed the bare sandbox while the agent's files landed in the
+/// active project.
+async fn resolve_browsing_root(state: &AppState, session_id: Option<&str>) -> PathBuf {
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return state.resolve_session_sandbox(sid).await;
+    }
+    let conf = state.config.read().await;
+    if let Some(proj) = conf
+        .projects
+        .iter()
+        .find(|p| p.id == conf.active_project_id)
+    {
+        return proj.path.clone();
+    }
+    conf.sandbox_root.clone()
+}
+
+fn normalize_relative_path(raw: &str) -> Result<PathBuf, ApiError> {
     let trimmed = raw.trim().trim_start_matches('/').trim_start_matches('\\');
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid empty or null path".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Invalid empty or null path".to_string())));
     }
 
     let mut clean = PathBuf::new();
@@ -5029,13 +5131,13 @@ fn normalize_relative_path(raw: &str) -> Result<PathBuf, (StatusCode, String)> {
             Component::Normal(seg) => clean.push(seg),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err((StatusCode::FORBIDDEN, "Path traversal is not allowed".to_string()));
+                return Err(ApiError::from((StatusCode::FORBIDDEN, "Path traversal is not allowed".to_string())));
             }
         }
     }
 
     if clean.as_os_str().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Empty relative path".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Empty relative path".to_string())));
     }
     Ok(clean)
 }
@@ -5230,7 +5332,7 @@ async fn ensure_within_fs_roots(
 async fn resolve_contained_path(
     base_dir: &FsPath,
     rel: &FsPath,
-) -> Result<PathBuf, (StatusCode, String)> {
+) -> Result<PathBuf, ApiError> {
     let canonical_base = tokio::fs::canonicalize(base_dir)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Base directory does not exist".to_string()))?;
@@ -5239,7 +5341,7 @@ async fn resolve_contained_path(
         .map_err(|_| (StatusCode::NOT_FOUND, "Requested path not found".to_string()))?;
 
     if !canonical_target.starts_with(&canonical_base) {
-        return Err((StatusCode::FORBIDDEN, "Access outside sandbox is forbidden".to_string()));
+        return Err(ApiError::from((StatusCode::FORBIDDEN, "Access outside sandbox is forbidden".to_string())));
     }
     Ok(canonical_target)
 }
@@ -5306,7 +5408,7 @@ pub async fn get_artifact(
     State(state): State<AppState>,
     Path(raw_path): Path<String>,
     Query(query): Query<SessionScopedQuery>,
-) -> Result<Response, (StatusCode, String)> {
+) -> Result<Response, ApiError> {
     let trimmed = raw_path.trim_start_matches('/').trim_start_matches('\\');
     let stripped = trimmed
         .strip_prefix(".harness_artifacts/")
@@ -5319,10 +5421,8 @@ pub async fn get_artifact(
     // even though it sits inside `.harness_artifacts`. The workspace explorer and
     // the folder picker both filter these; this endpoint was the one that did not.
     if is_sensitive_picker_entry(&rel.to_string_lossy()) || is_harness_secret_name(&rel.to_string_lossy()) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Refusing to serve a credential file as an artifact".to_string(),
-        ));
+        return Err(ApiError::from((            StatusCode::FORBIDDEN,
+            "Refusing to serve a credential file as an artifact".to_string(),)));
     }
     let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
     let artifacts_root = sandbox.join(".harness_artifacts");
@@ -5332,10 +5432,10 @@ pub async fn get_artifact(
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Artifact not found".to_string()))?;
     if !meta.is_file() {
-        return Err((StatusCode::NOT_FOUND, "Artifact is not a file".to_string()));
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Artifact is not a file".to_string())));
     }
     if meta.len() > MAX_ARTIFACT_BYTES {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, "Artifact exceeds size limit".to_string()));
+        return Err(ApiError::from((StatusCode::PAYLOAD_TOO_LARGE, "Artifact exceeds size limit".to_string())));
     }
 
     let bytes = tokio::fs::read(&target)
@@ -5524,8 +5624,8 @@ async fn read_workspace_dir_recursive(
 pub async fn get_workspace_tree(
     State(state): State<AppState>,
     Query(query): Query<WorkspaceTreeQuery>,
-) -> Result<Json<WorkspaceTreeResponse>, (StatusCode, String)> {
-    let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
+) -> Result<Json<WorkspaceTreeResponse>, ApiError> {
+    let sandbox = resolve_browsing_root(&state, query.session_id.as_deref()).await;
     let canonical_sandbox = tokio::fs::canonicalize(&sandbox)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Workspace sandbox does not exist".to_string()))?;
@@ -5541,7 +5641,7 @@ pub async fn get_workspace_tree(
     };
 
     if !target_dir.is_dir() {
-        return Err((StatusCode::BAD_REQUEST, "Target path is not a directory".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Target path is not a directory".to_string())));
     }
 
     let max_depth = query.depth.unwrap_or(3).clamp(1, 5);
@@ -5591,9 +5691,9 @@ pub struct WorkspaceFileResponse {
 pub async fn get_workspace_file(
     State(state): State<AppState>,
     Query(query): Query<WorkspaceFileQuery>,
-) -> Result<Json<WorkspaceFileResponse>, (StatusCode, String)> {
+) -> Result<Json<WorkspaceFileResponse>, ApiError> {
     let rel = normalize_relative_path(&query.path)?;
-    let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
+    let sandbox = resolve_browsing_root(&state, query.session_id.as_deref()).await;
     let target = resolve_contained_path(&sandbox, &rel).await?;
 
     // Never hand the AES master key (or the encrypted credential DB) to a client:
@@ -5603,18 +5703,16 @@ pub async fn get_workspace_file(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     if is_sensitive_entry(&requested_name) {
-        return Err((
-            StatusCode::FORBIDDEN,
+        return Err(ApiError::from((            StatusCode::FORBIDDEN,
             "This file is a harness secret and cannot be opened from the workspace explorer."
-                .to_string(),
-        ));
+                .to_string(),)));
     }
 
     let meta = tokio::fs::metadata(&target)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "File not found".to_string()))?;
     if !meta.is_file() {
-        return Err((StatusCode::BAD_REQUEST, "Target path is not a file".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Target path is not a file".to_string())));
     }
 
     let size_bytes = meta.len();
@@ -5664,10 +5762,10 @@ pub async fn get_workspace_file(
 // Customizations / Skills APIs
 // ============================================================================
 
-fn slugify_skill_name(raw: &str) -> Result<String, (StatusCode, String)> {
+fn slugify_skill_name(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Skill name cannot be empty".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Skill name cannot be empty".to_string())));
     }
     let slug: String = trimmed
         .to_lowercase()
@@ -5682,7 +5780,7 @@ fn slugify_skill_name(raw: &str) -> Result<String, (StatusCode, String)> {
         .collect();
     let clean = slug.trim_matches('-').to_string();
     if clean.is_empty() || clean == "." || clean == ".." {
-        return Err((StatusCode::BAD_REQUEST, "Invalid skill name".to_string()));
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Invalid skill name".to_string())));
     }
     Ok(clean)
 }
@@ -5710,7 +5808,7 @@ pub async fn save_skill(
     State(state): State<AppState>,
     Query(query): Query<SessionScopedQuery>,
     Json(payload): Json<SaveSkillRequest>,
-) -> Result<Json<SkillDefinition>, (StatusCode, String)> {
+) -> Result<Json<SkillDefinition>, ApiError> {
     let name = payload.name.trim().to_string();
     let slug = slugify_skill_name(&name)?;
     let description = payload.description.trim().to_string();
@@ -5770,13 +5868,13 @@ pub async fn delete_skill(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Query(query): Query<SessionScopedQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let slug = slugify_skill_name(&name)?;
     let sandbox = resolve_sandbox(&state, query.session_id.as_deref()).await;
     let file_path = sandbox.join(".harness").join("skills").join(format!("{}.md", slug));
 
     if !file_path.is_file() {
-        return Err((StatusCode::NOT_FOUND, "Skill file not found".to_string()));
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Skill file not found".to_string())));
     }
 
     tokio::fs::remove_file(&file_path)
@@ -5800,7 +5898,7 @@ pub async fn delete_skill(
 /// `POST /api/db/optimize` â€” checkpoint WAL, ANALYZE, PRAGMA optimize, VACUUM.
 pub async fn db_optimize(
     State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state
         .db
         .clone()
@@ -5822,7 +5920,7 @@ pub async fn db_optimize(
 /// The outcome is also recorded in the shared status so the UI reflects it.
 pub async fn check_update(
     State(state): State<AppState>,
-) -> Result<Json<crate::updater::UpdateInfo>, (StatusCode, String)> {
+) -> Result<Json<crate::updater::UpdateInfo>, ApiError> {
     let (repo, pin) = {
         let conf = state.config.read().await;
         (conf.update_repo.clone(), conf.update_pin_version.clone())
@@ -5874,7 +5972,7 @@ pub async fn update_status_handler(State(state): State<AppState>) -> Json<crate:
 /// Explicit user action, so it never depends on `auto_update_apply`.
 pub async fn apply_update(
     State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let (repo, pin) = {
         let conf = state.config.read().await;
         (conf.update_repo.clone(), conf.update_pin_version.clone())
@@ -5976,8 +6074,8 @@ pub struct UpdatePermissionsRequest {
 pub async fn update_permissions(
     State(state): State<AppState>,
     Json(payload): Json<UpdatePermissionsRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let parse_mode = |value: Option<String>| -> Result<Option<crate::config::PermissionMode>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let parse_mode = |value: Option<String>| -> Result<Option<crate::config::PermissionMode>, ApiError> {
         match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(None),
             Some(raw) => match raw.to_ascii_lowercase().as_str() {
@@ -5989,24 +6087,24 @@ pub async fn update_permissions(
                 "autonomous" => Ok(Some(crate::config::PermissionMode::Autonomous)),
                 "yolo" => Ok(Some(crate::config::PermissionMode::Yolo)),
                 "read_only" | "readonly" => Ok(Some(crate::config::PermissionMode::ReadOnly)),
-                other => Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("Unknown permission mode '{other}': expected safe, ask, auto, autonomous, yolo or read_only."),
-                )),
+                other => Err(ApiError::from((
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown permission mode '{other}': expected safe, ask, auto, autonomous, yolo or read_only."),
+                    ))),
             },
         }
     };
-    let parse_policy = |value: Option<String>| -> Result<Option<PermissionLevel>, (StatusCode, String)> {
+    let parse_policy = |value: Option<String>| -> Result<Option<PermissionLevel>, ApiError> {
         match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(None),
             Some(raw) => match raw.to_ascii_lowercase().as_str() {
                 "allow" => Ok(Some(PermissionLevel::Allow)),
                 "ask" => Ok(Some(PermissionLevel::Ask)),
                 "deny" => Ok(Some(PermissionLevel::Deny)),
-                other => Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("Unknown permission level '{other}': expected allow, ask or deny."),
-                )),
+                other => Err(ApiError::from((
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown permission level '{other}': expected allow, ask or deny."),
+                    ))),
             },
         }
     };
@@ -6065,13 +6163,11 @@ pub struct UpdatePinRequest {
 pub async fn update_pin(
     State(state): State<AppState>,
     Json(payload): Json<UpdatePinRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let pin = payload.pin.trim().to_string();
     if !pin.is_empty() && !crate::updater::is_valid_version_pin(&pin) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Invalid version pin '{pin}': expected a dotted version such as 1.2.3 (optionally v-prefixed)."),
-        ));
+        return Err(ApiError::from((            StatusCode::BAD_REQUEST,
+            format!("Invalid version pin '{pin}': expected a dotted version such as 1.2.3 (optionally v-prefixed)."),)));
     }
     {
         let mut conf = state.config.write().await;
@@ -6104,16 +6200,14 @@ pub async fn update_pin(
 pub async fn rotate_auth_token(
     State(state): State<AppState>,
     Json(payload): Json<RotateTokenRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let token = payload.token.trim().to_string();
     // An empty token disables auth entirely; refuse that through this endpoint
     // so a typo cannot silently strip the guard off every route.
     if token.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::from((            StatusCode::BAD_REQUEST,
             "A token cannot be empty. Set HARNESS_AUTH_TOKEN to change how auth is configured."
-                .to_string(),
-        ));
+                .to_string(),)));
     }
     {
         let mut conf = state.config.write().await;
@@ -6134,7 +6228,7 @@ pub async fn rotate_auth_token(
 pub async fn set_privileged_shell(
     State(state): State<AppState>,
     Json(payload): Json<PrivilegedShellRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     {
         let mut conf = state.config.write().await;
         conf.allow_privileged_shell = payload.enabled;
@@ -6388,7 +6482,7 @@ pub async fn automation_logs_for_handler(
 pub async fn run_automation_now(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let automation = {
         let conf = state.config.read().await;
         conf.automations
@@ -6415,14 +6509,14 @@ pub async fn run_automation_now(
 pub async fn stop_automation_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     match state.stop_automation(&id).await {
         Ok(run_ids) => Ok(Json(serde_json::json!({
             "status": "stopping",
             "automation_id": id,
             "run_ids": run_ids
         }))),
-        Err(e) => Err((StatusCode::CONFLICT, e)),
+        Err(e) => Err(ApiError::from((StatusCode::CONFLICT, e))),
     }
 }
 // ============================================================================

@@ -2118,7 +2118,8 @@
                 <div class="form-group">
                     <label for="onboarding-project-path">Project Folder</label>
                     <input type="text" id="onboarding-project-path" class="form-input">
-                    <span class="form-hint">A <code>Project</code> folder was created next to the harness executable. You can change it.</span>
+                    <span class="form-hint" id="onboarding-project-hint">A <code>Project</code> folder was created inside the workspace the harness was started with. You can change it to any folder inside that workspace.</span>
+                    <span class="form-hint hidden" id="onboarding-path-error" role="alert"></span>
                 </div>
                 <div class="form-group">
                     <label for="onboarding-extra-paths">Additional Folders <span style="color:var(--text-dim);font-weight:400;">(optional)</span></label>
