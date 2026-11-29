@@ -261,6 +261,36 @@ pub async fn execute_remote_server_run(
         ));
     }
 
+    // The server reports which requested roots it could and could not grant.
+    // `missing_roots` used to be computed and then thrown away here, so a folder
+    // that does not exist on the execution host vanished from the run with no
+    // signal to the user - the run "worked" and silently lost a project folder.
+    // Surface it as a Warning on the live stream instead.
+    if let Ok(started) = start_resp.json::<serde_json::Value>().await {
+        let missing = started
+            .get("missing_roots")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !missing.is_empty() {
+            let warn = HarnessEvent::Warning {
+                message: format!(
+                    "Execution server '{}' could not grant {} folder(s) requested for this run \
+                     (they do not exist on that host): {}. The run continues with the folders \
+                     that are available there.",
+                    server.name,
+                    missing.len(),
+                    missing.join(", ")
+                ),
+            };
+            let _ = event_tx.send(warn).await;
+        }
+    }
+
     let sse_resp = apply_auth(
         client.get(format!("{}/api/server/runs/{}/events", base, run_id)),
         server,

@@ -4650,24 +4650,33 @@ pub async fn browse_filesystem(
                 format!("Directory '{}' does not exist.", candidate.display()),
             ));
         }
-        // Gracefully resolve to nearest existing ancestor, else default_path / cwd / home / drive
+        // Gracefully resolve to the nearest existing ancestor INSIDE the allowed
+        // roots, else the sandbox. The walk used to consider any existing ancestor,
+        // which made the 403 message a structure oracle: asking for a non-existent
+        // path OUTSIDE the workspace revealed an existing out-of-workspace directory
+        // in the error text (and cwd/home were both in the fallback chain). Only
+        // in-workspace ancestors are considered now, so nothing outside is named.
+        let allowed_roots = fs_allowed_roots(&state).await;
         let mut resolved_fallback: Option<std::path::PathBuf> = None;
         for anc in candidate.ancestors() {
-            if !anc.as_os_str().is_empty() && anc.exists() && anc.is_dir() {
-                resolved_fallback = Some(anc.to_path_buf());
+            if anc.as_os_str().is_empty() || !anc.is_dir() {
+                continue;
+            }
+            let canon = tokio::fs::canonicalize(anc)
+                .await
+                .unwrap_or_else(|_| anc.to_path_buf());
+            if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                resolved_fallback = Some(canon);
                 break;
             }
         }
         if resolved_fallback.is_none() && default_path.exists() && default_path.is_dir() {
             resolved_fallback = Some(default_path);
         }
-        if resolved_fallback.is_none() && cwd.exists() && cwd.is_dir() {
-            resolved_fallback = Some(cwd.clone());
-        }
         if let Some(fb) = resolved_fallback {
             if !requested_raw.is_empty() {
                 notice = Some(format!(
-                    "'{}' does not exist yet â€” showing '{}'.",
+                    "'{}' does not exist yet — showing '{}'.",
                     requested_raw,
                     normalize_display_path(&fb)
                 ));

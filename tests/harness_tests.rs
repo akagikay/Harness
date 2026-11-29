@@ -8723,3 +8723,87 @@ async fn test_a_config_snapshot_cannot_re_point_the_credential_endpoint() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// M4 residual (round-9 red team): the folder picker's non-strict fallback walked
+/// to the nearest existing ancestor of ANY requested path, so a 403 for a
+/// non-existent out-of-workspace directory named an existing out-of-workspace one
+/// in its message - a structure oracle. Only in-workspace ancestors are considered
+/// now, and the fallback chain no longer includes cwd or home.
+#[tokio::test]
+async fn test_the_folder_picker_does_not_leak_out_of_workspace_paths() {
+    let workspace = std::env::temp_dir().join(format!("harness-r9-oracle-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&workspace).await;
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = workspace.clone();
+    cfg.auth_token = String::new();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // A non-existent path far outside the workspace. The reply must not name any
+    // real directory outside the workspace.
+    // Strict mode is the path that EMITS a message about the missing directory.
+    let resp = client
+        .get(format!("{base}/api/filesystem/browse"))
+        .query(&[
+            ("path", "C:\\Windows\\System32\\drivers\\etc\\definitely-not-here-xyz"),
+            ("strict", "true"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    assert_eq!(status, 400);
+    // The message echoes the caller's OWN requested path; the oracle would be any
+    // OTHER directory being named (the ancestor walk used to add one).
+    let requested = "C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\definitely-not-here-xyz";
+    let without_requested = body.replace(requested, "");
+    for leak in ["System32", "drivers", "C:\\Windows"] {
+        assert!(
+            !without_requested.contains(leak),
+            "the refusal names a directory the caller did not ask about ({leak}): {body}"
+        );
+    }
+
+    // Non-strict mode must fall back to the sandbox and never to an out-of-workspace
+    // ancestor of the requested path.
+    let soft = client
+        .get(format!("{base}/api/filesystem/browse"))
+        .query(&[("path", "C:\\Windows\\System32\\drivers\\etc\\definitely-not-here-xyz")])
+        .send()
+        .await
+        .unwrap();
+    let soft_status = soft.status();
+    let soft_body = soft.text().await.unwrap();
+    assert_eq!(soft_status, 200);
+    let soft_json: Value = serde_json::from_str(&soft_body).unwrap();
+    // The substitution must be the sandbox, never an out-of-workspace ancestor of
+    // the requested path (that was the oracle).
+    let current = soft_json["current_path"].as_str().unwrap_or_default();
+    assert!(
+        current.starts_with(&workspace.to_string_lossy().to_string()),
+        "the substitution must be the workspace, got {current}"
+    );
+    // The notice may name the caller's own path and the workspace - nothing else.
+    let notice = soft_json["notice"].as_str().unwrap_or_default();
+    // The JSON value is already unescaped by serde, so the plain form is correct here.
+    let scrubbed = notice
+        .replace("C:\\Windows\\System32\\drivers\\etc\\definitely-not-here-xyz", "")
+        .replace(current, "");
+    for leak in ["System32", "drivers", "C:\\Windows"] {
+        assert!(
+            !scrubbed.contains(leak),
+            "the notice names a directory the caller did not ask about ({leak}): {notice}"
+        );
+    }
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&workspace);
+}
