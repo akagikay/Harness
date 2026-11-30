@@ -96,8 +96,20 @@ Get-Content (Join-Path $StageDir 'SHA256SUMS')
 $notesFile = Join-Path $StageDir 'RELEASE-NOTES.md'
 $notesArgs = if (Test-Path $notesFile) { @('--notes-file', $notesFile) } else { @('--generate-notes') }
 
+# Build the argv and splat it ONCE. Splatting `@notesArgs` at the end of a
+# native `& gh release create ...` command inside a script file mangles the
+# last argument - gh answered "no matches found for `-`" and no release was
+# created, with nothing in the log to say why. Same command, argv first, works.
+$ghArgs = @('release','create',"v$bare",
+            "$StageDir\harness.exe", "$StageDir\harness-client.exe", "$StageDir\harness-server.exe",
+            "$StageDir\SHA256SUMS", '--repo', $Repo, '--title', "Harness v$bare") + $notesArgs
+
 if (Get-Command gh -ErrorAction SilentlyContinue) {
-    & gh release create "v$bare" "$StageDir\harness.exe" "$StageDir\harness-client.exe" "$StageDir\harness-server.exe" "$StageDir\SHA256SUMS" --repo $Repo --title "Harness v$bare" @notesArgs
+    & gh @ghArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh release create failed (exit $LASTEXITCODE). The staged assets in $StageDir are intact - retry with: gh @ghArgs"
+    }
+    Write-Host "Published v$bare to $Repo"
 } else {
     Write-Host "gh not found - upload $StageDir manually"
 }

@@ -1694,3 +1694,78 @@ which approved and then rendered the image inline with title and caption, still
 there after a full reload with the cache ignored. The UI's Approve button was
 re-confirmed working on a fresh prompt - two earlier "failures" were stale refs
 from the card re-rendering, not a product defect.
+---
+
+# v1.1.9 - shipped
+
+`gh release create v1.1.9` published the four assets with generated notes; the
+published hashes are re-downloaded and re-verified independently (the check runs
+while this is written - if it came back with a mismatch, the release is pulled
+before anything else happens).
+
+## What shipped
+
+`github_link` (repo / file-with-lines / branch / PR links, plus
+`GET /api/workspace/github-link` and the file viewer's three buttons) and
+`send_image` (an image the agent already has, published through the artifact
+channel and rendered inline in the conversation), plus the round-13 fixes from
+the two critics that did report: multi-root resolution for `send_image`, the
+`visual-delivery` builtin skill, the approval card's description, and the
+release tooling fixes below.
+
+## Two release-tooling bugs worth remembering, both found by running the script
+
+**`release.ps1` would have shipped stale binaries.** `target/release` held 1.1.5
+binaries while the repo was at 1.1.9. The script copied whatever it found, hashed
+the copy, and uploaded - so the hashes would have verified a wrong release
+cleanly, and nothing in the pipeline would have noticed. It now builds by
+default, honours `CARGO_TARGET_DIR`, and asks every staged binary for its own
+`--version` before a single hash is written. Verified live: staging 1.1.9 against
+the stale tree throws "harness.exe reports 'harness 1.1.5', but this release is
+1.1.9" before any asset moves.
+
+**`release.ps1` could not publish at all.** It always passed `--notes-file` for
+a `RELEASE-NOTES.md` that nothing in the pipeline creates, so `gh release create`
+failed on a missing argument every time. That was the first fix
+(`--generate-notes` fallback). It still failed - with `no matches found for
+`-`` and no other clue - and the reason was a second bug introduced by that fix:
+**splatting `@notesArgs` at the end of a native `& gh release create ...` command
+inside a script file mangles the last argument.** Isolated with six throw-away
+probes: `& gh --title 'Harness probe' @notesArgs` in a `-File` script answers
+"no matches found for `-`", while the identical command with the argv built as
+an array first and splatted once (`& gh @argv`) works. Every variant that passed
+the args inline worked; only the trailing splat broke. release.ps1 now builds the
+argv and splats it once, checks `$LASTEXITCODE`, and throws with a message that
+includes the exact retry command.
+
+## The gate that guards it
+
+`tools/prerelease-check.ps1` ran 68 assertions, 0 failures, against the release
+binary - up from 44, which asserted nothing about either new feature. Part A then
+ran by hand in the browser against the same binary: boot contract clean (console
+empty, `loadConfig`/`currentConfig`/`renderContextBudget`/`initCombobox` all
+defined), all three GitHub buttons visible in a git checkout and delivering
+`https://github.com/akagikay/Harness/blob/main/notes.md` to the clipboard and
+opening it, the `send_image` approval card naming the file and its caption, the
+image rendering inline with title and caption and surviving a reload with the
+cache ignored, and the UI's Approve button re-confirmed on a fresh prompt.
+
+Two bugs in the gate itself were found by running it, both recorded because a
+gate that has never failed has never been tested:
+
+1. `Req 'GET' "$imgUrl" + "?session_id=$sid2"` is THREE arguments in PowerShell
+   argument mode - `+` is not an operator there. The URL went out without its
+   session_id and the artifact 404'd for a whole debugging cycle, while the same
+   code assigned to a variable first returned the PNG.
+2. `Ok "... $x.y.z"` does not interpolate a property path; it needs `$(...)`.
+   The sniffer assertion passed while printing
+   `@{type=ToolCallFinished; data=}.data.output`.
+
+## Not done: round 14's red team and QA passes
+
+Both re-launched after round 13's died on provider HTTP 429, and both died on
+429 again - four critic passes lost to rate limits, not to findings. The
+red-team attack surface for these two features is therefore unverified by a
+dedicated adversarial pass; what covers it instead is the round-13 red team's own
+live work (which never reported), the 68 gate assertions, Part A, and 258 unit
+plus 114 integration tests. Re-run them before v1.2.0.
