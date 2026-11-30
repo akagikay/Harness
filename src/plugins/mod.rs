@@ -17,6 +17,8 @@ pub mod browser_ui;
 pub mod contract;
 pub mod custom_tool;
 pub mod file_ops;
+pub mod github_link;
+pub mod send_image;
 pub mod mcp;
 pub mod meta_tools;
 pub mod path_access_tool;
@@ -45,6 +47,7 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "create_skill",
     "manage_automations",
     "request_path_access",
+    "send_image",
 ];
 
 pub fn is_builtin_tool_name(name: &str) -> bool {
@@ -68,6 +71,10 @@ pub fn is_tool_allowed_in_knowledge_mode(
             | "manage_tools"
             | "create_artifact"
             | "browser_ui"
+            // Both publish something that only exists in a project workspace:
+            // an image file to send, and a git remote to link to.
+            | "send_image"
+            | "github_link"
     ) || name.starts_with("mcp_filesystem")
     {
         return false;
@@ -189,6 +196,10 @@ impl PluginRegistry {
         self.register(Arc::new(skill_tool::CreateSkillPlugin));
         self.register(Arc::new(automation_tool::ManageAutomationsPlugin));
         self.register(Arc::new(path_access_tool::RequestPathAccessPlugin));
+        // Links to the repo / a file / a PR on GitHub, from the project's own remote.
+        self.register(Arc::new(github_link::GithubLinkPlugin));
+        // Send an image the agent already has back to the user.
+        self.register(Arc::new(send_image::SendImagePlugin));
 
         self.load_custom_tools_from(&config.sandbox_root);
 

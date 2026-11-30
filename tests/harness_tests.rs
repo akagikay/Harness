@@ -10124,3 +10124,219 @@ fn test_round12_web_fetch_refuses_internal_hosts() {
         assert!(!internal(allowed), "'{}' must be allowed", allowed);
     }
 }
+/// Round 13 feature: `send_image` publishes an image through the artifact
+/// channel the UI already renders. The bytes are sniffed, not trusted by
+/// extension, so a script wearing a `.png` name is refused, and the copy lands
+/// in `.harness_artifacts` where only the artifact endpoint can serve it.
+#[tokio::test]
+async fn test_send_image_sniffs_bytes_and_publishes_a_flat_name() {
+    use deepseek_harness_rs::plugins::ToolPlugin;
+    let plugin = deepseek_harness_rs::plugins::send_image::SendImagePlugin;
+
+    let temp = std::env::temp_dir().join(format!("harness-sendimg-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    tokio::fs::create_dir_all(&temp).await.unwrap();
+
+    // A real 1x1 PNG.
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let img = temp.join("plot.png");
+    tokio::fs::write(&img, png).await.unwrap();
+
+    let out = plugin
+        .execute(
+            serde_json::json!({"path": "plot.png", "caption": "the sales chart"}),
+            &temp,
+        )
+        .await
+        .expect("a real PNG must be sendable");
+    // The tool answers with a one-line label then JSON, as create_artifact does.
+    assert!(out.starts_with("Image sent to the user:"), "{}", out);
+    let parsed: serde_json::Value =
+        serde_json::from_str(out.splitn(2, '\n').nth(1).unwrap_or("{}")).unwrap();
+    assert_eq!(parsed["mime_type"], "image/png");
+    assert_eq!(parsed["width"], 1);
+    assert_eq!(parsed["height"], 1);
+    assert_eq!(parsed["caption"], "the sales chart");
+    let url = parsed["url"].as_str().unwrap();
+    assert!(url.starts_with("/api/artifacts/"), "{}", url);
+    let stored = parsed["path"].as_str().unwrap();
+    assert!(stored.starts_with(".harness_artifacts/"), "{}", stored);
+    assert!(
+        !stored.contains('\\'),
+        "the stored path must use forward slashes for the URL"
+    );
+    // The copy really exists and the original is untouched.
+    assert!(tokio::fs::try_exists(temp.join(stored)).await.unwrap());
+    assert_eq!(tokio::fs::read(&img).await.unwrap(), png);
+
+    // Active content wearing an image extension is refused by the sniffer.
+    let fake = temp.join("shell.png");
+    tokio::fs::write(&fake, "#!/bin/sh\nrm -rf /\n").await.unwrap();
+    let err = plugin
+        .execute(serde_json::json!({"path": "shell.png"}), &temp)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("not an image"),
+        "a script named .png must be refused, got: {}",
+        err
+    );
+    assert!(
+        err.contains("SVG") || err.contains("PNG"),
+        "the failure should say what IS accepted, got: {}",
+        err
+    );
+
+    // SVG is refused on purpose: it is an image format that can run script,
+    // and the artifact endpoint answers it with a forced download.
+    let svg = temp.join("icon.svg");
+    tokio::fs::write(
+        &svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"></svg>",
+    )
+    .await
+    .unwrap();
+    let err = plugin
+        .execute(serde_json::json!({"path": "icon.svg"}), &temp)
+        .await
+        .unwrap_err();
+    assert!(err.contains("not an image"), "{}", err);
+
+    // A path that escapes the workspace cannot be published.
+    let outside = std::env::temp_dir().join(format!("harness-sendimg-out-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&outside).await;
+    tokio::fs::create_dir_all(&outside).await.unwrap();
+    let escaped = outside.join("secret.png");
+    tokio::fs::write(&escaped, png).await.unwrap();
+    let err = plugin
+        .execute(
+            serde_json::json!({"path": escaped.to_string_lossy()}),
+            &temp,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("outside the workspace"), "{}", err);
+    // The relative form of the same trick must fail too.
+    let err = plugin
+        .execute(
+            serde_json::json!({"path": format!("../{}/secret.png", outside.file_name().unwrap().to_string_lossy())}),
+            &temp,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("outside the workspace") || err.contains("No file at"),
+        "a relative traversal must be refused, got: {}",
+        err
+    );
+    assert!(
+        !tokio::fs::try_exists(temp.join("secret.png")).await.unwrap(),
+        "an escaping path must not be copied into the workspace"
+    );
+
+    // An oversized image is refused before it is read into memory again.
+    let big = temp.join("huge.png");
+    let mut huge = png.to_vec();
+    huge.extend(std::iter::repeat(0u8).take(11 * 1024 * 1024));
+    tokio::fs::write(&big, &huge).await.unwrap();
+    let err = plugin
+        .execute(serde_json::json!({"path": "huge.png"}), &temp)
+        .await
+        .unwrap_err();
+    assert!(err.contains("10 MB"), "{}", err);
+
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    let _ = tokio::fs::remove_dir_all(&outside).await;
+}
+
+/// Round 13 feature: `github_link` builds URLs from the workspace's own git
+/// remote. The live repository is the test - it has a GitHub origin, so a
+/// relative path must produce a blob URL on the default branch.
+#[tokio::test]
+async fn test_github_link_builds_a_file_url_from_the_live_repo() {
+    use deepseek_harness_rs::plugins::ToolPlugin;
+    let plugin = deepseek_harness_rs::plugins::github_link::GithubLinkPlugin;
+
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Refuse to assert anything if this checkout ever loses its remote.
+    let remote = std::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(repo)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    assert!(
+        remote.starts_with("https://github.com/") || remote.starts_with("git@github.com:"),
+        "this test needs the checkout's own GitHub origin, found: {}",
+        remote
+    );
+
+    let out = plugin
+        .execute(
+            serde_json::json!({"kind": "file", "path": "src/main.rs", "line": 10, "end_line": 20}),
+            repo,
+        )
+        .await
+        .expect("a git checkout with a GitHub origin must produce a link");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["kind"], "file");
+    assert_eq!(parsed["extra"]["path"], "src/main.rs");
+    let url = parsed["url"].as_str().unwrap();
+    assert!(
+        url.contains("/blob/") && url.ends_with("#L10-L20"),
+        "{}",
+        url
+    );
+    assert!(url.contains("src/main.rs"), "{}", url);
+
+    // The repository link is the plain repo URL.
+    let out = plugin.execute(serde_json::json!({"kind": "repo"}), repo).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let url = parsed["url"].as_str().unwrap();
+    assert!(url.ends_with("/Harness") || url.contains("/Harness"), "{}", url);
+
+    // An absolute path inside the checkout still links.
+    let out = plugin
+        .execute(
+            serde_json::json!({"kind": "file", "path": repo.join("src/main.rs").to_string_lossy()}),
+            repo,
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["extra"]["path"], "src/main.rs");
+
+    // A file outside the checkout has no URL to build.
+    let err = plugin
+        .execute(
+            serde_json::json!({"kind": "file", "path": "../../../etc/passwd"}),
+            repo,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("walks above the repository") || err.contains("outside the git repository"),
+        "a traversal must be refused, got: {}",
+        err
+    );
+
+    // A folder that is not a checkout fails with an actionable message.
+    let temp = std::env::temp_dir().join(format!("harness-ghlink-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    tokio::fs::create_dir_all(&temp).await.unwrap();
+    let err = plugin
+        .execute(serde_json::json!({"kind": "repo"}), &temp)
+        .await
+        .unwrap_err();
+    assert!(err.contains("No git repository"), "{}", err);
+
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+}

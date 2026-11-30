@@ -1477,3 +1477,96 @@ environment, including `HARNESS_MASTER_KEY` - the AES key for every provider key
 harness's own credentials by name and by pattern. A blanket `env_clear()` was tried
 first and rejected by its own regression test: it starves legitimate children
 (`npx`, Node) of what they need to start.
+---
+
+# Round 13 - the two requested features, shipped
+
+Two things the user asked for, both verified live against a real server and a
+real browser before the commit.
+
+## 1. GitHub links (`github_link`)
+
+"The workspace is a git checkout far more often than not, and 'where is that
+file on GitHub?' used to be a manual trip through `git remote -v`, a branch
+name, and a URL assembled by hand." One tool answers all four shapes - repo,
+file with an optional line range, branch, PR - from the remote the active
+project actually has, and `GET /api/workspace/github-link` exposes the same to
+the UI so the file viewer's new "Copy link" / "GitHub" / "Copy repo link"
+buttons do not need the agent.
+
+Three findings fell out of writing it, all caught by the tool's own tests and
+then re-verified live:
+
+**A `..` in a relative path produced a URL that escaped the repository.**
+`sandbox.join("../../../etc/passwd")` still matches the sandbox lexically while
+pointing somewhere else, so `strip_prefix` succeeded and the tool cheerfully
+emitted `https://github.com/owner/repo/blob/main/../../../etc/passwd`. Relative
+paths are now component-checked before they are joined; absolute paths are
+resolved and containment-checked against the canonical root instead.
+
+**The SSH port leaked into the web URL.** `ssh://git@git.corp.example:2222/...`
+kept `:2222` in the host, and `https://git.corp.example:2222/...` is not where
+the web UI lives. The port is dropped from the host used for the URL.
+
+**A remote on another forge.** GitLab parses fine, and forcing a refusal would
+have thrown away a correct URL for no safety gain. The tool builds the URL on
+that host and reports `host` in its answer so the model can say so. The failure
+mode that claimed "no GitHub 'origin' remote" was reworded to match.
+
+Live verification: a throw-away git workspace with a GitHub origin (seeded with
+a 1x1 PNG and a notes file), the debug server on 8392, and then the in-app
+browser against `http://127.0.0.1:8392/`. All four kinds 200 with the right
+URLs; the traversal 404s with `'../../../etc/passwd' walks above the repository`;
+`kind=nonsense` 404s with the enum. In the browser: opening `notes.md` revealed
+all three buttons (the buttons hide themselves when the workspace has no
+usable remote, rather than failing on click), a real click on "Copy link"
+delivered `https://github.com/akagikay/Harness/blob/main/Project/notes.md` to
+the clipboard and flipped the label to "Copied", "GitHub" opened the same URL,
+and "Copy repo link" copied `https://github.com/akagikay/Harness`.
+
+## 2. Sending an image back to the user (`send_image`)
+
+"The agent could always *make* a picture - a chart from `bash`, a rendered mock,
+a screenshot from `browser_ui` - but nothing carried it to the person on the
+other side of the screen. The picture stayed a file path in a tool result, and
+the user had to go find it."
+
+`send_image` takes a picture the agent already has, sniffs the bytes, publishes
+it through the artifact channel the UI already renders, and emits the stream
+event so it appears in the conversation next to the agent's own words.
+
+The decisions the security notes shaped:
+
+* **Bytes are sniffed, not trusted by extension.** A `.png` that is really a
+  shell script is refused. SVG is refused outright - it is an image format that
+  can execute script, and the artifact endpoint answers it with a forced
+  download, so accepting it here would break that promise.
+* **The path is canonicalised and must land inside the workspace**, so an
+  absolute path or a `..` that escapes cannot be republished.
+* **A 10 MB cap** keeps one tool call from filling the disk through the copy.
+* **`WorkspaceWrite`, not `ReadOnly`** - it does copy a file into
+  `.harness_artifacts/`, and `create_artifact` (which does the same for text)
+  is `WorkspaceWrite`. Pinning that with a contract test so it cannot be
+  silently downgraded.
+
+Live verification, end to end through the real agent loop: a scripted
+OpenAI-compatible stub on 8411 that answers the first chat request with a
+`send_image` tool call and the second with a final message, the debug server on
+8392 pointed at a git workspace containing `chart.png`. The session history
+shows the whole chain - `ToolCallStarted send_image`, `ArtifactCreated
+kind=image path=.harness_artifacts/chart_1.png`, `ToolCallFinished success`
+with `url=/api/artifacts/chart_1.png`, `SessionCompleted`. The artifact
+endpoint answers `image/png`, 67 bytes, `nosniff`, and an image-only CSP. Then
+in the real browser: reloading the session replayed the history and rendered
+the image inline (`naturalWidth`/`naturalHeight` read back as 1x1 and
+`img.complete === true`, so it really decoded), with the title, the caption,
+and the artifact registered in the Files inspector.
+
+## Known, not a bug
+
+`/api/artifacts/<name>` without `?session_id=` 404s because the artifacts root
+is the operator's sandbox floor while the artifact landed in the session's
+project folder. That is deliberate and pre-existing - `resolve_sandbox`'s own
+doc comment says harness-owned data must not follow the active project - and
+every UI path appends the session id. `create_artifact`'s bare URL has exactly
+the same shape.

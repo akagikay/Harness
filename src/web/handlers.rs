@@ -50,7 +50,7 @@ use crate::plugins::file_ops::is_reparse_point;
 use crate::plugins::custom_tool::{
     custom_tools_dir, delete_custom_tool, save_custom_tool, validate_tool_name, CustomToolSpec,
 };
-use crate::plugins::{is_builtin_tool_name, PluginRegistry};
+use crate::plugins::{is_builtin_tool_name, PluginRegistry, ToolPlugin};
 use crate::state::{AppState, QueuedPrompt};
 
 /// One error body shape for the whole HTTP surface: `{"error": "<message>"}`.
@@ -5800,6 +5800,72 @@ pub async fn get_workspace_tree(
         truncated,
         entries,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceGithubLinkQuery {
+    /// `repo` (the whole repository), `file` (needs `path`), `branch`, or
+    /// `pull_request` (needs `number`).
+    pub kind: Option<String>,
+    /// Path of the file to link, relative to the workspace root.
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    pub end_line: Option<i64>,
+    pub branch: Option<String>,
+    pub number: Option<i64>,
+    pub session_id: Option<String>,
+}
+
+/// `GET /api/workspace/github-link` - the `github_link` tool over HTTP, so the
+/// workspace file viewer can offer "Copy GitHub link" without the agent.
+///
+/// It answers 404 with a plain-language message when the workspace is not a git
+/// checkout or has no GitHub remote: that is a normal state for a scratch
+/// folder, and the UI shows the reason instead of a dead button.
+pub async fn get_workspace_github_link(
+    State(state): State<AppState>,
+    Query(query): Query<WorkspaceGithubLinkQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let plugin = crate::plugins::github_link::GithubLinkPlugin;
+    let sandbox = resolve_browsing_root(&state, query.session_id.as_deref()).await;
+
+    let mut args = serde_json::Map::new();
+    args.insert(
+        "kind".to_string(),
+        serde_json::Value::String(
+            query
+                .kind
+                .clone()
+                .unwrap_or_else(|| "file".to_string())
+                .trim()
+                .to_string(),
+        ),
+    );
+    if let Some(p) = query.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Keep the workspace-relative form the plugin expects: an absolute path
+        // would be re-joined and only still work by accident.
+        args.insert("path".to_string(), serde_json::Value::String(p.to_string()));
+    }
+    if let Some(l) = query.line {
+        args.insert("line".to_string(), serde_json::json!(l));
+    }
+    if let Some(l) = query.end_line {
+        args.insert("end_line".to_string(), serde_json::json!(l));
+    }
+    if let Some(b) = query.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.insert("branch".to_string(), serde_json::Value::String(b.to_string()));
+    }
+    if let Some(n) = query.number {
+        args.insert("number".to_string(), serde_json::json!(n));
+    }
+
+    let raw = plugin
+        .execute(serde_json::Value::Object(args), &sandbox)
+        .await
+        .map_err(|e| ApiError::from((StatusCode::NOT_FOUND, e)))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|_| serde_json::json!({ "url": raw.trim() }));
+    Ok(Json(parsed))
 }
 
 #[derive(Deserialize)]

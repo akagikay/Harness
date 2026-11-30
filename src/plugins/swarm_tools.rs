@@ -175,6 +175,37 @@ async fn record_subagent_output_artifact(
     Some(rel_path)
 }
 
+/// Publish an artifact through the swarm board when the session has one, and
+/// straight to the parent stream when it does not. Extracted from the two
+/// existing call sites so a third one (`send_image`) cannot silently skip the
+/// board. The id is `art_<title-slug>_<seq>`, matching `create_artifact`.
+pub async fn emit_artifact_created(
+    ctx: &SessionToolContext,
+    title: String,
+    kind: String,
+    rel_path: String,
+    preview: String,
+) {
+    let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("art_{}_{}", sanitize_slug(&title, "artifact"), seq);
+    if let Some(sw) = resolve_swarm(ctx).await {
+        let record = sw.add_artifact(id, title, &kind, &rel_path, &preview).await;
+        emit_parent_event(ctx, record.to_event()).await;
+    } else {
+        emit_parent_event(
+            ctx,
+            HarnessEvent::ArtifactCreated {
+                id,
+                title,
+                kind,
+                path: rel_path,
+                preview,
+            },
+        )
+        .await;
+    }
+}
+
 #[derive(Clone)]
 struct SubagentSpec {
     role: String,

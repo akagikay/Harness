@@ -79,6 +79,13 @@ let selectedSnapshotIndex = -1;
 let currentViewerContent = '';
 let currentViewerIsMarkdown = false;
 let currentViewerPreviewMd = false;
+// The workspace-relative path of the file open in the viewer, kept so the
+// GitHub-link buttons know what to ask about (and hide themselves when the
+// workspace is not a git checkout with a GitHub remote).
+let currentViewerPath = '';
+// Cached GitHub link for the open file, so the buttons answer instantly and the
+// "not a repo" state is discovered once, not on every click.
+let currentGithubFileUrl = null;
 
 // DOM Elements
 const streamScrollArea = document.getElementById('stream-scroll-area');
@@ -184,6 +191,9 @@ const fileViewerBody = document.getElementById('file-viewer-body');
 const btnToggleMdPreview = document.getElementById('btn-toggle-md-preview');
 const btnCopyViewerFile = document.getElementById('btn-copy-viewer-file');
 const btnCloseFileViewer = document.getElementById('btn-close-file-viewer');
+const btnGithubFileLink = document.getElementById('btn-github-file-link');
+const btnOpenGithubFile = document.getElementById('btn-open-github-file');
+const btnGithubRepoLink = document.getElementById('btn-github-repo-link');
 
 // Image Lightbox Elements
 const imageLightboxModal = document.getElementById('image-lightbox-modal');
@@ -1872,6 +1882,30 @@ document.addEventListener('DOMContentLoaded', () => {
         btnToggleMdPreview.addEventListener('click', () => {
             currentViewerPreviewMd = !currentViewerPreviewMd;
             renderFileViewerContent();
+        });
+    }
+
+    // GitHub links. The server answers 404 with a plain-language message when
+    // the workspace is not a git checkout or has no GitHub remote, so the
+    // buttons hide themselves in that case instead of failing on click.
+    if (btnGithubFileLink) {
+        btnGithubFileLink.addEventListener('click', async () => {
+            const url = await fetchGithubFileLink();
+            if (!url) return;
+            copyTextWithFeedback(url, btnGithubFileLink, 'Copy link');
+        });
+    }
+    if (btnOpenGithubFile) {
+        btnOpenGithubFile.addEventListener('click', async () => {
+            const url = await fetchGithubFileLink();
+            if (url) window.open(url, '_blank', 'noopener');
+        });
+    }
+    if (btnGithubRepoLink) {
+        btnGithubRepoLink.addEventListener('click', async () => {
+            const link = await fetchGithubRepoLink();
+            if (!link || !link.url) return;
+            copyTextWithFeedback(link.url, btnGithubRepoLink, 'Copy repo link');
         });
     }
 
@@ -3885,6 +3919,7 @@ async function openWorkspaceFile(path) {
                 : (data.content || '');
             showFileInViewer(data.path || path, data.language || 'text', content);
         }
+        refreshGithubLinkButtons();
         return true;
     } catch (_) {
         return false;
@@ -3896,6 +3931,8 @@ function showFileInViewer(path, language, content) {
     currentViewerContent = content || '';
     currentViewerIsMarkdown = language === 'markdown' || String(path).toLowerCase().endsWith('.md');
     currentViewerPreviewMd = currentViewerIsMarkdown;
+    currentViewerPath = path || '';
+    currentGithubFileUrl = null;
 
     if (fileViewerPath) fileViewerPath.textContent = path;
     if (fileViewerLang) fileViewerLang.textContent = language || 'text';
@@ -3919,6 +3956,68 @@ function renderFileViewerContent() {
     if (btnToggleMdPreview) {
         btnToggleMdPreview.textContent = currentViewerPreviewMd ? 'Raw' : 'Preview';
     }
+}
+
+// --- GitHub links for the workspace file viewer ---------------------------
+// One GET per kind. `null` means "no answer" (not a repo, no remote, offline):
+// the caller hides its button rather than showing a broken action.
+async function fetchGithubLink(params) {
+    try {
+        const qs = new URLSearchParams();
+        Object.entries(params || {}).forEach(([k, v]) => {
+            if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+        });
+        if (currentSessionId) qs.set('session_id', currentSessionId);
+        const res = await fetch(`/api/workspace/github-link?${qs.toString()}`);
+        if (!res.ok) return null;
+        const data = await res.json();
+        return (data && data.url) ? data : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function fetchGithubRepoLink() {
+    return await fetchGithubLink({ kind: 'repo' });
+}
+
+async function fetchGithubFileLink() {
+    if (currentGithubFileUrl) return currentGithubFileUrl;
+    if (!currentViewerPath) return null;
+    const link = await fetchGithubLink({ kind: 'file', path: currentViewerPath });
+    if (!link || !link.url) return null;
+    currentGithubFileUrl = link.url;
+    return link;
+}
+
+// Ask the server once whether this workspace can produce a GitHub link at all,
+// and show or hide the three buttons accordingly. Called when a file is opened.
+async function refreshGithubLinkButtons() {
+    const repo = await fetchGithubRepoLink();
+    const hasRepo = !!(repo && repo.url);
+    if (btnGithubRepoLink) btnGithubRepoLink.classList.toggle('hidden', !hasRepo);
+    if (!hasRepo) {
+        if (btnGithubFileLink) btnGithubFileLink.classList.add('hidden');
+        if (btnOpenGithubFile) btnOpenGithubFile.classList.add('hidden');
+        return;
+    }
+    if (btnGithubFileLink) btnGithubFileLink.classList.remove('hidden');
+    if (btnOpenGithubFile) btnOpenGithubFile.classList.remove('hidden');
+    // Warm the file link so the first click is instant and a non-tracked file
+    // (an output, a build product) is detected before the user clicks.
+    await fetchGithubFileLink();
+}
+
+function copyTextWithFeedback(text, btn, originalLabel) {
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(() => {
+        if (!btn) return;
+        const orig = originalLabel || btn.textContent;
+        btn.textContent = '\u2713 Copied';
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+    }).catch(() => {
+        showToast('Could not copy to the clipboard', 'error');
+    });
 }
 
 // ==========================================================================
@@ -7862,6 +7961,42 @@ function handleSubagentCompleted(data) {
 
 function handleArtifactCreated(data, isReplay) {
     addArtifactRecord(data, true);
+
+    // An image the agent sent back to the user is the one artifact the user
+    // wants to SEE, not a row to click: render it inline in the conversation.
+    // (Firefox/Chrome both re-request the URL; the artifact endpoint serves it
+    // with an image CSP and nosniff, so it renders and cannot run script.)
+    if (data && data.kind === 'image' && data.path) {
+        const rawName = String(data.path).split(/[\\/]/).pop();
+        const src = appendSessionQuery(`/api/artifacts/${encodeURIComponent(rawName)}`);
+        const card = document.createElement('div');
+        card.className = 'sent-image-card';
+        const img = document.createElement('img');
+        img.className = 'sent-image-thumb';
+        img.src = src;
+        img.alt = data.title || 'Image sent by the agent';
+        img.loading = 'lazy';
+        img.addEventListener('click', () => openImageLightbox(src, data.title || 'Sent image'));
+        img.addEventListener('error', () => { card.remove(); });
+        const meta = document.createElement('div');
+        meta.className = 'sent-image-meta';
+        const title = document.createElement('span');
+        title.className = 'sent-image-title';
+        title.textContent = data.title || 'Image';
+        meta.appendChild(title);
+        if (data.preview && data.preview !== data.title) {
+            const caption = document.createElement('span');
+            caption.className = 'sent-image-caption';
+            caption.textContent = data.preview;
+            meta.appendChild(caption);
+        }
+        card.appendChild(img);
+        card.appendChild(meta);
+        streamContainer.appendChild(card);
+        if (!isReplay) openInspector('workspace', true);
+        scrollToBottom(true);
+        return;
+    }
 
     const card = document.createElement('div');
     card.className = 'artifact-stream-card';

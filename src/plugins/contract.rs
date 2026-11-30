@@ -207,6 +207,11 @@ impl ToolFieldSpec {
         Self::new(name, FieldType::Object, description, false, "")
     }
 
+    pub fn with_enum_values(mut self, values: Vec<String>) -> Self {
+        self.enum_values = Some(values);
+        self
+    }
+
     pub fn with_default(mut self, default: Value) -> Self {
         self.default = Some(default);
         self

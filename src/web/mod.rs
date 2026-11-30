@@ -90,6 +90,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/artifacts/*path", get(handlers::get_artifact))
         .route("/api/workspace/tree", get(handlers::get_workspace_tree))
         .route("/api/workspace/file", get(handlers::get_workspace_file))
+        .route(
+            "/api/workspace/github-link",
+            get(handlers::get_workspace_github_link),
+        )
         .route("/api/skills", get(handlers::list_skills).post(handlers::save_skill))
         .route("/api/skills/:name", delete(handlers::delete_skill))
         .route("/api/filesystem/browse", get(handlers::browse_filesystem))
@@ -195,6 +199,10 @@ pub fn build_server_router(state: AppState) -> Router {
         .route("/api/tools/:name/validate", post(handlers::validate_tool_args))
         .route("/api/workspace/tree", get(handlers::get_workspace_tree))
         .route("/api/workspace/file", get(handlers::get_workspace_file))
+        .route(
+            "/api/workspace/github-link",
+            get(handlers::get_workspace_github_link),
+        )
         .route("/api/filesystem/browse", get(handlers::browse_filesystem))
         .route("/api/filesystem/mkdir", post(handlers::create_directory))
         .route("/api/filesystem/rename", post(handlers::rename_path))
