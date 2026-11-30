@@ -385,6 +385,54 @@ pub struct OrchestratorConfig {
 /// Canonical ordering of reasoning-effort levels, least to most intensive.
 pub const REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high"];
 
+/// Automatically resume a turn that ended abnormally.
+///
+/// The default is OFF: a silent retry loop that nobody asked for is worse than a
+/// visible failure with a Continue button. When it is on, the delay before each
+/// retry grows exponentially (`initial_delay_secs * backoff_factor^(attempt-1)`,
+/// clamped to `max_delay_secs`), and `max_attempts` caps how many times one turn
+/// is retried before it stays failed and waits for the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoContinueConfig {
+    pub enabled: bool,
+    /// Retries allowed per failed turn, before it gives up and waits for a human.
+    pub max_attempts: u32,
+    /// Delay before the first automatic retry.
+    pub initial_delay_secs: f64,
+    /// Multiplier per attempt (2.0 doubles the wait each time).
+    pub backoff_factor: f64,
+    /// Ceiling on any single delay, so a long chain never waits an hour.
+    pub max_delay_secs: f64,
+}
+
+impl Default for AutoContinueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts: 5,
+            initial_delay_secs: 2.0,
+            backoff_factor: 2.0,
+            max_delay_secs: 120.0,
+        }
+    }
+}
+
+impl AutoContinueConfig {
+    /// Delay before the given (1-based) attempt, already clamped.
+    pub fn delay_for_attempt(&self, attempt: u32) -> f64 {
+        if attempt <= 1 {
+            return self.initial_delay_secs.max(0.0);
+        }
+        let n = (attempt - 1).min(20) as i32;
+        let grown = self.initial_delay_secs * self.backoff_factor.powf(n as f64);
+        if !grown.is_finite() {
+            return self.max_delay_secs.max(0.0);
+        }
+        grown.min(self.max_delay_secs).max(0.0)
+    }
+}
+
 /// Normalize an effort label to a canonical level, or `None` when unknown.
 pub fn normalize_reasoning_level(raw: &str) -> Option<&'static str> {
     let v = raw.trim().to_ascii_lowercase().replace('-', "_");
@@ -850,6 +898,9 @@ pub struct HarnessConfig {
     pub memory: MemoryConfig,
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
+    /// Automatically resume a turn that ended abnormally.
+    #[serde(default)]
+    pub auto_continue: AutoContinueConfig,
     #[serde(default = "default_servers")]
     pub servers: Vec<ServerNodeConfig>,
     #[serde(default = "default_active_server_id")]
@@ -950,6 +1001,24 @@ fn env_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Read a numeric env override, falling back when it is absent or unparseable
+/// (an unparseable value is never allowed to become 0 and silently disable a
+/// feature). `min` guards the lower bound so a typo cannot produce an
+/// out-of-range value.
+fn env_f64(name: &str, default: f64) -> f64 {
+    match std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        _ => default,
+    }
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    match std::env::var(name).ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(v) if v > 0 => v,
+        _ => default,
+    }
+}
+
 /// True when the harness can actually reach a model with the stored config.
 ///
 /// The wizard (and the "No model provider configured" guard) must look at every
@@ -1023,6 +1092,16 @@ impl Default for HarnessConfig {
             skills_dirs: Vec::new(),
             memory: MemoryConfig::default(),
             orchestrator: OrchestratorConfig::default(),
+            auto_continue: AutoContinueConfig {
+                // Env overrides so a headless or scripted run (and a test) can
+                // switch retries on without editing the config payload.
+                enabled: env_truthy("HARNESS_AUTO_CONTINUE"),
+                max_attempts: env_u32("HARNESS_AUTO_CONTINUE_ATTEMPTS", 5),
+                initial_delay_secs: env_f64("HARNESS_AUTO_CONTINUE_INITIAL", 2.0),
+                backoff_factor: env_f64("HARNESS_AUTO_CONTINUE_FACTOR", 2.0),
+                max_delay_secs: env_f64("HARNESS_AUTO_CONTINUE_MAX_DELAY", 120.0),
+                ..Default::default()
+            },
             servers: default_servers(),
             active_server_id: default_active_server_id(),
             server_identity: String::new(),

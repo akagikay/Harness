@@ -77,6 +77,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/:id/events", get(handlers::stream_session_events))
         .route("/api/sessions/:id/history", get(handlers::get_session_history))
         .route("/api/sessions/:id/stop", post(handlers::stop_session))
+        .route("/api/sessions/:id/continue", post(handlers::continue_session_turn))
         .route("/api/sessions/:id/compact", post(handlers::compact_session))
         .route("/api/sessions/:id/message", post(handlers::send_session_message))
         .route("/api/sessions/:id/queue", get(handlers::get_session_queue))

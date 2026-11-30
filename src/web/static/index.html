@@ -766,6 +766,37 @@
                             </div>
                         </div>
 
+                        <div class="settings-pref-card">
+                            <div class="settings-pref-meta">
+                                <span class="settings-pref-title">Auto-Continue on Error</span>
+                                <span class="settings-pref-desc">Resume a turn that ended abnormally, with an exponential backoff between attempts. Nothing is added to the conversation history.</span>
+                            </div>
+                            <div class="settings-inline-toggle">
+                                <input type="checkbox" id="cfg-auto-continue-enabled">
+                                <label for="cfg-auto-continue-enabled">Enable automatic retries</label>
+                            </div>
+                        </div>
+
+                        <div class="form-grid" id="cfg-auto-continue-fields">
+                            <div class="form-group">
+                                <label for="cfg-auto-continue-attempts">Max Attempts per Turn</label>
+                                <input type="number" id="cfg-auto-continue-attempts" class="form-input" min="1" max="20" step="1" value="5">
+                            </div>
+                            <div class="form-group">
+                                <label for="cfg-auto-continue-initial">Initial Delay (seconds)</label>
+                                <input type="number" id="cfg-auto-continue-initial" class="form-input" min="0" max="600" step="0.5" value="2">
+                            </div>
+                            <div class="form-group">
+                                <label for="cfg-auto-continue-factor">Backoff Factor</label>
+                                <input type="number" id="cfg-auto-continue-factor" class="form-input" min="1" max="10" step="0.25" value="2">
+                            </div>
+                            <div class="form-group">
+                                <label for="cfg-auto-continue-max-delay">Max Delay (seconds)</label>
+                                <input type="number" id="cfg-auto-continue-max-delay" class="form-input" min="1" max="3600" step="1" value="120">
+                            </div>
+                        </div>
+                        <div class="settings-pref-desc" id="cfg-auto-continue-preview" style="margin-top:-6px;"></div>
+
                         <div class="form-grid">
                             <div class="form-group">
                                 <label for="cfg-max-context-tokens">Max Context Tokens <span id="cfg-max-context-auto-hint" class="badge-auto-ctx">Auto</span></label>

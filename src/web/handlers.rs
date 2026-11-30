@@ -762,6 +762,9 @@ pub fn spawn_session_turn(
                         break;
                     }
 
+                    // A turn that ran to completion ends any retry chain: the next failure starts
+                    // its backoff from the beginning, not from where this one ended.
+                    state.reset_auto_continue_attempts(&session_id).await;
                     state.update_session_status(&session_id, "completed").await;
 
                     // Catch any prompt enqueued in the tiny window between pop_queued_prompt and update_session_status
@@ -799,6 +802,9 @@ pub fn spawn_session_turn(
                                 fatal: true,
                             })
                             .await;
+                        // Auto-continue (opt-in): schedule the same resume the
+                        // Continue button performs, after an exponential delay.
+                        maybe_schedule_auto_continue(state.clone(), session_id.clone());
                     }
                     break;
                 }
@@ -815,11 +821,127 @@ pub fn spawn_session_turn(
                                 fatal: true,
                             })
                             .await;
+                        maybe_schedule_auto_continue(state.clone(), session_id.clone());
                     }
                     break;
                 }
             }
         }
+    });
+}
+
+/// Opt-in automatic retry of a turn that ended abnormally.
+///
+/// Opt-in automatic retry of a turn that ended abnormally.
+///
+/// The same resume the Continue button drives (a `/continue` directive with no
+/// user message), scheduled after an exponential backoff so a provider outage
+/// does not become a tight retry loop. It is a no-op when auto-continue is off,
+/// when the session has exhausted its attempts, or when the session is no longer
+/// there - and it always announces what it is about to do, because a silent
+/// retry looks identical to a hung agent.
+fn maybe_schedule_auto_continue(state: AppState, session_id: String) {
+    tokio::spawn(async move {
+        let cfg = { state.config.read().await.clone() };
+        let ac = cfg.auto_continue.clone();
+        drop(cfg);
+        if !ac.enabled {
+            return;
+        }
+        // One attempt at a time: if the turn somehow started again on its own,
+        // do not pile a second retry on top of it.
+        let running = {
+            let lock = state.sessions.read().await;
+            lock.get(&session_id).map(|s| s.status == "running").unwrap_or(false)
+        };
+        if running {
+            return;
+        }
+        let attempt = match state.take_auto_continue_attempt(&session_id).await {
+            Some(n) => n,
+            None => {
+                // The turn's mpsc receiver is dropped by the time this runs, so announcing
+                // through it is silent - the user sees nothing. The session event
+                // bus persists AND broadcasts, which is what a retry needs.
+                state
+                    .emit_session_event(
+                        &session_id,
+                        HarnessEvent::Warning {
+                            message: format!(
+                                "Auto-continue gave up after {} attempts; press Continue to run this turn yourself.",
+                                ac.max_attempts
+                            ),
+                        },
+                    )
+                    .await;
+                return;
+            }
+        };
+        let wait = ac.delay_for_attempt(attempt);
+        state
+            .emit_session_event(
+                &session_id,
+                HarnessEvent::Warning {
+                    message: format!(
+                        "Turn failed. Auto-continue attempt {} of {} in {:.1}s.",
+                        attempt, ac.max_attempts, wait
+                    ),
+                },
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+        if !state.ensure_session_loaded(&session_id).await {
+            return;
+        }
+        let running = {
+            let lock = state.sessions.read().await;
+            lock.get(&session_id).map(|s| s.status == "running").unwrap_or(false)
+        };
+        if running {
+            return;
+        }
+        let use_mock = { state.config.read().await.mock_mode };
+        let Some((bcast_tx, cancel_notify, project_id)) =
+            state.reset_cancel_notify(&session_id).await
+        else {
+            return;
+        };
+        let Some((turn_id, prior_messages, steer_inbox)) = state
+            .begin_turn_with_command_and_attachments(
+                &session_id,
+                "",
+                Vec::new(),
+                Some("continue"),
+                None,
+            )
+            .await
+        else {
+            return;
+        };
+        state
+            .emit_session_event(
+                &session_id,
+                HarnessEvent::Warning {
+                    message: format!(
+                        "Auto-continue attempt {} of {} running now.",
+                        attempt, ac.max_attempts
+                    ),
+                },
+            )
+            .await;
+        let _ = turn_id;
+        spawn_session_turn(
+            state,
+            session_id,
+            "Continue the interrupted turn.".to_string(),
+            Vec::new(),
+            project_id,
+            prior_messages,
+            steer_inbox,
+            bcast_tx,
+            cancel_notify,
+            use_mock,
+        );
     });
 }
 
@@ -3608,6 +3730,64 @@ pub async fn send_session_message(
         id,
         runner_task,
         payload.attachments,
+        project_id,
+        prior_messages,
+        steer_inbox,
+        bcast_tx,
+        cancel_notify,
+        use_mock,
+    );
+
+    Ok(Json(serde_json::json!({
+        "status": "running",
+        "turn_id": turn_id
+    })))
+}
+
+/// `POST /api/sessions/:id/continue` - resume a turn that ended abnormally.
+///
+/// The requirement this implements: "clicking it regenerates the turn and keeps
+/// continuing without adding anything additional to the message history". So:
+/// no `UserMessage` is recorded, nothing is appended to the visible transcript
+/// except a labelled directive, and the loop resumes from the same `llm_messages`
+/// the failed turn left behind. It is the `/continue` slash directive driven
+/// with an empty prompt, which `begin_turn_*` treats as command-only.
+pub async fn continue_session_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.ensure_session_loaded(&id).await {
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+    }
+
+    let is_running = {
+        let lock = state.sessions.read().await;
+        lock.get(&id).map(|s| s.status == "running").unwrap_or(false)
+    };
+    if is_running {
+        return Err(ApiError::from((            StatusCode::CONFLICT,
+            "That session is already running - wait for the current turn to finish.".to_string(),)));
+    }
+
+    let conf = { state.config.read().await.clone() };
+    let use_mock = conf.mock_mode;
+
+    let (bcast_tx, cancel_notify, project_id) = state
+        .reset_cancel_notify(&id)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
+    // Empty prompt + a command => command-only: a SystemCommand directive, no
+    // UserMessage, and a TurnCheckpoint whose prompt is the directive itself.
+    let (turn_id, prior_messages, steer_inbox) = state
+        .begin_turn_with_command_and_attachments(&id, "", Vec::new(), Some("continue"), None)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
+
+    spawn_session_turn(
+        state,
+        id,
+        "Continue the interrupted turn.".to_string(),
+        Vec::new(),
         project_id,
         prior_messages,
         steer_inbox,

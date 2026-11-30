@@ -466,6 +466,12 @@ const cfgAutoCompactPct = document.getElementById('cfg-auto-compact-pct');
 const cfgPreserveRecent = document.getElementById('cfg-preserve-recent');
 const cfgPruneToolBytes = document.getElementById('cfg-prune-tool-bytes');
 const cfgMaxToolRetries = document.getElementById('cfg-max-tool-retries');
+const cfgAutoContinueEnabled = document.getElementById('cfg-auto-continue-enabled');
+const cfgAutoContinueAttempts = document.getElementById('cfg-auto-continue-attempts');
+const cfgAutoContinueInitial = document.getElementById('cfg-auto-continue-initial');
+const cfgAutoContinueFactor = document.getElementById('cfg-auto-continue-factor');
+const cfgAutoContinueMaxDelay = document.getElementById('cfg-auto-continue-max-delay');
+const cfgAutoContinuePreview = document.getElementById('cfg-auto-continue-preview');
 const cfgEnableWorkingMemory = document.getElementById('cfg-enable-working-memory');
 const cfgSummarizeCompactedTurns = document.getElementById('cfg-summarize-compacted-turns');
 const cfgVoiceActivityDetection = document.getElementById('cfg-voice-activity-detection');
@@ -2271,6 +2277,13 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
+    // Auto-continue: keep the preview honest as the numbers change.
+    [cfgAutoContinueEnabled, cfgAutoContinueAttempts, cfgAutoContinueInitial,
+     cfgAutoContinueFactor, cfgAutoContinueMaxDelay].forEach(el => {
+        if (!el) return;
+        el.addEventListener('input', updateAutoContinuePreview);
+        el.addEventListener('change', updateAutoContinuePreview);
+    });
     if (cfgAutoSkillRouter) {
         cfgAutoSkillRouter.addEventListener('change', () => {
             if (currentConfig) {
@@ -5588,7 +5601,10 @@ async function submitPromptText(rawTask, clearInput = false) {
                         activeTurnId = Number(data.turn_id);
                         if (optBubble) upgradeUserBubbleTurnId(optBubble, data.turn_id);
                     } else if (data.status === 'queued') {
-                        if (optBubble && optBubble.parentNode) optBubble.remove();
+                        // The server accepted it: KEEP the bubble and badge it as
+                        // queued. It is upgraded to a real turn below when the
+                        // prompt is dequeued.
+                        markUserBubbleQueued(optBubble);
                         queuedPrompts = Array.isArray(data.queue) ? data.queue : queuedPrompts;
                         renderQueuedPromptsTray();
                     }
@@ -6109,6 +6125,7 @@ const BUILTIN_SLASH_OPTIONS = [
     { name: '/browser', label: 'Browser UI Audit', desc: 'Audit UI with browser_ui screenshot & DOM check', iconKey: 'browser' },
     { name: '/summarize', label: 'Summarize Changes', desc: 'Summarize active workspace changes', iconKey: 'summarize' },
     { name: '/condense', label: 'Condense into Skill', desc: 'Condense this session workflow into a reusable skill', iconKey: 'skill' },
+    { name: '/rsi', label: 'Recursive Self-Improvement', desc: 'Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources', iconKey: 'review' },
     { name: '/clear', label: 'Clear Session', desc: 'Reset conversation history and canvas', iconKey: 'clear' }
 ];
 
@@ -6408,6 +6425,44 @@ function upgradeUserBubbleTurnId(bubble, turnId) {
     if (!bubble) return;
     if (turnId) bubble.dataset.turnId = String(turnId);
     delete bubble.dataset.optimistic;
+    // It is no longer merely optimistic: it is a real turn (or a real queued
+    // item the server accepted). The "queued" badge goes if present.
+    clearUserBubbleQueuedBadge(bubble);
+}
+
+/// Show that a message the user sent is waiting in the queue rather than
+/// running. Removing the bubble here was the bug: the user's own words vanished
+/// from the transcript whenever a follow-up landed in the race between the UI
+/// going idle and the server finishing its turn, and the only trace left was a
+/// tray they had no reason to open.
+function markUserBubbleQueued(bubble) {
+    if (!bubble) return;
+    bubble.dataset.queued = '1';
+    if (bubble.querySelector('.user-msg-queued-badge')) return;
+    const badge = document.createElement('div');
+    badge.className = 'user-msg-queued-badge';
+    badge.textContent = 'Queued - runs next';
+    const content = bubble.querySelector('.user-msg-content');
+    if (content && content.parentNode) {
+        content.parentNode.insertBefore(badge, content.nextSibling);
+    } else {
+        bubble.appendChild(badge);
+    }
+}
+
+function clearUserBubbleQueuedBadge(bubble) {
+    if (!bubble) return;
+    delete bubble.dataset.queued;
+    const badge = bubble.querySelector('.user-msg-queued-badge');
+    if (badge) badge.remove();
+}
+
+/// Find the optimistic (not yet turn-id'd) bubble whose text matches, so an
+/// event about this message can upgrade the right element.
+function findOptimisticUserBubble(text) {
+    const opt = streamContainer.querySelector('.user-msg-bubble[data-optimistic="1"]');
+    if (opt && (opt.dataset.rawText || '').trim() === (text || '').trim()) return opt;
+    return null;
 }
 
 function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
@@ -6422,6 +6477,13 @@ function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
     if (opt && (opt.dataset.rawText || '').trim() === (content || '').trim()) {
         upgradeUserBubbleTurnId(opt, turnId);
         return opt;
+    }
+    // A queued message that has now run: the bubble may exist without the
+    // optimistic marker if the queue came back from a fetch.
+    const queuedBubble = streamContainer.querySelector('.user-msg-bubble[data-queued="1"]');
+    if (queuedBubble && (queuedBubble.dataset.rawText || '').trim() === (content || '').trim()) {
+        upgradeUserBubbleTurnId(queuedBubble, turnId);
+        return queuedBubble;
     }
     return appendUserMessage(content, turnId, false, attachments);
 }
@@ -6884,6 +6946,10 @@ function handleHarnessEvent(event, isReplay = false) {
                     queuedPrompts.push({ id: qid, content: data.content || '' });
                     renderQueuedPromptsTray();
                 }
+                // The same message the optimistic bubble is showing: badge it so
+                // the user still sees their own words in the transcript.
+                const queuedBubble = findOptimisticUserBubble(data.content || '');
+                if (queuedBubble) markUserBubbleQueued(queuedBubble);
             }
             break;
 
@@ -6894,6 +6960,10 @@ function handleHarnessEvent(event, isReplay = false) {
                     queuedPrompts = queuedPrompts.filter(q => (q.id || q.queue_id) !== qid);
                     renderQueuedPromptsTray();
                 }
+                // It is running now: drop the queued badge from its bubble. The
+                // UserMessage event that follows will stamp the real turn id.
+                const dequeuedBubble = streamContainer.querySelector('.user-msg-bubble[data-queued="1"]');
+                if (dequeuedBubble) clearUserBubbleQueuedBadge(dequeuedBubble);
             }
             break;
 
@@ -8227,9 +8297,11 @@ function finishSessionWithError(message, isReplay = false) {
     const footerBar = document.createElement('div');
     footerBar.className = 'msg-footer-bar msg-footer-bar-error';
     footerBar.innerHTML = isReplay
-        ? `<span>Task failed</span>`
-        : `<span>Task failed</span><span>&#183;</span><span>just now</span>`;
+        ? `<span>Task failed</span><button type="button" class="msg-footer-btn msg-footer-continue" data-action="continue">Continue turn</button>`
+        : `<span>Task failed</span><span>&#183;</span><span>just now</span><button type="button" class="msg-footer-btn msg-footer-continue" data-action="continue">Continue turn</button>`;
     streamContainer.appendChild(footerBar);
+    const continueBtn = footerBar.querySelector('[data-action="continue"]');
+    if (continueBtn) continueBtn.addEventListener('click', () => continueFailedTurn(continueBtn));
     if (!isReplay) {
         updateComposerReadiness();
         if (swarmCoordinator) swarmCoordinator.status = 'failed';
@@ -8265,8 +8337,31 @@ function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
     }
 }
 
+/// Resume a turn that ended abnormally. The server re-runs the loop from the
+/// existing conversation with NO new user message, so the visible transcript
+/// gains only the directive that says the agent is continuing - never a fake
+/// user turn, and never a duplicate of the original request.
+async function continueFailedTurn(btn) {
+    if (!currentSessionId) return;
+    if (btn) { btn.disabled = true; btn.textContent = 'Continuing...'; }
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/continue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        // The turn is live: the existing event stream carries its directive and
+        // every subsequent event, so nothing needs to be appended by hand.
+        setSessionRunning(true);
+        if (btn) btn.remove();
+    } catch (err) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Continue turn'; }
+        showToast('Could not continue that turn: ' + err.message, 'error');
+    }
+}
+
 function appendSystemError(msg) {
-    const el = document.createElement('div');
     el.className = 'code-block-card';
     el.style.borderColor = 'var(--accent-red)';
     el.innerHTML = `
@@ -10609,6 +10704,7 @@ async function loadConfig() {
         if (cfgPreserveRecent) cfgPreserveRecent.value = mem.preserve_recent_messages ?? 8;
         if (cfgPruneToolBytes) cfgPruneToolBytes.value = mem.prune_tool_outputs_over_bytes ?? 2048;
         if (cfgMaxToolRetries) cfgMaxToolRetries.value = mem.max_tool_retries ?? 3;
+        loadAutoContinueUi(currentConfig.auto_continue || {});
         if (cfgEnableWorkingMemory) cfgEnableWorkingMemory.checked = mem.enable_working_memory !== false;
         if (cfgSummarizeCompactedTurns) cfgSummarizeCompactedTurns.checked = mem.summarize_compacted_turns !== false;
         if (cfgVoiceActivityDetection) cfgVoiceActivityDetection.checked = Boolean(currentConfig.voice_activity_detection);
@@ -10677,6 +10773,38 @@ async function loadConfig() {
         fetchRemoteModels();
         probeAllServers();
     } catch (_) {}
+}
+
+/// Populate the auto-continue form from the stored config.
+function loadAutoContinueUi(cfg) {
+    const c = cfg || {};
+    if (cfgAutoContinueEnabled) cfgAutoContinueEnabled.checked = c.enabled === true;
+    if (cfgAutoContinueAttempts) cfgAutoContinueAttempts.value = c.max_attempts ?? 5;
+    if (cfgAutoContinueInitial) cfgAutoContinueInitial.value = c.initial_delay_secs ?? 2;
+    if (cfgAutoContinueFactor) cfgAutoContinueFactor.value = c.backoff_factor ?? 2;
+    if (cfgAutoContinueMaxDelay) cfgAutoContinueMaxDelay.value = c.max_delay_secs ?? 120;
+    updateAutoContinuePreview();
+}
+
+/// Show the schedule the numbers actually produce, so the backoff is legible
+/// instead of a formula the user has to trust.
+function updateAutoContinuePreview() {
+    if (!cfgAutoContinuePreview) return;
+    if (cfgAutoContinueEnabled && !cfgAutoContinueEnabled.checked) {
+        cfgAutoContinuePreview.textContent = 'Off - a failed turn waits for you to press Continue.';
+        return;
+    }
+    const attempts = Math.max(1, Math.min(20, parseInt(cfgAutoContinueAttempts?.value, 10) || 5));
+    const initial = Math.max(0, Math.min(600, parseFloat(cfgAutoContinueInitial?.value) || 2));
+    const factor = Math.max(1, Math.min(10, parseFloat(cfgAutoContinueFactor?.value) || 2));
+    const maxDelay = Math.max(1, Math.min(3600, parseFloat(cfgAutoContinueMaxDelay?.value) || 120));
+    const waits = [];
+    for (let n = 1; n <= attempts; n++) {
+        const raw = n === 1 ? initial : initial * Math.pow(factor, n - 1);
+        waits.push(Math.min(maxDelay, raw).toFixed(1) + 's');
+    }
+    cfgAutoContinuePreview.textContent = 'Retry delays: ' + waits.join(', ') +
+        ' (nothing is added to the conversation history).';
 }
 
 // ==========================================================================
@@ -11424,6 +11552,24 @@ async function saveConfig() {
     const prevMem = currentConfig.memory || {};
     const autoDetectCtx = cfgAutoDetectContext ? !!cfgAutoDetectContext.checked : (prevMem.auto_detect_context !== false);
     const parsedRetries = cfgMaxToolRetries ? parseInt(cfgMaxToolRetries.value, 10) : NaN;
+    // Auto-continue: read from the form when it exists, keep the stored value
+    // otherwise, so a config round-trip never silently drops the setting.
+    const prevAc = currentConfig.auto_continue || {};
+    currentConfig.auto_continue = {
+        enabled: cfgAutoContinueEnabled ? !!cfgAutoContinueEnabled.checked : !!prevAc.enabled,
+        max_attempts: cfgAutoContinueAttempts
+            ? Math.max(1, Math.min(20, parseInt(cfgAutoContinueAttempts.value, 10) || 5))
+            : (prevAc.max_attempts ?? 5),
+        initial_delay_secs: cfgAutoContinueInitial
+            ? Math.max(0, Math.min(600, parseFloat(cfgAutoContinueInitial.value) || 2))
+            : (prevAc.initial_delay_secs ?? 2),
+        backoff_factor: cfgAutoContinueFactor
+            ? Math.max(1, Math.min(10, parseFloat(cfgAutoContinueFactor.value) || 2))
+            : (prevAc.backoff_factor ?? 2),
+        max_delay_secs: cfgAutoContinueMaxDelay
+            ? Math.max(1, Math.min(3600, parseFloat(cfgAutoContinueMaxDelay.value) || 120))
+            : (prevAc.max_delay_secs ?? 120)
+    };
     currentConfig.memory = {
         auto_detect_context: autoDetectCtx,
         max_context_tokens: cfgMaxContextTokens ? (parseInt(cfgMaxContextTokens.value, 10) || 128000) : (prevMem.max_context_tokens ?? 128000),

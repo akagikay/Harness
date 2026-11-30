@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use super::contract::{
     OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
@@ -315,9 +316,26 @@ impl SendImagePlugin {
             ));
         }
 
-        let bytes = fs::read(&resolved)
+        // Read only what the cap allows, then cap again on what actually
+        // arrived. The metadata check above is a cheap early refusal, not the
+        // guarantee: a file that grows between the two calls (or one that was
+        // swapped in) must not be able to pull an unbounded amount into memory
+        // on a "10 MB" tool.
+        let file = fs::File::open(&resolved)
             .await
             .map_err(|e| format!("Failed to read '{}': {}", raw, e))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_SEND_IMAGE_BYTES as usize));
+        let mut reader = file.take(MAX_SEND_IMAGE_BYTES + 1);
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| format!("Failed to read '{}': {}", raw, e))?;
+        if bytes.len() as u64 > MAX_SEND_IMAGE_BYTES {
+            return Err(format!(
+                "That image is larger than the {} MB limit for sending.",
+                MAX_SEND_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
         let (ext, mime) = sniff_image(&bytes).ok_or_else(|| {
             "That file is not an image this tool can send (PNG, JPEG, GIF, WebP or BMP). \
              SVG is deliberately not accepted: it can carry script."

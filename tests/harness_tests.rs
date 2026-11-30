@@ -10344,3 +10344,47 @@ async fn test_github_link_builds_a_file_url_from_the_live_repo() {
 
     let _ = tokio::fs::remove_dir_all(&temp).await;
 }
+/// Round 14 self-review: the image sniffers run over bytes the agent chose, so a
+/// panic there takes the whole session's turn down. A panic in a plugin is a
+/// denial of service, and the JPEG marker walker indexes near the end of the
+/// buffer, so this is exercised rather than argued about.
+#[test]
+fn test_send_image_header_parsing_never_panics_on_adversarial_bytes() {
+    // Deterministic xorshift so the failure is reproducible.
+    let mut seed: u64 = 0x2545F4914F6CDD1D;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..20000 {
+        let len = (next() % 64) as usize;
+        let mut bytes: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+        let prefix: &[u8] = match next() % 6 {
+            0 => &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            1 => &[0xFF, 0xD8, 0xFF],
+            2 => b"GIF89a",
+            3 => b"RIFF",
+            _ => &[],
+        };
+        let mut b = prefix.to_vec();
+        b.append(&mut bytes);
+        let _ = deepseek_harness_rs::plugins::send_image::image_dimensions(&b);
+        let _ = deepseek_harness_rs::plugins::send_image::sniff_image(&b);
+    }
+
+    // Hand-built worst cases for the JPEG walker: a segment length that runs
+    // past the end, a SOF at the very end, a zero length, a truncated marker.
+    for tail in [
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF],
+        vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x00, 0x00],
+        vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0xD0],
+        vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x00],
+        vec![0xFF, 0xD8, 0xFF, 0x00, 0x00, 0x00],
+        vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D],
+    ] {
+        let _ = deepseek_harness_rs::plugins::send_image::image_dimensions(&tail);
+    }
+}

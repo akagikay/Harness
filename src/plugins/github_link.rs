@@ -93,6 +93,34 @@ fn repo_root(from: &Path) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(out))
 }
 
+/// Strip any `user:password@` / `user@` credentials from a remote URL before it
+/// is echoed back in an error message. A remote like
+/// `https://user:ghp_token@github.com/owner/repo.git` is ordinary git config,
+/// and this tool's error bodies are served to the browser - so a read-only tool
+/// must not repeat a token it was never asked about.
+fn redact_remote(remote: &str) -> String {
+    let Some(at) = remote.rfind('@') else {
+        return remote.to_string();
+    };
+    let (before, after) = remote.split_at(at);
+    let Some(scheme_end) = before.find("://").map(|i| i + 3) else {
+        return remote.to_string();
+    };
+    let scheme = &before[..scheme_end].to_ascii_lowercase();
+    let userinfo = &before[scheme_end..];
+    // Over http(s) the userinfo is how a token reaches GitHub, so it always goes.
+    if scheme.starts_with("http") {
+        return format!("{}***{}", &before[..scheme_end], after);
+    }
+    // Over SSH the conventional user is literally `git` and carries no secret;
+    // only a `user:password@` form does, and redacting a bare `git@` would make
+    // the error message wrong (which is a bug of its own).
+    if userinfo.contains(':') {
+        return format!("{}***{}", &before[..scheme_end], after);
+    }
+    remote.to_string()
+}
+
 /// The repository the active project lives in: (root, host, owner, repo).
 fn resolve_repo(sandbox: &Path) -> Result<(std::path::PathBuf, String, String, String), String> {
     let root = repo_root(sandbox).ok_or_else(|| {
@@ -109,7 +137,7 @@ fn resolve_repo(sandbox: &Path) -> Result<(std::path::PathBuf, String, String, S
         format!(
             "The 'origin' remote '{}' is not a GitHub URL (git@github.com:owner/repo.git, \
              https://github.com/owner/repo.git, or a GitHub Enterprise host).",
-            remote
+            redact_remote(&remote)
         )
     })?;
     Ok((root, host, owner, repo))
@@ -391,5 +419,32 @@ mod tests {
         assert_eq!(host, "gitlab.com");
         assert_eq!(owner, "owner");
         assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn credentials_are_never_echoed_in_a_failure() {
+        // Ordinary shapes must survive untouched.
+        assert_eq!(
+            redact_remote("git@github.com:owner/repo.git"),
+            "git@github.com:owner/repo.git"
+        );
+        assert_eq!(
+            redact_remote("https://github.com/owner/repo.git"),
+            "https://github.com/owner/repo.git"
+        );
+        assert_eq!(
+            redact_remote("ssh://git@github.com/owner/repo.git"),
+            "ssh://git@github.com/owner/repo.git"
+        );
+        // A token in the userinfo must not come back: this string ends up in an
+        // error body served to the browser.
+        assert_eq!(
+            redact_remote("https://user:ghp_realtoken@github.com/owner/repo.git"),
+            "https://***@github.com/owner/repo.git"
+        );
+        assert_eq!(
+            redact_remote("https://ghp_token@github.com/owner/repo.git"),
+            "https://***@github.com/owner/repo.git"
+        );
     }
 }

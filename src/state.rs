@@ -122,7 +122,7 @@ pub fn is_known_builtin_slash_command(cmd: &str) -> bool {
     matches!(
         cmd.trim().trim_start_matches('/').to_ascii_lowercase().as_str(),
         "swarm" | "plan" | "compact" | "debug" | "diagnose" | "search" | "review" | "test" | "browser"
-            | "condense"
+            | "condense" | "rsi" | "continue"
     )
 }
 
@@ -233,6 +233,61 @@ pub fn build_slash_command_directive(
                 args_suffix
             ),
         ),
+        // Recursive self-improvement. The directive is deliberately explicit
+        // about the loop mechanics - pick ONE wave, finish it, CLEAN UP, then
+        // report - because an unrolled RSI drift leaves the tree dirty and the
+        // next wave starts from a half-finished state.
+        // Resume a turn that ended abnormally. No user message is added: it is
+        // invoked with an empty prompt, so `begin_turn_*` skips the UserMessage
+        // event entirely and the transcript gains a directive, not a fake turn.
+        "continue" => (
+            "continue".to_string(),
+            "Continue".to_string(),
+            format!(
+                "[SYSTEM COMMAND DIRECTIVE /continue] The previous turn ended abnormally (error or \
+                 interruption) and the user asked to continue it. Re-read the last user request in the \
+                 conversation above, take stock of what is already done, and carry the same task forward. \
+                 Do NOT ask the user what to do, do NOT restate the request as if it were new, and do NOT \
+                 repeat work that is already finished. Pick up at the first unfinished step and continue \
+                 until the original request is satisfied or you hit a real blocker you must report.{}",
+                args_suffix
+            ),
+        ),
+        "rsi" => {
+            let focus = if trimmed_args.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nUser's focus for this wave (if it names a wave below, start there): {}",
+                    trimmed_args
+                )
+            };
+            (
+                "rsi".to_string(),
+                "Recursive Self-Improvement".to_string(),
+                format!(
+                    "[SYSTEM COMMAND DIRECTIVE /rsi] Recursive self-improvement wave for this project.\n\
+                     Scope: pick the ONE wave with the highest expected value right now, from these lenses -\n\
+                     \u{2022} UI / UX   \u{2022} red team & security   \u{2022} new features & capability gaps\n\
+                     \u{2022} architecture   \u{2022} end-to-end QA   \u{2022} code quality\n\
+                     \u{2022} speed & performance   \u{2022} resource usage (memory, CPU, disk)\n\
+                     A wave is a lens applied to the CURRENT tree with evidence, not a wish list.\n\n\
+                     Procedure for one wave:\n\
+                     1. SURVEY - read the real code and the live behaviour. Evidence beats intuition; cite files and lines.\n\
+                     2. Pick the highest-value findings for THIS wave only. Two or three real fixes beat ten shallow ones.\n\
+                     3. FIX - minimal correct changes to the root cause. Do not rewrite working code or widen scope.\n\
+                     4. VERIFY - every fix live (a running server, the real UI, the real binary) before it counts, plus \
+                     `cargo test`. Never silence a check to make it pass.\n\
+                     5. CLEAN UP - remove your scratch files, probe binaries, temp workspaces and stray processes; \
+                     `git status` must be clean at the end of every wave except the files you deliberately changed.\n\
+                     6. REPORT - what changed, what you verified live, what you could NOT verify, and the wave number you ran.\n\n\
+                     Loop: after reporting, run the NEXT wave yourself - a different lens each time, highest value first - \
+                     and keep going until the user says stop or the project has no remaining finding worth a wave. \
+                     Tag each report with its wave number so the chain is readable.{}",
+                    focus
+                ),
+            )
+        }
         _ => {
             let skills = conf.discover_skills_in(sandbox);
             let matched = skills.into_iter().find(|s| {
@@ -487,6 +542,10 @@ pub struct AppState {
     pub automation_runs: Arc<Mutex<crate::automation_runner::AutomationRuns>>,
     /// Live auto-update progress, mirrored to the UI (`GET /api/update/status`).
     pub update_status: Arc<RwLock<crate::updater::UpdateStatus>>,
+    /// Auto-continue attempts per session, so the backoff grows within one turn
+    /// and resets when a turn finally succeeds. Session-scoped, never persisted:
+    /// a restart means a human is looking at it anyway.
+    pub auto_continue_attempts: Arc<RwLock<HashMap<String, u32>>>,
 }
 
 impl AppState {
@@ -511,6 +570,7 @@ impl AppState {
                 crate::automation_runner::AutomationRuns::default(),
             )),
             update_status: Arc::new(RwLock::new(crate::updater::UpdateStatus::default())),
+            auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -676,6 +736,7 @@ if !saved_conf.onboarded {
                 crate::automation_runner::AutomationRuns::default(),
             )),
             update_status: Arc::new(RwLock::new(crate::updater::UpdateStatus::default())),
+            auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -1794,6 +1855,28 @@ if !saved_conf.onboarded {
             session.llm_messages.clone(),
             session.steer_inbox.clone(),
         ))
+    }
+
+    /// How many automatic retries this session has used, then bump it.
+///
+/// Returns the attempt number that is ABOUT to run (1 for the first retry), so
+/// the caller can compute the backoff delay and tell the user. `None` means the
+/// cap is reached and the turn must stay failed.
+    pub async fn take_auto_continue_attempt(&self, session_id: &str) -> Option<u32> {
+        let max = { self.config.read().await.auto_continue.max_attempts };
+        let mut lock = self.auto_continue_attempts.write().await;
+        let used = lock.entry(session_id.to_string()).or_insert(0);
+        if *used >= max {
+            return None;
+        }
+        *used += 1;
+        Some(*used)
+    }
+
+    /// A turn finished (successfully or by user stop): the retry chain restarts
+    /// from scratch next time.
+    pub async fn reset_auto_continue_attempts(&self, session_id: &str) {
+        self.auto_continue_attempts.write().await.remove(session_id);
     }
 
     /// Persist the updated LLM `ChatMessage` history after a turn completes or stops.
@@ -3240,6 +3323,47 @@ mod auto_skill_router_tests {
         );
         assert_eq!(kind, "review");
         assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /review]"));
+    }
+
+    /// `/rsi` is a built-in command, and its directive has to carry the loop
+    /// mechanics that keep a recursive improvement chain from drifting: one wave
+    /// at a time, a fresh lens each wave, and cleanup every round.
+    #[test]
+    fn the_rsi_directive_carries_the_loop_mechanics() {
+        let conf = default_conf();
+        assert!(is_known_builtin_slash_command("rsi"));
+        assert!(is_known_builtin_slash_command("/RSI"));
+        let (kind, label, directive) = build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "rsi",
+            "UI / UX",
+        );
+        assert_eq!(kind, "rsi");
+        assert_eq!(label, "Recursive Self-Improvement");
+        assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
+        // The user's focus for this wave is passed through, not swallowed.
+        assert!(directive.contains("UI / UX"));
+        // The lenses the user asked for are all named.
+        for lens in ["UI / UX", "red team", "features", "architecture", "end-to-end QA", "code quality", "performance", "resource usage"] {
+            assert!(directive.contains(lens), "the RSI directive must name the '{}' lens", lens);
+        }
+        // Cleanup and the continue-the-loop instruction are what make it
+        // recursive rather than one-shot.
+        assert!(directive.contains("CLEAN UP"), "a wave must clean up after itself");
+        assert!(directive.contains("git status"), "cleanup is defined by a clean tree");
+        assert!(directive.contains("NEXT wave"), "the loop must continue by itself");
+        assert!(directive.contains("wave number"), "each report must be numbered");
+    }
+
+    /// A non-lens argument still produces a usable directive.
+    #[test]
+    fn the_rsi_directive_works_with_no_focus() {
+        let conf = default_conf();
+        let (_kind, _label, directive) =
+            build_slash_command_directive(&conf, std::path::Path::new("."), "rsi", "  ");
+        assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
+        assert!(!directive.contains("User's focus for this wave"), "an empty focus must not add the line");
     }
 
     #[tokio::test]

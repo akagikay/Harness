@@ -1769,3 +1769,100 @@ red-team attack surface for these two features is therefore unverified by a
 dedicated adversarial pass; what covers it instead is the round-13 red team's own
 live work (which never reported), the 68 gate assertions, Part A, and 258 unit
 plus 114 integration tests. Re-run them before v1.2.0.
+---
+
+# Round 15 - the user's feature round
+
+Five things asked for, each verified live. `/rsi` exists now, so the recursive
+waves after this are meant to run through it.
+
+## `/rsi` - recursive self-improvement as a slash command
+
+A built-in directive (`build_slash_command_directive` arm, plus the autocomplete
+entry and `is_known_builtin_slash_command`). It names the eight lenses - UI/UX,
+red team, features, architecture, end-to-end QA, code quality, speed, resource
+usage - and then the part that actually makes it *recursive* rather than a
+one-shot review: SURVEY with evidence, pick only this wave's highest-value
+findings, FIX the root cause, VERIFY live plus `cargo test`, CLEAN UP (scratch
+files, probe binaries, `git status` clean), REPORT with a wave number - and then
+run the next wave yourself, a different lens each time, until there is nothing
+left worth a wave. A user note after the command selects the first wave's focus.
+
+An unrolled RSI drifts: wave N finishes with scratch files and half-done edits,
+wave N+1 starts from that. The cleanup-every-round rule is the guard.
+
+## Continue - a turn that ended abnormally
+
+`POST /api/sessions/:id/continue` re-runs the loop from the same
+`llm_messages` the failed turn left behind. The requirement was "without adding
+anything additional to the message history", so it drives the `/continue`
+slash directive with an EMPTY prompt - which `begin_turn_*` treats as
+command-only: a `SystemCommand` directive is appended and no `UserMessage`.
+Verified live: after a failed turn, a `Continue` button on the footer (both live
+and replayed footers) starts a new turn, the transcript gains the directive and
+nothing else, and `userMessages` in the history stays at 1.
+
+## Auto-continue, with exponential backoff
+
+Settings ▸ Memory & Runtime now has the toggle and the four numbers, with a live
+preview of the actual schedule ("Retry delays: 1.0s, 2.0s, 4.0s, 8.0s") instead
+of a formula the user has to trust. Off by default. The engine hook is in the
+terminal error arms of `spawn_session_turn`; the delay is
+`initial * factor^(attempt-1)` clamped to `max_delay_secs`, capped by
+`max_attempts`, and reset the moment a turn completes.
+
+Verified live against a stub that always fails: the stream showed
+"Turn failed. Auto-continue attempt 1 of 2 in 1.0s", then 2 attempted and ran at
+2.0s (the doubling actually happened), then "gave up after 2 attempts; press
+Continue to run this turn yourself" - 3 model calls for 1 turn, and still 1
+user message in the history. `HARNESS_AUTO_CONTINUE*` env overrides exist for
+headless runs.
+
+One real defect found while verifying it: the first version announced the retry
+on the turn's mpsc channel, whose receiver is dropped by the time the retry task
+runs, so the user saw NOTHING - it looked like a hung agent. The announcements
+now go through `emit_session_event` (persist + broadcast).
+
+## Queued follow-ups no longer vanish
+
+The regression the user reported twice: a follow-up sent in the race between the
+UI going idle and the server finishing its turn was accepted into the queue, and
+the client REMOVED the optimistic bubble on `status: 'queued'` - so the user's
+own words disappeared from the transcript and lived only in the Queued Prompts
+tray. The bubble is now kept and badged "Queued - runs next", upgraded to a real
+turn on `PromptDequeued`/`UserMessage`, and cleared on either. Verified live:
+first message plus a follow-up, both rendered, both with turn ids.
+
+## Sidebar lists scroll
+
+`.sidebar-projects-section` was `flex: 1; overflow-y: auto` while its children
+also carried `overflow-y: auto` - the classic flexbox bug: without
+`min-height: 0` the section grew instead of scrolling, so anything past the
+first screen was unreachable and the footer was pushed away. The section is now
+a bounded column (`min-height: 0; overflow: hidden`) whose three children scroll
+independently: projects bounded at 45%, conversations and automations taking the
+rest. Verified live with 13 projects and 30 conversations: conversations
+scrolled 1054px of content in a 216px box with the Settings footer still pinned
+to the bottom.
+
+## Two more security findings from my own review
+
+Both in the round-13 features, both fixed and tested:
+
+- **`send_image` capped on metadata, not on the bytes read.** A file that grows
+  between the `stat` and the read could pull an unbounded amount into memory on a
+  "10 MB" tool. It now reads through `take(MAX + 1)` and caps again on what
+  actually arrived.
+- **`github_link` echoed a credential-bearing remote.** Its "not a GitHub URL"
+  error included the raw `origin` string, and `https://user:token@github.com/...`
+  is ordinary git config that this read-only tool had no business repeating into
+  a browser-visible error body. `redact_remote` now strips http(s) userinfo and
+  only a `user:password@` elsewhere - leaving `ssh://git@host/...` intact,
+  because mangling the conventional `git` user made the message wrong (a bug my
+  own first cut had, caught by its test).
+
+Also added: 20,000 adversarial random inputs plus hand-built JPEG worst cases
+against `image_dimensions`/`sniff_image` - a panic in a plugin takes the whole
+turn down, and the JPEG walker indexes near the end of the buffer. No panic.
+
+261 unit + 115 integration, all green.

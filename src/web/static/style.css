@@ -286,14 +286,21 @@ body.dark-theme {
     color: #ffffff;
 }
 
-/* Projects Tree Section */
+/* Projects Tree Section.
+   The section itself never scrolls: it is a bounded flex column whose CHILDREN
+   do. A flex child with `overflow-y: auto` only actually scrolls when it also
+   has `min-height: 0` - without it the child grows past the sidebar and the
+   footer is pushed off-screen instead, which is exactly the "static, can't
+   reach the rest of my projects" report. */
 .sidebar-projects-section {
-    flex: 1;
-    overflow-y: auto;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
     padding: 12px 10px;
     display: flex;
     flex-direction: column;
     gap: 6px;
+    overscroll-behavior: contain;
 }
 
 .projects-header {
@@ -778,6 +785,26 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     white-space: pre-wrap;
     line-height: 1.55;
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+/* A message the server accepted into the queue: it stays in the transcript with
+   a badge, rather than vanishing until it runs. */
+.user-msg-queued-badge {
+    align-self: flex-start;
+    margin-top: 4px;
+    padding: 2px 9px;
+    font-size: 0.7rem;
+    letter-spacing: 0.02em;
+    color: var(--text-muted, #94a3b8);
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 999px;
+}
+
+.message-bubble.user-msg.user-msg-bubble {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
 }
 
 .assistant-msg-content {
@@ -1650,6 +1677,30 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     align-items: center;
     gap: 4px;
     margin-left: auto;
+}
+
+/* Continue button on a turn that ended abnormally: re-runs the loop without
+   adding anything to the message history. */
+.msg-footer-btn {
+    margin-left: auto;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #7dd3fc;
+    border-radius: 6px;
+    font-size: 0.72rem;
+    padding: 3px 10px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+}
+
+.msg-footer-btn:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.55);
+}
+
+.msg-footer-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
 }
 
 .action-icon-btn {
@@ -6927,10 +6978,45 @@ body[data-verbosity="compact"] .msg-footer-bar {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    max-height: 55%;
+    /* Bounded so a long projects list cannot starve Conversations below it,
+       and scrollable on its own so every project stays reachable. */
+    flex: 0 1 auto;
+    min-height: 36px;
+    max-height: 45%;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding-bottom: 8px;
     border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Conversations (and Automations) take whatever height is left, and scroll
+   when they need more - the part that used to be clipped outright. */
+.conversations-list-container {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-height: 40px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+/* A thin scrollbar for the three sidebar lists: a chunky one eats 12px of a
+   264px rail. */
+.projects-list-container::-webkit-scrollbar,
+.conversations-list-container::-webkit-scrollbar {
+    width: 6px;
+}
+
+.projects-list-container::-webkit-scrollbar-thumb,
+.conversations-list-container::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.28);
+    border-radius: 3px;
+}
+
+.projects-list-container::-webkit-scrollbar-track,
+.conversations-list-container::-webkit-scrollbar-track {
+    background: transparent;
 }
 
 .knowledge-chip-mini {
@@ -7058,14 +7144,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     color: #93c5fd;
 }
 
-.conversations-list-container {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    flex: 1;
-    min-height: 80px;
-    overflow-y: auto;
-}
+/* (The sidebar scroll rules live with `.projects-list-container` above.) */
 
 .conv-row-item {
     display: flex;
