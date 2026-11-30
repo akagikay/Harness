@@ -21,7 +21,9 @@ Three release executables are built from this crate:
 - **SQLite Persistence**: WAL-mode SQLite database (`harness.db`) storing projects, servers, conversations, messages, and replayable events.
 - **Multi-folder Projects**: a project can span several folders; the agent can read and write in all of them, and can request access to further folders with explicit approval.
 - **Automations**: scheduled agent runs with `manual`, `interval`, `cron`, or `always-on` triggers. Standalone or project-bound, with an optional model override. Managed from the sidebar, the settings page, or the `manage_automations` tool.
-- **Skills**: Built-in `code`, `orchestrator`, `reviewer`, `knowledge-work`, and `modify-harness` skills plus workspace skills in `.harness/skills/`. The agent can author new skills with the `create_skill` tool, and `/condense` distills the current session into a reusable skill.
+- **Skills**: Built-in `code`, `orchestrator`, `reviewer`, `knowledge-work`, `visual-delivery`, and `modify-harness` skills plus workspace skills in `.harness/skills/`. The agent can author new skills with the `create_skill` tool, and `/condense` distills the current session into a reusable skill.
+- **GitHub links**: the `github_link` tool and the workspace file viewer's *Copy link* / *GitHub* / *Copy repo link* buttons build a link to the repository, a file with an optional line range, a branch, or a pull request, from the `origin` remote the project actually has. The buttons disappear when the workspace is not a git checkout, instead of failing on click.
+- **Sending images back**: `send_image` publishes an image the agent already has (a chart from `bash`, a screenshot from `browser_ui`) through the same artifact channel the UI already renders, so it appears **inline in the conversation** with its title and caption, clickable to full size, and still there after a reload. The bytes are sniffed rather than trusted by extension - a script named `.png` is refused, and SVG is refused because it can execute script - and the path must resolve inside one of the project's folders.
 
 ## Security
 

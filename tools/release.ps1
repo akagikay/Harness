@@ -13,7 +13,11 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
     [string]$Repo = 'akagikay/Harness',
-    [string]$StageDir = "$env:TEMP\harness-release-$Version"
+    [string]$StageDir = "$env:TEMP\harness-release-$Version",
+    # Build before staging. The version check below is the real guard, but a
+    # stale binary from a DIFFERENT source version fails that check loudly,
+    # while one that was never rebuilt does not - so building is the default.
+    [switch]$NoBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,14 +25,47 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $assets = @('harness.exe', 'harness-client.exe', 'harness-server.exe')
 
+if ($Version -notmatch '^v?\d+\.\d+\.\d+$') {
+    throw "Version '$Version' is not a dotted version such as 1.2.3."
+}
+$bare = $Version -replace '^v', ''
+
+# `cargo build --release` honours CARGO_TARGET_DIR; a release staged from a
+# temp target dir was invisible here because this path was hard-coded.
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+
+if (-not $NoBuild) {
+    Write-Host "Building $bare (target: $targetRoot)"
+    & cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+}
+
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 foreach ($name in $assets) {
-    $src = Join-Path $root "target\release\$name"
+    $src = Join-Path $targetRoot "release\$name"
     if (-not (Test-Path $src)) {
         throw "Missing release binary: $src (run cargo build --release first)"
     }
     Copy-Item $src (Join-Path $StageDir $name) -Force
+}
+
+# Version gate: a binary that does not report the version being shipped is a
+# stale artifact from another source tree. Round-13 P1-1: `target/release` held
+# 1.1.5 binaries while the repo was at 1.1.9, and the script's own hashes
+# verified them happily - a clean ship of the wrong build. Ask each binary.
+foreach ($name in $assets) {
+    $staged = Join-Path $StageDir $name
+    $reported = (& $staged --version 2>$null | Out-String).Trim()
+    if ($reported -notmatch [regex]::Escape($bare)) {
+        throw ("$name reports '$reported', but this release is $bare. " +
+               "The staged binaries are from another build - run without -NoBuild, " +
+               "or clear $targetRoot\release.")
+    }
+    if ((Get-Item $staged).Length -lt 1MB) {
+        throw "$name staged as $((Get-Item $staged).Length) bytes - that is not a release binary."
+    }
+    Write-Host "verified $name -> $reported"
 }
 
 $lines = foreach ($name in $assets) {
@@ -53,8 +90,14 @@ foreach ($line in ($text -split "`n")) {
 Write-Host "SHA256SUMS verified for $Version"
 Get-Content (Join-Path $StageDir 'SHA256SUMS')
 
+# Release notes: an operator-supplied file wins, otherwise let gh generate them
+# from the commits. Round-13 P1-2: this always passed --notes-file for a file
+# nothing ever created, so `gh release create` failed on a missing argument.
+$notesFile = Join-Path $StageDir 'RELEASE-NOTES.md'
+$notesArgs = if (Test-Path $notesFile) { @('--notes-file', $notesFile) } else { @('--generate-notes') }
+
 if (Get-Command gh -ErrorAction SilentlyContinue) {
-    gh release create "v$Version" "$StageDir\harness.exe" "$StageDir\harness-client.exe" "$StageDir\harness-server.exe" "$StageDir\SHA256SUMS" --repo $Repo --title "Harness v$Version" --notes-file (Join-Path $StageDir 'RELEASE-NOTES.md')
+    & gh release create "v$bare" "$StageDir\harness.exe" "$StageDir\harness-client.exe" "$StageDir\harness-server.exe" "$StageDir\SHA256SUMS" --repo $Repo --title "Harness v$bare" @notesArgs
 } else {
     Write-Host "gh not found - upload $StageDir manually"
 }

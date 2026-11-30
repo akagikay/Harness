@@ -118,7 +118,10 @@ fn resolve_path(sandbox: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// All roots a tool call may use: the tool sandbox plus the session's project
 /// folders and user-approved extra roots.
-fn effective_roots(sandbox: &Path, ctx: Option<&super::SessionToolContext>) -> Vec<PathBuf> {
+pub(crate) fn effective_roots(
+    sandbox: &Path,
+    ctx: Option<&super::SessionToolContext>,
+) -> Vec<PathBuf> {
     let mut roots = vec![sandbox.to_path_buf()];
     if let Some(c) = ctx {
         for r in &c.sandbox_roots {

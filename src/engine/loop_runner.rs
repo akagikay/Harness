@@ -443,6 +443,27 @@ impl AgentLoopRunner {
                 let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 format!("Manage tools ({} {})", action, name).trim().to_string()
             }
+            // Round-13 e2e P3: without this arm the approval card read
+            // "Execute tool `send_image`" and showed nothing about the picture
+            // being sent - the card renders this description and never the args.
+            "send_image" => {
+                let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
+                let caption = args.get("caption").and_then(|c| c.as_str()).unwrap_or("");
+                if caption.is_empty() {
+                    format!("Send image to the user: `{}`", path)
+                } else {
+                    format!("Send image to the user: `{}` ({})", path, caption)
+                }
+            }
+            "github_link" => {
+                let kind = args.get("kind").and_then(|k| k.as_str()).unwrap_or("file");
+                let path = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
+                if path.is_empty() {
+                    format!("Build GitHub {} link", kind)
+                } else {
+                    format!("Build GitHub {} link: `{}`", kind, path)
+                }
+            }
             _ => format!("Execute tool `{}`", tool),
         }
     }

@@ -10,10 +10,11 @@
 //!
 //! Security notes that shaped the design:
 //!
-//! * The path is resolved against the workspace and must land inside it; a path
-//!   that escapes (via `..`, an absolute path, or a junction) is refused rather
-//!   than republished, because publishing would hand the browser a file the
-//!   workspace never gave it.
+//! * The path is resolved against EVERY workspace root the session may touch
+//!   (the tool sandbox plus the project's folders and approved extra roots),
+//!   and must land inside one of them; a path that escapes (via `..`, an
+//!   absolute path, or a junction) is refused rather than republished, because
+//!   publishing would hand the browser a file the workspace never gave it.
 //! * The bytes are sniffed, not trusted by extension: a `.png` that is really a
 //!   shell script is refused. SVG is refused outright - it is an image format
 //!   that can execute script, and the artifact endpoint answers it with a
@@ -22,7 +23,7 @@
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::fs;
 
@@ -242,19 +243,44 @@ impl SendImagePlugin {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        // Resolve inside the workspace. An absolute path is taken at its word;
-        // a relative one is joined to the sandbox. Both are then canonicalised
-        // so a junction or `..` cannot smuggle a file the workspace never had.
-        let candidate = Path::new(raw);
-        let as_given: PathBuf = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            sandbox.join(candidate)
-        };
-        let canonical_sandbox = fs::canonicalize(sandbox)
-            .await
-            .map_err(|_| "The workspace folder does not exist.".to_string())?;
-        let resolved = match fs::canonicalize(&as_given).await {
+        // Resolve against EVERY root this session may touch, not just the tool
+        // sandbox. A project can span several folders, and the file tools
+        // already honour that via `resolve_sandboxed_path_multi`; resolving here
+        // against the primary root alone made an image in a secondary folder
+        // unsendable with an "outside the workspace" refusal (round-13 e2e P2).
+        let roots = super::file_ops::effective_roots(sandbox, ctx);
+        let mut canonical_roots = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let canon = match fs::canonicalize(root).await {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if !canonical_roots.contains(&canon) {
+                canonical_roots.push(canon);
+            }
+        }
+        if canonical_roots.is_empty() {
+            return Err("The workspace folders do not exist.".to_string());
+        }
+        // Lexical resolution picks the candidate (first root that contains it,
+        // relative paths tried in order, absolute paths only when inside a root);
+        // canonicalisation below is what actually proves it, because a junction
+        // or `..` can defeat a lexical prefix.
+        let candidate = super::file_ops::resolve_sandboxed_path_multi(&roots, raw).map_err(|e| {
+            // The multi-root resolver refuses with "escapes the workspace
+            // sandbox" for an absolute path outside every root. Say it in the
+            // user's terms - and never echo a resolved path for a refusal that
+            // came from a path we could not even place.
+            if e.contains("absolute path outside") {
+                format!(
+                    "That path is outside the workspace, so it cannot be sent: {}",
+                    raw
+                )
+            } else {
+                format!("{} (path: {})", e, raw)
+            }
+        })?;
+        let resolved = match fs::canonicalize(&candidate).await {
             Ok(p) => p,
             Err(_) => {
                 return Err(format!(
@@ -263,12 +289,19 @@ impl SendImagePlugin {
                 ))
             }
         };
-        if !resolved.starts_with(&canonical_sandbox) {
+        // The primary sandbox still owns the artifact folder, so keep a handle on
+        // its canonical form for the copy below.
+        let canonical_sandbox = canonical_roots[0].clone();
+        let inside_a_root = canonical_roots.iter().any(|r| resolved.starts_with(r));
+        if !inside_a_root {
             return Err(format!(
                 "That path resolves outside the workspace ({}), so it cannot be sent.",
                 resolved.display()
             ));
         }
+        // (Containment was already proven against every root above; the primary
+        // sandbox still owns `.harness_artifacts`, which is what the copy below
+        // writes into.)
         let meta = fs::metadata(&resolved)
             .await
             .map_err(|_| format!("No file at '{}'.", raw))?;
@@ -476,6 +509,96 @@ mod tests {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    /// Round-13 e2e P2: a project can span several folders, so an image in a
+    /// SECONDARY root is as sendable as one in the primary. Resolving against
+    /// the tool sandbox alone refused it with "outside the workspace".
+    #[tokio::test]
+    async fn send_image_honours_every_workspace_root() {
+        let plugin = SendImagePlugin;
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89,
+        ];
+        let primary = std::env::temp_dir().join(format!("harness-mr-a-{}", std::process::id()));
+        let secondary = std::env::temp_dir().join(format!("harness-mr-b-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&primary).await;
+        let _ = tokio::fs::remove_dir_all(&secondary).await;
+        tokio::fs::create_dir_all(&primary).await.unwrap();
+        tokio::fs::create_dir_all(&secondary).await.unwrap();
+        let in_secondary = secondary.join("diagram.png");
+        tokio::fs::write(&in_secondary, png).await.unwrap();
+
+        // The context the file tools use: the session's every folder, primary
+        // first, with the tool sandbox as the first entry.
+        let cfg = crate::config::HarnessConfig::default();
+        let ctx = crate::plugins::SessionToolContext {
+            session_id: "ses-mr".into(),
+            agent_id: "harness".into(),
+            parent_id: None,
+            depth: 0,
+            max_depth: 1,
+            state: None,
+            swarm: None,
+            event_tx: None,
+            config: cfg,
+            registry: crate::plugins::PluginRegistry::new(&crate::config::HarnessConfig::default()),
+            sandbox_roots: vec![primary.clone(), secondary.clone()],
+            model: std::sync::Arc::new(crate::models::mock_client::MockClient),
+            cancel_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
+
+        // Relative to a secondary root: it is not in the primary.
+        let out = plugin
+            .execute_with_context(
+                serde_json::json!({"path": "diagram.png"}),
+                &primary,
+                Some(&ctx),
+            )
+            .await
+            .expect("an image in a secondary workspace root must be sendable");
+        let parsed: serde_json::Value =
+            serde_json::from_str(out.splitn(2, '\n').nth(1).unwrap_or("{}")).unwrap();
+        assert!(parsed["url"].as_str().unwrap().starts_with("/api/artifacts/"));
+        assert_eq!(parsed["mime_type"], "image/png");
+
+        // And an absolute path inside a secondary root works too.
+        let out = plugin
+            .execute_with_context(
+                serde_json::json!({"path": in_secondary.to_string_lossy()}),
+                &primary,
+                Some(&ctx),
+            )
+            .await
+            .expect("an absolute path inside any root must be sendable");
+        assert!(out.contains("Image sent to the user"));
+
+        // A root that is neither is still refused: the fix widens the roots,
+        // not the containment rule.
+        let stranger = std::env::temp_dir().join(format!("harness-mr-c-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&stranger).await;
+        tokio::fs::create_dir_all(&stranger).await.unwrap();
+        let outside = stranger.join("secret.png");
+        tokio::fs::write(&outside, png).await.unwrap();
+        let err = plugin
+            .execute_with_context(
+                serde_json::json!({"path": outside.to_string_lossy()}),
+                &primary,
+                Some(&ctx),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("outside") || err.contains("escapes"),
+            "a file outside every root must still be refused, got: {}",
+            err
+        );
+
+        let _ = tokio::fs::remove_dir_all(&primary).await;
+        let _ = tokio::fs::remove_dir_all(&secondary).await;
+        let _ = tokio::fs::remove_dir_all(&stranger).await;
+    }
 
     #[test]
     fn the_contract_declares_a_workspace_write_with_a_required_path() {

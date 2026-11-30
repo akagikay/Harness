@@ -1570,3 +1570,127 @@ project folder. That is deliberate and pre-existing - `resolve_sandbox`'s own
 doc comment says harness-owned data must not follow the active project - and
 every UI path appends the session id. `create_artifact`'s bare URL has exactly
 the same shape.
+---
+
+# Round 13 - critic findings closed
+
+Two critics completed (e2e/arch, release); the red team and the QA/UX pass both
+died on provider HTTP 429 and never reported, so they are re-run as round 14.
+No findings below are invented - each one came back from a critic report or from
+the release gate failing, and each fix was verified live afterwards.
+
+## e2e/arch P2 - `send_image` only saw the primary workspace root
+
+A project can span several folders (`extra_paths`), and the file tools resolve
+against all of them via `resolve_sandboxed_path_multi`. `send_image` resolved
+against the tool sandbox alone, so an image in a secondary folder was refused
+with "outside the workspace" even though the session was allowed to read it. It
+now builds its root list from `effective_roots` (tool sandbox + the session's
+every folder) and requires containment inside ANY of them, so the fix widens the
+roots without weakening the containment rule. A regression test pins it: a PNG
+in a secondary root, relative and absolute, sends; a file outside every root is
+still refused.
+
+A side effect worth keeping: a `..` traversal is now refused lexically at
+resolution time ("`..' traversal is not allowed") instead of falling through to
+a filesystem error.
+
+## e2e/arch P2 - the release gate covered none of round 13
+
+`github-link|send_image|artifacts` did not appear once in
+`tools/prerelease-check.ps1`. Dropping a `register` line from the registry, or
+the route from `src/web/mod.rs`, left all 44 assertions green - and because the
+gate never sent a prompt, no turn ever ran, so `send_image` (which has no HTTP
+endpoint of its own) was invisible to it entirely.
+
+Section D2 now stands up a real git checkout with a GitHub remote and asserts
+`/api/tools` advertises both tools with the right permission level and the
+`kind` enum, that a bogus `kind` is rejected before execution, all four
+`github-link` kinds, the traversal refusal, the non-git-workspace 404 the UI's
+hide-the-buttons contract depends on, and a positive `/api/workspace/file`
+response (previously only ever asserted as a 403).
+
+Section D3 writes its own stub model server (on 8419 - 8410-8418 are in this
+machine's excluded port range and cannot be bound at all), points a provider at
+it, and drives the real agent loop: prompt -> approve -> `ArtifactCreated
+kind=image` -> the served bytes. It also proves a script wearing a `.png` name
+is refused, which is the whole point of sniffing.
+
+**68 assertions now, 0 failures, against the release binary.**
+
+## e2e/arch P2 - the model was never told when to prefer `send_image`
+
+The tool appeared once in an alphabetical comma list of 19 names in the system
+prompt, with no trigger guidance, and no builtin skill mentioned it - unlike
+`browser_ui` and `create_artifact`, which have full procedures. A real model
+would usually not reach for it. New builtin skill `visual-delivery` (routed by
+keywords like chart, screenshot, render, github, pull request) covers both new
+tools: when to send, when NOT to send (never a screenshot to prove a text
+result), how to build a GitHub link, and what to verify. The skill's
+`every_skill_references_at_least_one_real_tool` test now accepts the two new
+tool names.
+
+## e2e/arch P3 - the approval card described nothing
+
+`tool_permission_description` had no arm for `send_image`, so the card read
+"Execute tool `send_image`" and never showed the file or the caption - and the
+card template renders the description, never the args. It now reads
+"Send image to the user: `chart.png` (Q4 revenue by region)", with a matching
+arm for `github_link`. Verified live in the browser and by a gate assertion.
+
+## release P1-1 - `release.ps1` would ship stale binaries
+
+`target/release` held 1.1.5 binaries while the repo was at 1.1.9, and the script
+copied whatever it found without asking, then computed hashes over the copy - so
+the hashes would have verified a wrong release cleanly. It now builds by default
+(`-NoBuild` to skip), honours `CARGO_TARGET_DIR`, and asks every staged binary
+for its own `--version` before hashing anything. Verified live: staging 1.1.9
+against the stale tree now throws
+
+    harness.exe reports 'harness 1.1.5', but this release is 1.1.9. The staged
+    binaries are from another build - run without -NoBuild, or clear ...\release.
+
+before any hash is written or any asset uploaded.
+
+## release P1-2 - `release.ps1` could not succeed as written
+
+It always passed `--notes-file` for a `RELEASE-NOTES.md` that nothing in the
+pipeline ever creates, so `gh release create` failed on a missing argument every
+time. It now uses an operator-supplied notes file when one exists and
+`--generate-notes` when it does not. Also rejects a non-dotted `-Version` up
+front, and tags `v<bare>` consistently.
+
+## Two bugs in my own gate, caught by running it
+
+Worth recording because they are the reason the gate is not decorative:
+
+1. `Req 'GET' "$imgUrl" + "?session_id=$sid2"` is parsed as THREE arguments in
+   PowerShell argument mode - the `+` is not an operator there. The URL went out
+   without its session_id and the artifact 404'd for a whole debugging cycle
+   while the same code, assigned to a variable first, returned the PNG. URLs are
+   now built in their own statement, with a comment saying why.
+2. `Ok "... $refused.data.output"` does not interpolate a property; it needs
+   `$(...)`. The sniffer assertion passed while printing
+   `@{type=ToolCallFinished; data=}.data.output`, which would have been useless
+   on the day it failed.
+
+## Verified clean
+
+The `emit_artifact_created` refactor is provably a zero-change refactor for its
+two pre-existing callers (the function is new; both inline copies were
+byte-identical to the parent commit). Both new tools are correctly denied in
+Knowledge-Work mode (19 -> 9 tools, a `Warning` not an error). Both routers serve
+`github-link` identically. 1.1.9 is consistent across Cargo.toml, Cargo.lock,
+`--version`, `update/status` and `server/info` with no 1.1.8 leftovers. The
+release binary answers Part A in a real browser with an empty console and every
+boot function defined.
+
+Full Part A on the final release binary, in the in-app browser: boot contract
+clean; `notes.md` in a git checkout revealed all three GitHub buttons, and
+clicking them put `https://github.com/akagikay/Harness/blob/main/notes.md` and
+`https://github.com/akagikay/Harness` on the clipboard and opened the right URL;
+a prompt produced a `send_image` approval card naming the file and its caption,
+which approved and then rendered the image inline with title and caption, still
+there after a full reload with the cache ignored. The UI's Approve button was
+re-confirmed working on a fresh prompt - two earlier "failures" were stale refs
+from the card re-rendering, not a product defect.

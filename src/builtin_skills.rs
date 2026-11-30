@@ -423,6 +423,48 @@ secret, or an explicit value to change it. Prefer narrow changes.
 Re-read the affected resource (`GET /api/config`, `manage_tools{action:"list"}`,
 `manage_automations{action:"list"}`) before reporting success."#,
     },
+    BuiltinSkill {
+        name: "visual-delivery",
+        description: "Hand the user what you made: send images and GitHub links instead of leaving them a file path.",
+        triggers: &[
+            "image", "chart", "plot", "graph", "diagram", "mockup", "screenshot", "render",
+            "visualize", "png", "jpg", "jpeg", "gif", "webp", "picture", "figure", "show me",
+            "github", "pull request", "repository", "commit link", "link to", "where is",
+        ],
+        content: r#"# Visual delivery skill
+
+Use when the work has produced something the user should SEE or FIND: a chart,
+plot, diagram, mockup, screenshot, or a link to where a file lives on GitHub.
+The default mistake is leaving the user a file path inside a tool result - they
+have to go find it. Hand it to them instead.
+
+## Sending an image
+1. **Make it.** `bash{command:"...matplotlib / puppeteer / ffmpeg..."}` to render
+   it, or `browser_ui{action:"screenshot", url}` for a page. Confirm the file
+   exists and its size with `list_dir{path}` before sending.
+2. **Send it.** `send_image{path, caption, title}`: the path exactly as the tool
+   produced it (workspace-relative), a one-sentence `caption` saying what the
+   image shows, and an optional `title` for the inspector. PNG, JPEG, GIF, WebP
+   and BMP only, up to 10 MB. SVG is refused on purpose - it can carry script.
+3. **Say it.** Name the image in your answer and what it shows. The picture is
+   inline; the caption is not a substitute for the sentence.
+4. **When NOT to use it.** Never send a screenshot to prove a *text* result -
+   paste the text. Never send an image the user did not ask about and cannot
+   act on.
+
+## Linking to GitHub
+`github_link{kind, path, line, end_line, branch, number}` answers "where is that
+on GitHub?". `kind` is `repo`, `file`, `branch`, or `pull_request`; pass `line`
+and `end_line` for a code range. The workspace file viewer can also copy or open
+the link for the file you currently have open. If the workspace is not a git
+checkout with a GitHub remote the tool says so - relay that instead of inventing
+a URL.
+
+## Verify
+The tool result must carry a `url` starting `/api/artifacts/`, and the image must
+be the one you meant to send. Confirm the link's host is the repository you are
+actually working in before quoting it."#,
+    },
 ];
 
 
@@ -438,6 +480,7 @@ mod tests {
             "browser-ui-audit",
             "swarm-review",
             "skill-authoring",
+            "visual-delivery",
         ] {
             assert!(names.contains(&required), "missing built-in skill {required}");
         }
@@ -519,6 +562,8 @@ mod tests {
                     || chunk.starts_with("manage_tools")
                     || chunk.starts_with("manage_automations")
                     || chunk.starts_with("create_skill")
+                    || chunk.starts_with("send_image")
+                    || chunk.starts_with("github_link")
                     || chunk.starts_with("sys_info")
                     || chunk.starts_with("POST")
                     || chunk.starts_with("GET"));

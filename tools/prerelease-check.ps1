@@ -22,6 +22,12 @@
 
     Run from the repo root. Exits non-zero on the first failed assertion, so it can
     gate a release in CI or by hand.
+
+    Round 13 added the two features Part B originally missed entirely: a real git
+    checkout (so `github_link`'s `git rev-parse` path runs at all), `GET /api/tools`
+    (so a dropped registry line cannot pass silently), all four `github-link` kinds,
+    and a stub model server that drives the real agent loop through `send_image` -
+    including the approval prompt, the published artifact, and the served bytes.
 #>
 param(
     [Parameter(Mandatory=$true)][string]$Bin,
@@ -148,6 +154,259 @@ try {
     $ws = Req 'GET' '/api/workspace/tree'
     if ($ws.code -eq 200) { Ok "GET /api/workspace/tree" } else { Bad "workspace tree" "code $($ws.code)" }
 
+    Section "D2. the round-13 GitHub-link surface (in a real git workspace)"
+    # `github_link` shells out to `git rev-parse --show-toplevel`, so without an
+    # actual checkout the whole git-resolution path is exercised zero times.
+    $gitWs = Join-Path $sb 'gitws'
+    New-Item -ItemType Directory -Force -Path $gitWs | Out-Null
+    # A real 1x1 PNG so send_image below has a genuine image to publish.
+    $png = [byte[]](0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+                   0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,
+                   0x89,0x00,0x00,0x00,0x0A,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0x00,0x01,0x00,0x00,
+                   0x05,0x00,0x01,0x0D,0x0A,0x2D,0xB4,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,0x44,0xAE,
+                   0x42,0x60,0x82)
+    [System.IO.File]::WriteAllBytes((Join-Path $gitWs 'chart.png'), $png)
+    [System.IO.File]::WriteAllText((Join-Path $gitWs 'notes.md'), "# Notes`r`n`r`n1) first`r`n2) second`r`n3) third`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    & git -C $gitWs init -q 2>$null | Out-Null
+    & git -C $gitWs config user.email 'gate@example.com' 2>$null | Out-Null
+    & git -C $gitWs config user.name 'Gate' 2>$null | Out-Null
+    & git -C $gitWs add -A 2>$null | Out-Null
+    & git -C $gitWs commit -q -m 'seed' 2>$null | Out-Null
+    & git -C $gitWs remote add origin 'https://github.com/owner/harness.git' 2>$null | Out-Null
+    & git -C $gitWs branch -M main 2>$null | Out-Null
+    $pj2 = Req 'POST' '/api/projects' @{ name='GitWs'; path=$gitWs; set_active=$true }
+    if ($pj2.code -eq 200) { Ok 'a git checkout with a GitHub remote is the active project' }
+    else { Bad 'grant git workspace' "code $($pj2.code) $($pj2.raw)" }
+
+    # The tools must be ADVERTISED: a dropped `register` line in the registry
+    # leaves every other assertion in this gate green.
+    $tools = Req 'GET' '/api/tools'
+    $byName = @{}
+    foreach ($tool in @($tools.json)) { if ($tool -and $tool.name) { $byName[$tool.name] = $tool } }
+    foreach ($want in @('github_link','send_image')) {
+        if ($byName.ContainsKey($want)) { Ok "GET /api/tools advertises $want" }
+        else { Bad "tools missing $want" "$($tools.raw.Substring(0,[Math]::Min(160,$tools.raw.Length)))" }
+    }
+    if ($byName['github_link'].permission_level -eq 'read_only') { Ok 'github_link is read_only (no prompt to build a URL)' }
+    else { Bad 'github_link permission' "$($byName['github_link'].permission_level)" }
+    if ($byName['send_image'].permission_level -eq 'workspace_write') { Ok 'send_image is workspace_write (it copies a file)' }
+    else { Bad 'send_image permission' "$($byName['send_image'].permission_level)" }
+    $kindField = @($byName['github_link'].fields) | Where-Object { $_.name -eq 'kind' }
+    if ($kindField -and @($kindField.enum_values).Count -eq 4) { Ok 'github_link advertises all four kind values' }
+    else { Bad 'kind enum' 'kind has no enum_values in the schema' }
+    $v = Req 'POST' '/api/tools/github_link/validate' @{ kind='nonsense' }
+    if ($v.code -eq 400 -or $v.json.error) { Ok 'a bogus kind is rejected before execution' }
+    else { Bad 'contract validation' "code $($v.code) $($v.raw)" }
+
+    # Every kind, over the same HTTP surface the UI uses.
+    foreach ($c in @(
+        @{ p='kind=repo'; want='https://github.com/owner/harness' }
+        @{ p='kind=file&path=notes.md'; want='blob/main/notes.md' }
+        @{ p='kind=file&path=notes.md&line=3&end_line=6'; want='#L3-L6' }
+        @{ p='kind=branch'; want='/tree/main' }
+        @{ p='kind=pull_request&number=42'; want='/pull/42' }
+    )) {
+        $r = Req 'GET' "/api/workspace/github-link?$($c.p)"
+        if ($r.code -eq 200 -and $r.json.url -like "*$($c.want)*") { Ok "github-link?$($c.p) -> $($r.json.url)" }
+        else { Bad "github-link?$($c.p)" "code $($r.code) $($r.raw)" }
+    }
+    # The traversal the file viewer's guest refuses, and the non-git workspace
+    # the buttons hide themselves on: both are contract, not decoration.
+    $r = Req 'GET' '/api/workspace/github-link?kind=file&path=../../../etc/passwd'
+    if ($r.code -eq 404 -and $r.json.error -like '*walks above the repository*') { Ok 'github-link refuses a traversal with a message' }
+    else { Bad 'github-link traversal' "code $($r.code) $($r.raw)" }
+    $plain = Join-Path $sb 'plain'
+    New-Item -ItemType Directory -Force -Path $plain | Out-Null
+    $null = Req 'POST' '/api/projects' @{ name='Plain'; path=$plain; set_active=$true }
+    $r = Req 'GET' '/api/workspace/github-link?kind=repo'
+    if ($r.code -eq 404 -and $r.json.error -like '*No git repository*') { Ok 'github-link 404s in a non-git workspace (the buttons hide)' }
+    else { Bad 'non-git workspace' "code $($r.code) $($r.raw)" }
+    $null = Req 'POST' '/api/projects' @{ name='GitWs'; path=$gitWs; set_active=$true }
+
+    # A positive workspace-file assertion: the three GitHub buttons sit on top
+    # of exactly this response, and before this it was only ever asserted as 403.
+    $wf = Req 'GET' '/api/workspace/file?path=notes.md'
+    if ($wf.code -eq 200 -and $wf.json.language -eq 'markdown' -and $wf.json.is_binary -eq $false -and $wf.json.size_bytes -gt 0) {
+        Ok "GET /api/workspace/file renders a real file (language=$($wf.json.language), $($wf.json.size_bytes) bytes)"
+    } else { Bad 'workspace file' "code $($wf.code) $($wf.raw)" }
+
+    Section "D3. send_image end to end through the real agent loop"
+    # 8419+: 8410-8418 are inside this machine's excluded port range and cannot
+    # be bound at all, so the gate owns its own stub instead of borrowing one.
+    $stubPort = 8419
+    $stubScript = Join-Path $WorkDir 'prerelease-stub-model.ps1'
+    [System.IO.File]::WriteAllText($stubScript, @'
+param([int]$Port = 8419, [string]$Image = 'chart.png', [string]$Caption = 'Q4 revenue by region')
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://127.0.0.1:$Port/")
+$listener.Start()
+function Send-Sse($ctx, $payload) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("data: $payload`n`n")
+    $ctx.Response.ContentType = 'text/event-stream'
+    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $ctx.Response.OutputStream.Flush()
+}
+function Send-Json($ctx, $obj) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Compress -Depth 10))
+    $ctx.Response.ContentType = 'application/json'
+    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $ctx.Response.OutputStream.Flush()
+}
+while ($true) {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath
+    if ($path -match 'models') {
+        Send-Json $ctx @{ object='list'; data=@(@{ id='stub/prerelease-1' }) }
+        $ctx.Response.Close()
+        continue
+    }
+    if ($path -notmatch 'chat/completions') {
+        Send-Json $ctx @{ ok=$true }
+        $ctx.Response.Close()
+        continue
+    }
+    $reader = New-Object System.IO.StreamReader($ctx.Request.InputStream, [System.Text.Encoding]::UTF8)
+    $raw = $reader.ReadToEnd()
+    if ($raw -notmatch '"role"\s*:\s*"tool"') {
+        $args = '{\"path\":\"' + $Image + '\",\"caption\":\"' + $Caption + '\"}'
+        $sse = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}'
+        $sseTool = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p_1","type":"function","function":{"name":"send_image","arguments":"' + $args + '"}}]},"finish_reason":null}]}'
+        $sseEnd = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}'
+        Send-Sse $ctx $sse
+        Send-Sse $ctx $sseTool
+        Send-Sse $ctx $sseEnd
+    } else {
+        $sse = '{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Here is the chart."},"finish_reason":null}]}'
+        $sseEnd = '{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}'
+        Send-Sse $ctx $sse
+        Send-Sse $ctx $sseEnd
+    }
+    Send-Sse $ctx '[DONE]'
+    $ctx.Response.Close()
+}
+'@, (New-Object System.Text.UTF8Encoding($false)))
+
+    $stub = Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$stubScript,'-Port',"$stubPort",'-Image','chart.png' `
+        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir 'stub.log') -RedirectStandardError (Join-Path $WorkDir 'stub-err.log')
+    try {
+        $cfg2 = Req 'GET' '/api/config'
+        $prov2 = @{ id='prerelease-stub'; name='Stub'; api_base="http://127.0.0.1:$stubPort/v1"; api_key='sk-stub'
+                   default_model='stub/prerelease-1'; is_active=$true; enabled=$true }
+        $cfg2.json | Add-Member -NotePropertyName custom_providers -NotePropertyValue @($prov2) -Force
+        $cfg2.json | Add-Member -NotePropertyName provider -NotePropertyValue 'prerelease-stub' -Force
+        $cfg2.json | Add-Member -NotePropertyName model -NotePropertyValue 'stub/prerelease-1' -Force
+        $cfg2.json | Add-Member -NotePropertyName mock_mode -NotePropertyValue $false -Force
+        $save2 = Req 'POST' '/api/config' $cfg2.json
+        if ($save2.code -eq 200) { Ok 'a provider is pointed at the release-gate stub' }
+        else { Bad 'point provider at stub' "code $($save2.code) $($save2.raw)" }
+
+        $s2 = Req 'POST' '/api/sessions/create' @{}
+        $sid2 = $s2.json.id
+        if (-not ($s2.code -eq 200 -and $sid2)) { Bad 'create a session for the tool run' "code $($s2.code)"; return }
+        $msg = Req 'POST' "/api/sessions/$sid2/message" @{ content = 'Show me the sales chart.' }
+        if ($msg.code -eq 200) { Ok 'POST /api/sessions/:id/message starts a turn' }
+        else { Bad 'send a message' "code $($msg.code) $($msg.raw)" }
+
+        # send_image is workspace_write, so the turn stops at a prompt. That is
+        # the shipped behaviour, not a failure: approve it through the real
+        # endpoint, which also proves the prompt is answerable and the card's
+        # description reaches the client.
+        $perm = $null
+        for ($i=0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $h2 = Req 'GET' "/api/sessions/$sid2/history"
+            if ($h2.code -ne 200) { continue }
+            $perm = @($h2.json | Where-Object {
+                $_.type -eq 'PermissionRequested' -and $_.data.tool -eq 'send_image'
+            })[0]
+            if ($perm) { break }
+        }
+        if (-not $perm) {
+            Bad 'send_image raised a permission prompt' 'no PermissionRequested for send_image in the history'
+        } else {
+            $described = "$($perm.data.description)"
+            if ($described -like '*Send image to the user*' -and $described -like '*chart.png*') {
+                Ok "the prompt names the image and its caption: $described"
+            } else { Bad 'prompt description' "$described" }
+            $dec = Req 'POST' "/api/permissions/$($perm.data.perm_id)/decision" @{ approved = $true; always_allow = $false }
+            if ($dec.code -eq 200) { Ok 'POST /api/permissions/:id/decision approves the send' }
+            else { Bad 'approve the send' "code $($dec.code) $($dec.raw)" }
+        }
+
+        $art = $null
+        for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 500
+            $h2 = Req 'GET' "/api/sessions/$sid2/history"
+            if ($h2.code -ne 200) { continue }
+            $art = @($h2.json | Where-Object { $_.type -eq 'ArtifactCreated' -and $_.data.kind -eq 'image' })[0]
+            if ($art) { break }
+        }
+        if (-not $art) { Bad 'send_image produced an ArtifactCreated event' 'no kind=image event in the session history' }
+        else {
+            Ok "send_image published $($art.data.path) through the artifact channel"
+            if ($art.data.path -like '.harness_artifacts/*') { Ok "the artifact landed inside .harness_artifacts/ ($($art.data.path))" }
+            else { Bad 'artifact path' "$($art.data.path) is not under .harness_artifacts/" }
+            $imgUrl = $art.data.path -replace '^\.harness_artifacts/','/api/artifacts/'
+            # Build the URL in its own statement: `Req 'GET' "$a" + "?x=1"` is
+            # parsed as THREE arguments in argument mode, and this assertion
+            # silently 404'd on a URL with no session_id because of it.
+            $artifactUrl = "$imgUrl" + "?session_id=$sid2"
+            $a = Req 'GET' $artifactUrl
+            if ($a.code -eq 200 -and $a.raw.Length -gt 0 -and $a.raw.Length -lt 4096) {
+                Ok "GET $imgUrl serves the published image ($($a.raw.Length) bytes)"
+                $hdrs = (& curl.exe -s -D - -o NUL ("http://127.0.0.1:$Port" + "$artifactUrl") 2>$null | Out-String)
+                if ("$hdrs" -match 'content-type:\s*image/png' -and "$hdrs" -match 'x-content-type-options:\s*nosniff' -and "$hdrs" -match 'content-security-policy:.*img-src') {
+                    Ok 'the served image carries image/png + nosniff + an image-only CSP'
+                } else { Bad 'artifact headers' "$hdrs" }
+            } else { Bad "GET $imgUrl" "code $($a.code), $($a.raw.Length) bytes" }
+        }
+    } finally {
+        if ($stub -and -not $stub.HasExited) { Stop-Process -Id $stub.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    # The sniffer, not the extension, decides: a script wearing .png is refused.
+    [System.IO.File]::WriteAllText((Join-Path $gitWs 'shell.png'), "#!/bin/sh`nrm -rf /`n", (New-Object System.Text.UTF8Encoding($false)))
+    $stub2 = Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$stubScript,'-Port',"$stubPort",'-Image','shell.png','-Caption','not really a picture' `
+        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir 'stub2.log') -RedirectStandardError (Join-Path $WorkDir 'stub2-err.log')
+    try {
+        $s3 = Req 'POST' '/api/sessions/create' @{}
+        $sid3 = $s3.json.id
+        $msg3 = Req 'POST' "/api/sessions/$sid3/message" @{ content = 'Show me that other file.' }
+        if ($msg3.code -ne 200) { Bad 'send the second message' "code $($msg3.code)" }
+        $perm3 = $null
+        for ($i=0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $h3 = Req 'GET' "/api/sessions/$sid3/history"
+            if ($h3.code -ne 200) { continue }
+            $perm3 = @($h3.json | Where-Object {
+                $_.type -eq 'PermissionRequested' -and $_.data.tool -eq 'send_image'
+            })[0]
+            if ($perm3) { break }
+        }
+        if (-not $perm3) { Bad 'the second turn prompted' 'no prompt for send_image on the script file' }
+        else {
+            # Approve it: the sniffer can only refuse once the tool actually
+            # runs, and it runs after the approval.
+            $null = Req 'POST' "/api/permissions/$($perm3.data.perm_id)/decision" @{ approved = $true; always_allow = $false }
+        }
+        $refused = $null
+        for ($i=0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $h3 = Req 'GET' "/api/sessions/$sid3/history"
+            if ($h3.code -ne 200) { continue }
+            $refused = @($h3.json | Where-Object {
+                $_.type -eq 'ToolCallFinished' -and $_.data.tool -eq 'send_image' -and $_.data.success -eq $false
+            })[0]
+            if ($refused) { break }
+        }
+        if ($refused) { Ok "a script named .png is refused: $("$($refused.data.output)".Replace("`n",' '))" }
+        else { Bad 'send_image sniffer' 'a script wearing a .png name was not refused' }
+    } finally {
+        if ($stub2 -and -not $stub2.HasExited) { Stop-Process -Id $stub2.Id -Force -ErrorAction SilentlyContinue }
+    }
+
     Section "E. every error must be JSON with a message"
     $checks = @(
         @{ m='POST'; p='/api/providers/active'; b=@{provider_id='nope'}; want=404 }
@@ -244,6 +503,22 @@ Write-Host @"
      "ctx ?" badges), open Settings > AI Providers and pick a thinking level from
      a row's chevron, open and close a modal and press Escape, Tab through it.
   5. Only when 1-4 pass, run: gh release create ...
+
+   ROUND 13 - the two new features, which Part B can only reach over HTTP:
+
+   6. In the Files inspector, open a tracked file in a git checkout. The toolbar
+      must show "Copy link", "GitHub" and "Copy repo link". Click "Copy link" and
+      confirm the clipboard holds a github.com .../blob/<branch>/<path> URL, and
+      that the button shows its "copied" state. Open a file in a workspace that
+      is NOT a git checkout and confirm all three buttons are GONE (that is the
+      contract the 404 above encodes).
+   7. Make the agent produce an image (a chart via bash, or a browser_ui
+      screenshot) and ask for it to be sent. The image must render INLINE in
+      the conversation, with its title and caption, be clickable to full size,
+      and still be there after you reload the page and reopen the session.
+   8. Approve the send_image prompt by hand and confirm the card names the file
+      and the caption, not just "Execute tool send_image".
+   9. Only when 1-8 pass, run: gh release create ...
 
 "@ -ForegroundColor Yellow
 if ($failed) { exit 1 }

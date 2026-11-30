@@ -10221,7 +10221,11 @@ async fn test_send_image_sniffs_bytes_and_publishes_a_flat_name() {
         )
         .await
         .unwrap_err();
-    assert!(err.contains("outside the workspace"), "{}", err);
+    assert!(
+        err.contains("outside the workspace"),
+        "an absolute path outside every root must be refused, got: {}",
+        err
+    );
     // The relative form of the same trick must fail too.
     let err = plugin
         .execute(
@@ -10231,7 +10235,7 @@ async fn test_send_image_sniffs_bytes_and_publishes_a_flat_name() {
         .await
         .unwrap_err();
     assert!(
-        err.contains("outside the workspace") || err.contains("No file at"),
+        err.contains("traversal is not allowed") || err.contains("outside the workspace"),
         "a relative traversal must be refused, got: {}",
         err
     );
