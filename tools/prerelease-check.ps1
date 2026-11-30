@@ -84,6 +84,72 @@ try {
     if (-not $up) { Write-Host "server never came up on $Port" -ForegroundColor Red; exit 1 }
     Start-Sleep -Seconds 2
 
+    # The gate owns its own model server. Section C used to assert
+    # `POST /api/models/remote` against http://127.0.0.1:8410/v1 - a process
+    # the gate does not start and cannot see - so the assertion failed whenever
+    # that port was quiet, for reasons that had nothing to do with the harness.
+    # 8419 is outside this machine's excluded port range (8410-8418 are not
+    # bindable at all), and the stub is written to $WorkDir so the gate is
+    # self-contained from here on.
+    $stubPort = 8419
+    $stubBase = "http://127.0.0.1:$stubPort/v1"
+    $stubScript = Join-Path $WorkDir 'prerelease-stub-model.ps1'
+    [System.IO.File]::WriteAllText($stubScript, @'
+param([int]$Port = 8419, [string]$Image = 'chart.png', [string]$Caption = 'Q4 revenue by region')
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://127.0.0.1:$Port/")
+$listener.Start()
+function Send-Sse($ctx, $payload) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("data: $payload`n`n")
+    $ctx.Response.ContentType = 'text/event-stream'
+    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $ctx.Response.OutputStream.Flush()
+}
+function Send-Json($ctx, $obj) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Compress -Depth 10))
+    $ctx.Response.ContentType = 'application/json'
+    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $ctx.Response.OutputStream.Flush()
+}
+while ($true) {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath
+    if ($path -match 'models') {
+        Send-Json $ctx @{ object='list'; data=@(@{ id='stub/prerelease-1' }) }
+        $ctx.Response.Close()
+        continue
+    }
+    if ($path -notmatch 'chat/completions') {
+        Send-Json $ctx @{ ok=$true }
+        $ctx.Response.Close()
+        continue
+    }
+    $reader = New-Object System.IO.StreamReader($ctx.Request.InputStream, [System.Text.Encoding]::UTF8)
+    $raw = $reader.ReadToEnd()
+    if ($raw -notmatch '"role"\s*:\s*"tool"') {
+        $args = '{\"path\":\"' + $Image + '\",\"caption\":\"' + $Caption + '\"}'
+        $sse = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}'
+        $sseTool = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p_1","type":"function","function":{"name":"send_image","arguments":"' + $args + '"}}]},"finish_reason":null}]}'
+        $sseEnd = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}'
+        Send-Sse $ctx $sse
+        Send-Sse $ctx $sseTool
+        Send-Sse $ctx $sseEnd
+    } else {
+        $sse = '{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Here is the chart."},"finish_reason":null}]}'
+        $sseEnd = '{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}'
+        Send-Sse $ctx $sse
+        Send-Sse $ctx $sseEnd
+    }
+    Send-Sse $ctx '[DONE]'
+    $ctx.Response.Close()
+}
+'@, (New-Object System.Text.UTF8Encoding($false)))
+
+    $stub = Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$stubScript,'-Port',"$stubPort",'-Image','chart.png' `
+        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir 'stub.log') -RedirectStandardError (Join-Path $WorkDir 'stub-err.log')
+    $stubScript = Join-Path $WorkDir 'prerelease-stub-model.ps1'
+
     Section "A. static assets and the app shell"
     $html = Req 'GET' '/'
     if ($html.code -eq 200 -and $html.raw.Length -gt 50000) { Ok "GET / serves the full index.html ($($html.raw.Length) bytes)" }
@@ -115,25 +181,25 @@ try {
     Ok "GET /api/config"
 
     # Configure a provider through the real path and confirm readiness flips.
-    $prov = @{ id='prerelease-probe'; name='Probe'; api_base='http://127.0.0.1:8410/v1'; api_key='sk-stub'
-               default_model='stub/beta-2'; is_active=$true; enabled=$true }
+    $prov = @{ id='prerelease-probe'; name='Probe'; api_base=$stubBase; api_key='sk-stub'
+               default_model='stub/prerelease-1'; is_active=$true; enabled=$true }
     $cfg.json | Add-Member -NotePropertyName custom_providers -NotePropertyValue @($prov) -Force
     $cfg.json | Add-Member -NotePropertyName provider -NotePropertyValue 'prerelease-probe' -Force
-    $cfg.json | Add-Member -NotePropertyName model -NotePropertyValue 'stub/beta-2' -Force
+    $cfg.json | Add-Member -NotePropertyName model -NotePropertyValue 'stub/prerelease-1' -Force
     $save = Req 'POST' '/api/config' $cfg.json
     if ($save.code -eq 200) { Ok "POST /api/config stores the provider" } else { Bad "POST /api/config" "code $($save.code)" }
 
     $act = Req 'POST' '/api/providers/active' @{ provider_id = 'prerelease-probe' }
-    if ($act.code -eq 200 -and $act.json.api_base -like '*8410*') { Ok "POST /api/providers/active sets api_base" }
+    if ($act.code -eq 200 -and $act.json.api_base -like "*$stubPort*") { Ok "POST /api/providers/active sets api_base" }
     else { Bad "activate provider" "code $($act.code), base=$($act.json.api_base)" }
 
     $st = Req 'GET' '/api/security/status'
     if ($st.json.provider_configured -eq $true) { Ok "provider_configured is true (the composer must be live)" }
     else { Bad "provider_configured" "$($st.raw)" }
 
-    $rm = Req 'POST' '/api/models/remote' @{ api_base='http://127.0.0.1:8410/v1'; api_key='sk-stub' }
+    $rm = Req 'POST' '/api/models/remote' @{ api_base=$stubBase; api_key='sk-stub' }
     if ($rm.code -eq 200 -and @($rm.json).Count -gt 0) { Ok "POST /api/models/remote lists $(@($rm.json).Count) models" }
-    else { Bad "POST /api/models/remote" "code $($rm.code)" }
+    else { Bad "POST /api/models/remote" "code $($rm.code) $($rm.raw)" }
 
     $all = Req 'GET' '/api/models/all'
     if ($all.code -eq 200) {
@@ -231,64 +297,8 @@ try {
     } else { Bad 'workspace file' "code $($wf.code) $($wf.raw)" }
 
     Section "D3. send_image end to end through the real agent loop"
-    # 8419+: 8410-8418 are inside this machine's excluded port range and cannot
-    # be bound at all, so the gate owns its own stub instead of borrowing one.
-    $stubPort = 8419
-    $stubScript = Join-Path $WorkDir 'prerelease-stub-model.ps1'
-    [System.IO.File]::WriteAllText($stubScript, @'
-param([int]$Port = 8419, [string]$Image = 'chart.png', [string]$Caption = 'Q4 revenue by region')
-$listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add("http://127.0.0.1:$Port/")
-$listener.Start()
-function Send-Sse($ctx, $payload) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes("data: $payload`n`n")
-    $ctx.Response.ContentType = 'text/event-stream'
-    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-    $ctx.Response.OutputStream.Flush()
-}
-function Send-Json($ctx, $obj) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Compress -Depth 10))
-    $ctx.Response.ContentType = 'application/json'
-    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-    $ctx.Response.OutputStream.Flush()
-}
-while ($true) {
-    $ctx = $listener.GetContext()
-    $path = $ctx.Request.Url.AbsolutePath
-    if ($path -match 'models') {
-        Send-Json $ctx @{ object='list'; data=@(@{ id='stub/prerelease-1' }) }
-        $ctx.Response.Close()
-        continue
-    }
-    if ($path -notmatch 'chat/completions') {
-        Send-Json $ctx @{ ok=$true }
-        $ctx.Response.Close()
-        continue
-    }
-    $reader = New-Object System.IO.StreamReader($ctx.Request.InputStream, [System.Text.Encoding]::UTF8)
-    $raw = $reader.ReadToEnd()
-    if ($raw -notmatch '"role"\s*:\s*"tool"') {
-        $args = '{\"path\":\"' + $Image + '\",\"caption\":\"' + $Caption + '\"}'
-        $sse = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}'
-        $sseTool = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p_1","type":"function","function":{"name":"send_image","arguments":"' + $args + '"}}]},"finish_reason":null}]}'
-        $sseEnd = '{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}'
-        Send-Sse $ctx $sse
-        Send-Sse $ctx $sseTool
-        Send-Sse $ctx $sseEnd
-    } else {
-        $sse = '{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Here is the chart."},"finish_reason":null}]}'
-        $sseEnd = '{"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}'
-        Send-Sse $ctx $sse
-        Send-Sse $ctx $sseEnd
-    }
-    Send-Sse $ctx '[DONE]'
-    $ctx.Response.Close()
-}
-'@, (New-Object System.Text.UTF8Encoding($false)))
-
-    $stub = Start-Process -FilePath 'powershell.exe' `
-        -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$stubScript,'-Port',"$stubPort",'-Image','chart.png' `
-        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir 'stub.log') -RedirectStandardError (Join-Path $WorkDir 'stub-err.log')
+    # The stub was written and started before Section A, so the whole gate is
+    # hermetic from the first assertion to the last.
     try {
         $cfg2 = Req 'GET' '/api/config'
         $prov2 = @{ id='prerelease-stub'; name='Stub'; api_base="http://127.0.0.1:$stubPort/v1"; api_key='sk-stub'

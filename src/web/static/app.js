@@ -1620,6 +1620,23 @@ document.addEventListener('DOMContentLoaded', () => {
     // & shell tools). The sidebar label advertises ^N, so they cannot differ.
     btnNewChat.addEventListener('click', () => startNewConversation(false));
 
+    // Sidebar top nav: the two surfaces that are not a session.
+    const btnNavAutomations = document.getElementById('btn-nav-automations');
+    if (btnNavAutomations) {
+        btnNavAutomations.addEventListener('click', () => {
+            // The automations list lives on the Settings hub's "Skills &
+            // Automations" page, so open it there rather than keeping a second
+            // copy of the surface in the sidebar.
+            openSettingsModal('skills');
+        });
+    }
+    const btnNavCustomizations = document.getElementById('btn-nav-customizations');
+    if (btnNavCustomizations) {
+        btnNavCustomizations.addEventListener('click', () => {
+            openSettingsModal('tools');
+        });
+    }
+
     // Steer / Queue Segmented Control (Settings Modal)
     if (settingsSendMode) {
         settingsSendMode.querySelectorAll('[data-send-mode]').forEach(btn => {
@@ -6174,10 +6191,29 @@ function checkPromptAutocomplete() {
     if (slashMatch) {
         activeAutocompleteType = '/';
         activeAutocompleteQuery = slashMatch[1].toLowerCase();
-        filteredAutocompleteItems = getSlashOptions().filter(opt =>
-            opt.name.slice(1).toLowerCase().includes(activeAutocompleteQuery) ||
-            opt.desc.toLowerCase().includes(activeAutocompleteQuery)
-        );
+        const q = activeAutocompleteQuery;
+        // Rank by how the query matched, not by the static order. Skills are
+        // unshifted to the front of `getSlashOptions()`, so without this a
+        // builtin like `/rsi` sat below twelve skills and a 268px menu box
+        // (945px of content) - the user typed `/r` and could not see the thing
+        // they came for.
+        const rank = opt => {
+            const cmd = opt.name.slice(1).toLowerCase();
+            const label = (opt.label || '').toLowerCase();
+            if (cmd === q) return 0;
+            if (cmd.startsWith(q)) return 1;
+            if (label.startsWith(q)) return 2;
+            return 3;
+        };
+        filteredAutocompleteItems = getSlashOptions()
+            .filter(opt =>
+                opt.name.slice(1).toLowerCase().includes(q) ||
+                (opt.label || '').toLowerCase().includes(q) ||
+                opt.desc.toLowerCase().includes(q)
+            )
+            .map((opt, i) => ({ opt, i }))
+            .sort((a, b) => (rank(a.opt) - rank(b.opt)) || (a.i - b.i))
+            .map(x => x.opt);
         showAutocompleteMenu('Skills & Slash Commands');
         return;
     }

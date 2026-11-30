@@ -33,10 +33,26 @@
             <div class="sidebar-actions">
                 <button class="btn-new-chat" id="btn-new-chat" title="New project chat (with file & shell tools) — Ctrl+N">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                    <span>New Project Chat</span>
+                    <span>New Conversation</span>
                     <span class="kbd-hint">⌃N</span>
                 </button>
             </div>
+
+            <!-- Top-level nav: the two surfaces that are not a session. -->
+            <nav class="sidebar-nav" aria-label="Workspace sections">
+                <button type="button" class="sidebar-nav-item" id="btn-nav-automations" title="Scheduled agent runs">
+                    <span class="sidebar-nav-icon">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 13.5"/></svg>
+                    </span>
+                    <span class="sidebar-nav-label">Automations</span>
+                </button>
+                <button type="button" class="sidebar-nav-item" id="btn-nav-customizations" title="Skills, tools and permissions">
+                    <span class="sidebar-nav-icon">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/></svg>
+                    </span>
+                    <span class="sidebar-nav-label">Customizations</span>
+                </button>
+            </nav>
 
             <div class="sidebar-projects-section">
                 <div class="projects-header">
@@ -101,13 +117,8 @@
                 </div>
                 <div class="conversations-list-container" id="sidebar-conversations-list"></div>
 
-                <div class="conversations-header" id="automations-header">
-                    <span>Automations</span>
-                    <div class="conversations-actions">
-                        <button type="button" class="icon-subtle" id="btn-sidebar-new-automation" title="New Automation">+</button>
-                    </div>
-                </div>
-                <div class="conversations-list-container" id="sidebar-automations-list"></div>
+                <!-- Automations moved to the sidebar nav above, opening the Settings hub on
+                 its Automations tab; the old in-section list is gone. -->
             </div>
 
             <div class="sidebar-footer">

@@ -3360,25 +3360,37 @@ fn test_google_search_model_captcha_detection_and_capabilities() {
     )
     .is_none());
 
-    // Capabilities & context window
+    // The experimental Google-Search-Model was REMOVED, so it no longer has a
+    // special capability row or a stated context window: it resolves like any
+    // unrecognised id, and the picker must not advertise it.
     let spec = infer_model_reasoning_spec("Google-Search-Model", None);
     assert_eq!(spec.support, ReasoningSupport::None);
     assert!(spec.levels.is_empty());
     assert_eq!(spec.default_level, None);
-    assert_eq!(spec.source, "experimental_builtin");
+    assert_ne!(spec.source, "experimental_builtin");
 
     let exp_spec = infer_model_reasoning_spec("experimental/google-search-model", None);
-    assert_eq!(exp_spec.support, ReasoningSupport::None);
-    assert_eq!(exp_spec.source, "experimental_builtin");
+    assert_ne!(exp_spec.source, "experimental_builtin");
 
-    assert_eq!(infer_model_context_window("Google-Search-Model", None), 32_768);
+    // Nothing is stated as a window for it now.
     assert_eq!(
-        infer_model_context_window("experimental/google-search-model", None),
-        32_768
+        deepseek_harness_rs::models::capabilities::infer_known_model_context_window(
+            "Google-Search-Model",
+            None
+        ),
+        None
+    );
+    // ...and it is not offered to the picker at all.
+    assert!(
+        deepseek_harness_rs::web::handlers::built_in_experimental_models().is_empty(),
+        "the experimental built-in model list must be empty"
     );
     assert_eq!(
-        effective_max_context_tokens("Google-Search-Model", 128_000, true, None),
-        32_768
+        deepseek_harness_rs::models::capabilities::infer_known_model_context_window(
+            "experimental/google-search-model",
+            None
+        ),
+        None
     );
 }
 
@@ -3410,13 +3422,15 @@ async fn test_google_search_model_web_endpoints() {
         .unwrap();
     assert_eq!(reasoning_resp.status(), reqwest::StatusCode::OK);
     let reasoning_json: Value = reasoning_resp.json().await.unwrap();
-    assert_eq!(reasoning_json["experimental"], true);
+    // The experimental model is gone, so even asking about it by name returns the
+    // generic answer: no special row, no stated window.
     assert_eq!(reasoning_json["support"], "none");
     assert_eq!(reasoning_json["levels"], json!([]));
-    assert_eq!(reasoning_json["source"], "experimental_builtin");
-    assert_eq!(reasoning_json["max_context_tokens"], 32_768);
+    assert_ne!(reasoning_json["source"], "experimental_builtin");
+    assert_eq!(reasoning_json["max_context_tokens"], 0);
 
-    // 2. GET /api/models/remote with empty api_base returns built-in experimental model
+    // 2. GET /api/models/remote with an empty api_base must NOT advertise the
+    //    built-in experimental model: it was removed from the product.
     let remote_resp = client
         .get(format!("{}/api/models/remote", base))
         .send()
@@ -3424,16 +3438,15 @@ async fn test_google_search_model_web_endpoints() {
         .unwrap();
     assert_eq!(remote_resp.status(), reqwest::StatusCode::OK);
     let remote_models: Vec<Value> = remote_resp.json().await.unwrap();
-    let gs_entry = remote_models
-        .iter()
-        .find(|m| m["id"] == "Google-Search-Model")
-        .expect("Google-Search-Model must be returned even with empty api_base");
-    assert_eq!(gs_entry["experimental"], true);
-    assert_eq!(gs_entry["owned_by"], "google-search-ai");
-    assert_eq!(gs_entry["reasoning"]["support"], "none");
-    assert_eq!(gs_entry["max_context_tokens"], 32_768);
+    assert!(
+        remote_models
+            .iter()
+            .all(|m| m["id"] != "Google-Search-Model"),
+        "the removed experimental model must not be offered to the picker"
+    );
 
-    // 3. POST /api/config switching to Google-Search-Model auto-syncs context window to 32768
+    // 3. POST /api/config selecting the removed model id keeps the context
+    //    window honest instead of syncing to a special-case value.
     let mut cfg_json: Value = client
         .get(format!("{}/api/config", base))
         .send()
@@ -3454,7 +3467,9 @@ async fn test_google_search_model_web_endpoints() {
         .await
         .unwrap();
     assert_eq!(updated_cfg["model"], "Google-Search-Model");
-    assert_eq!(updated_cfg["memory"]["max_context_tokens"], 32_768);
+    // No special case any more: the window stays whatever the operator set
+    // (128000 here), not a value nobody reported.
+    assert_eq!(updated_cfg["memory"]["max_context_tokens"], 128_000);
 
     server.abort();
 }
@@ -4012,9 +4027,10 @@ async fn test_model_modality_capabilities_inference_and_endpoints() {
     let deepseek = infer_model_modalities("deepseek-ai/deepseek-r1", None);
     assert!(deepseek.text && !deepseek.vision && !deepseek.video && !deepseek.audio);
 
+    // The removed experimental model resolves like any unrecognised id.
     let gsearch = infer_model_modalities("Google-Search-Model", None);
     assert!(gsearch.text && !gsearch.vision);
-    assert_eq!(gsearch.source, "experimental_builtin");
+    assert_ne!(gsearch.source, "experimental_builtin");
 
     // Explicit provider metadata overrides heuristics
     let api_meta = json!({
@@ -6582,7 +6598,9 @@ async fn test_ui_assets_are_served_without_browser_caching() {
     let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("id=\"project-settings-modal\""));
     assert!(html.contains("id=\"file-browser-modal\""));
-    assert!(html.contains("id=\"btn-sidebar-new-automation\""));
+    // Automations moved from the in-section list to the sidebar nav.
+    assert!(html.contains("id=\"btn-nav-automations\""));
+    assert!(html.contains("id=\"btn-nav-customizations\""));
     // Automatic update progress drawer + restart overlay must ship with the UI.
     assert!(html.contains("id=\"update-drawer\""));
     assert!(html.contains("id=\"update-restart-overlay\""));

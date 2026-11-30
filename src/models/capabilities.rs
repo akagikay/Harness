@@ -81,15 +81,6 @@ fn infer_family_spec(model_id: &str) -> ModelReasoningSpec {
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
 
-    if short == "google-search-model" {
-        return ModelReasoningSpec {
-            support: ReasoningSupport::None,
-            levels: Vec::new(),
-            default_level: None,
-            source: "experimental_builtin".to_string(),
-        };
-    }
-
     // 1. Fixed always-on reasoning models (never expose selectable effort levels)
     let is_fixed_r1 = short.contains("deepseek-r1")
         || short.ends_with("-r1")
@@ -279,6 +270,18 @@ pub fn reported_model_context_window(api_item: Option<&Value>) -> Option<usize> 
 }
 
 pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> usize {
+    infer_known_model_context_window(model_id, api_item).unwrap_or(DEFAULT_CONTEXT_WINDOW)
+}
+
+/// The context window ONLY when it is genuinely known: the provider reported it,
+/// or one of the family rules below matched this model id. `None` means "nobody
+/// has told us", and the caller must not state a number to a user in that case.
+///
+/// This exists because the family table ended in a flat 128000 default, so 28 of
+/// 30 live NVIDIA models were reported as 128,000 - including ones whose real
+/// window is 16k or 32k. A wrong number is worse than "ctx ?": the picker stated
+/// it as fact on every row, and the compaction budget was sized by it.
+pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>) -> Option<usize> {
     if let Some(item) = api_item {
         let candidates = [
             item.get("context_length"),
@@ -291,7 +294,7 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
         ];
         for cand in candidates.into_iter().flatten() {
             if let Some(len) = parse_plausible_context_len(cand) {
-                return len;
+                return Some(len);
             }
         }
     }
@@ -299,23 +302,20 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
 
-    if short == "google-search-model" {
-        return 32_768;
-    }
 
     // Gemma / Gemini
     if short.contains("gemma-3") {
-        return 128_000;
+        return Some(128_000);
     }
     if short.contains("gemini-1.5-pro") {
-        return 2_097_152;
+        return Some(2_097_152);
     }
     if short.contains("gemini-2.5")
         || short.contains("gemini-2.0")
         || short.contains("gemini-1.5")
         || short.contains("gemini-3")
     {
-        return 1_048_576;
+        return Some(1_048_576);
     }
 
     // Anthropic Claude
@@ -332,19 +332,19 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
         || short.contains("claude-opus-5")
         || short.contains("claude-haiku-5")
     {
-        return if has_delimited_token(short, "1m") {
+        return Some(if has_delimited_token(short, "1m") {
             1_000_000
         } else {
             200_000
-        };
+        });
     }
 
     // OpenAI
     if short.starts_with("gpt-5") || short.contains("gpt-5") {
-        return 400_000;
+        return Some(400_000);
     }
     if short.contains("gpt-4.1") {
-        return 1_047_576;
+        return Some(1_047_576);
     }
     if short == "o1"
         || short.starts_with("o1-")
@@ -353,10 +353,10 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
         || short == "o4"
         || short.starts_with("o4-")
     {
-        return 200_000;
+        return Some(200_000);
     }
     if short.contains("gpt-4o") || short.contains("gpt-oss") || short.contains("gpt-4-turbo") {
-        return 128_000;
+        return Some(128_000);
     }
 
     // DeepSeek
@@ -366,24 +366,24 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
         || short.contains("deepseek-chat")
         || short.contains("deepseek-reasoner")
     {
-        return 128_000;
+        return Some(128_000);
     }
 
     // NVIDIA Nemotron (check before Llama because some Nemotron variants have llama-3.x in their ID)
     if short.contains("nemotron") {
-        return if short.contains("super") {
+        return Some(if short.contains("super") {
             262_144
         } else {
             128_000
-        };
+        });
     }
 
     // Meta Llama
     if short.contains("llama-4-scout") || short.contains("llama4-scout") {
-        return 10_000_000;
+        return Some(10_000_000);
     }
     if short.contains("llama-4-maverick") || short.contains("llama4-maverick") {
-        return 1_000_000;
+        return Some(1_000_000);
     }
     if short.contains("llama-3.1")
         || short.contains("llama-3.2")
@@ -392,49 +392,49 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
         || short.contains("llama3.2")
         || short.contains("llama3.3")
     {
-        return 128_000;
+        return Some(128_000);
     }
 
     // Qwen
     if short.contains("qwen") || short.starts_with("qwq") {
         if has_delimited_token(short, "1m") {
-            return 1_000_000;
+            return Some(1_000_000);
         }
         if short.contains("qwen3-coder") {
-            return 262_144;
+            return Some(262_144);
         }
         if short.contains("qwen3")
             || short.starts_with("qwq")
             || short.contains("qwen2.5")
             || short.contains("qwen-2.5")
         {
-            return 128_000;
+            return Some(128_000);
         }
     }
 
     // Mistral
     if short.contains("devstral-2") {
-        return 256_000;
+        return Some(256_000);
     }
     if short.contains("mistral-large-4") {
-        return 262_144;
+        return Some(262_144);
     }
     if short.contains("mistral-large")
         || short.contains("codestral")
         || short.contains("devstral")
     {
-        return 128_000;
+        return Some(128_000);
     }
 
     // xAI Grok
     if short.contains("grok-4") {
-        return 256_000;
+        return Some(256_000);
     }
     if short.contains("grok-3") {
-        return 131_072;
+        return Some(131_072);
     }
 
-    DEFAULT_CONTEXT_WINDOW
+    None
 }
 
 /// Resolve the active context window from auto-detection or explicit user configuration.
@@ -456,19 +456,6 @@ pub fn effective_max_context_tokens(
 pub fn infer_model_modalities(model_id: &str, api_item: Option<&Value>) -> ModelModalityCaps {
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
-
-    if short == "google-search-model" {
-        return ModelModalityCaps {
-            text: true,
-            vision: false,
-            video: false,
-            audio: false,
-            files: true,
-            pdf: false,
-            tools: true,
-            source: "experimental_builtin".to_string(),
-        };
-    }
 
     let mut vision = false;
     let mut video = false;
@@ -652,7 +639,10 @@ pub fn infer_model_modalities(model_id: &str, api_item: Option<&Value>) -> Model
 pub fn resolve_model_capabilities(model_id: &str, api_item: Option<&Value>) -> ModelCapabilities {
     ModelCapabilities {
         reasoning: infer_model_reasoning_spec(model_id, api_item),
-        max_context_tokens: infer_model_context_window(model_id, api_item),
+        // 0 means "nobody has told us": the picker shows "ctx ?" rather than a
+        // number the model may not have. The internal budget still uses
+        // `infer_model_context_window`, which keeps a working default.
+        max_context_tokens: infer_known_model_context_window(model_id, api_item).unwrap_or(0),
         modalities: infer_model_modalities(model_id, api_item),
     }
 }
@@ -888,6 +878,64 @@ mod tests {
     }
 
     #[test]
+    fn test_known_vs_guessed_context_window() {
+        // Known by a family rule: stated, and the budget uses the same number.
+        let known_cases = [
+            ("meta/llama-3.3-70b-instruct", 128_000usize),
+            ("nvidia/llama-3.1-nemotron-70b-instruct", 128_000),
+            ("google/gemma-3-12b-it", 128_000),
+            ("mistralai/mistral-large-4-1t-a52b", 262_144),
+        ];
+        for (id, expected) in known_cases {
+            assert_eq!(
+                infer_known_model_context_window(id, None),
+                Some(expected),
+                "{} has a family rule, so its window must be reported",
+                id
+            );
+            assert_eq!(
+                infer_model_context_window(id, None),
+                expected,
+                "the budget uses the same number for {}",
+                id
+            );
+        }
+        // Unknown: NOT stated, but the budget still gets a number.
+        for unknown in [
+            "bigcode/starcoder2-15b",
+            "nvidia/embed-qa-4",
+            "some-vendor/model-nobody-knows",
+        ] {
+            assert_eq!(
+                infer_known_model_context_window(unknown, None),
+                None,
+                "{} has no rule and no provider, so nothing may be stated",
+                unknown
+            );
+            assert_eq!(
+                infer_model_context_window(unknown, None),
+                DEFAULT_CONTEXT_WINDOW,
+                "the compaction budget keeps a working default for {}",
+                unknown
+            );
+        }
+        // A provider's own field wins over the table.
+        assert_eq!(
+            infer_known_model_context_window(
+                "meta/llama-3.3-70b-instruct",
+                Some(&json!({ "context_window": 65_536 }))
+            ),
+            Some(65_536)
+        );
+        assert_eq!(
+            infer_model_context_window(
+                "meta/llama-3.3-70b-instruct",
+                Some(&json!({ "context_window": 65_536 }))
+            ),
+            65_536
+        );
+    }
+
     fn test_effective_max_context_tokens_and_capabilities() {
         assert_eq!(
             effective_max_context_tokens("openai/gpt-5", 128_000, true, None),
@@ -906,16 +954,24 @@ mod tests {
         assert_eq!(caps.max_context_tokens, 1_048_576);
         assert_eq!(caps.reasoning.support, ReasoningSupport::Configurable);
 
-        let gs_caps = resolve_model_capabilities("Google-Search-Model", None);
-        assert_eq!(gs_caps.max_context_tokens, 32_768);
-        assert_eq!(gs_caps.reasoning.support, ReasoningSupport::None);
-        assert!(gs_caps.reasoning.levels.is_empty());
-        assert_eq!(gs_caps.reasoning.default_level, None);
-        assert_eq!(gs_caps.reasoning.source, "experimental_builtin");
-
-        let gs_exp_caps = resolve_model_capabilities("experimental/google-search-model", None);
-        assert_eq!(gs_exp_caps.max_context_tokens, 32_768);
-        assert_eq!(gs_exp_caps.reasoning.support, ReasoningSupport::None);
-        assert_eq!(gs_exp_caps.reasoning.source, "experimental_builtin");
+        // The experimental Google-Search-Model is gone, so an id nobody recognises
+        // must resolve to "unknown" rather than to a number nobody reported.
+        let unknown = resolve_model_capabilities("some-vendor/model-nobody-knows", None);
+        assert_eq!(
+            unknown.max_context_tokens, 0,
+            "an unrecognised model must report 0 (unknown), not a stated window"
+        );
+        // ...while the internal budget still gets a working number.
+        assert_eq!(
+            infer_model_context_window("some-vendor/model-nobody-knows", None),
+            DEFAULT_CONTEXT_WINDOW,
+            "the compaction budget keeps a usable default"
+        );
+        // A provider-reported window is still a fact.
+        let reported = resolve_model_capabilities(
+            "some-vendor/model-nobody-knows",
+            Some(&json!({ "context_length": 65_536 })),
+        );
+        assert_eq!(reported.max_context_tokens, 65_536);
     }
 }

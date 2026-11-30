@@ -1866,3 +1866,83 @@ against `image_dimensions`/`sniff_image` - a panic in a plugin takes the whole
 turn down, and the JPEG walker indexes near the end of the buffer. No panic.
 
 261 unit + 115 integration, all green.
+---
+
+# Round 16 - sidebar layout, ctx honesty, and the release gate made hermetic
+
+## The sidebar, restructured to the requested shape
+
+The rail now reads exactly the reference: a full-width **New Conversation**
+button, then two top-level nav rows - **Automations** (clock) and
+**Customizations** (briefcase) - then the **Projects** header with its sort and
+add-folder actions, the project list, then **Conversations** with its `+`.
+
+The point of the two nav rows is that they are surfaces, not sessions: they used
+to be a section wedged at the bottom of the projects column, below every
+conversation. They now open the Settings hub on the right page (Automations
+opens the page that owns `automations-list`; Customizations opens Tools &
+Permissions), so there is one canonical home for each rather than two copies that
+can drift.
+
+Also fixed while in there: the slash-command menu ranking. `getSlashOptions()`
+unshifts workspace skills ahead of the builtin commands, so with 12 skills and a
+268px box (945px of content) a builtin like `/rsi` was below the fold - the user
+typed `/r` and could not see the thing they came for. The filter now ranks by
+match quality (exact command, then command prefix, then label prefix) instead of
+by static order.
+
+## Context windows: stop stating numbers nobody reported
+
+Verified live against the real NVIDIA API with a real key: **28 of 30 models
+reported exactly 128,000.** The family table's tail was a flat
+`DEFAULT_CONTEXT_WINDOW`, so a model whose real window is 16k or 32k was stated
+as 128k on every picker row, and the compaction budget was sized by it.
+
+It was worse than one bug, in three layers:
+
+1. `infer_model_context_window` returned the flat default for anything
+   unrecognised, and that value was serialized into `/api/models/*` as if the
+   provider had said it.
+2. `/api/models/reasoning` passed `api_item = None`, so the ONLY source of a
+   window was the table - even when the provider had reported one.
+3. `/api/models/remote` reported only the provider's own field, so a provider
+   that omits it (NVIDIA's `/models` does for most models) left every row at
+   "ctx ?" even where the window is well known.
+
+The fix separates the two questions that had been conflated:
+
+- **What is KNOWN** - `infer_known_model_context_window` returns `Some` only
+  when the provider said it or a family rule matched, and `None` otherwise.
+- **What the budget uses** - `infer_model_context_window` keeps the working
+  default, because a number is needed there and a guess is fine internally.
+
+Live verification against NVIDIA's real model list: `moonshotai/kimi-k3.1-pro`
+reports **1,048,576** - and it is not the table, the API itself returns
+`"context_window":1048576` for that one model (the only one of the 30 that does).
+`gemma-3-*` and the nemotron family get their table values; `starcoder2-15b`,
+`gliner2-pii` and the embed/detector models now honestly read **"ctx ?"**.
+`/api/models/reasoning` now asks the provider first.
+
+## The experimental Google-Search-Model is gone
+
+`built_in_experimental_models()` returns an empty list, so the picker no longer
+offers a model called "Google-Search-Model" with no provider behind it - picking
+it produced a model nothing could call. Its special rows in
+`infer_family_spec`/`infer_model_modalities` are gone too, so an id nobody
+recognises resolves generically (and reports no window) instead of inheriting
+invented capabilities. The captcha/block detection it shares with `web_search`
+stays, because that part is used by a real tool.
+
+## The release gate is hermetic
+
+The gate's `POST /api/models/remote` assertion borrowed a model list from
+`http://127.0.0.1:8410/v1` - a process the gate does not start and cannot see.
+That port stopped answering and the assertion failed for a reason that had
+nothing to do with the harness (the release critic flagged exactly this as P2-2).
+The gate now writes and starts its own stub before the first assertion and uses
+it for every model-list assertion, on 8419 (8410-8418 are in this machine's
+excluded port range and cannot be bound at all).
+
+**68 assertions, 0 failures**, on the release binary.
+
+261 unit + 115 integration, all green.

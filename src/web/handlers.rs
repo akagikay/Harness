@@ -28,13 +28,10 @@ use crate::engine::loop_runner::AgentLoopRunner;
 use crate::engine::swarm::{ArtifactRecord, JobTag, SpecialistTag, SubagentInfo, SwarmMessage};
 use crate::models::{
     capabilities::{
-        effective_max_context_tokens, infer_model_context_window, infer_model_modalities,
-        infer_model_reasoning_spec, resolve_model_capabilities, ModelCapabilities,
+        effective_max_context_tokens, resolve_model_capabilities, ModelCapabilities,
         ModelModalityCaps, ModelReasoningSpec,
     },
-    google_search_client::{
-        is_google_search_model, GoogleSearchClient, EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID,
-    },
+    google_search_client::{is_google_search_model, GoogleSearchClient},
     mock_client::MockClient,
     openai_client::OpenAiClient,
     ModelAdapter,
@@ -2519,17 +2516,16 @@ pub struct RemoteModelItem {
     pub experimental: bool,
 }
 
+/// Built-in experimental models offered to the picker.
+///
+/// The Google-Search-Model entry was removed: it was advertised as
+/// "Built-in Experimental" in every provider's model list, routed to a separate
+/// hand-rolled client that bypassed the normal tool loop, and had no provider
+/// behind it - so picking it produced a model nobody could actually call. An
+/// empty list keeps the function and every call site honest rather than
+/// pretending there is nothing to see.
 pub fn built_in_experimental_models() -> Vec<RemoteModelItem> {
-    vec![RemoteModelItem {
-        id: EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID.to_string(),
-        owned_by: Some("google-search-ai".into()),
-        provider_id: "builtin".to_string(),
-        provider_name: "Built-in Experimental".to_string(),
-        reasoning: infer_model_reasoning_spec(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None),
-        modalities: infer_model_modalities(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None),
-        max_context_tokens: Some(infer_model_context_window(EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID, None)),
-        experimental: true,
-    }]
+    Vec::new()
 }
 
 #[derive(Deserialize, Default)]
@@ -2559,7 +2555,12 @@ pub async fn get_model_reasoning(
         Some(m) => m,
         None => state.config.read().await.model.clone(),
     };
-    let caps = resolve_model_capabilities(&model_id, None);
+    // Ask the provider what it says about this model before falling back to the
+    // family table. Passing `None` here meant the ONLY source of a window was the
+    // table, and the table's tail was a flat 128000 - so every unrecognised model
+    // was reported as 128k even where the provider knew better.
+    let api_meta = live_model_metadata(&state, &model_id).await;
+    let caps = resolve_model_capabilities(&model_id, api_meta.as_ref());
     let experimental = is_google_search_model(&model_id);
     Json(ModelReasoningResponse {
         reasoning: caps.reasoning,
@@ -2567,6 +2568,43 @@ pub async fn get_model_reasoning(
         max_context_tokens: caps.max_context_tokens,
         experimental,
     })
+}
+
+/// The provider's own metadata for one model id, or `None` when the provider is
+/// unreachable, has no key, or does not list it.
+async fn live_model_metadata(state: &AppState, model_id: &str) -> Option<serde_json::Value> {
+    let conf = state.config.read().await.clone();
+    let base = conf.api_base.trim().trim_end_matches('/');
+    if base.is_empty() || is_google_search_model(model_id) {
+        return None;
+    }
+    let url = if base.ends_with("/models") {
+        base.to_string()
+    } else {
+        format!("{}/models", base)
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let mut req = client.get(&url);
+    if !conf.api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", conf.api_key));
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().await.ok()?;
+    val.get("data")
+        .and_then(|d| d.as_array())?
+        .iter()
+        .find(|item| {
+            item.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id.eq_ignore_ascii_case(model_id))
+        })
+        .cloned()
 }
 
 /// Inspect inferred (and optionally upstream-queried) capabilities for a specific model ID.
@@ -2709,9 +2747,18 @@ async fn fetch_models_for_provider(
                 provider_name: provider_name.clone(),
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
-                // Only what the provider said. The inferred window stays available
-                // to the compaction budget through `effective_max_context_tokens`.
-                max_context_tokens: crate::models::capabilities::reported_model_context_window(Some(item)),
+                // What is actually KNOWN: what the provider said, or a family rule that
+                // matches this id. `null` only when nobody knows, which is the
+                // one case the picker must not state a number for - it used to
+                // report the provider's field alone, so a provider that omits it
+                // (NVIDIA's /models does) left every row at 128k by guess, and
+                // after the first fix left every row at "ctx ?" even for models
+                // whose window is well known. The compaction budget keeps using
+                // the inferred default through `effective_max_context_tokens`.
+                max_context_tokens: crate::models::capabilities::infer_known_model_context_window(
+                    id,
+                    Some(item),
+                ),
                 experimental: is_google_search_model(id),
             });
         }

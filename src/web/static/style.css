@@ -286,6 +286,60 @@ body.dark-theme {
     color: #ffffff;
 }
 
+/* Sidebar top nav: the surfaces that are not a session. */
+.sidebar-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 10px 8px 10px;
+    flex-shrink: 0;
+}
+
+.sidebar-nav-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    padding: 7px 10px;
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--text-secondary, #cbd5e1);
+    font-size: 0.83rem;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.13s ease, color 0.13s ease, border-color 0.13s ease;
+}
+
+.sidebar-nav-item:hover {
+    background: rgba(148, 163, 184, 0.1);
+    color: #ffffff;
+}
+
+.sidebar-nav-item:focus-visible {
+    outline: 2px solid rgba(56, 189, 248, 0.6);
+    outline-offset: 1px;
+}
+
+.sidebar-nav-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-dim, #94a3b8);
+    flex-shrink: 0;
+}
+
+.sidebar-nav-item:hover .sidebar-nav-icon {
+    color: #7dd3fc;
+}
+
+.sidebar-nav-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 /* Projects Tree Section.
    The section itself never scrolls: it is a bounded flex column whose CHILDREN
    do. A flex child with `overflow-y: auto` only actually scrolls when it also
