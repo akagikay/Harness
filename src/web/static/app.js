@@ -1620,7 +1620,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // & shell tools). The sidebar label advertises ^N, so they cannot differ.
     btnNewChat.addEventListener('click', () => startNewConversation(false));
 
-    // Sidebar top nav: the two surfaces that are not a session.
+    // Sidebar top nav: the one surface that is not a session. Skills, tools
+    // and permissions were removed from the rail on request - they are still
+    // reachable from the Settings footer and the command palette, so nothing
+    // became unreachable, only less duplicated.
     const btnNavAutomations = document.getElementById('btn-nav-automations');
     if (btnNavAutomations) {
         btnNavAutomations.addEventListener('click', () => {
@@ -1628,12 +1631,6 @@ document.addEventListener('DOMContentLoaded', () => {
             // Automations" page, so open it there rather than keeping a second
             // copy of the surface in the sidebar.
             openSettingsModal('skills');
-        });
-    }
-    const btnNavCustomizations = document.getElementById('btn-nav-customizations');
-    if (btnNavCustomizations) {
-        btnNavCustomizations.addEventListener('click', () => {
-            openSettingsModal('tools');
         });
     }
 

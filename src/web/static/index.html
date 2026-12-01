@@ -38,7 +38,9 @@
                 </button>
             </div>
 
-            <!-- Top-level nav: the two surfaces that are not a session. -->
+            <!-- Top-level nav: the one surface that is not a session. Skills,
+                 tools and permissions stay on the Settings hub, reached from the
+                 footer, so the rail does not carry a second door to them. -->
             <nav class="sidebar-nav" aria-label="Workspace sections">
                 <button type="button" class="sidebar-nav-item" id="btn-nav-automations" title="Scheduled agent runs">
                     <span class="sidebar-nav-icon">
@@ -46,14 +48,11 @@
                     </span>
                     <span class="sidebar-nav-label">Automations</span>
                 </button>
-                <button type="button" class="sidebar-nav-item" id="btn-nav-customizations" title="Skills, tools and permissions">
-                    <span class="sidebar-nav-icon">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/></svg>
-                    </span>
-                    <span class="sidebar-nav-label">Customizations</span>
-                </button>
             </nav>
 
+            <!-- Projects and Conversations are ONE scrollable column: the rail
+                 shows both in a single long list rather than two independently
+                 scrolling panes with a split nobody asked for. -->
             <div class="sidebar-projects-section">
                 <div class="projects-header">
                     <span>Projects</span>

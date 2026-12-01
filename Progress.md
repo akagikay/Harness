@@ -2024,3 +2024,66 @@ Round 17's red-team and QA/UX critics have now died on provider HTTP 429 five
 times between them without reporting. An automation is scheduled to relaunch
 them; until one reports, the link-preview surface and the v1.2.0 UI have no
 adversarial review beyond my own live testing.
+---
+
+# Round 18 - the rail is one list, and the live NIM e2e
+
+## The rail, as asked
+
+Two changes to the sidebar, both from a direct request:
+
+1. **Customizations is gone.** The briefcase row that opened Tools &
+   Permissions was a second door to a surface that already lives on the
+   Settings hub, so the rail carries one nav row now (Automations) and the
+   Settings footer plus the command palette still reach the rest. Nothing
+   became unreachable; one thing became less duplicated. The test that pinned
+   `id="btn-nav-customizations"` in the markup now pins its ABSENCE, together
+   with the Settings footer that keeps the surface reachable.
+
+2. **Projects and Conversations are one scrollable column.** They used to be
+   two independently scrolling panes with a split nobody asked for: projects
+   capped at `max-height: 45%` and scrolling on their own, conversations taking
+   the rest and scrolling on their own. Now `.sidebar-projects-section` is the
+   single scroll area (`overflow-y: auto`, `min-height: 0` kept, because a
+   flex column taller than the rail silently overflows without it), and both
+   lists have `flex: 0 0 auto` with `overflow: visible` - so a long projects
+   list and a long conversations list sit in the same continuous list with one
+   scrollbar. The thin scrollbar rules moved from the two list classes to the
+   section. A stale duplicate `.sidebar-nav` rule (the one with a
+   `border-bottom`) was removed while in there - the live rule already
+   declared everything the dead one did.
+
+Verified live with 13 projects and their nested conversations: `scrollHeight`
+1940 against a 516px pane, the scroll actually moves, neither list scrolls
+independently, the last project row's bottom sits 1817px down inside the one
+continuous area, and the footer stays pinned.
+
+## The live NIM e2e, and the diagnosis that made it possible
+
+The earlier "NVIDIA is unreachable" conclusion was wrong, and it was worth
+finding out why rather than reporting a network failure. `POST
+/v1/chat/completions` did hang - but only for ONE model:
+
+- `moonshotai/kimi-k3.1-pro` (the model every previous live test used):
+  connects, sends the request, then NVIDIA returns zero bytes for 60s. The
+  model is still LISTED in `/v1/models`, so it reads as a zombie entry.
+- `z-ai/glm-5.3-flash`: the same hang. Also zombie-listed.
+- `meta/llama-3.1-8b-instruct`, `nvidia/nemotron-3-nano-30b-a3b`: 410 Gone
+  ("end of life"), answered instantly.
+- `google/gemma-3-12b-it`: 404 ("Function ... not found for account").
+- **`nvidia/nemotron-3.5-bolt-e4b`, `poolside/laguna-xs-2.1`,
+  `minimaxai/minimax-m3.1-flash`, `mistralai/mistral-large-4-1t-a52b`: 200 with
+  real content.**
+
+So the harness was never the problem. A full end-to-end turn now runs against
+a live NIM model: 1.45s, 8,254 prompt tokens, 28 completion tokens, a real cost
+figure, and the reply rendering in the browser with a clickable link and a path
+chip. Clicking the link fetched the NVIDIA NIM docs page (following its
+redirect to `/nim/docs/introduction`, which the reader reports as the final
+URL) and clicking the chip opened `notes.md` with its markdown preview.
+
+Round 17's red-team and QA/UX critics are running against `12d282b`-era HEAD
+and have not reported yet.
+
+264 unit + 118 integration, 68/68 on the release gate, `node --check` clean,
+zero replacement characters in every edited file.

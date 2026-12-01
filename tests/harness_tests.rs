@@ -6598,9 +6598,12 @@ async fn test_ui_assets_are_served_without_browser_caching() {
     let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("id=\"project-settings-modal\""));
     assert!(html.contains("id=\"file-browser-modal\""));
-    // Automations moved from the in-section list to the sidebar nav.
+    // Automations stays on the sidebar nav. Customizations was removed from the
+    // rail on request, and must stay removed - but it must not become
+    // unreachable: the Settings footer and the command palette still open it.
     assert!(html.contains("id=\"btn-nav-automations\""));
-    assert!(html.contains("id=\"btn-nav-customizations\""));
+    assert!(!html.contains("id=\"btn-nav-customizations\""));
+    assert!(html.contains("id=\"btn-open-settings\""));
     // Automatic update progress drawer + restart overlay must ship with the UI.
     assert!(html.contains("id=\"update-drawer\""));
     assert!(html.contains("id=\"update-restart-overlay\""));
