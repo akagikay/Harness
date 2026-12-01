@@ -196,7 +196,7 @@ impl ToolPlugin for BrowserUiPlugin {
                     .with_error_hint("Provide an integer viewport height between 100 and 4320."),
                 ToolFieldSpec::optional_int(
                     "wait_ms",
-                    "Extra milliseconds to wait after page load or interaction for JS/UI rendering (default: 800 for navigate/eval/snapshot/debug_audit, 300 for interact).",
+                    "Extra milliseconds to wait after page load or interaction for JS/UI rendering (default: 800 for navigate/eval/snapshot/debug_audit, 300 for interact). For the 'wait_for_text' interaction this is the WAIT BUDGET, polled at 150 ms inside it.",
                 )
                 .with_min(0.0)
                 .with_error_hint("Provide a non-negative integer >= 0 for wait_ms."),
@@ -273,13 +273,16 @@ impl ToolPlugin for BrowserUiPlugin {
                     "screenshot",
                     "assert_text",
                     "assert_selector",
+                    "assert_count",
+                    "assert_value",
+                    "wait_for_text",
                 ])
-                .with_error_hint("Choose one of: click, dblclick, fill, type, press_key, select_option, select, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector."),
+                .with_error_hint("Choose one of: click, dblclick, fill, type, press_key, select_option, select, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector, assert_count, assert_value, wait_for_text."),
                 ToolFieldSpec::optional_string(
                     "value",
-                    "Value to fill/type/select, key name for press_key, JS expression for eval, or expected text for assert_text.",
+                    "Value to fill/type/select, key name for press_key, JS expression for eval, expected text for assert_text, an EXACT/COMPARATIVE count for assert_count ('3', '>3', '>=3', '<3', '<=3'), or the exact expected value for assert_value.",
                 )
-                .with_error_hint("Provide a string value for fill/type/select_option/press_key or expected substring for assert_text."),
+                .with_error_hint("Provide a string value for fill/type/select_option/press_key, the expected substring for assert_text, a count like '3' or '>=2' for assert_count, or the exact expected value for assert_value."),
                 ToolFieldSpec::optional_array(
                     "steps",
                     "Optional sequence of workflow steps [{interaction/action, selector, ref_id, text, value, wait_ms, x, y, expression, screenshot_name, full_page, element_selector}] executed sequentially in one CDP browser launch (accepted by 'interact' and 'navigate').",
@@ -2472,6 +2475,18 @@ fn has_coords(step: &InteractionStep) -> bool {
     step.x.is_some() && step.y.is_some()
 }
 
+/// True when a step may be scoped by `selector`/`ref_id` only.
+///
+/// `wait_for_text` overloads `text` to mean "the text I am waiting for", not
+/// "the element I am looking for" - the element that will contain it does not
+/// exist yet, which is the whole point of waiting. Handing `text` to
+/// `resolveTarget` made this interaction fail immediately with "No visible
+/// element found matching text 'Saved'", which the live browser run caught and
+/// no amount of parse-level testing would have.
+fn scopes_by_selector_only(step: &InteractionStep) -> bool {
+    step.selector.is_some() || step.ref_id.is_some()
+}
+
 fn validate_step(step: &InteractionStep) -> Result<(), String> {
     match step.interaction.as_str() {
         "click" | "dblclick" | "hover" => {
@@ -2522,10 +2537,53 @@ fn validate_step(step: &InteractionStep) -> Result<(), String> {
                 return Err("Interaction 'assert_text' requires 'value'".to_string());
             }
         }
+        // `assert_count` needs a selector to count against AND a count to compare
+        // with. Requiring both up front means a step that cannot possibly pass
+        // fails at parse time with the right message, instead of running and
+        // reporting a mysterious assertion failure.
+        "assert_count" => {
+            if step
+                .selector
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err("Interaction 'assert_count' requires 'selector'".to_string());
+            }
+            if step.value.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(
+                    "Interaction 'assert_count' requires 'value' (a count like '3', '>3', '>=3', '<3' or '<=3')"
+                        .to_string(),
+                );
+            }
+        }
+        "assert_value" => {
+            if !has_target(step) {
+                return Err(format!(
+                    "Interaction '{}' requires 'selector', 'ref_id', or 'text'",
+                    step.interaction
+                ));
+            }
+            if step.value.is_none() {
+                return Err("Interaction 'assert_value' requires 'value'".to_string());
+            }
+        }
+        "wait_for_text" => {
+            let expected = step
+                .value
+                .as_deref()
+                .or(step.text.as_deref())
+                .unwrap_or("")
+                .trim();
+            if expected.is_empty() {
+                return Err("Interaction 'wait_for_text' requires 'text' (or 'value')".to_string());
+            }
+        }
         "wait_ms" | "scroll_by" | "scroll_to" | "screenshot" => {}
         other => {
             return Err(format!(
-                "Unknown interaction '{}'. Expected one of: click, dblclick, fill, type, press_key, select_option, select, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector",
+                "Unknown interaction '{}'. Expected one of: click, dblclick, fill, type, press_key, select_option, select, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector, assert_count, assert_value, wait_for_text",
                 other
             ));
         }
@@ -4423,6 +4481,132 @@ impl CdpBrowserSession {
                 sel = sel_json,
                 txt = text_json
             ),
+            // Three assertions an agent actually needs and could not previously
+            // express without dropping into `eval`.
+            //
+            // `assert_count` - "the list has exactly 3 rows". A count check was the
+            // single most common reason to reach for `eval`, because
+            // `assert_selector` only proves existence and says nothing about how
+            // many matched. It accepts an exact count (`3`), or a comparison
+            // (`>3`, `>=3`, `<3`, `<=3`) so a "no more than N" bound and a "at
+            // least N" floor are both first-class.
+            "assert_count" => {
+                let expected_raw = step.value.as_deref().unwrap_or("").trim().to_string();
+                format!(
+                    r#"(() => {{
+{helpers}
+  const expected = {expected};
+  const selStr = {sel};
+  if (!selStr) return {{ ok: false, error: 'assert_count requires a CSS selector' }};
+  let count = -1;
+  try {{
+    count = document.querySelectorAll(selStr).length;
+  }} catch (e) {{
+    return {{ ok: false, error: 'Invalid selector: ' + e.message }};
+  }}
+  const m = /^\s*(>=|<=|>|<)?\s*(\d+)\s*$/.exec(expected);
+  if (!m) return {{ ok: false, error: 'assert_count expects a count like "3", ">3", ">=3", "<3" or "<=3"' }};
+  const op = m[1] || '=';
+  const want = parseInt(m[2], 10);
+  let passed;
+  if (op === '=') passed = count === want;
+  else if (op === '>') passed = count > want;
+  else if (op === '>=') passed = count >= want;
+  else if (op === '<') passed = count < want;
+  else passed = count <= want;
+  return {{
+    ok: true,
+    assertion_passed: passed,
+    expected,
+    op,
+    count,
+    selector: selStr
+  }};
+}})()"#,
+                    helpers = helpers,
+                    expected = serde_json::to_string(&expected_raw)
+                        .unwrap_or_else(|_| "\"\"".to_string()),
+                    sel = serde_json::to_string(step.selector.as_deref().unwrap_or(""))
+                        .unwrap_or_else(|_| "\"\"".to_string()),
+                )
+            }
+            // `assert_value` - "the search box now contains 'harness'". `fill`
+            // reports the value it SET, not the value the element holds now, so a
+            // masked, reformatted, or re-rendered field could not be verified.
+            "assert_value" => {
+                let expected =
+                    serde_json::to_string(step.value.as_deref().unwrap_or("")).unwrap_or_default();
+                format!(
+                    r#"(() => {{
+{helpers}
+  const res = resolveTarget({ref_id}, {sel}, {txt});
+  if (!res.el) return {{ ok: false, error: res.error }};
+  const el = res.el;
+  const actual = String(el.isContentEditable ? el.innerText : (el.value || ''));
+  const passed = actual === {expected};
+  return {{
+    ok: true,
+    assertion_passed: passed,
+    expected: {expected},
+    actual_excerpt: actual.slice(0, 200),
+    selector: buildCssSelector(el)
+  }};
+}})()"#,
+                    helpers = helpers,
+                    ref_id = ref_json,
+                    sel = sel_json,
+                    txt = text_json,
+                    expected = expected
+                )
+            }
+            // `wait_for_text` - wait for text the page has not produced yet. Without
+            // this, an agent had to poll manually or guess a `wait_ms` long enough
+            // for the slowest case, which is why slow flows looked "flaky".
+            // The step's `wait_ms` is the budget (default from the caller), and the
+            // poll interval is deliberately coarse so a slow page is not hammered.
+            "wait_for_text" => {
+                let expected = serde_json::to_string(
+                    step.value
+                        .as_deref()
+                        .or(step.text.as_deref())
+                        .unwrap_or(""),
+                )
+                .unwrap_or_default();
+                format!(
+                    r#"(async () => {{
+{helpers}
+  const expected = {expected};
+  const deadline = Date.now() + {budget};
+  const poll = 150;
+  let scope = document.body;
+  // `text` is the EXPECTED text here, not a target - scoping by it would look
+  // for an element whose visible text is the thing we are waiting for, which is
+  // precisely what does not exist yet. Only `selector`/`ref_id` can scope.
+  if ({has_scope}) {{
+    const res = resolveTarget({ref_id}, {sel}, null);
+    if (!res.el) return {{ ok: false, error: res.error }};
+    scope = res.el;
+  }}
+  if (!expected) return {{ ok: false, error: 'wait_for_text requires text' }};
+  while (true) {{
+    const body = (scope.innerText || scope.textContent || '').replace(/\s+/g, ' ').trim();
+    if (body.includes(expected)) {{
+      return {{ ok: true, assertion_passed: true, waited_ms: {budget} - (deadline - Date.now()), expected }};
+    }}
+    if (Date.now() >= deadline) {{
+      return {{ ok: true, assertion_passed: false, waited_ms: {budget}, expected, actual_excerpt: body.slice(0, 400) }};
+    }}
+    await new Promise(r => setTimeout(r, poll));
+  }}
+}})()"#,
+                    helpers = helpers,
+                    expected = expected,
+                    budget = step.wait_ms,
+                    has_scope = scopes_by_selector_only(step),
+                    ref_id = ref_json,
+                    sel = sel_json,
+                )
+            }
             _ => return Err(format!("Unsupported interaction '{}'", op)),
         };
 
@@ -5588,6 +5772,130 @@ mod tests {
         assert_eq!((canvas_clicks[0].x, canvas_clicks[0].y), (Some(220.0), Some(140.0)));
         assert_eq!(canvas_clicks[1].selector.as_deref(), Some("canvas#game"));
         assert_eq!((canvas_clicks[1].x, canvas_clicks[1].y), (Some(300.0), Some(300.0)));
+    }
+
+    #[test]
+    fn test_new_assertion_and_wait_interactions_parse() {
+        // The three interactions added for wave 14: an exact/comparative count, a
+        // current-value check, and a bounded wait for text the page has not
+        // produced yet. All three must parse, and the parse must carry through the
+        // data each one needs.
+        let steps = parse_interaction_steps(
+            &json!({
+                "steps": [
+                    { "interaction": "assert_count", "selector": "ul.items > li", "value": "3" },
+                    { "interaction": "assert_count", "selector": ".row", "value": ">=2" },
+                    { "interaction": "assert_count", "selector": ".row", "value": "<=5" },
+                    { "interaction": "assert_value", "selector": "#search", "value": "harness" },
+                    { "interaction": "assert_value", "ref_id": "[3]", "value": "admin" },
+                    { "interaction": "wait_for_text", "text": "Saved", "wait_ms": 4000 },
+                    { "interaction": "wait_for_text", "selector": "#status", "value": "Done" }
+                ]
+            }),
+            300,
+        )
+        .unwrap();
+
+        assert_eq!(steps.len(), 7);
+        assert_eq!(steps[0].interaction, "assert_count");
+        assert_eq!(steps[0].selector.as_deref(), Some("ul.items > li"));
+        assert_eq!(steps[0].value.as_deref(), Some("3"));
+        assert_eq!(steps[1].value.as_deref(), Some(">=2"));
+        assert_eq!(steps[2].value.as_deref(), Some("<=5"));
+        assert_eq!(steps[3].value.as_deref(), Some("harness"));
+        assert_eq!(steps[4].ref_id, Some(3));
+        // The wait budget is carried, not defaulted: a 4000 ms budget is the
+        // difference between waiting for a slow save and timing out on it.
+        assert_eq!(steps[5].wait_ms, 4000);
+        assert_eq!(steps[5].text.as_deref(), Some("Saved"));
+        assert_eq!(steps[6].selector.as_deref(), Some("#status"));
+    }
+
+    #[test]
+    fn test_new_interactions_fail_at_parse_time_not_at_run_time() {
+        // A step that cannot possibly pass must be refused with the right message
+        // before a browser is launched, not reported as a mysterious assertion
+        // failure afterwards.
+        for (steps, needle) in [
+            (
+                json!([{ "interaction": "assert_count", "value": "3" }]),
+                "requires 'selector'",
+            ),
+            (
+                json!([{ "interaction": "assert_count", "selector": ".r" }]),
+                "requires 'value'",
+            ),
+            (
+                json!([{ "interaction": "assert_value", "value": "x" }]),
+                "requires 'selector', 'ref_id', or 'text'",
+            ),
+            (
+                json!([{ "interaction": "assert_value", "selector": "#a" }]),
+                "requires 'value'",
+            ),
+            (
+                json!([{ "interaction": "wait_for_text" }]),
+                "requires 'text'",
+            ),
+        ] {
+            let err = parse_interaction_steps(&json!({ "steps": steps }), 300).unwrap_err();
+            assert!(
+                err.contains(needle),
+                "expected an error mentioning {needle:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wait_for_text_scopes_by_selector_only() {
+        // Regression: `wait_for_text` used to pass `text` to resolveTarget as an
+        // element target. The live browser run caught it - "No visible element
+        // found matching text 'Saved'" - because the element that will CONTAIN
+        // the text is exactly what does not exist yet. Text is the expectation,
+        // never the scope.
+        let text_only = &parse_interaction_steps(
+            &json!({ "steps": [{ "interaction": "wait_for_text", "text": "Saved" }] }),
+            300,
+        )
+        .unwrap()[0];
+        assert!(!scopes_by_selector_only(text_only), "text alone must not become a scope");
+
+        let scoped = &parse_interaction_steps(
+            &json!({
+                "steps": [
+                    { "interaction": "wait_for_text", "selector": "#status", "text": "Saved" },
+                    { "interaction": "wait_for_text", "ref_id": 4, "text": "Saved" }
+                ]
+            }),
+            300,
+        )
+        .unwrap();
+        assert!(scopes_by_selector_only(&scoped[0]), "selector must be able to scope");
+        assert!(scopes_by_selector_only(&scoped[1]), "ref_id must be able to scope");
+    }
+
+    #[test]
+    fn test_new_interactions_are_advertised_in_the_contract() {
+        // A step the model cannot discover is a step it will never use: the
+        // interaction enum, the error hint and the `value` description must all
+        // name them.
+        let plugin = BrowserUiPlugin::new();
+        let schema = plugin.parameter_schema();
+        let interactions = schema["properties"]["interaction"]["enum"]
+            .as_array()
+            .expect("interaction enum");
+        for expected in ["assert_count", "assert_value", "wait_for_text"] {
+            assert!(
+                interactions.iter().any(|v| v == expected),
+                "interaction '{expected}' is missing from the contract enum"
+            );
+        }
+        let value_desc = schema["properties"]["value"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(value_desc.contains("assert_count"), "value description must explain assert_count");
+        assert!(value_desc.contains("assert_value"), "value description must explain assert_value");
     }
 
     #[test]

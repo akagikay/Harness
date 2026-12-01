@@ -2300,3 +2300,50 @@ skill that exists only in `BUILTIN_SKILLS` and never reaches the API is a skill
 nobody can turn on.
 
 New: 4 skills (11 -> 15), +1 unit test group, +1 live-HTTP integration test.
+---
+
+## Wave 14 - the browser gains three things an agent could not say out loud
+
+The `browser_ui` tool was already broad - nine actions, viewport presets,
+multi-step workflows, indexed snapshots with `ref_id`, CDP plus a `--dump-dom`
+and a `reqwest` fallback. The gap was not the action count, it was the
+**vocabulary inside a workflow**: three things an agent needs constantly and had
+to drop into raw `eval` to express.
+
+**`assert_count`** - "the list has exactly 3 rows". `assert_selector` proved a
+selector matched *something* and said nothing about how many, so any list-length
+check became `eval: document.querySelectorAll('.row').length`. It accepts an
+exact count (`3`) or a comparison (`>3`, `>=3`, `<3`, `<=3`), because "no more
+than N" and "at least N" are both real checks.
+
+**`assert_value`** - "the search box now contains 'harness'". `fill` reported the
+value it *set*, not the value the element *holds now*. A masked, reformatted, or
+re-rendered field could not be verified at all.
+
+**`wait_for_text`** - wait for text the page has not produced yet. Without it,
+an agent polled by hand or guessed a `wait_ms` long enough for the slowest case
+- which is why slow flows read as "flaky". Its budget is the step's `wait_ms`,
+polled coarsely at 150 ms so a slow page is not hammered.
+
+### The live run found a bug the tests could not
+
+Driving all eight cases against a real Chrome (the workspace page served over
+the plugin's ephemeral loopback server) worked for everything except B6:
+`wait_for_text` failed with *"No visible element found matching text 'Saved'"*.
+
+The cause was overloaded semantics. `text` already meant "locate the element by
+its visible text" for every other interaction, so my step handed the expected
+text straight to `resolveTarget` - which then looked for an element containing
+the text that **does not exist yet**. That is the entire premise of waiting.
+Only `selector` and `ref_id` may scope; `text` is the expectation.
+
+No parse-level test could have caught it, because the step parses perfectly. The
+invariant is now a pure helper (`scopes_by_selector_only`) with its own test, and
+the live run was repeated until B6 passed with `waited_ms=321` and B8 failed
+bounded at exactly its 800 ms budget with the actual page text exposed.
+
+The other live result worth recording: `assert_value` fails *immediately* after
+a load, because the page's own 700 ms script has not run yet - which is precisely
+why `wait_for_text` had to exist.
+
+All eight live cases now behave correctly. 275 unit + 125 integration green.
