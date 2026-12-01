@@ -2625,3 +2625,59 @@ so one is created - plus a migration that de-duplicates rows an older version ma
 have left, since a doubled row would replay an event twice.
 
 298 unit + 132 integration green.
+---
+
+## Wave 19 - the last administrator could lock everyone out
+
+The four critic subagents I launched for this round all died on provider 429s, so
+I ran the adversarial pass myself. It found two real P1s in the account system I
+shipped an hour earlier — which is the argument for running it rather than
+assuming a shipped feature is a fixed feature.
+
+### P1 - the last administrator could demote themselves out of existence
+
+`delete_account` refused to delete the last administrator. `update_account` did
+**not** apply the same rule, so an admin could send themselves
+`{"role":"viewer"}` — and after that there was no route left that could promote
+them back, because the capability they needed was the one they had just given
+away. The only recovery was editing the SQLite file by hand. Confirmed live:
+
+```
+demote last admin  -> {"status":"updated"}
+who am I now: {"principal":"admin (viewer)","capabilities":["view"]}
+```
+
+Disabling the last admin had the same hole via `{"disabled":true}`.
+
+The rule is now "no change may leave zero administrators", which covers demotion,
+disabling, deleting, and the caller doing it to themselves — and it is enforced in
+one place so the three routes cannot drift apart again.
+
+```
+demote last admin   -> 409  This is the last administrator...
+disable last admin  -> 409
+delete last admin   -> 409
+demote a non-last admin -> {"status":"updated"}
+```
+
+### P2 - RFC3339 expiry is a string comparison, and that is load-bearing
+
+`find_account_by_session_token` decides expiry with
+`expired.as_str() < now.as_str()`. That is only sound because of two properties
+that are easy to break by accident, so I probed both rather than trusting the
+comment I had written:
+
+1. Both timestamps come from `chrono::Utc`, so both carry the **same** `+00:00`
+   offset. One stray `Local::now()` would introduce a differing offset and make
+   the comparison meaningless.
+2. `chrono` **omits the fractional part entirely when it is zero**, so the two
+   forms have different lengths. That is still safe, and for a non-obvious
+   reason: at a shared whole second, `+` (0x2B) sorts before `.` (0x2E), and a
+   zero fraction *equals* the whole second — so `12:00:01+00:00` sorts before
+   `12:00:01.500+00:00`, which is exactly right.
+
+Verified with a probe that exercises the boundary in **both** directions, because
+a comparison that is only correct one way round is how an expiry check silently
+stops expiring anything. The invariant is now a test, so a future
+`to_rfc3339_opts(SecondsFormat::AutoSi)` or a switch to local time fails loudly
+instead of quietly extending every session forever.

@@ -7262,6 +7262,15 @@ pub struct UpdateAccountRequest {
 /// Disabling an account must kill its live sessions, and that is enforced in the
 /// DB layer rather than here: a handler-level "also delete sessions" would be
 /// one edit away from being forgotten.
+///
+/// THE LAST ADMINISTRATOR MAY NOT BE DEMOTED OR DISABLED. This was a real P1,
+/// found by trying it: `delete_account` protected the last administrator, but
+/// `POST /api/accounts/:id` did not, so an admin could demote themselves to
+/// viewer - and after that no route was reachable to promote them back, because
+/// the very capability they needed was the one they had just given away. The only
+/// recovery was editing the SQLite file by hand. The rule here is "no change may
+/// leave zero administrators", which covers demotion, disabling, and the caller
+/// doing it to themselves.
 pub async fn update_account(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -7286,6 +7295,34 @@ pub async fn update_account(
         }
         _ => None,
     };
+
+    // Would this change remove the target from the set of usable administrators?
+    // A demotion does (role changes), a disable does (a disabled admin cannot sign
+    // in), and the DELETE route already refuses the last admin outright.
+    let removes_an_admin = role.is_some_and(|r| r != crate::accounts::AccountRole::Admin)
+        || payload.disabled == Some(true);
+    if removes_an_admin {
+        let accounts = db
+            .list_accounts()
+            .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+        let target_is_admin = accounts
+            .iter()
+            .find(|a| a.id == id)
+            .is_some_and(|a| matches!(a.role, crate::accounts::AccountRole::Admin) && !a.disabled);
+        if target_is_admin {
+            let live_admins = accounts
+                .iter()
+                .filter(|a| matches!(a.role, crate::accounts::AccountRole::Admin) && !a.disabled)
+                .count();
+            if live_admins <= 1 {
+                return Err(ApiError::from((StatusCode::CONFLICT,
+                    "This is the last administrator. Promote another account to admin first - \
+                     otherwise nobody could administer this installation."
+                        .to_string())));
+            }
+        }
+    }
+
     db.update_account(&id, role, payload.disabled, hash.as_deref())
         .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
     Ok(Json(serde_json::json!({ "status": "updated" })))

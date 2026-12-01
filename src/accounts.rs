@@ -391,6 +391,59 @@ pub(crate) fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+
+    /// Session expiry is decided by comparing two RFC3339 strings, which is only
+    /// sound because of two properties that are easy to break by accident:
+    ///
+    /// 1. Both timestamps come from `chrono::Utc`, so both carry the SAME
+    ///    `+00:00` offset. A single `Local::now()` anywhere would introduce a
+    ///    differing offset and make the comparison meaningless.
+    /// 2. `chrono` omits the fractional part entirely when it is zero, so the
+    ///    two forms have different lengths. That is still safe: at a shared
+    ///    whole second, `+` (0x2B) sorts before `.` (0x2E), and a zero fraction
+    ///    equals the whole second - so `12:00:01+00:00` < `12:00:01.500+00:00`
+    ///    is exactly right.
+    ///
+    /// Both directions are asserted, because a comparison that is only correct
+    /// one way round is how an expiry check silently stops expiring anything.
+    #[test]
+    fn rfc3339_string_ordering_matches_time_ordering_at_the_boundary() {
+        let whole = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 1, 12, 0, 0)
+            .unwrap();
+        let later_frac = whole + chrono::Duration::milliseconds(500);
+        let earlier_frac = whole - chrono::Duration::milliseconds(500);
+
+        // Same second, one with a fraction: the fractional one is later.
+        let a = whole.to_rfc3339();
+        let b = later_frac.to_rfc3339();
+        assert!(a.as_str() < b.as_str(), "{a} must sort before {b}");
+        assert!(b.as_str() > a.as_str());
+        // The mirrored case, so the ordering is not accidentally one-way.
+        assert!(earlier_frac.to_rfc3339().as_str() < a.as_str());
+        assert!(earlier_frac.to_rfc3339().as_str() < later_frac.to_rfc3339().as_str());
+
+        // The exact shape the expiry check uses: now is a whole second and the
+        // expiry is a whole second later. Not expired.
+        let expiry = whole + chrono::Duration::seconds(1800);
+        assert!(
+            !(expiry.to_rfc3339().as_str() < whole.to_rfc3339().as_str()),
+            "a session expiring in 30 minutes must not read as expired"
+        );
+        // And now is one second PAST the expiry: expired.
+        let past = expiry + chrono::Duration::seconds(1);
+        assert!(
+            past.to_rfc3339().as_str() > expiry.to_rfc3339().as_str(),
+            "one second past expiry must read as expired"
+        );
+
+        // A differing offset would break all of the above; the app never writes one.
+        assert!(
+            whole.to_rfc3339().ends_with("+00:00"),
+            "Utc must format with a fixed +00:00 offset, not a local one"
+        );
+    }
 
     #[test]
     fn password_hashes_are_not_reversible_and_verify() {
