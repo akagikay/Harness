@@ -2821,3 +2821,45 @@ enforcement were removed. With an account actually created:
 - an unknown token -> 401, not a 500
 
 The remote execution path is intact on an account install.
+---
+
+## v1.5.1 shipped and verified (gate: Part B 68/68, Part A clean)
+
+Release-binary gate run on the actual 8 MB release build:
+
+**Part B — 68/68 assertions in 30 seconds**, on ports 8600–8624 with its own
+model stub (which now retries across a range, because this machine's system
+process holds ports that read as free).
+
+**Part A — the real browser.** On a no-accounts install: boots,
+`console_errors=0`, composer present, top-nav clicks work, and all Settings tabs
+including the two new ones (tools, security). On an account install: boots,
+loads, and **does not hang** — which is the whole point, because before the
+wave-18 fix this same navigate timed out. The single console error it reports is
+the gate's own probe being refused, which is the correct answer.
+
+Assets cross-checked against GitHub's own digests: `harness.exe`,
+`harness-client.exe`, `harness-server.exe` — 3 verified, 0 failed. Marked Latest.
+
+One operational note: the release script correctly refused to re-create the tag
+("a release with the same tag name already exists"), because an earlier
+`Start-Job` I had removed from the foreground had kept running and already
+published. The script failing loudly rather than silently overwriting is the
+right behaviour — but it is the leftover-process hazard again, and the cost was
+one confusing detour rather than a corrupted release.
+
+### What shipped since v1.5.0
+
+| wave | what |
+|---|---|
+| 13 | four more skills (sql-tuning, benchmark-loop, permissions-audit, web-ui-perf) |
+| 14 | `assert_count`, `assert_value`, `wait_for_text` for the agent |
+| 15 | three fixed-rate clocks replaced by one adaptive poller — 86 req/min to 10 on an idle page |
+| 16 | login system, roles, access levels — without breaking the single-operator install |
+| 17 | Autonomous failed open on unknown tools; per-tool rules became settable and the resolved policy readable |
+| 18 | the duplicated reasoning trace (user-reported); the 27x session write amplification |
+| 19 | the last administrator could lock every account out; the expiry ordering invariant pinned |
+| 20 | one principal lookup per request instead of three |
+| 21 | the permission matrix became reversible |
+| 22 | the login endpoint was an unlimited password oracle |
+| 23 | the headless execution server verified on an account install |
