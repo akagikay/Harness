@@ -493,6 +493,22 @@ fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+/// Estimated tokens for a tool schema, the same weighting the message estimate
+/// uses.
+///
+/// The tool list is sent with every request but was counted by NOTHING, so the
+/// budget was measured over the conversation alone while the wire request was
+/// conversation + system prompt + this. With a small configured window the
+/// harness therefore shipped requests several times its own limit, and no
+/// amount of compaction could bring the estimate down to it, because the part
+/// being left out was the part that could not be compacted (round-17 critic P2:
+/// a 2000-token window shipped ~10,900-token requests forever).
+pub fn estimate_tool_schema_tools(tools_schema: &serde_json::Value) -> usize {
+    // Serialize to the shape actually sent, then weight the text.
+    let text = tools_schema.to_string();
+    weighted_text_units(&text).div_ceil(4)
+}
+
 fn weighted_text_units(s: &str) -> usize {
     let bytes = s.len();
     if bytes == 0 {
@@ -960,6 +976,35 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round-17 critic P2: the tool schemas are sent with every request and were
+    /// counted by nothing, so the budget was measured over the conversation alone
+    /// and a small window was silently overshot forever with no way to compact
+    /// back under it.
+    #[test]
+    fn tool_schema_tokens_are_counted_in_the_budget() {
+        let empty = serde_json::json!([]);
+        // `[]` still carries its two characters of envelope, so the floor is the
+        // envelope's own weight rather than exactly zero.
+        assert!(estimate_tool_schema_tools(&empty) < 3);
+
+        // A realistic tool list has real weight.
+        let tools = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from the workspace and return its contents.",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }
+            }
+        ]);
+        let n = estimate_tool_schema_tools(&tools);
+        assert!(n > 10, "a tool list must have measurable weight, got {n}");
+        // And an empty name/description contributes nothing beyond the envelope.
+        let hollow = serde_json::json!([{ "type": "function", "function": {} }]);
+        assert!(estimate_tool_schema_tools(&hollow) < n);
+    }
 
     fn tc(id: &str, name: &str, args: &str) -> ToolCall {
         ToolCall {

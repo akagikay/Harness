@@ -10504,6 +10504,97 @@ async fn test_round11_tool_roots_refuse_reparse_points() {
     let _ = tokio::fs::remove_dir_all(&temp).await;
 }
 
+/// Round-17 red team P1: a junction planted INSIDE an already-granted root
+/// carried a `write_file` outside the sandbox.
+///
+/// The round-11 test above covers a junction planted AT a granted path; this
+/// covers the next one along. `resolve_session_roots` filters the roots it is
+/// given, and a junction inside a granted folder is not a granted path, so it
+/// passes - which left `resolve_sandboxed_path` as the only defense. That check
+/// canonicalized the candidate, which fails for a write target that does not
+/// exist yet, and read the failure as "allow". Verified live by the critic: the
+/// file landed outside the sandbox through a plain `write_file`, with no
+/// approval, while `read_file` on the same junction was refused.
+///
+/// A junction needs no elevated privilege on Windows, so this is the real thing,
+/// and it drives the resolver the tools actually call.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_round17_write_through_a_junction_inside_a_granted_root_is_refused() {
+    use deepseek_harness_rs::plugins::file_ops::is_reparse_point;
+    use deepseek_harness_rs::plugins::file_ops::resolve_sandboxed_path;
+
+    /// A junction, not a symlink: `symlink_dir` needs
+    /// SeCreateSymbolicLinkPrivilege, which an unelevated runner does not hold.
+    fn make_junction(link: &std::path::Path, target: &std::path::Path) {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.display().to_string(),
+                &target.display().to_string(),
+            ])
+            .output()
+            .expect("mklink must run");
+        assert!(
+            out.status.success(),
+            "mklink failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let temp = std::env::temp_dir().join(format!("harness-r17-junc-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+    // The granted root itself is a REAL folder: the grant is legitimate.
+    let project = temp.join("sb").join("Project");
+    let outside = temp.join("outside");
+    tokio::fs::create_dir_all(&project).await.unwrap();
+    tokio::fs::create_dir_all(&outside).await.unwrap();
+    tokio::fs::write(outside.join("secret.txt"), b"OUTSIDE-SECRET")
+        .await
+        .unwrap();
+
+    // The junction is INSIDE the granted root - the shape no granted-root filter
+    // inspects.
+    let link = project.join("junc3");
+    make_junction(&link, &outside);
+    assert!(
+        is_reparse_point(&link),
+        "the test itself must have created a reparse point"
+    );
+
+    // 1) The write that used to succeed: the target does not exist yet, so its own
+    //    canonicalization fails - exactly the case the old fallback granted.
+    let escaped = resolve_sandboxed_path(&project, "junc3/made-by-agent.txt");
+    assert!(
+        escaped.is_err(),
+        "a write through a junction inside the sandbox must be refused, got {:?}",
+        escaped
+    );
+    assert!(
+        !outside.join("made-by-agent.txt").exists(),
+        "nothing may be written outside the sandbox"
+    );
+
+    // 2) The nested variant, where the tool itself would create the missing
+    //    directories - `create_dir_all` followed the junction too.
+    let nested = resolve_sandboxed_path(&project, "junc3/deep/nested/made-by-agent.txt");
+    assert!(
+        nested.is_err(),
+        "a nested write through a junction must be refused, got {:?}",
+        nested
+    );
+    assert!(!outside.join("deep").exists(), "no directory may be created outside");
+
+    // 3) ...and the ordinary case still works, or the fix is just a broken editor.
+    let ok = resolve_sandboxed_path(&project, "notes/new.txt")
+        .expect("a new file inside the sandbox must stay writable");
+    assert!(ok.starts_with(&project), "{ok:?}");
+
+    let _ = tokio::fs::remove_dir_all(&temp).await;
+}
+
 /// Round-11 updater P1-1: a self-update must never silently DOWNGRADE.
 ///
 /// `available` is deliberately true for any pinned release that differs from the

@@ -650,6 +650,10 @@ impl AgentLoopRunner {
         let mut total_tool_calls = 0;
         let mut total_tokens = 0;
         let mut swarm_exit_nudges = 0usize;
+        // The "context budget is unreachable" notice fires once per turn-run, not
+        // once per step: the floor does not move, and a repeating warning is
+        // noise the user learns to ignore.
+        let mut budget_warned = false;
 
         let _ = event_tx.send(HarnessEvent::SessionStarted {
             session_id: self.session_id.clone(),
@@ -791,9 +795,40 @@ impl AgentLoopRunner {
                 self.depth < self.max_depth,
                 self.config.knowledge_only,
             );
+            // The tool schemas ride along with EVERY request and are not
+            // conversation anyone can compact away, so the budget has to be
+            // measured over them too (round-17 critic P2: a 2000-token window
+            // shipped ~10,900-token requests, and compaction could never get
+            // the estimate below the limit because the uncounted part was the
+            // part compaction cannot shrink).
+            let tools_schema_tokens =
+                crate::engine::context::estimate_tool_schema_tools(&tools_schema);
 
             // Auto-compact conversation memory before each model call when threshold is exceeded
             if let Some(report) = context.compact_if_needed() {
+                // If compaction ran and the request is STILL over the configured
+                // window once the schemas are counted, the limit is unreachable
+                // rather than merely exceeded: the system prompt and the tool
+                // list are the floor. Say so once, with the numbers and the two
+                // things that actually help, instead of silently shipping a
+                // request several times the window the meter reports.
+                if !budget_warned {
+                    let floor = context.estimate_tokens() + tools_schema_tokens;
+                    if floor > effective_mem.max_context_tokens {
+                        budget_warned = true;
+                        let _ = event_tx
+                            .send(HarnessEvent::Warning {
+                                message: format!(
+                                    "Context budget is unreachable: this session needs about {} tokens \
+                                     (system prompt + tools + conversation) but the configured window is \
+                                     {}. The system prompt and the tool list cannot be compacted away. \
+                                     Raise the context window in Settings, or disable tools you do not need.",
+                                    floor, effective_mem.max_context_tokens
+                                ),
+                            })
+                            .await;
+                    }
+                }
                 let _ = event_tx
                     .send(HarnessEvent::MemoryCompacted {
                         before_tokens: report.before_tokens,

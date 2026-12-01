@@ -1568,6 +1568,32 @@ pub async fn update_config(
         crate::config::normalize_display_verbosity(&new_conf.display_verbosity);
     new_conf.send_mode = crate::config::normalize_send_mode(&new_conf.send_mode);
     new_conf.memory.max_tool_retries = new_conf.memory.max_tool_retries.min(10);
+    // The rest of the numeric surface, round-17 critic P2: `max_iterations: 0`
+    // is the shipped default and means "no step ceiling", but nothing stopped a
+    // client posting 4 billion, and a context window of 10^9 sized the prompt
+    // budget by a number no model has. Both are budget-shaped values, so both
+    // get a ceiling rather than a hand-wave.
+    new_conf.max_iterations = new_conf.max_iterations.min(MAX_ITERATIONS_CEILING);
+    new_conf.memory.max_context_tokens = new_conf
+        .memory
+        .max_context_tokens
+        .clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS_CEILING);
+    new_conf.memory.preserve_recent_messages = new_conf
+        .memory
+        .preserve_recent_messages
+        .clamp(1, MAX_PRESERVE_RECENT_MESSAGES);
+    // The Settings UI offers 30-95 for the threshold and 1-64 for the preserved
+    // window; the server clamp now matches those bounds exactly, so a hand-posted
+    // body cannot store a value the UI would refuse to show (round-17 UI P3-2:
+    // 5 and 999 both persisted).
+    new_conf.memory.auto_compact_threshold_pct = new_conf
+        .memory
+        .auto_compact_threshold_pct
+        .clamp(30, 95);
+    new_conf.memory.preserve_recent_messages = new_conf
+        .memory
+        .preserve_recent_messages
+        .clamp(1, 64);
     // Auto-continue's bounds were the only numeric knobs nothing clamped: the
     // round-17 critic armed a chain with max_attempts=2^31-1 and a 10ms delay
     // and reached turn 166 in six seconds, and stored max_delay_secs=1e18
@@ -5203,7 +5229,16 @@ pub async fn browse_filesystem(
                 if is_sensitive_entry(&name) {
                     continue;
                 }
-                let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
+                let mut is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
+                // A junction's own entry type reads as "symlink" on Windows, so
+                // the folder picker rendered it as a zero-byte FILE while the
+                // workspace tree - which canonicalizes - correctly showed a
+                // directory (round-17 critic P3). Ask the TARGET's type.
+                if !is_dir && crate::plugins::file_ops::is_reparse_point(&entry.path()) {
+                    if let Ok(target_meta) = tokio::fs::metadata(entry.path()).await {
+                        is_dir = target_meta.is_dir();
+                    }
+                }
                 let meta = entry.metadata().await.ok();
                 let size_bytes = if is_dir { None } else { meta.as_ref().map(|m| m.len()) };
                 let modified = meta.and_then(|m| m.modified().ok()).map(|t| {
@@ -6198,6 +6233,18 @@ pub struct WorkspaceFileQuery {
     /// being safe is the same fact as the raw mode being safe.
     pub raw: Option<String>,
 }
+
+/// Ceilings on the numeric config surface.
+///
+/// `max_iterations: 0` is the shipped default and means "no step ceiling", so
+/// the clamp is only about absurd values: a client-posts-4-billion arm-loop, not
+/// the default. The context window is bounded by the largest any provider
+/// reports (a little over 1M today), and the rest are sanity rails on counts
+/// that would otherwise make a session unusable rather than wrong.
+const MAX_ITERATIONS_CEILING: usize = 100_000;
+const MAX_CONTEXT_TOKENS_CEILING: usize = 2_000_000;
+const MIN_CONTEXT_TOKENS: usize = 4_096;
+const MAX_PRESERVE_RECENT_MESSAGES: usize = 64;
 
 /// `GET /api/link/preview?url=...` - fetch a page server-side and return its
 /// readable text for the inspector pane.

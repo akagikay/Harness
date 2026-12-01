@@ -1269,9 +1269,16 @@ if !saved_conf.onboarded {
                 _ => {}
             }
 
-            if session.history.len() < 1000 {
-                session.history.push(event);
+            // Bounded replay buffer. At capacity the OLDEST event goes, never the newest:
+            // a reconnecting client needs the tail of the run, and silently
+            // dropping the newest (as a `len() < 1000` check did) left a session
+            // whose replay stopped mid-conversation with nothing saying so
+            // (round-17 critic P3).
+            const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
+            if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
+                session.history.remove(0);
             }
+            session.history.push(event);
         }
     }
 

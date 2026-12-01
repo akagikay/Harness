@@ -2172,3 +2172,88 @@ renders. **P3-1** - bare `pixel.png`/`sample.pdf` were prose while
 `Project/pixel.png` was a chip; the extension list now covers media and text.
 
 264 unit + 123 integration, 68/68 on the release gate, `node --check` clean.
+---
+
+# RSI waves 1-12: the release gate, three sandbox escapes, and the UI P1s
+
+Both critics from round 17 ran to completion between releases, and between them
+they filed **three more P1s**. Nothing here was found by reading code alone; every
+fix has a live reproduction and a regression test.
+
+## Wave 1 - the release gate can now terminate
+
+The red-team critic's two gate findings, fixed: `Req` has no curl timeout (a
+wedged stub held the gate forever) and the stub port was hard-coded with no
+liveness check. The gate now bounds every request, probes its stub port, and
+**retries across a range** when a bind loses a race - which it does, because this
+machine's system process (pid 4) holds ports in ranges that read as free. The
+readiness wait then exposed a bug in my own probe: `-o $null` is DROPPED when
+splatted as a PowerShell argument, so the body came back on stdout and the probe
+compared JSON to `'200'` forever while the stub answered instantly. The gate now
+runs **68/68 in 30 seconds** instead of hanging.
+
+## Wave 2 - P1: a junction inside a granted root carried a write outside the sandbox
+
+`is_within_sandbox` canonicalized the candidate and, when that FAILED (every write
+target, because the file does not exist yet), granted the write. The critic drove
+it through a real turn: `write_file junc3/made-by-agent.txt` landed a file in
+`...\outside\`, while `read_file` on the same junction was correctly refused - the
+asymmetry was the proof. `create_dir_all` followed the junction too.
+
+The check now walks the components between the sandbox and the candidate,
+refusing any existing component that is a reparse point or whose canonical form
+leaves the sandbox, and canonicalizes the nearest existing ANCESTOR instead of
+the not-yet-existing target. A junction (which needs no elevated privilege) is
+created by the regression test itself, at both the unit and integration layers.
+
+## Wave 3 - P1: a custom tool's mixed quoting let the model inject shell commands
+
+`template_has_quoted_placeholder` was a whole-template boolean, so a template with
+one quoted field and one bare field marked BOTH as already-quoted - and
+`shell_quote`'s already-quoted branch deliberately does NOT wrap. The bare field
+was therefore spliced into the command line unwrapped: arbitrary command
+execution from a tool argument. The decision is now per placeholder, computed
+against the ORIGINAL template (the mutated copy would drift), with the round-12
+protection unchanged for the shape it covered.
+
+## Waves 4-5 - the budget maths and the bounds nothing clamped
+
+The tool schemas ride along with every request and were counted by NOTHING, so a
+2000-token window shipped ~10,900-token requests and no compaction could ever get
+under it, because the uncounted part was the part that cannot be compacted. They
+are counted now, and when the floor still exceeds the window the session says so
+once, with the numbers and the two things that help. Alongside: the numeric
+config surface has ceilings (`max_iterations`, the context window, the compaction
+threshold and preserved window now matching the UI's own bounds), and
+`delay_for_attempt` enforces its ceiling itself rather than trusting a value that
+could be hand-edited to 1e18.
+
+## Waves 6-11 - the two UI P1s, and the gaps they exposed
+
+**Adding a provider left Send disabled**: the composer's readiness is a cached
+answer from `/api/security/status`, and neither `saveCustomProvider` nor
+`switchProvider` invalidated it, so the pill showed the active model while the
+composer still said "add a provider" until a reload.
+
+**Every turn drew a duplicate "Task completed" footer** - the sibling of round
+17's MessageDelta duplication, which was guarded and this was not. Worse, the
+ERROR path duplicated too (a terminal Error ends the stream, the EventSource
+reconnects, and the replay re-sends every stored Error), so a failed session was
+drawn twice over. Both footers now carry their turn id and the guard is exact.
+Live-verified: one card and one footer per failed turn.
+
+Plus the ctx filter (it tested a private 128k fallback while the display honestly
+said "ctx ?", making 32k+/128k+ no-ops and 256k+/1M+ hide everything), the
+Settings rail that clipped four of nine pages below 1200px, the queued badge in
+the running path, Continue on a reopened session (nothing was listening), the
+backticked-media whitelist, and Stop during a new conversation's first moments.
+
+## Wave 12 - three P3s
+
+Session history rotated from the FRONT instead of dropping the newest events
+silently past 1000; contract errors quote a trimmed, bounded view of a
+model-supplied argument instead of echoing it verbatim; and the folder picker
+renders a junction as the directory it points at rather than a zero-byte file.
+
+269 unit + 124 integration, 68/68 on the release gate, `node --check` clean, zero
+replacement characters in every edited file.

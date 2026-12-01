@@ -55,17 +55,47 @@ function Section($t) { Write-Host "" ; Write-Host "== $t ==" -ForegroundColor Cy
 
 function Req($method, $path, $bodyObj) {
     $out = Join-Path $WorkDir 'resp.json'
-    $args = @('-s','-o',$out,'-w','%{http_code}','-X',$method,"http://127.0.0.1:$Port$path")
+    # Both timeouts, always. The point of a release gate is that it TERMINATES:
+    # a stub that stops answering without closing the connection used to wedge
+    # every assertion in `ReadAllText` forever, holding the harness and the stub
+    # with it (round-17 red team P2). 30s is far past any local response and
+    # still short enough that a wedged gate fails rather than hangs.
+    $args = @('-s','-o',$out,'-w','%{http_code}','-X',$method,
+              '--connect-timeout','10','--max-time','30',
+              "http://127.0.0.1:$Port$path")
     if ($bodyObj) {
         $bf = Join-Path $WorkDir 'body.json'
         [System.IO.File]::WriteAllText($bf, ($bodyObj | ConvertTo-Json -Depth 12 -Compress), (New-Object System.Text.UTF8Encoding($false)))
         $args += @('-H','Content-Type: application/json','--data',"@$bf")
     }
     $code = & curl.exe @args 2>$null
-    $raw = [System.IO.File]::ReadAllText($out)
+    $raw = if (Test-Path $out) { [System.IO.File]::ReadAllText($out) } else { '' }
     $parsed = $null
     try { $parsed = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
     return @{ code = [int]$code; raw = $raw; json = $parsed }
+}
+
+# A port the gate can actually bind: probed, not assumed. The gate used to
+# hard-code 8419 on the premise that "8410-8418 cannot be bound", which the
+# round-17 critic verified stale - 8410 and 8418 were both free. A port is only
+# claimed after a liveness check says so, and the first free one wins.
+function Find-FreePort([int]$from, [int]$to) {
+    for ($p = $from; $p -le $to; $p++) {
+        $busy = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+        if (-not $busy) {
+            # Nothing LISTENING is not the same as nothing holding it: probe the
+            # bind itself, which is what the stub will actually attempt.
+            $probe = $null
+            try {
+                $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
+                $probe.Start()
+                $probe.Stop()
+                return $p
+            } catch { }
+            finally { if ($probe) { try { $probe.Stop() } catch {} } }
+        }
+    }
+    return 0
 }
 
 # ---------------------------------------------------------------- boot a server
@@ -88,11 +118,17 @@ try {
     # `POST /api/models/remote` against http://127.0.0.1:8410/v1 - a process
     # the gate does not start and cannot see - so the assertion failed whenever
     # that port was quiet, for reasons that had nothing to do with the harness.
-    # 8419 is outside this machine's excluded port range (8410-8418 are not
-    # bindable at all), and the stub is written to $WorkDir so the gate is
-    # self-contained from here on.
-    $stubPort = 8419
-    $stubBase = "http://127.0.0.1:$stubPort/v1"
+    # The stub port is chosen by trying candidates in turn (round-17 red team P2:
+    # 8419 was hard-coded on a stale premise, and a collision killed the stub,
+    # which then failed the model assertions with confusing downstream messages).
+    # `Find-FreePort` is still used to order the candidates, but a "free" probe
+    # is not a promise - this machine's system process holds ports that read as
+    # free - so the start-and-verify loop below is what actually decides.
+    $stubPort = Find-FreePort 8600 8624
+    if ($stubPort -eq 0) {
+        Write-Host "the gate found no free port for its model stub (tried 8600-8624)" -ForegroundColor Red
+        exit 1
+    }
     $stubScript = Join-Path $WorkDir 'prerelease-stub-model.ps1'
     [System.IO.File]::WriteAllText($stubScript, @'
 param([int]$Port = 8419, [string]$Image = 'chart.png', [string]$Caption = 'Q4 revenue by region')
@@ -145,10 +181,41 @@ while ($true) {
 }
 '@, (New-Object System.Text.UTF8Encoding($false)))
 
-    $stub = Start-Process -FilePath 'powershell.exe' `
-        -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$stubScript,'-Port',"$stubPort",'-Image','chart.png' `
-        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir 'stub.log') -RedirectStandardError (Join-Path $WorkDir 'stub-err.log')
-    $stubScript = Join-Path $WorkDir 'prerelease-stub-model.ps1'
+    # Start the stub and wait for it to answer, RETRYING on another port when the
+    # bind loses a race. A point-in-time "is this port free" check is not a
+    # guarantee: this machine has system processes (pid 4) that hold ports in
+    # ranges that read as free, so the only proof a port is usable is a stub that
+    # actually ANSWERS on it. A stub that dies on bind used to end the gate
+    # with a confusing message about model assertions. Every attempt is bounded,
+    # and a genuinely stuck stub still fails the gate - it just does so with the
+    # right message and after trying every candidate.
+    $stub = $null
+    $stubReady = $false
+    $stubBase = ''
+    $probeOut = Join-Path $WorkDir 'probe.json'
+    foreach ($candidate in (@($stubPort) + (8600..8624 | Where-Object { $_ -ne $stubPort }))) {
+        $stub = Start-Process -FilePath 'powershell.exe' `
+            -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$stubScript,'-Port',"$candidate",'-Image','chart.png' `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir 'stub.log') -RedirectStandardError (Join-Path $WorkDir 'stub-err.log')
+        $stubPort = $candidate
+        $stubBase = "http://127.0.0.1:$candidate/v1"
+        for ($i=0; $i -lt 24 -and -not $stub.HasExited; $i++) {
+            Start-Sleep -Milliseconds 250
+            # `-o $null` is DROPPED when it is splatted as an argument (PowerShell
+            # removes null entries), so the response body came back on stdout and
+            # the status code was never the thing being compared - the probe read
+            # "no answer" forever while the stub answered instantly.
+            $probeCode = & curl.exe -s -o $probeOut -w '%{http_code}' --connect-timeout 2 --max-time 5 "$stubBase/models" 2>$null
+            if ("$probeCode" -eq '200') { $stubReady = $true; break }
+        }
+        if ($stubReady) { break }
+        if ($stub -and -not $stub.HasExited) { Stop-Process -Id $stub.Id -Force -ErrorAction SilentlyContinue }
+        $stub = $null
+    }
+    if (-not $stubReady) {
+        Write-Host "the model stub never answered on any of 8600-8624; the gate cannot assert model endpoints" -ForegroundColor Red
+        exit 1
+    }
 
     Section "A. static assets and the app shell"
     $html = Req 'GET' '/'

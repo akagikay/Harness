@@ -68,19 +68,68 @@ pub fn is_reparse_point(path: &Path) -> bool {
     }
 }
 
+/// The nearest ancestor of `path` that exists on disk, canonicalized.
+///
+/// A write target does not exist yet, so canonicalizing the *target* fails -
+/// and that failure used to be read as "cannot prove an escape, allow it". The
+/// nearest existing ancestor is the right thing to canonicalize instead: the
+/// remainder is then re-attached, which is the pattern the HTTP endpoints use
+/// (`ensure_within_fs_roots`).
+fn canonical_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            return Some(c);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
 /// Returns `true` when `candidate` is `sandbox` itself or lives underneath it.
 ///
-/// Lexical normalization is the primary gate. When both paths exist on disk the
-/// canonicalized forms are compared too, so Windows `\\?\` prefixes, junctions
-/// and symlinks cannot be used to step outside the sandbox root.
+/// Lexical normalization is the primary gate. The canonical comparison is made
+/// per existing COMPONENT rather than once over the whole candidate, because a
+/// candidate that does not exist yet (every write target) cannot be
+/// canonicalized as a whole - and the old whole-path fallback granted those.
+/// Walking the components also catches a reparse point planted INSIDE an
+/// already-granted root, which the granted-root filters never inspect: the
+/// round-11/17 checks look at the path the operator granted, not at a junction
+/// someone created underneath it afterwards. A write that traverses one is
+/// refused whether or not the final component exists.
 fn is_within_sandbox(sandbox: &Path, candidate: &Path) -> bool {
     if !lexically_normalize(candidate).starts_with(lexically_normalize(sandbox)) {
         return false;
     }
-    if let (Ok(canon_sandbox), Ok(canon_candidate)) =
-        (sandbox.canonicalize(), candidate.canonicalize())
-    {
-        return canon_candidate.starts_with(canon_sandbox);
+    // A sandbox that does not exist yet has nothing inside it either - and no
+    // reparse point can exist in a tree that has no nodes - so the lexical gate
+    // alone is sufficient for it.
+    let Some(canon_sandbox) = canonical_existing_ancestor(sandbox) else {
+        return true;
+    };
+    // Walk the components between the sandbox and the candidate, checking every
+    // one that exists for both reparse-point attributes and containment.
+    let rel = match candidate.strip_prefix(sandbox) {
+        Ok(r) => r,
+        Err(_) => Path::new(""),
+    };
+    let mut probe = canon_sandbox.clone();
+    for comp in rel.components() {
+        probe.push(comp.as_os_str());
+        if !probe.exists() {
+            // Nothing below here exists either, so there is nothing left to
+            // traverse: the remaining components cannot be reparse points.
+            break;
+        }
+        if is_reparse_point(&probe) {
+            return false;
+        }
+        if let Ok(canon) = probe.canonicalize() {
+            if !canon.starts_with(&canon_sandbox) {
+                return false;
+            }
+        }
     }
     true
 }
@@ -88,7 +137,7 @@ fn is_within_sandbox(sandbox: &Path, candidate: &Path) -> bool {
 /// Join a workspace-relative path onto the sandbox, rejecting anything that
 /// could escape it: absolute inputs, `..` traversal, null bytes, and paths that
 /// resolve (lexically or via symlinks) outside the sandbox root.
-pub(crate) fn resolve_sandboxed_path(sandbox: &Path, rel: &str) -> Result<PathBuf, String> {
+pub fn resolve_sandboxed_path(sandbox: &Path, rel: &str) -> Result<PathBuf, String> {
     const ESCAPE_ERR: &str = "Path escapes the workspace sandbox";
 
     if rel.contains('\0') {
@@ -620,6 +669,117 @@ mod harness_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Round-17 red team P1, reproduced: a junction planted inside an
+    /// already-granted root let `write_file` land a file outside the sandbox.
+    ///
+    /// The bug was that a write target does not exist yet, so canonicalizing it
+    /// fails, and the old whole-path fallback read that failure as "cannot prove
+    /// an escape" and granted the write - while `read_file` on the same junction
+    /// (an existing file, so canonicalization succeeds) was correctly refused.
+    ///
+    /// A junction needs no elevated privilege on Windows, so this creates the
+    /// real thing and drives the real resolver.
+    #[test]
+    #[cfg(windows)]
+    fn a_junction_inside_the_sandbox_cannot_carry_a_write_outside_it() {
+        let sandbox = unique_sandbox("junc");
+        let outside = sandbox.parent().unwrap().join(format!(
+            "harness_fops_junc_outside_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE-SECRET").unwrap();
+
+        // The junction lives INSIDE the granted root, which is exactly what the
+        // granted-root reparse filters never inspect.
+        let link = sandbox.join("junc");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output();
+        match made {
+            Ok(o) if o.status.success() => {}
+            // A host that refuses to make links cannot prove the fix here; say so
+            // rather than silently passing.
+            _ => {
+                eprintln!("SKIP: this host refused to create a junction");
+                let _ = std::fs::remove_dir_all(&outside);
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return;
+            }
+        }
+        assert!(
+            is_reparse_point(&link),
+            "the test fixture must actually be a reparse point"
+        );
+
+        // The write path: the file does not exist yet, so its own
+        // canonicalization fails - the exact case that used to be granted.
+        let escaped = resolve_sandboxed_path(&sandbox, "junc/made-by-agent.txt");
+        assert!(
+            escaped.is_err(),
+            "a write through a junction inside the sandbox must be refused: {:?}",
+            escaped
+        );
+        assert!(
+            !outside.join("made-by-agent.txt").exists(),
+            "no file may be written outside the sandbox through the junction"
+        );
+
+        // ...and the nested-directory variant, where the tool itself would
+        // create the missing components.
+        let nested = resolve_sandboxed_path(&sandbox, "junc/deep/nested/made-by-agent.txt");
+        assert!(
+            nested.is_err(),
+            "a nested write through a junction must be refused: {:?}",
+            nested
+        );
+
+        let _ = std::fs::remove_dir_all(&link);
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_junction_inside_the_sandbox_cannot_carry_a_write_outside_it() {
+        // POSIX equivalent: a directory symlink inside the sandbox.
+        let sandbox = unique_sandbox("junc");
+        let outside = sandbox.parent().unwrap().join(format!(
+            "harness_fops_junc_outside_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = sandbox.join("junc");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let escaped = resolve_sandboxed_path(&sandbox, "junc/made-by-agent.txt");
+        assert!(
+            escaped.is_err(),
+            "a write through a symlink inside the sandbox must be refused: {:?}",
+            escaped
+        );
+        assert!(!outside.join("made-by-agent.txt").exists());
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// A brand-new file inside the sandbox must stay WRITABLE - the fix may not
+    /// trade a sandbox escape for a broken editor.
+    #[test]
+    fn a_new_file_inside_the_sandbox_is_still_writable() {
+        let sandbox = unique_sandbox("newwrite");
+        let ok = resolve_sandboxed_path(&sandbox, "sub/new-file.txt")
+            .expect("a new file inside the sandbox must be writable");
+        assert!(ok.starts_with(&sandbox), "{ok:?}");
+        let deeper = resolve_sandboxed_path(&sandbox, "a/b/c/new.txt")
+            .expect("a new file in a not-yet-existing subdirectory must be writable");
+        assert!(deeper.starts_with(&sandbox), "{deeper:?}");
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 
     #[test]

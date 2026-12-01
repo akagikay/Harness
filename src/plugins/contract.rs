@@ -346,7 +346,12 @@ impl ToolFieldSpec {
                     if !allowed.iter().any(|candidate| candidate == s) {
                         return Err(format!(
                             "Invalid value '{}' for field '{}' on tool '{}' (expected one of [{}]){}",
-                            s,
+                            // Quoted TRIMMED and bounded: the raw argument is the
+                            // model's, so echoing it verbatim put its surrounding
+                            // whitespace - or a whole multi-kilobyte payload -
+                            // into an error that is meant to be read (round-17
+                            // critic P3).
+                            quote_arg(s),
                             self.name,
                             tool_name,
                             allowed.join(", "),
@@ -619,6 +624,22 @@ impl ToolContract {
     }
 }
 
+/// A trimmed, length-bounded view of a model-supplied argument, for an error
+/// message that is meant to be read by a human.
+///
+/// The untrimmed value echoed its own whitespace and a long argument echoed in
+/// full, which made a contract violation both confusing and enormous.
+fn quote_arg(s: &str) -> String {
+    const MAX_QUOTED: usize = 80;
+    let trimmed = s.trim();
+    let clipped: String = trimmed.chars().take(MAX_QUOTED).collect();
+    if trimmed.chars().count() > MAX_QUOTED {
+        format!("{}...", clipped)
+    } else {
+        clipped
+    }
+}
+
 fn json_type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -633,5 +654,25 @@ fn json_type_name(v: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use super::*;
+
+    /// Round-17 critic P3: the contract error echoed the model's argument
+    /// verbatim, so a value that arrived untrimmed showed its own whitespace in
+    /// the message and a long one dumped itself into the transcript.
+    #[test]
+    fn quoted_args_are_trimmed_and_bounded() {
+        assert_eq!(quote_arg("  fast  "), "fast");
+        assert_eq!(quote_arg("\n\tfast\n"), "fast");
+        assert_eq!(quote_arg("short"), "short");
+        // A 200-character argument is clipped, with an ellipsis saying so.
+        let long: String = "a".repeat(200);
+        let quoted = quote_arg(&long);
+        assert!(quoted.chars().count() <= 84, "must be bounded, got {}", quoted.chars().count());
+        assert!(quoted.ends_with("..."), "must say it was clipped: {quoted}");
     }
 }

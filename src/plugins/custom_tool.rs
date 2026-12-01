@@ -428,10 +428,15 @@ fn render_template(template: &str, args: &Map<String, Value>, opts: RenderOption
         if rendered.contains(&placeholder) {
             let mut value = value_to_template_string(v);
             if opts.shell_quote {
+                // Per placeholder, from the ORIGINAL template: the mutated copy
+                // has already had earlier fields spliced in, so quoting
+                // positions measured against it would drift.
+                let quoted_here = opts.already_quoted
+                    || placeholder_is_quoted(template, &placeholder);
                 value = shell_quote(
                     &value,
                     cfg!(target_os = "windows"),
-                    opts.already_quoted,
+                    quoted_here,
                 );
             }
             rendered = rendered.replace(&placeholder, &value);
@@ -497,6 +502,63 @@ fn to_env_var_name(field_name: &str) -> String {
 /// already works and is immune to this: the value is set in the child's
 /// environment as `$env:HARNESS_ARG_<FIELD>` (and `$env:HARNESS_ARGS_JSON`), which
 /// is a string read rather than a splice into the command line.
+/// True when THIS field's placeholder sits inside a quoted span of the
+/// template.
+///
+/// The decision is per placeholder, not once for the whole string, and that is
+/// the entire fix. A template can quote one field and leave another bare
+/// (`Write-Output 'A={{a}}' ; Write-Output B={{b}}`): a whole-template boolean
+/// answered "quoted" for BOTH, and `shell_quote`'s already-quoted branch
+/// deliberately does NOT wrap the value - correct inside an existing span,
+/// catastrophic for a bare word, where the value is spliced into the command
+/// line unwrapped. That is arbitrary command execution from a tool argument
+/// (round-17 red team P1, proved live with a marker file written outside the
+/// sandbox).
+///
+/// Round 12's protection is unchanged for the shape it covered: a placeholder
+/// that really IS inside a quoted span still gets the interior-quote escape
+/// rather than a wrapper whose opening quote would end the template's string.
+fn placeholder_is_quoted(template: &str, placeholder: &str) -> bool {
+    let bytes = template.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == '\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if (in_single || in_double) && c == '{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            // The placeholder we are asked about starts here?
+            if template[i..].starts_with(placeholder) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when ANY `{{field}}` placeholder sits inside a quoted span.
+///
+/// The substitution path asks the per-placeholder question
+/// ([`placeholder_is_quoted`]) and does not use this; it survives only for
+/// operators inspecting a template's shape, so it is compiled out of release
+/// builds rather than left as a dead function.
+#[cfg(test)]
 fn template_has_quoted_placeholder(template: &str) -> bool {
     let bytes = template.as_bytes();
     let mut in_single = false;
@@ -540,15 +602,22 @@ async fn execute_shell_runner(
     // with a quote was parsed as code (round-12 red team P1-1, proved live with
     // `Write-Output 'value={{target}}'` + `target = "'; Write-Output PWNED; #"`,
     // which also made PowerShell attempt `Remove-Item -Recurse -Force C:/`).
-    let quoted = template_has_quoted_placeholder(command_template);
-
+    //
+    // That is decided per placeholder inside `render_template`, so a template with
+    // one quoted field and one bare field escapes each in the right way: the
+    // quoted one is never wrapped again, and the bare one is always wrapped.
+    // `already_quoted` is false HERE on purpose - the whole-template answer
+    // (`template_has_quoted_placeholder`) would mark every field quoted the
+    // moment one of them was, which is the round-17 hole: a bare field spliced
+    // in unwrapped. The per-placeholder scan below is the precise version of
+    // the same question.
     let command_str = render_template(
         command_template,
         resolved_args,
         RenderOptions {
             declared_unused: unused_fields,
             shell_quote: true,
-            already_quoted: quoted,
+            already_quoted: false,
         },
     );
 
@@ -1032,13 +1101,50 @@ mod tests {
     }
 
     #[test]
-    fn template_has_quoted_placeholder_detects_both_contexts() {
-        assert!(template_has_quoted_placeholder("Write-Output 'value={{target}}'"));
-        assert!(template_has_quoted_placeholder("Write-Output \"got:[{{target}}]\""));
-        assert!(!template_has_quoted_placeholder("Write-Output {{target}}"));
-        assert!(!template_has_quoted_placeholder("echo greet_{{who}}"));
+    fn placeholder_quoting_is_decided_per_field_not_per_template() {
+        // Round-17 red team P1: a whole-template boolean answered "quoted" for
+        // every field the moment ONE of them was inside a quoted span, so the
+        // bare field below was spliced into the command line unwrapped.
+        let mixed = "Write-Output 'A={{a}}' ; Write-Output B={{b}}";
+        assert!(placeholder_is_quoted(mixed, "{{a}}"));
+        assert!(
+            !placeholder_is_quoted(mixed, "{{b}}"),
+            "the BARE field must not inherit the quoted field's context"
+        );
+        // The classic shapes, unchanged.
+        assert!(placeholder_is_quoted("Write-Output 'value={{target}}'", "{{target}}"));
+        assert!(placeholder_is_quoted("Write-Output \"got:[{{target}}]\"", "{{target}}"));
+        assert!(!placeholder_is_quoted("Write-Output {{target}}", "{{target}}"));
+        assert!(!placeholder_is_quoted("echo greet_{{who}}", "{{who}}"));
         // An escaped quote is not an opening quote.
-        assert!(!template_has_quoted_placeholder("Write-Output \\'{{target}}"));
+        assert!(!placeholder_is_quoted("Write-Output \\'{{target}}", "{{target}}"));
+    }
+
+    #[test]
+    fn mixed_quoting_renders_each_field_in_its_own_context() {
+        // The security property itself, not just the predicate: rendering the
+        // mixed template must wrap the bare field and escape inside the quoted
+        // one, so neither field can break out.
+        let args = json!({ "a": "'; Write-Output PWNED_A; #", "b": "'; Write-Output PWNED_B; #" })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let rendered = render_template(
+            "Write-Output 'A={{a}}' ; Write-Output B={{b}}",
+            &args,
+            RenderOptions { declared_unused: &[], shell_quote: true, already_quoted: false },
+        );
+        // The quoted field's payload is doubled, so its span stays balanced.
+        assert!(rendered.contains("'A=''; Write-Output PWNED_A; #'"), "{rendered}");
+        // The bare field is WRAPPED, so its payload cannot terminate a word: its own
+        // quote is doubled inside the wrapper it now sits in (`'''` = the
+        // wrapper's opening quote + the payload's escaped quote).
+        assert!(
+            rendered.contains("B='''; Write-Output PWNED_B; #'"),
+            "the bare field must be wrapped in its own quotes: {rendered}"
+        );
+        // Balanced overall, and no unquoted payload text outside a span.
+        assert_eq!(rendered.matches('\'').count() % 2, 0, "quotes must stay balanced: {rendered}");
     }
 
     #[test]

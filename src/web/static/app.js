@@ -5383,17 +5383,34 @@ function setSessionRunning(isRunning) {
 }
 
 async function stopActiveSession() {
-    if (!currentSessionId) return;
+    // A brand-new conversation has no session id yet - the first Send creates it -
+    // so for a moment after sending, Stop had nothing to name and silently did
+    // nothing (round-17 UI P3-3). The turn is real on the server, so resolve the
+    // running session from the server's own list rather than returning quietly.
+    let targetId = currentSessionId;
+    if (!targetId) {
+        try {
+            const list = await fetch('/api/sessions').then(r => (r.ok ? r.json() : []));
+            const running = (Array.isArray(list) ? list : [])
+                .filter(s => s.status === 'running')
+                .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+            if (running.length > 0) targetId = running[0].id;
+        } catch (_) {}
+        if (!targetId) {
+            showToast('This turn is still starting up - Stop will work in a moment.', 'warning', 4000);
+            return;
+        }
+    }
     let ok = false;
     try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/stop`, { method: 'POST' });
+        const res = await fetch(`/api/sessions/${encodeURIComponent(targetId)}/stop`, { method: 'POST' });
         ok = res.ok;
     } catch (e) {
         console.error('Failed to stop session', e);
     }
     if (ok) {
         setSessionRunning(false);
-        fetchSessionSwarmState(currentSessionId);
+        fetchSessionSwarmState(targetId);
         return;
     }
     // The stop did NOT take effect. Leaving the green "running" pill up would
@@ -7317,10 +7334,23 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'Error':
-            appendSystemError(data.message || '');
-            // A terminal Error is an end of turn: draw the footer so the stream is
-            // visibly over, exactly like a completed run (round-10 UX P2-5).
-            finishSessionWithError(data.message || '', isReplay);
+            // A replayed error must not draw a second card and a second footer
+            // for a turn that already has them. A terminal Error ends the SSE
+            // stream, the EventSource reconnects, and the replay then re-sends
+            // every stored Error - so each failed turn was drawn twice (once
+            // live, once replayed), the error-path sibling of the round-17
+            // MessageDelta/SessionCompleted duplication. The turn the error
+            // belongs to is the one the transcript is showing, so the guard is
+            // exact: skip drawing when its footer is already on screen.
+            const errorAlreadyDrawn = isReplay && activeTurnId
+                ? !!streamContainer.querySelector(`.msg-footer-bar-error[data-turn-id="${activeTurnId}"]`)
+                : false;
+            if (!errorAlreadyDrawn) {
+                appendSystemError(data.message || '');
+                // A terminal Error is an end of turn: draw the footer so the stream is
+                // visibly over, exactly like a completed run (round-10 UX P2-5).
+                finishSessionWithError(data.message || '', isReplay);
+            }
             // A terminal Error means the turn is over, so any pending approval is
             // dead with it. Without this the top bar kept claiming "N awaiting
             // approval" for a prompt the agent had abandoned, and its Approve click
@@ -7329,7 +7359,17 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'SessionCompleted':
-            if (!isReplay) {
+            // A replayed completion must not draw a second "Task completed"
+            // footer for a turn that already has one: the SSE history replay
+            // sends every stored `SessionCompleted`, so reopening a session and
+            // sending a follow-up appended one duplicate footer per prior turn
+            // (round-17 QA P1-2). The turn the completion belongs to is the one
+            // the transcript is showing, so the guard is exact rather than a
+            // count.
+            const completionAlreadyDrawn = isReplay && activeTurnId
+                ? !!streamContainer.querySelector(`.msg-footer-bar[data-turn-id="${activeTurnId}"]`)
+                : false;
+            if (!completionAlreadyDrawn && !isReplay) {
                 setSessionRunning(false);
             }
             // Terminal either way (including a user Stop): any pending approval is
@@ -8540,6 +8580,9 @@ function finishSessionWithError(message, isReplay = false) {
     finalizeOrphanedStreamStates('failed');
     const footerBar = document.createElement('div');
     footerBar.className = 'msg-footer-bar msg-footer-bar-error';
+    // The turn this failure belongs to, so a replay can recognise it and refuse
+    // to draw the footer a second time (round-17 UI P1-2, error path).
+    if (activeTurnId) footerBar.setAttribute('data-turn-id', String(activeTurnId));
     footerBar.innerHTML = isReplay
         ? `<span>Task failed</span><button type="button" class="msg-footer-btn msg-footer-continue" data-action="continue">Continue turn</button>`
         : `<span>Task failed</span><span>&#183;</span><span>just now</span><button type="button" class="msg-footer-btn msg-footer-continue" data-action="continue">Continue turn</button>`;
@@ -8564,8 +8607,22 @@ function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
         activeReasoningDrawer.open = false;
     }
 
+    // A replayed completion must not append a second footer for a turn that
+    // already has one: the SSE history replay sends EVERY stored
+    // `SessionCompleted`, so reopening a session and sending a follow-up used to
+    // append one duplicate "Task completed" bar per prior turn - the sibling of
+    // the round-17 MessageDelta duplication, which was guarded and this was not.
+    if (isReplay && activeTurnId) {
+        const drawn = streamContainer.querySelector(
+            `.msg-footer-bar[data-turn-id="${activeTurnId}"]`
+        );
+        if (drawn) return;
+    }
+
     const footerBar = document.createElement('div');
     footerBar.className = 'msg-footer-bar';
+    // The turn this completion belongs to, so a replay can recognise it.
+    if (activeTurnId) footerBar.setAttribute('data-turn-id', String(activeTurnId));
     const secs = typeof durationSecs === 'number' ? durationSecs.toFixed(1) : '0.0';
     footerBar.innerHTML = isReplay
         ? `<span>Task completed (${steps} turn${steps === 1 ? '' : 's'} · ${secs}s)</span>`
@@ -8589,14 +8646,22 @@ async function continueFailedTurn(btn) {
     if (!currentSessionId) return;
     if (btn) { btn.disabled = true; btn.textContent = 'Continuing...'; }
     try {
+        // A stream must be OPEN before the retry starts, not after. This comment
+        // used to say the turn's events "carry on the existing stream" - true for
+        // a turn that failed while the page was watching it, false for a session
+        // reopened from the sidebar, where nothing is connected: the POST
+        // succeeded, the strip said "1 task running", and the retry's directive
+        // and answer reached nobody (round-17 UI P2-1). `submitPrompt` does the
+        // same thing for the same reason.
+        await ensureEventStreamConnected(currentSessionId);
         const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/continue`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' }
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        // The turn is live: the existing event stream carries its directive and
-        // every subsequent event, so nothing needs to be appended by hand.
+        // The turn is live and the stream is watching it: its directive and
+        // every subsequent event arrive over that stream.
         setSessionRunning(true);
         if (btn) btn.remove();
     } catch (err) {
@@ -9324,11 +9389,20 @@ function getAllModelsWithProviders() {
 }
 
 function modelMatchesCapsAndCtx(m) {
-    const ctxTokens = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
-        ? m.max_context_tokens
-        : getCachedOrInferredModelContextWindow(m.id);
-    if (activeCtxMinFilter > 0 && ctxTokens < activeCtxMinFilter) {
-        return false;
+    // The filter asks "is this window at least N", and only the HONEST answer
+    // counts: `knownModelContextWindow` returns null when nothing was reported,
+    // and a row with an unknown window is not a "no". The guessing variant used
+    // to be used here, which made 32k+/128k+ no-ops (everything guessed 128k and
+    // passed) while 256k+/1M+ hid every model whose real window was simply
+    // unreported - the filter disagreed with the "ctx ?" printed beside it
+    // (round-17 UI P2-2).
+    if (activeCtxMinFilter > 0) {
+        const known = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
+            ? m.max_context_tokens
+            : knownModelContextWindow(m.id);
+        if (known !== null && known !== undefined && known < activeCtxMinFilter) {
+            return false;
+        }
     }
     if (activeCapFilters.size > 0) {
         const mods = m.modalities || getModelModalityCaps(m.id) || {};
@@ -9913,6 +9987,15 @@ window.switchProvider = async function(pId) {
         document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
         const btn = document.getElementById(`preset-${p.id}`);
         if (btn) btn.classList.add('active');
+
+        // The composer's readiness is a CACHED answer from
+        // `/api/security/status`. Adding a provider used to leave that cache
+        // saying "no provider" while the pill already showed the active model -
+        // Send stayed disabled with the "add a provider" hint up, and only a
+        // reload cleared it (round-17 QA P1-1). Drop the cache and ask again.
+        composerReadyFromServer = null;
+        updateComposerReadiness();
+        refreshComposerReadiness();
 
         renderConfiguredProviders();
         fetchRemoteModels();
@@ -13122,7 +13205,7 @@ function formatInline(text) {
 
     res = res.replace(/`([^`]+)`/g, (match, p1) => {
         const clean = p1.trim();
-        if (/^(?:[\w.-]+[\\/])+[\w.-]+\.\w+$|^[\w-]+\.(?:rs|toml|lock|json|md|html|css|js|ts|py|sh|yaml|yml)$/.test(clean)) {
+        if (/^(?:[\w.-]+[\\/])+[\w.-]+\.\w+$|^[\w-]+\.(?:rs|toml|lock|json|md|html|css|js|ts|py|sh|yaml|yml|png|jpg|jpeg|gif|webp|bmp|svg|ico|pdf|txt|csv|tsv|log|mp3|wav|ogg|m4a|mp4|webm)$/.test(clean)) {
             return pathChip(clean);
         }
         return hold(`<code>${p1}</code>`);

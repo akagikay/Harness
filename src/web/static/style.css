@@ -5516,15 +5516,23 @@ select.form-input {
     .settings-hub-body {
         flex-direction: column;
     }
+    /* Narrow-viewport settings rail: WRAP, never clip. A horizontal rail with
+   overflow-x reads as "scroll me", and the mouse wheel does not scroll it (a
+   wheel is a Y gesture), so four of the nine pages sat off the edge with no
+   scrollbar, no fade and no chevron to explain why (round-17 UI P2-3). Two rows
+   of chips beat an invisible overflow. */
     .settings-nav-rail {
         width: 100%;
         flex-direction: row;
-        overflow-x: auto;
+        flex-wrap: wrap;
+        overflow-x: visible;
         border-right: none;
         border-bottom: 1px solid var(--border-subtle);
         padding: 8px;
         gap: 6px;
         flex-shrink: 0;
+        max-height: 40vh;
+        overflow-y: auto;
     }
     .settings-nav-item {
         width: auto;
