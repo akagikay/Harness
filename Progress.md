@@ -2759,3 +2759,38 @@ with a comment explaining why there is deliberately no such helper beside
 `resolve_principal`.
 
 299 unit + 133 integration green.
+---
+
+## Wave 22 - the login endpoint was an unlimited password oracle
+
+Continuing the adversarial pass on the account system. The next thing I tried was
+the obvious one: **hammer the login endpoint.** There was nothing stopping me.
+No lockout, no delay, no counter — the endpoint would verify passwords as fast as
+the network allowed.
+
+For a system whose entire purpose is enforcing access levels, that is its own door
+left open. The ten-character password minimum has real entropy, but only against
+an attacker who has to spend the time to try — and there was nothing making them.
+
+Now: 10 failed attempts inside a 15-minute window locks the username for 15
+minutes from the last failure. Two details are deliberate:
+
+- **The lockout is checked BEFORE any password work.** A locked-out caller
+  shouldn't be able to spend the server's Argon2 time on attempts that will be
+  refused anyway — otherwise the lockout itself becomes a CPU-exhaustion vector.
+- **An unknown username counts too.** Locking only known usernames would let an
+  attacker sweep names for free, so "no such user" and "wrong password" both
+  increment.
+
+In-memory rather than in the database, on purpose: a lockout that survives a
+restart can be cleared by anyone who can restart the process, and a migration to
+store a counter is a lot of surface for a value that is only meaningful within
+one boot. The map is bounded at 4096 entries with the oldest evicted first, so a
+flood of distinct usernames cannot grow it without limit.
+
+Verified live: attempts 1-10 return 401, attempt 11 returns 429, and the
+**correct** password is refused at 429 while the lockout lasts. An unknown
+username is a plain 401. The pre-existing admin session is untouched — a lockout
+never invalidates a session that already succeeded.
+
+299 unit + 134 integration green.

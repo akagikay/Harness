@@ -7081,6 +7081,97 @@ pub struct LoginRequest {
 /// The failure message is deliberately the same for "no such user", "wrong
 /// password" and "account disabled": telling them apart turns this endpoint into
 /// a username oracle.
+/// Failed-login bookkeeping, and the limits that make it matter.
+///
+/// The account system exists to enforce access levels, so its own door has to be
+/// harder to push than the rest of the app is. Without this the login endpoint is
+/// an unlimited password oracle: the UI's own boot fires a couple of requests per
+/// open, and anything that can reach the port can try passwords as fast as the
+/// network allows. A lockout here is not security theatre - a 10-character
+/// password has real entropy, but only against an attacker who has to actually
+/// spend the time to try.
+///
+/// In-memory on purpose. A lockout that survives a restart would let anyone who
+/// can restart the process clear it, and a DB migration to store a counter is a
+/// lot of surface for a value that is only meaningful within one boot. The map is
+/// bounded, so a flood of distinct usernames cannot grow it without limit.
+mod login_throttle {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Failed attempts allowed inside the window before the lockout engages.
+    pub const MAX_FAILURES: u32 = 10;
+    /// How long the failure count is remembered.
+    pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+    /// How long a locked-out username is refused, from the last failure.
+    pub const LOCKOUT: Duration = Duration::from_secs(15 * 60);
+    /// Hard cap on remembered usernames; the oldest entry is dropped first.
+    const MAX_ENTRIES: usize = 4096;
+
+    #[derive(Default)]
+    struct State {
+        entries: HashMap<String, (u32, Instant)>,
+    }
+
+    static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
+
+    fn state() -> &'static Mutex<State> {
+        STATE.get_or_init(|| Mutex::new(State::default()))
+    }
+
+    /// Seconds the caller must wait, or 0 if a login attempt is allowed.
+    pub fn check(username: &str) -> u64 {
+        let key = username.trim().to_ascii_lowercase();
+        let Ok(guard) = state().lock() else { return 0 };
+        let Some((fails, since)) = guard.entries.get(&key) else {
+            return 0;
+        };
+        if *fails < MAX_FAILURES || since.elapsed() > LOCKOUT {
+            return 0;
+        }
+        (LOCKOUT - since.elapsed()).as_secs()
+    }
+
+    /// Record a failure. Returns true if this attempt is what engages the lockout.
+    pub fn record_failure(username: &str) -> bool {
+        let key = username.trim().to_ascii_lowercase();
+        let Ok(mut guard) = state().lock() else { return false };
+        let now = Instant::now();
+        let entry = guard.entries.entry(key).or_insert((0, now));
+        if now.duration_since(entry.1) > WINDOW {
+            // The window moved on: this is a fresh sequence, not a continuation.
+            *entry = (1, now);
+            return false;
+        }
+        entry.0 += 1;
+        entry.1 = now;
+        if entry.0 >= MAX_FAILURES {
+            return true;
+        }
+        // Bounded memory: a flood of distinct usernames must not grow the map
+        // without limit. Drop the oldest remembered entry.
+        if guard.entries.len() > MAX_ENTRIES {
+            if let Some(oldest) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+        }
+        false
+    }
+
+    /// Clear the counter after a successful login.
+    pub fn record_success(username: &str) {
+        let key = username.trim().to_ascii_lowercase();
+        let Ok(mut guard) = state().lock() else { return };
+        guard.entries.remove(&key);
+    }
+}
+
 pub async fn auth_login(
     State(state): State<AppState>,
     Json(payload): Json<LoginRequest>,
@@ -7092,18 +7183,36 @@ pub async fn auth_login(
     };
     let _ = db.prune_expired_sessions();
 
-    let (account, stored_hash) = match db.find_account_by_username(payload.username.trim()) {
+    // The lockout is keyed on the username, and is checked BEFORE any password
+    // work: an attacker who is locked out should not be able to spend the
+    // server's Argon2 time on attempts that will be refused anyway.
+    let username = payload.username.trim().to_string();
+    let wait = login_throttle::check(&username);
+    if wait > 0 {
+        return Err(ApiError::from((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed attempts. Try again in {} seconds.", wait),
+        )));
+    }
+
+    let (account, stored_hash) = match db.find_account_by_username(&username) {
         Ok(Some(pair)) => pair,
-        // A missing account and a wrong password are the same answer.
-        _ => return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string()))),
+        // A missing account and a wrong password are the same answer, and both
+        // count toward the lockout so an unknown username cannot be swept.
+        _ => {
+            login_throttle::record_failure(&username);
+            return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
+        }
     };
     if account.disabled {
         return Err(ApiError::from((StatusCode::FORBIDDEN,
             "This account has been disabled. An administrator can re-enable it.".to_string())));
     }
     if !crate::accounts::verify_password(&payload.password, &stored_hash) {
+        login_throttle::record_failure(&username);
         return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
     }
+    login_throttle::record_success(&username);
 
     let token = crate::accounts::generate_session_token();
     let digest = crate::accounts::session_token_digest(&token);

@@ -8772,6 +8772,88 @@ async fn test_permission_rules_can_be_removed_from_the_ui() {
     srv.abort();
 }
 
+/// Login must not be an unlimited password oracle.
+///
+/// The account system exists to enforce access levels, so its own door has to be
+/// harder to push than the rest of the app. The lockout is keyed on the username
+/// and counts an UNKNOWN username too, so an attacker cannot sweep names for
+/// free, and it is checked before any password verification so a locked-out
+/// caller does not get to spend the server's Argon2 time on attempts that will
+/// be refused anyway.
+#[tokio::test]
+async fn test_login_locks_out_after_repeated_failures() {
+    let mut state = AppState::new(HarnessConfig::default());
+    state.db = Some(deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    // Bootstrap the first admin.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/setup"))
+        .json(&json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "bootstrap must work: {}", res.status());
+
+    // A wrong password is a 401, and each one counts.
+    for i in 0..3 {
+        let res = reqwest::Client::new()
+            .post(format!("{base}/api/auth/login"))
+            .json(&json!({"username": "admin", "password": "not-the-password"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            401,
+            "attempt {i}: a wrong password must be 401, not a lockout this early"
+        );
+    }
+
+    // Keep going until the lockout engages, then confirm it refuses and that the
+    // correct password is ALSO refused while it lasts.
+    let mut locked = false;
+    for _ in 0..10 {
+        let res = reqwest::Client::new()
+            .post(format!("{base}/api/auth/login"))
+            .json(&json!({"username": "admin", "password": "not-the-password"}))
+            .send()
+            .await
+            .unwrap();
+        if res.status() == 429 {
+            locked = true;
+            break;
+        }
+    }
+    assert!(locked, "repeated failures must eventually lock the account out");
+
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "bootstrap-pass-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        429,
+        "a locked-out account must refuse even the CORRECT password while it lasts"
+    );
+
+    // An unknown username is counted too, so names cannot be swept for free.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "no-such-user", "password": "whatever"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401, "an unknown username is a plain 401");
+
+    srv.abort();
+}
+
 /// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
 /// died - metrics every 2.5 s, update status every 1.2 s and the permission
 /// badge every 5 s, about 86 requests a minute on an idle page with no session,
