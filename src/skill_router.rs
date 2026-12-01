@@ -54,7 +54,11 @@ const MAX_HINT_HITS: usize = 3;
 const TOOL_HINT_WEIGHT: f32 = 0.5;
 const MAX_TOOL_HINTS: usize = 2;
 /// Keywords shorter than this are ignored entirely.
-const MIN_KEYWORD_LEN: usize = 3;
+///
+/// Public because `builtin_skills`'s routing-policy test walks the same
+/// expansion the router performs, and it needs the real constant rather than a
+/// copy that can drift out of step with the router.
+pub const MIN_KEYWORD_LEN: usize = 3;
 /// A keyword this long also matches by prefix (`research` ~ `researcher`).
 /// A keyword shorter than this must match a stem exactly; prefix matching only
 /// kicks in at 5+ characters (see [`keyword_matches`]).

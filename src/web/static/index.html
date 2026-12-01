@@ -8,6 +8,34 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><polygon points='50,14 90,86 10,86' fill='%23ffffff'/></svg>">
 </head>
 <body class="dark-theme">
+    <!-- The gate. Shown only when this install has accounts and the caller
+         holds no session token; otherwise it never appears and the app is
+         exactly as it was. Hidden by default so a no-accounts install (every
+         existing install) renders the app on first paint. -->
+    <div class="auth-gate hidden" id="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-gate-title">
+        <div class="auth-gate-card">
+            <div class="auth-gate-brand">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><polygon points="12,3 22,20 2,20"></polygon></svg>
+                <span class="brand-wordmark">Harness</span>
+            </div>
+            <h2 id="auth-gate-title" class="auth-gate-title">Sign in</h2>
+            <p class="auth-gate-sub" id="auth-gate-sub">This installation has accounts enabled.</p>
+            <form id="auth-form" autocomplete="on">
+                <div class="form-group">
+                    <label for="auth-username">Username</label>
+                    <input type="text" id="auth-username" class="form-input" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+                </div>
+                <div class="form-group">
+                    <label for="auth-password">Password</label>
+                    <input type="password" id="auth-password" class="form-input" autocomplete="current-password" required>
+                </div>
+                <div class="form-group">
+                    <button type="submit" class="btn-primary auth-gate-submit" id="auth-submit">Sign in</button>
+                </div>
+                <div class="provider-test-status hidden" id="auth-status" role="status"></div>
+            </form>
+        </div>
+    </div>
     <div class="app-layout" id="app-layout">
         <!-- 1. LEFT SIDEBAR -->
         <aside class="sidebar" id="sidebar">
@@ -741,6 +769,10 @@
                         <span class="settings-nav-icon">&#9679;</span>
                         <span>Security</span>
                     </button>
+                    <button type="button" class="settings-nav-item hidden" data-settings-tab="accounts" role="tab" id="settings-nav-accounts">
+                        <span class="settings-nav-icon">&#9679;</span>
+                        <span>Accounts</span>
+                    </button>
                 </aside>
 
                 <div class="settings-pages-pane">
@@ -940,6 +972,47 @@
                             <strong>Not sandboxed.</strong> The <code>bash</code> tool runs a real shell with this machine's full privileges: it can read <code>harness.key</code>, the database, and every file the Harness process can open. File tools stay inside the workspace; <code>bash</code> does not. Enable it only when you trust the agent with the whole machine.
                         </div>
                         <p class="form-hint">The tool list the agent sees updates immediately - no restart needed.</p>
+                    </section>
+
+                    <!-- PAGE 1c: ACCOUNTS (login system + access levels) -->
+                    <section class="settings-page hidden" id="settings-page-accounts">
+                        <div class="settings-page-header">
+                            <h4>Accounts & Access</h4>
+                            <button type="button" class="btn-primary" id="btn-add-account">+ Add Account</button>
+                        </div>
+                        <div class="settings-toggles-row" id="accounts-identity-row">
+                            <span class="form-hint" id="accounts-identity">Determining who you are&hellip;</span>
+                        </div>
+                        <div class="form-grid" id="accounts-add-form">
+                            <div class="form-group">
+                                <label for="acct-new-username">Username</label>
+                                <input type="text" id="acct-new-username" class="form-input" autocomplete="off" placeholder="alice">
+                            </div>
+                            <div class="form-group">
+                                <label for="acct-new-role">Access level</label>
+                                <select id="acct-new-role" class="form-input">
+                                    <option value="viewer">Viewer - read-only</option>
+                                    <option value="operator" selected>Operator - run the agent</option>
+                                    <option value="admin">Admin - everything</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="acct-new-password">Password</label>
+                                <input type="password" id="acct-new-password" class="form-input" autocomplete="new-password">
+                            </div>
+                            <div class="form-group">
+                                <label for="acct-new-confirm">Confirm password</label>
+                                <input type="password" id="acct-new-confirm" class="form-input" autocomplete="new-password">
+                            </div>
+                            <div class="form-group">
+                                <button type="button" class="btn-primary" id="btn-create-account">Create account</button>
+                            </div>
+                        </div>
+                        <div class="provider-test-status hidden" id="accounts-status" role="status"></div>
+                        <div class="settings-pref-list" id="accounts-list"></div>
+                        <div class="settings-warning-card" id="accounts-modes-card" role="note">
+                            <strong>What the levels mean.</strong> <strong>Viewer</strong> can look at sessions, history and files but cannot run the agent or change anything. <strong>Operator</strong> runs the agent, manages tools, skills, automations and projects, and answers permission prompts - but cannot change machine settings or manage accounts. <strong>Admin</strong> can do everything, including creating accounts. Your existing API token works as an operator, so scripts and the CLI keep working.
+                        </div>
                     </section>
 
                     <!-- PAGE 2: AI PROVIDERS -->

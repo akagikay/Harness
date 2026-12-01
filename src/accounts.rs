@@ -1,0 +1,506 @@
+//! Accounts, roles and session tokens.
+//!
+//! The harness has always been a single-operator tool: one static bearer token
+//! (or none) stood for "the person at the keyboard". That is the right default
+//! for a loopback dev tool, and it is what existing installs get, so **nothing
+//! here changes behaviour until an account is created**. The account system is
+//! layered on top of that and never beneath it:
+//!
+//! * **No accounts** - single-user local mode. Everything is allowed, exactly
+//!   as before. The UI offers to create the first (admin) account.
+//! * **At least one account** - every `/api/*` request must carry a session
+//!   token, and the route's required capability is checked against the token's
+//!   role. The legacy static token still works and maps to the machine account
+//!   (operator level, so the CLI keeps working) - see [`TokenKind`].
+//!
+//! Two properties are load-bearing and are why this module is separate from
+//! `config.rs`:
+//!
+//! 1. **A password is never recoverable.** It is stored as an Argon2id hash
+//!    with a per-account random salt. There is no decrypt path, by design.
+//! 2. **A session token is never stored in the clear.** The database holds
+//!    only a SHA-256 digest, so a leaked database file does not yield a usable
+//!    token - and rotating the key material invalidates every live session.
+
+use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// How long a login session stays valid.
+pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60; // 30 days
+
+/// Length of a raw session token in bytes before hex encoding.
+const TOKEN_BYTES: usize = 32;
+
+// ---------------------------------------------------------------------------
+// Capabilities
+// ---------------------------------------------------------------------------
+
+/// A single thing a caller may be allowed to do.
+///
+/// Capabilities, not raw roles, are what the route table names: adding a role
+/// later must not mean auditing every route again, and "operator can decide
+/// permissions but cannot change settings" is a real distinction that a role
+/// string alone cannot express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Read sessions, history, events, artifacts and workspace files.
+    View,
+    /// Drive the agent: send, stop, continue, queue, steer, swarm, subagents.
+    RunAgent,
+    /// Create/rename/delete filesystem entries and workspace content.
+    ManageWorkspace,
+    /// Register, edit, validate and remove tools (custom tools, MCP servers).
+    ManageTools,
+    /// Create, edit and delete skills.
+    ManageSkills,
+    /// Create, edit, run, stop and delete automations.
+    ManageAutomations,
+    /// Create, edit and delete projects and server nodes.
+    ManageProjects,
+    /// Answer a tool-permission prompt.
+    DecidePermissions,
+    /// Change settings: config, tool permissions, update pin, db optimize, apply.
+    ManageSettings,
+    /// Create, disable, re-role and reset other accounts. Admin only.
+    ManageAccounts,
+    /// See provider credentials and machine secrets.
+    ReadSecrets,
+}
+
+impl Capability {
+    /// The stable snake_case name used by the API.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Capability::View => "view",
+            Capability::RunAgent => "run_agent",
+            Capability::ManageWorkspace => "manage_workspace",
+            Capability::ManageTools => "manage_tools",
+            Capability::ManageSkills => "manage_skills",
+            Capability::ManageAutomations => "manage_automations",
+            Capability::ManageProjects => "manage_projects",
+            Capability::DecidePermissions => "decide_permissions",
+            Capability::ManageSettings => "manage_settings",
+            Capability::ManageAccounts => "manage_accounts",
+            Capability::ReadSecrets => "read_secrets",
+        }
+    }
+
+    /// Every capability, in a stable order (for tests and the UI).
+    pub fn all() -> &'static [Capability] {
+        &[
+            Capability::View,
+            Capability::RunAgent,
+            Capability::ManageWorkspace,
+            Capability::ManageTools,
+            Capability::ManageSkills,
+            Capability::ManageAutomations,
+            Capability::ManageProjects,
+            Capability::DecidePermissions,
+            Capability::ReadSecrets,
+            Capability::ManageSettings,
+            Capability::ManageAccounts,
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Roles
+// ---------------------------------------------------------------------------
+
+/// An access level.
+///
+/// The set is deliberately small and fixed. A user-configurable role would move
+/// the security boundary into the config file, where a single mistake grants
+/// everything - and the harness's config is writable by the very agent whose
+/// permissions it is meant to bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountRole {
+    /// Everything, including creating and disabling other accounts.
+    Admin,
+    /// Can run the agent and manage its workspace, tools, skills, automations
+    /// and projects, and answer permission prompts. Cannot change machine
+    /// settings and cannot manage accounts.
+    Operator,
+    /// Read-only. Can look at sessions, history, artifacts and workspace files.
+    Viewer,
+}
+
+impl Default for AccountRole {
+    fn default() -> Self {
+        // Deliberately NOT Admin: a route that forgets to name a capability
+        // must fall closed, not open.
+        AccountRole::Viewer
+    }
+}
+
+impl AccountRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccountRole::Admin => "admin",
+            AccountRole::Operator => "operator",
+            AccountRole::Viewer => "viewer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" | "administrator" | "owner" => Some(AccountRole::Admin),
+            "operator" | "member" | "user" => Some(AccountRole::Operator),
+            "viewer" | "read_only" | "read-only" | "readonly" | "guest" => Some(AccountRole::Viewer),
+            _ => None,
+        }
+    }
+
+    /// The capabilities this role holds.
+    ///
+    /// **The union rule**: every role gets `View`. That is not an oversight -
+    /// a role that cannot read its own session cannot use the UI at all.
+    pub fn capabilities(&self) -> HashSet<Capability> {
+        let base = [Capability::View];
+        let extra: &[Capability] = match self {
+            AccountRole::Admin => Capability::all(),
+            AccountRole::Operator => &[
+                Capability::RunAgent,
+                Capability::ManageWorkspace,
+                Capability::ManageTools,
+                Capability::ManageSkills,
+                Capability::ManageAutomations,
+                Capability::ManageProjects,
+                Capability::DecidePermissions,
+                Capability::ReadSecrets,
+            ],
+            AccountRole::Viewer => &[],
+        };
+        base.iter().chain(extra).copied().collect()
+    }
+
+    pub fn has(&self, cap: Capability) -> bool {
+        self.capabilities().contains(&cap)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The authenticated principal
+// ---------------------------------------------------------------------------
+
+/// Who is making this request.
+///
+/// Attached to the request by the auth middleware; handlers read it from
+/// extensions. `None` in extensions means the request never reached the
+/// middleware, which cannot happen on the API router.
+#[derive(Debug, Clone)]
+pub enum Principal {
+    /// No credential was presented, or it was not recognised.
+    ///
+    /// **This is not a downgrade to Viewer - it is the absence of every
+    /// capability.** Returning a role-shaped value here instead would be the
+    /// classic RBAC bug: "unknown user gets the default role", where the default
+    /// role is whatever somebody happened to write down. An anonymous caller
+    /// gets nothing, and the only routes it may reach are the ones
+    /// [`route_capability`](crate::web::security::route_capability) explicitly
+    /// exempts - login and setup.
+    Anonymous,
+    /// An authenticated account from a stored session.
+    Account {
+        account_id: String,
+        username: String,
+        role: AccountRole,
+    },
+    /// The legacy static bearer token. Kept at operator level so existing
+    /// scripts, the CLI and any automation that already sends it keep working
+    /// without a migration step.
+    StaticToken,
+    /// Single-user local mode: no accounts exist, so every request is trusted.
+    /// This is the pre-account-system world, unchanged.
+    LocalTrusted,
+}
+
+impl Principal {
+    /// Capability check. Denies by default.
+    pub fn can(&self, cap: Capability) -> bool {
+        match self {
+            // Anonymous holds nothing. Not View, not Operator - nothing.
+            Principal::Anonymous => false,
+            Principal::LocalTrusted => true,
+            Principal::StaticToken => AccountRole::Operator.has(cap),
+            Principal::Account { role, .. } => role.has(cap),
+        }
+    }
+
+    /// A display name for logs and the UI.
+    pub fn label(&self) -> String {
+        match self {
+            Principal::Anonymous => "anonymous".to_string(),
+            Principal::LocalTrusted => "local".to_string(),
+            Principal::StaticToken => "api-token".to_string(),
+            Principal::Account { username, role, .. } => {
+                format!("{} ({})", username, role.as_str())
+            }
+        }
+    }
+
+    /// True for a real logged-in account, which is what the account pages and
+    /// the UI's "who am I" indicator key on.
+    pub fn is_account(&self) -> bool {
+        matches!(self, Principal::Account { .. })
+    }
+
+    /// True when the caller is a real, authenticated account with that id.
+    pub fn account_id(&self) -> Option<&str> {
+        match self {
+            Principal::Account { account_id, .. } if !account_id.is_empty() => {
+                Some(account_id.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Password and token primitives
+// ---------------------------------------------------------------------------
+
+/// Hash a password with Argon2id and a fresh random salt.
+///
+/// The PHF string it returns embeds the algorithm, parameters and salt, so the
+/// verification call does not need any of them back and the parameters can be
+/// raised later without invalidating existing hashes.
+pub fn hash_password(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("Failed to hash password: {}", e))
+}
+
+/// Constant-time verify of a password against a stored PHF hash.
+pub fn verify_password(password: &str, stored_hash: &str) -> bool {
+    match PasswordHash::new(stored_hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        // A malformed stored hash must fail closed. An unparseable hash is not
+        // evidence that any password is correct.
+        Err(_) => false,
+    }
+}
+
+/// Generate a fresh, URL-safe session token (256 bits of entropy, hex encoded).
+pub fn generate_session_token() -> String {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// The value stored in the database for a token.
+///
+/// A digest, never the token: a leaked `harness.db` must not hand out a live
+/// session, which is the same reasoning that keeps the master key out of the
+/// config table.
+pub fn session_token_digest(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// A minimum password length. Short is a real attack surface on a tool that can
+/// run a shell, so the setup flow enforces it and says why.
+pub const MIN_PASSWORD_LEN: usize = 10;
+
+/// Validate a password for a new or changed account. Returns the reason on
+/// failure, so the UI can show it rather than a generic error.
+pub fn validate_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(format!(
+            "Password must be at least {} characters.",
+            MIN_PASSWORD_LEN
+        ));
+    }
+    if password.trim() != password {
+        return Err("Password must not start or end with whitespace.".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a username: what a person types at the login prompt.
+pub fn validate_username(username: &str) -> Result<String, String> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return Err("Username must not be empty.".to_string());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("Username must be 64 characters or fewer.".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(
+            "Username may contain letters, digits, dot, underscore and hyphen only.".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Persisted shapes
+// ---------------------------------------------------------------------------
+
+/// A row in `accounts`, minus anything secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub username: String,
+    pub role: AccountRole,
+    pub disabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_login_at: Option<String>,
+}
+
+/// A row in `account_sessions` as returned to a caller, minus the digest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub id: String,
+    pub account_id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub last_seen_at: String,
+}
+
+/// A short, sortable, opaque id. Not a UUID dependency: the harness's own ids
+/// elsewhere are already ad-hoc (`sess-…`, `acct-…`), and a random 8-byte suffix
+/// on a prefixed id is unguessable enough for a local row key.
+pub(crate) fn uuidish() -> String {
+    let mut b = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+/// Now, as the RFC3339 string the rest of this app writes.
+pub(crate) fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hashes_are_not_reversible_and_verify() {
+        let h = hash_password("correct horse battery").expect("hash");
+        assert!(!h.contains("correct horse"), "the hash must not contain the password");
+        assert!(verify_password("correct horse battery", &h));
+        assert!(!verify_password("wrong", &h));
+        // Two hashes of the same password differ (per-account random salt), and
+        // both still verify - a shared salt would let one cracked hash reveal
+        // every account that reused the password.
+        let h2 = hash_password("correct horse battery").expect("hash 2");
+        assert_ne!(h, h2);
+        assert!(verify_password("correct horse battery", &h2));
+    }
+
+    #[test]
+    fn a_malformed_stored_hash_fails_closed() {
+        for bad in ["", "not-a-hash", "argon2id$v=19$m=1", "{}"] {
+            assert!(
+                !verify_password("anything", bad),
+                "{bad:?} must never verify"
+            );
+        }
+    }
+
+    #[test]
+    fn session_tokens_are_unique_and_digested_not_stored() {
+        let a = generate_session_token();
+        let b = generate_session_token();
+        assert_ne!(a, b, "tokens must not repeat");
+        assert_eq!(a.len(), 64, "32 bytes hex encoded");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        let d1 = session_token_digest(&a);
+        let d2 = session_token_digest(&a);
+        assert_eq!(d1, d2, "digest is stable");
+        assert_ne!(d1, a, "the stored value must not be the token");
+        assert_ne!(session_token_digest(&b), d1);
+    }
+
+    #[test]
+    fn roles_grant_exactly_their_capabilities() {
+        // Admin gets everything, including the capability only it should have.
+        assert_eq!(AccountRole::Admin.capabilities().len(), Capability::all().len());
+        assert!(AccountRole::Admin.has(Capability::ManageAccounts));
+        assert!(AccountRole::Admin.has(Capability::ManageSettings));
+
+        // Operator must NOT be able to change machine settings or manage
+        // accounts - those are the two that would let it become admin.
+        let op = AccountRole::Operator.capabilities();
+        assert!(op.contains(&Capability::RunAgent));
+        assert!(op.contains(&Capability::DecidePermissions));
+        assert!(op.contains(&Capability::ReadSecrets));
+        assert!(!op.contains(&Capability::ManageSettings));
+        assert!(!op.contains(&Capability::ManageAccounts));
+
+        // Viewer is read-only, on the session side AND the settings side.
+        assert_eq!(AccountRole::Viewer.capabilities().len(), 1);
+        assert!(AccountRole::Viewer.has(Capability::View));
+        assert!(!AccountRole::Viewer.has(Capability::RunAgent));
+        assert!(!AccountRole::Viewer.has(Capability::ManageWorkspace));
+    }
+
+    #[test]
+    fn the_default_role_falls_closed() {
+        // A route that forgets its capability must not silently become admin.
+        assert_eq!(AccountRole::default(), AccountRole::Viewer);
+        assert!(!AccountRole::default().has(Capability::ManageSettings));
+    }
+
+    #[test]
+    fn roles_and_capabilities_round_trip_their_names() {
+        for r in [AccountRole::Admin, AccountRole::Operator, AccountRole::Viewer] {
+            assert_eq!(AccountRole::parse(r.as_str()), Some(r));
+        }
+        for c in Capability::all() {
+            assert_eq!(c.as_str(), serde_json::to_string(c).unwrap().trim_matches('"'));
+        }
+        assert_eq!(AccountRole::parse("nonsense"), None);
+        // Aliases a user may reasonably type.
+        assert_eq!(AccountRole::parse("read-only"), Some(AccountRole::Viewer));
+    }
+
+    #[test]
+    fn password_policy_is_enforced_with_a_usable_reason() {
+        assert!(validate_password("short").is_err());
+        assert!(validate_password(" leading space").is_err());
+        assert!(validate_password("tenchars!!").is_ok()); // exactly 10
+        assert!(validate_password("ninechar!").is_err()); // exactly 9
+        assert!(validate_username("alice").is_ok());
+        assert!(validate_username("alice-1.b_2").is_ok());
+        assert!(validate_username("").is_err());
+        assert!(validate_username("has space").is_err());
+        assert!(validate_username("../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn the_static_token_and_local_trust_resolve_to_the_right_level() {
+        // The legacy token must not lose the CLI access it has today, and must
+        // not gain account management on the way through.
+        assert!(Principal::StaticToken.can(Capability::RunAgent));
+        assert!(Principal::StaticToken.can(Capability::ManageTools));
+        assert!(!Principal::StaticToken.can(Capability::ManageAccounts));
+        assert!(!Principal::StaticToken.can(Capability::ManageSettings));
+        // Local (pre-account-system) mode is unchanged: everything.
+        assert!(Principal::LocalTrusted.can(Capability::ManageAccounts));
+        assert!(Principal::Account {
+            account_id: "x".into(),
+            username: "v".into(),
+            role: AccountRole::Viewer,
+        }
+        .can(Capability::View));
+    }
+}

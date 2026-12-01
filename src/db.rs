@@ -334,6 +334,38 @@ impl HarnessDb {
 
             CREATE INDEX IF NOT EXISTS idx_automation_logs_started
                 ON automation_logs(started_at DESC);
+
+            -- Accounts for the login system (wave 16). `password_hash` is an
+            -- Argon2id PHF string: it embeds the algorithm, parameters and salt,
+            -- so no other column is needed and no code path can recover the
+            -- password. Deliberately NOT encrypted with the master key - a hash
+            -- that could be decrypted would be a password that could be read.
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'viewer',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_login_at TEXT
+            );
+
+            -- Login sessions. `token_digest` is a SHA-256 digest, never the
+            -- token: a leaked database file must not hand out a live session,
+            -- which is the same reasoning that keeps the master key out of the
+            -- config table.
+            CREATE TABLE IF NOT EXISTS account_sessions (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                token_digest TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_account_sessions_account
+                ON account_sessions(account_id, expires_at DESC);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
@@ -636,6 +668,315 @@ impl HarnessDb {
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    // -------------------------------------------------------------------------
+    // Accounts (wave 16)
+    // -------------------------------------------------------------------------
+
+    /// Create an account. The password is hashed here, never stored as given.
+    pub fn create_account(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: crate::accounts::AccountRole,
+    ) -> Result<crate::accounts::AccountRecord, String> {
+        let now = crate::accounts::now_iso();
+        let id = format!("acct-{}", crate::accounts::uuidish());
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO accounts (id, username, password_hash, role, disabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            params![id, username, password_hash, role.as_str(), now],
+        )
+        .map_err(|e| {
+            // A duplicate username is the only realistic conflict and it is the
+            // user's problem, so say so rather than "constraint failed".
+            if e.to_string().to_lowercase().contains("unique") {
+                "That username is already taken.".to_string()
+            } else {
+                format!("Failed to create account: {}", e)
+            }
+        })?;
+        Ok(crate::accounts::AccountRecord {
+            id,
+            username: username.to_string(),
+            role,
+            disabled: false,
+            created_at: now.clone(),
+            updated_at: now,
+            last_login_at: None,
+        })
+    }
+
+    /// How many accounts exist. Zero means the harness is still in single-user
+    /// local mode, which is the state every pre-account install is in.
+    pub fn count_accounts(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .map_err(|e| format!("Failed to count accounts: {}", e))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Look an account up by username (case-insensitive, since a login prompt is
+    /// typed by a human). Returns the hash too - this is the auth path.
+    pub fn find_account_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<(crate::accounts::AccountRecord, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, username, password_hash, role, disabled, created_at, updated_at, last_login_at
+                 FROM accounts WHERE username = ?1 COLLATE NOCASE",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(params![username])
+            .map_err(|e| e.to_string())?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            Ok(Some((
+                crate::accounts::AccountRecord {
+                    id: row.get::<_, String>(0).map_err(|e| e.to_string())?,
+                    username: row.get::<_, String>(1).map_err(|e| e.to_string())?,
+                    role: crate::accounts::AccountRole::parse(&row.get::<_, String>(3).unwrap_or_default())
+                        .unwrap_or(crate::accounts::AccountRole::Viewer),
+                    disabled: row.get::<_, i64>(4).unwrap_or(0) != 0,
+                    created_at: row.get::<_, String>(5).unwrap_or_default(),
+                    updated_at: row.get::<_, String>(6).unwrap_or_default(),
+                    last_login_at: row.get::<_, Option<String>>(7).unwrap_or(None),
+                },
+                // The stored Argon2 PHF string. Only this path reads it.
+                row.get::<_, String>(2).unwrap_or_default(),
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Every account, for the admin page. Newest first. Never returns hashes.
+    pub fn list_accounts(&self) -> Result<Vec<crate::accounts::AccountRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, username, role, disabled, created_at, updated_at, last_login_at
+                 FROM accounts ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::accounts::AccountRecord {
+                    id: row.get::<_, String>(0).unwrap_or_default(),
+                    username: row.get::<_, String>(1).unwrap_or_default(),
+                    role: crate::accounts::AccountRole::parse(
+                        &row.get::<_, String>(2).unwrap_or_default(),
+                    )
+                    .unwrap_or(crate::accounts::AccountRole::Viewer),
+                    disabled: row.get::<_, i64>(3).unwrap_or(0) != 0,
+                    created_at: row.get::<_, String>(4).unwrap_or_default(),
+                    updated_at: row.get::<_, String>(5).unwrap_or_default(),
+                    last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Update a role, the disabled flag, or the password. `password_hash` is the
+    /// already-hashed PHF string when present.
+    pub fn update_account(
+        &self,
+        id: &str,
+        role: Option<crate::accounts::AccountRole>,
+        disabled: Option<bool>,
+        password_hash: Option<&str>,
+    ) -> Result<(), String> {
+        let now = crate::accounts::now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut sets: Vec<String> = vec!["updated_at = ?1".to_string()];
+        let mut idx = 2u32;
+        if role.is_some() {
+            sets.push(format!("role = ?{}", idx));
+            idx += 1;
+        }
+        if disabled.is_some() {
+            sets.push(format!("disabled = ?{}", idx));
+            idx += 1;
+        }
+        if password_hash.is_some() {
+            sets.push(format!("password_hash = ?{}", idx));
+            idx += 1;
+        }
+        let sql = format!("UPDATE accounts SET {} WHERE id = ?{}", sets.join(", "), idx);
+        // Params are appended in the order they were named above.
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        args.push(Box::new(now));
+        if let Some(r) = role {
+            args.push(Box::new(r.as_str().to_string()));
+        }
+        if let Some(d) = disabled {
+            args.push(Box::new(d as i64));
+        }
+        if let Some(h) = password_hash {
+            args.push(Box::new(h.to_string()));
+        }
+        args.push(Box::new(id.to_string()));
+        conn.execute(&sql, rusqlite::params_from_iter(args.into_iter()))
+            .map_err(|e| format!("Failed to update account: {}", e))?;
+        Ok(())
+    }
+
+    /// Delete an account, and every session it owns.
+    ///
+    /// Deleting its sessions with it is not tidiness: leaving a valid token
+    /// behind after the account is gone would be a session that authenticates
+    /// as an account row that no longer exists, which the lookup cannot resolve
+    /// - so the request would fail closed, but the token would still be accepted
+    /// as a *known* digest on the way in.
+    pub fn delete_account(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM account_sessions WHERE account_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM accounts WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed to delete account: {}", e))?;
+        Ok(n > 0)
+    }
+
+    /// Record a successful login.
+    pub fn touch_account_login(&self, id: &str) -> Result<(), String> {
+        let now = crate::accounts::now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE accounts SET last_login_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Issue a session. Returns the RAW token (shown to the user once) - only
+    /// its digest is stored.
+    pub fn create_session(
+        &self,
+        account_id: &str,
+        token_digest: &str,
+        ttl_secs: i64,
+    ) -> Result<crate::accounts::SessionRecord, String> {
+        let now = chrono::Utc::now();
+        let created = now.to_rfc3339();
+        let expires = (now + chrono::Duration::seconds(ttl_secs)).to_rfc3339();
+        let id = format!("sess-{}", crate::accounts::uuidish());
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            // `created_at` and `last_seen_at` are the same instant at creation,
+            // but they need distinct positional parameters: SQLite's bind count
+            // is the highest index, so reusing ?4 for three slots left one
+            // column unbound and every login failed at the last step.
+            "INSERT INTO account_sessions (id, account_id, token_digest, created_at, expires_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?4)",
+            params![id, account_id, token_digest, created, expires],
+        )
+        .map_err(|e| format!("Failed to create session: {}", e))?;
+        Ok(crate::accounts::SessionRecord {
+            id,
+            account_id: account_id.to_string(),
+            created_at: created.clone(),
+            expires_at: expires,
+            last_seen_at: created,
+        })
+    }
+
+    /// Resolve a raw token to its account. Expired rows are deleted on the way
+    /// past so the table does not accumulate dead sessions forever.
+    pub fn find_account_by_session_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<crate::accounts::AccountRecord>, String> {
+        let digest = crate::accounts::session_token_digest(token);
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at, a.last_login_at, s.id
+                 FROM account_sessions s JOIN accounts a ON a.id = s.account_id
+                 WHERE s.token_digest = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![digest]).map_err(|e| e.to_string())?;
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let account = crate::accounts::AccountRecord {
+            id: row.get::<_, String>(0).map_err(|e| e.to_string())?,
+            username: row.get::<_, String>(1).map_err(|e| e.to_string())?,
+            role: crate::accounts::AccountRole::parse(&row.get::<_, String>(2).unwrap_or_default())
+                .unwrap_or(crate::accounts::AccountRole::Viewer),
+            disabled: row.get::<_, i64>(3).unwrap_or(0) != 0,
+            created_at: row.get::<_, String>(4).unwrap_or_default(),
+            updated_at: row.get::<_, String>(5).unwrap_or_default(),
+            last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
+        };
+        let session_id = row.get::<_, String>(7).unwrap_or_default();
+        drop(rows);
+        drop(stmt);
+        let expired = conn
+            .query_row(
+                "SELECT expires_at FROM account_sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_default();
+        if expired.as_str() < now.as_str() || account.disabled {
+            // Expiry is a string comparison on RFC3339, which sorts correctly
+            // for the fixed-width UTC form this app writes. A disabled account
+            // is deleted exactly like an expired one: a disabled account must
+            // lose every live session the moment it is disabled.
+            let _ = conn.execute(
+                "DELETE FROM account_sessions WHERE id = ?1",
+                params![session_id],
+            );
+            return Ok(None);
+        }
+        let _ = conn.execute(
+            "UPDATE account_sessions SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        );
+        Ok(Some(account))
+    }
+
+    /// Drop a session (logout). Returns whether a row went away.
+    pub fn delete_session_by_token(&self, token: &str) -> Result<bool, String> {
+        let digest = crate::accounts::session_token_digest(token);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM account_sessions WHERE token_digest = ?1",
+                params![digest],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Drop every expired session. Called opportunistically on login.
+    pub fn prune_expired_sessions(&self) -> Result<usize, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM account_sessions WHERE expires_at < ?1",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n)
     }
 
     /// Insert or update an automation run log row (the whole record is JSON-encoded,

@@ -2403,3 +2403,85 @@ and the log entry says so.
 
 275 unit + 126 integration green. All scratch processes and work directories
 removed.
+---
+
+## Wave 16 - accounts, roles and the login gate (and the deadlock it introduced)
+
+The ask was "a login system and an account system - each with their own access
+level". The hard part was not the accounts; it was doing it without breaking the
+single-operator install that exists today.
+
+### The design that keeps an existing install working
+
+**No accounts configured = single-user local mode, unchanged.** Every pre-account
+install is in this state and stays there until someone creates an account. When
+the first account is created, everything flips to enforcing - and the flip takes
+effect on the *next request*, not at restart, because the middleware reads the
+account count live rather than snapshotting it at router construction. Creating
+the first account is precisely the one that must not wait for a restart.
+
+Roles are three, fixed, and deliberately not configurable: a user-tunable role
+table would put the security boundary in the config file, which the very agent
+whose permissions it bounds can write. **Admin** (everything, including
+accounts), **Operator** (runs the agent, manages workspace/tools/skills/
+automations/projects, answers permission prompts - but never settings, never
+accounts), **Viewer** (read-only). Capabilities rather than roles are what the
+route table names, so adding a role later does not mean re-auditing 70 routes.
+
+Two properties are load-bearing:
+
+- **A password is never recoverable.** Argon2id with a per-account random salt.
+  There is no decrypt path, by design.
+- **A session token is never stored in the clear.** The DB holds only a SHA-256
+  digest, so a leaked `harness.db` does not hand out a live session.
+
+The legacy static token still works and maps to operator level, so the CLI and
+existing automations keep working without a migration step - and it can never
+gain account management on the way through.
+
+### What the live adversarial run found
+
+Driving the real API over curl with a real admin/operator/viewer: the access
+matrix came out exactly as designed on all seven rows. Anonymous is 401
+everywhere once an account exists. Setup refuses with 409 forever after the
+first account. An operator trying to set `yolo` or mint an account gets 403.
+Disabling an account kills its live session on the *next* request (not at token
+expiry). A demotion takes effect immediately. The last administrator cannot
+delete itself.
+
+**Two real bugs were found and fixed along the way:**
+
+1. **`/api/auth/logout` fell through to `manage_settings`**, so a viewer or
+   operator could not sign out of an installation they were signed into. The
+   catch-all write rule was doing the work nobody asked it to do.
+2. **The page deadlocked on the very first load.** With accounts enabled and no
+   session, the app's boot fired several `/api/*` requests, each answered 401,
+   and the fetch wrapper answered each one with `promptForHarnessToken()` - a
+   blocking `window.prompt` that never returns in a browser with nobody to
+   answer it. The UI served fine over HTTP (curl: 200 in 6 ms) while a real
+   `navigate` to it timed out.
+
+Bug 2 took the longest to find because the first six hypotheses were wrong. What
+finally isolated it: a request-logging proxy in front of the harness showed the
+browser asking for `/api/automations` **beside** `/api/auth/setup` - a boot
+fetch that had been left behind when boot moved. And the decisive control: the
+same page from a server answering **404** for `/api/*` loaded, while the same
+page answering **401** hung. That distinguished "the account system is broken"
+from "a leftover boot fetch plus a blocking prompt".
+
+The fix is one rule in one place: boot data goes through `bootstrapOnReady`,
+which queues instead of firing, and `bootstrapAfterAuth` drains the queue once
+identity is settled. The fetch wrapper branches on `installUsesAccounts()`
+before it can ever prompt.
+
+### Verified live
+
+- The login gate is visible on an account install: `eval_result: "VISIBLE |
+  accounts=true"`, and `navigate` returns OK instead of timing out.
+- Signing in through the real form triggers `/api/onboarding` - the boot
+  proceeding correctly behind the gate.
+- The no-accounts control still boots unchanged.
+
+292 unit + 130 integration (baseline 269 + 124). Two new integration tests: the
+full access matrix driven over HTTP with a real account DB, and the boot-orders-
+no-request contract that pins the deadlock fix.

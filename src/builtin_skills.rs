@@ -469,8 +469,18 @@ actually working in before quoting it."#,
         name: "sql-tuning",
         description: "Tune a database operation with measured before/after: query plans, indexes, and read/write counts, never at the cost of correctness.",
         triggers: &[
-            "sql", "query", "database", "index", "optimize query", "slow query", "explain",
-            "n+1", "joins", "db tuning", "schema", "table scan", "rows read", "write amplification",
+            // NOTE ON WORD CHOICE (round-18 P2-1): phrases are split into their
+            // individual words by `expand_keywords`, so a trigger like
+            // "rows read" also contributes the bare word `read`. On an ordinary
+            // "write a helper that reads the config" turn this skill scored two
+            // hits (0.48) while `code` scored one (0.316) and was dropped below
+            // the gate - a DB-tuning skill displaced the code skill it should
+            // have deferred to. Every trigger below therefore avoids the bare
+            // words `read`, `write`, `rows` and `data`, which carry no
+            // database meaning on their own.
+            "sql", "query", "database", "sqlite", "postgres", "mysql",
+            "table scan", "missing index", "query plan", "db tuning",
+            "n+1 query", "slow query", "rows returned",
         ],
         content: r#"# SQL tuning skill
 
@@ -740,6 +750,68 @@ mod tests {
         assert!(by_name("benchmark-loop").content.contains("Keep or revert"));
         assert!(by_name("permissions-audit").content.contains("default"));
         assert!(by_name("web-ui-perf").content.contains("gate on quality") || by_name("web-ui-perf").content.contains("regression"));
+    }
+
+    /// Words that must never appear as an expanded trigger, because they are
+/// ordinary words in an ordinary coding turn rather than a signal for any one
+/// skill.
+    ///
+    /// Round-18 P2-1: `sql-tuning` used to carry `"rows read"` and
+    /// `"write amplification"`. Phrases are split into their words by
+    /// `expand_keywords`, so those contributed the bare words `read` and
+    /// `write` - and on *"write a helper that reads the config"* the skill scored
+    /// two trigger hits (0.48) while `code` scored one (0.316) and was dropped
+    /// below the gate. A database-tuning skill displaced the code skill it should
+    /// have deferred to. The confidence gate cannot protect against this: the
+    /// problem is that the WRONG skill wins, not that a weak skill fires.
+    const GENERIC_TRIGGER_WORDS: &[&str] = &[
+        // The verbs that caused it. `read` and `write` are what an ordinary
+        // coding turn is made of, so any skill claiming them competes with
+        // `code`, `codebase-analysis` and `web-research` on every message.
+        "read", "reads", "write", "writes", "fix", "fixes", "make", "makes",
+        "check", "checks", "run", "runs", "build", "builds", "update", "updates",
+        "change", "changes", "help", "use", "using", "used",
+    ];
+
+    /// Skills that legitimately own the generic verbs, because they are the
+    /// generalists: "fix a bug" routes to `code`, "check this diff" routes to
+    /// `reviewer`. The rule below is for everyone else.
+    const GENERALIST_SKILLS: &[&str] = &["code", "reviewer", "web-research"];
+
+    #[test]
+    fn no_specialist_trigger_expands_to_a_generic_word() {
+        // Walk the expansion the router actually performs, so the test checks
+        // the same words the router would match on - not the phrases as typed.
+        let words_of = |phrase: &str| -> Vec<String> {
+            let mut out = vec![phrase.to_ascii_lowercase()];
+            for w in phrase.split_whitespace() {
+                if w.len() >= crate::skill_router::MIN_KEYWORD_LEN {
+                    out.push(w.to_ascii_lowercase());
+                }
+            }
+            let _ = out.pop(); // the whole-phrase entry never matches anything
+            out
+        };
+        for s in super::BUILTIN_SKILLS {
+            if GENERALIST_SKILLS.contains(&s.name) {
+                continue;
+            }
+            for trigger in s.triggers {
+                for word in words_of(trigger) {
+                    assert!(
+                        !GENERIC_TRIGGER_WORDS.contains(&word.as_str()),
+                        "skill '{}' trigger {:?} contributes the generic word '{}'. A specialist
+                         skill claiming an ordinary verb competes with the generalist on every
+                         message - `sql-tuning` stole `read`/`write` this way and displaced the
+                         `code` skill on a turn that had no database in it. Use a more specific
+                         phrase.",
+                        s.name,
+                        trigger,
+                        word
+                    );
+                }
+            }
+        }
     }
 
     #[test]

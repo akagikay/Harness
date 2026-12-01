@@ -23,6 +23,8 @@ use axum::{
 
 use std::sync::Arc;
 
+use crate::accounts::{AccountRole, Capability, Principal};
+
 /// Shared HTTP hardening settings, derived from config + environment at startup.
 #[derive(Clone, Default)]
 pub struct HttpSecurity {
@@ -33,6 +35,9 @@ pub struct HttpSecurity {
     /// Live token source, when one is installed: the middleware re-reads it on
     /// every request so a rotated token takes effect immediately.
     token_source: Option<TokenSource>,
+    /// The account database, when one is installed. `None` means the account
+    /// system is off entirely and the pre-account rules apply unchanged.
+    db: Option<std::sync::Arc<crate::db::HarnessDb>>,
 }
 
 /// A source of the *current* auth token.
@@ -57,6 +62,7 @@ impl HttpSecurity {
             auth_token: token,
             require_loopback_host: is_loopback_bind(bind_host),
             token_source: None,
+            db: None,
         }
     }
 
@@ -76,6 +82,47 @@ impl HttpSecurity {
 
     pub fn auth_enabled(&self) -> bool {
         self.effective_token().is_some_and(|t| !t.is_empty())
+    }
+
+    /// How many accounts exist, read live.
+    ///
+    /// Zero is the single-user local mode and is the answer that decides whether
+    /// the account system is enforcing at all, so it is read per request rather
+    /// than snapshotted at router construction - otherwise creating the first
+    /// account would not take effect until a restart, and the first account is
+    /// precisely the one that must be protected.
+    pub fn account_count(&self) -> usize {
+        self.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// True when `tok` is a live session token or the configured static token.
+    pub fn token_is_known(&self, tok: &str) -> bool {
+        if tok.trim().is_empty() {
+            return false;
+        }
+        if let Some(db) = &self.db {
+            if matches!(db.find_account_by_session_token(tok), Ok(Some(_))) {
+                return true;
+            }
+        }
+        self.auth_enabled()
+            && self
+                .effective_token()
+                .as_deref()
+                .is_some_and(|e| tokens_match(tok, e))
+    }
+
+    /// Resolve the caller's principal. See [`resolve_principal`].
+    pub fn resolve_principal(&self, token: Option<&str>) -> Principal {
+        resolve_principal(self, self.db.as_deref(), token)
+    }
+}
+
+impl HttpSecurity {
+    /// Install the database the account system reads.
+    pub fn with_accounts(mut self, db: std::sync::Arc<crate::db::HarnessDb>) -> Self {
+        self.db = Some(db);
+        self
     }
 }
 
@@ -276,10 +323,246 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Accounts, roles and the route capability table (wave 16)
+// ---------------------------------------------------------------------------
+
+/// The capability a route requires, by method and path.
+///
+/// **Deny by default**: a path that is not in this table resolves to
+/// `Some(Capability::View)` on a read and `Some(ManageSettings)` on a write,
+/// which is deliberately strict. A new route therefore starts locked down and
+/// is opened by naming its capability, rather than starting open and hoping
+/// somebody remembers to close it - the failure mode that has burned every
+/// RBAC system ever written.
+///
+/// `None` is reserved for the login/logout/setup routes themselves, which must
+/// be reachable by an unauthenticated caller or the account system could never
+/// be bootstrapped.
+pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capability> {
+    use Capability::*;
+    let read = matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+
+    // --- Unauthenticated by design: the login surface ---------------------
+    // Login cannot require a token (there is none yet), and setup cannot
+    // require an account (there is none yet). These are the ONLY paths a caller
+    // with no credential may reach.
+    //
+    // `POST /api/auth/setup` is public on purpose and is the one genuinely
+    // delicate entry: it is the request that creates the FIRST administrator.
+    // It is safe precisely because the handler refuses once any account exists
+    // (409), and because before that moment there is nobody to authenticate as.
+    // `POST /api/auth/login` is self-evidently public. `logout`, `me` and the
+    // account routes are NOT in this list - every one of them needs a session.
+    match path {
+        "/api/auth/login" | "/api/auth/setup" | "/api/auth/check-setup" => return None,
+        _ => {}
+    }
+    let _ = (read, path);
+
+    // Exact paths first, because the prefixes below would shadow them.
+    let exact = match path {
+        // Read-only observation of the running agent.
+        "/api/metrics" => Some(View),
+        "/api/security/status" => Some(View),
+        // `me` and `logout` need a session and nothing more. Both fall to
+        // `View`, which every role holds - if either fell through to the
+        // catch-all write rule below it would demand `manage_settings`, and a
+        // viewer or operator would be unable to sign out of an installation
+        // they are already signed into.
+        "/api/auth/me" => Some(View),
+        "/api/auth/logout" => Some(View),
+        "/api/onboarding" => Some(View),
+        "/api/server/info" => Some(View),
+        "/api/server/runs" if read => Some(View),
+        "/api/automations" if read => Some(View),
+        "/api/automation/logs" => Some(View),
+        "/api/projects" if read => Some(View),
+        "/api/servers" if read => Some(View),
+        "/api/models/all" => Some(View),
+        "/api/models/reasoning" => Some(View),
+        "/api/models/capabilities" => Some(View),
+        "/api/tools" if read => Some(View),
+        "/api/mcp" if read => Some(View),
+        "/api/skills" if read => Some(View),
+        "/api/permissions" => Some(View),
+        "/api/accounts" if read => Some(ManageAccounts),
+        "/api/search/test" => Some(ManageTools),
+
+        // Anything an operator drives.
+        "/api/sessions/create" => Some(RunAgent),
+        "/api/server/runs" if !read => Some(RunAgent),
+        "/api/projects" if !read => Some(ManageProjects),
+        "/api/servers" if !read => Some(ManageProjects),
+        "/api/tools" if !read => Some(ManageTools),
+        "/api/mcp" if !read => Some(ManageTools),
+        "/api/skills" if !read => Some(ManageSkills),
+        "/api/accounts" if !read => Some(ManageAccounts),
+
+        // Machine-wide settings.
+        "/api/config" => Some(ManageSettings),
+        "/api/security/permissions" => Some(ManageSettings),
+        "/api/security/update-pin" => Some(ManageSettings),
+        "/api/security/token" => Some(ManageSettings),
+        "/api/db/optimize" => Some(ManageSettings),
+        "/api/update/check" => Some(ManageSettings),
+        "/api/update/status" => Some(View),
+        "/api/update/apply" => Some(ManageSettings),
+        "/api/providers/active" => Some(ManageSettings),
+        "/api/models/remote" => Some(ManageSettings),
+        "/api/automations" if !read => Some(ManageAutomations),
+        // `/api/automation/logs` (singular) is deliberately NOT here: it is a
+        // read-only list view of automation run history, and it is matched
+        // unconditionally above. Having a second, method-dependent arm here
+        // would be unreachable - and an unreachable arm is how a route ends up
+        // gated by whatever the fallback below happens to say.
+
+        // Workspace and artifact access.
+        "/api/artifacts" => Some(View),
+        "/api/workspace/tree" => Some(View),
+        "/api/workspace/file" => Some(View),
+        "/api/link/preview" => Some(View),
+        "/api/filesystem/browse" => Some(View),
+        "/api/filesystem/mkdir" => Some(ManageWorkspace),
+        "/api/filesystem/rename" => Some(ManageWorkspace),
+        "/api/filesystem/delete" => Some(ManageWorkspace),
+
+        _ => None,
+    };
+    if exact.is_some() {
+        return exact;
+    }
+
+    // Prefixed routes.
+    if let Some(rest) = path.strip_prefix("/api/sessions/") {
+        if rest.ends_with("/events") || rest.ends_with("/history") || rest.ends_with("/queue") {
+            return Some(View);
+        }
+        if rest.ends_with("/swarm") && read {
+            return Some(View);
+        }
+        if rest.ends_with("/message")
+            || rest.ends_with("/stop")
+            || rest.ends_with("/continue")
+            || rest.ends_with("/compact")
+            || rest.ends_with("/undo")
+            || rest.ends_with("/fork")
+        {
+            return Some(RunAgent);
+        }
+        if rest.ends_with("/swarm") || rest.ends_with("/swarm/post") {
+            return Some(RunAgent);
+        }
+        if rest.contains("/queue/") {
+            return Some(RunAgent);
+        }
+        if rest.contains("/subagents/") {
+            return Some(RunAgent);
+        }
+        return Some(View);
+    }
+    if path.starts_with("/api/skills/") {
+        return Some(ManageSkills);
+    }
+    if path.starts_with("/api/tools/") {
+        return Some(ManageTools);
+    }
+    if path.starts_with("/api/mcp/") {
+        return Some(ManageTools);
+    }
+    if path.starts_with("/api/permissions/") {
+        return Some(DecidePermissions);
+    }
+    if path.starts_with("/api/automations/") {
+        return if read {
+            Some(ManageAutomations)
+        } else {
+            Some(ManageAutomations)
+        };
+    }
+    if path.starts_with("/api/projects/") {
+        return Some(ManageProjects);
+    }
+    if path.starts_with("/api/servers/") {
+        return Some(ManageProjects);
+    }
+    if path.starts_with("/api/server/runs/") {
+        return if read { Some(View) } else { Some(RunAgent) };
+    }
+    if path.starts_with("/api/accounts/") {
+        return Some(ManageAccounts);
+    }
+
+    // Unrecognised `/api/*`: reads need a login at least, writes need full
+    // settings authority. Nothing unlisted is silently public.
+    if path.starts_with("/api/") {
+        return Some(if read { View } else { ManageSettings });
+    }
+    None
+}
+
+/// Resolve who a request is, from the token it presented.
+///
+/// The ordering matters and is the whole security argument:
+///
+/// 1. **No accounts configured** - single-user local mode, unchanged
+///    (`LocalTrusted`). This is what every pre-account install is, so nothing
+///    here breaks an existing setup.
+/// 2. **Accounts exist and a token was presented** - a stored session token
+///    wins over the static token, because a session is the more specific claim
+///    and it carries a role.
+/// 3. **Accounts exist and the static token matched** - operator level. The
+///    legacy token keeps exactly the access it has today and gains none.
+/// 4. **Anything else** - `Anonymous`, which holds NO capability at all.
+///
+/// Step 4 is the one that must never be softened. "No credential", "a
+/// credential that expired", "a credential for a disabled account" and "a
+/// credential nobody has heard of" are all the same answer to a capability
+/// question, and none of them is a role.
+pub fn resolve_principal(
+    security: &HttpSecurity,
+    db: Option<&crate::db::HarnessDb>,
+    token: Option<&str>,
+) -> Principal {
+    let account_count = db.map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
+    if account_count == 0 {
+        return Principal::LocalTrusted;
+    }
+
+    let Some(tok) = token.filter(|t| !t.trim().is_empty()) else {
+        return Principal::Anonymous;
+    };
+
+    if let Some(db) = db {
+        if let Ok(Some(acct)) = db.find_account_by_session_token(tok) {
+            if !acct.disabled {
+                return Principal::Account {
+                    account_id: acct.id,
+                    username: acct.username,
+                    role: acct.role,
+                };
+            }
+            // A disabled account's sessions were deleted with the disable, so
+            // reaching here at all means a stale digest - treat it as unknown.
+            return Principal::Anonymous;
+        }
+    }
+
+    if security.auth_enabled() {
+        if let Some(expected) = security.effective_token() {
+            if tokens_match(tok, &expected) {
+                return Principal::StaticToken;
+            }
+        }
+    }
+
+    Principal::Anonymous
+}
+
 /// Middleware enforcing [`HttpSecurity`].
 pub async fn security_middleware(
     State(security): State<HttpSecurity>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
@@ -322,25 +605,81 @@ pub async fn security_middleware(
     }
 
     // 2) Bearer auth for API routes.
-    if security.auth_enabled() && path.starts_with("/api/") && !is_public_path(&path) {
-        // Read the token in force *now*: it is rotatable at runtime, so a
-        // snapshot taken at router construction would keep the old token valid.
-        let expected = security.effective_token().unwrap_or_default();
-        match extract_token(&req) {
-            Some(tok) if tokens_match(&tok, &expected) => {}
-            _ => {
-                let mut resp = crate::web::handlers::ApiError::from((
-                    StatusCode::UNAUTHORIZED,
-                    "Missing or invalid harness auth token.".to_string(),
+    //
+    // Two independent gates, deliberately kept apart because they answer
+    // different questions: "who are you" (below) and "may you do this"
+    // (step 3). Folding them into one check is how a system ends up with an
+    // authenticated caller who can still do anything.
+    //
+    // `route_capability` returning `None` is the "no credential needed" signal,
+    // and it is what makes login and setup reachable. Resolving the requirement
+    // FIRST is what keeps that working: an auth system whose own login endpoint
+    // requires a token can never be bootstrapped.
+    let presented = extract_token(&req);
+    let required = route_capability(req.method(), &path);
+    if path.starts_with("/api/") && !is_public_path(&path) && required.is_some() {
+        // An empty token is the ABSENCE of a token, not a token that happens to be
+        // empty. `effective_token` hands back `Some("")` when the config field
+        // and the environment variable are both unset, and treating that as
+        // "a credential is configured" would lock every token-less install out
+        // of its own API - which is exactly what the pre-account default is
+        // supposed to be.
+        let expected = security
+            .effective_token()
+            .filter(|t| !t.trim().is_empty());
+        let accounts_exist = security.account_count() > 0;
+
+        // 2a) Identification.
+        let authenticated = if accounts_exist {
+            match presented.as_deref() {
+                Some(tok) if !tok.trim().is_empty() => {
+                    security.token_is_known(tok) || expected.as_deref().is_some_and(|e| tokens_match(tok, e))
+                }
+                _ => false,
+            }
+        } else {
+            // Single-user local mode: no accounts, so the static token is the
+            // only thing there can be, and it is optional exactly as before.
+            match (expected.as_deref(), presented.as_deref()) {
+                (Some(e), Some(t)) => tokens_match(t, e),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        };
+        if !authenticated {
+            let msg = if accounts_exist {
+                "Missing or invalid session. Sign in to continue."
+            } else {
+                "Missing or invalid harness auth token."
+            };
+            let mut resp = crate::web::handlers::ApiError::from((StatusCode::UNAUTHORIZED, msg.to_string()))
+                .into_response();
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"harness\""),
+            );
+            return resp;
+        }
+
+        // 2b) Authorisation. The principal is resolved once here and attached to
+        // the request so handlers can read it; 401 vs 403 is the distinction
+        // that tells the UI whether to show a login form or a "not allowed".
+        let principal = security.resolve_principal(presented.as_deref());
+        if let Some(needed) = required {
+            if !principal.can(needed) {
+                return crate::web::handlers::ApiError::from((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Your access level does not allow this action ({} required).",
+                        needed.as_str()
+                    ),
                 ))
-                    .into_response();
-                resp.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    HeaderValue::from_static("Bearer realm=\"harness\""),
-                );
-                return resp;
+                .into_response();
             }
         }
+        // Attached unconditionally: handlers use it to explain who is acting
+        // even on routes that need no specific capability.
+        req.extensions_mut().insert(principal);
     }
 
     next.run(req).await
@@ -402,6 +741,176 @@ pub async fn security_headers(req: Request<Body>, next: Next) -> Response {
         headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     }
     resp
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    fn get(path: &str) -> Option<Capability> {
+        route_capability(&axum::http::Method::GET, path)
+    }
+    fn post(path: &str) -> Option<Capability> {
+        route_capability(&axum::http::Method::POST, path)
+    }
+
+    /// The login surface is the one place a caller with no credential must reach.
+    ///
+    /// This is the test that catches "the login endpoint requires a token",
+    /// which is self-defeating in the worst way: the machine can already be
+    /// bootstrapped, so it only shows up as a support ticket from somebody who
+    /// can no longer use their own install.
+    #[test]
+    fn the_login_surface_is_reachable_without_a_credential() {
+        assert_eq!(get("/api/auth/login"), None, "the login status must be public");
+        assert_eq!(post("/api/auth/login"), None, "logging in must not require a token");
+        assert_eq!(get("/api/auth/setup"), None);
+        assert_eq!(
+            post("/api/auth/setup"),
+            None,
+            "the FIRST account must be creatable without any credential"
+        );
+    }
+
+    /// An authenticated caller must be able to identify and un-identify itself
+    /// whatever their role.
+    ///
+    /// A viewer who cannot sign out is a real defect: they are stuck signed in
+    /// on a shared machine, and the catch-all write rule below would demand
+    /// `manage_settings` for a POST if these were not named explicitly.
+    #[test]
+    fn me_and_logout_need_only_a_session_not_a_role() {
+        assert_eq!(get("/api/auth/me"), Some(Capability::View));
+        assert_eq!(post("/api/auth/logout"), Some(Capability::View));
+        for role in [
+            AccountRole::Admin,
+            AccountRole::Operator,
+            AccountRole::Viewer,
+        ] {
+            assert!(
+                role.has(Capability::View),
+                "{} must be able to sign out and ask who it is",
+                role.as_str()
+            );
+        }
+    }
+
+    /// The two capabilities that separate an operator from an admin.
+    ///
+    /// If either of these ever becomes reachable at operator level, the operator
+    /// can promote itself - which is the whole point of the distinction.
+    #[test]
+    fn managing_accounts_and_settings_is_admin_only() {
+        for path in [
+            "/api/accounts",
+            "/api/config",
+            "/api/security/permissions",
+            "/api/security/token",
+            "/api/security/update-pin",
+            "/api/db/optimize",
+            "/api/update/apply",
+            "/api/providers/active",
+        ] {
+            let required = get(path).or_else(|| post(path));
+            assert!(
+                matches!(
+                    required,
+                    Some(Capability::ManageSettings) | Some(Capability::ManageAccounts)
+                ),
+                "{path} must require an admin-level capability, got {required:?}"
+            );
+        }
+        assert!(!AccountRole::Operator.has(Capability::ManageAccounts));
+        assert!(!AccountRole::Operator.has(Capability::ManageSettings));
+        assert!(!AccountRole::Viewer.has(Capability::ManageAccounts));
+        assert!(!AccountRole::Viewer.has(Capability::ManageSettings));
+        assert!(!AccountRole::Viewer.has(Capability::ManageTools));
+    }
+
+    /// An operator must keep everything it had before accounts existed, except
+    /// the two admin-only capabilities above.
+    #[test]
+    fn an_operator_keeps_the_agent_surface() {
+        let op = AccountRole::Operator.capabilities();
+        for cap in [
+            Capability::View,
+            Capability::RunAgent,
+            Capability::ManageWorkspace,
+            Capability::ManageTools,
+            Capability::ManageSkills,
+            Capability::ManageAutomations,
+            Capability::ManageProjects,
+            Capability::DecidePermissions,
+            Capability::ReadSecrets,
+        ] {
+            assert!(op.contains(&cap), "operator must keep {cap:?}");
+        }
+    }
+
+    /// A viewer may look but not touch.
+    #[test]
+    fn a_viewer_can_only_look() {
+        assert_eq!(AccountRole::Viewer.capabilities().len(), 1);
+        assert!(!AccountRole::Viewer.has(Capability::RunAgent));
+        assert!(!AccountRole::Viewer.has(Capability::DecidePermissions));
+        assert!(!AccountRole::Viewer.has(Capability::ManageWorkspace));
+    }
+
+    /// Deny by default: an unlisted `/api/*` route must not be public.
+    ///
+    /// This is the property that lets a new route be added safely. If a route
+    /// nobody remembered fell to `None`, it would be reachable by an
+    /// unauthenticated caller the moment it was merged.
+    #[test]
+    fn an_unlisted_api_route_is_never_public() {
+        for path in [
+            "/api/brand-new-endpoint",
+            "/api/sessions/abc/events",
+            "/api/sessions/abc/message",
+            "/api/sessions/abc/stop",
+            "/api/sessions/abc/subagents/x/stop",
+            "/api/tools/whatever",
+            "/api/mcp/whatever",
+            "/api/skills/whatever",
+            "/api/permissions/p1/decision",
+            "/api/automations/a1/run",
+            "/api/projects/p1/active",
+            "/api/servers/s1/active",
+            "/api/server/runs/r1/events",
+            "/api/filesystem/mkdir",
+            "/api/filesystem/delete",
+            "/api/workspace/tree",
+        ] {
+            for m in [axum::http::Method::GET, axum::http::Method::POST, axum::http::Method::DELETE] {
+                let req = route_capability(&m, path);
+                assert!(
+                    req.is_some(),
+                    "{m} {path} resolved to `None`, which means unauthenticated - it must name a capability"
+                );
+            }
+        }
+    }
+
+    /// The static UI shell and the SSE token path are the only public paths,
+    /// and they are checked by the middleware rather than here - this asserts
+    /// the two lists agree on what is NOT an API route.
+    #[test]
+    fn non_api_paths_need_no_capability() {
+        for path in ["/", "/static/app.js", "/static/style.css", "/favicon.ico"] {
+            assert_eq!(get(path), None, "{path} is not an API route");
+        }
+    }
+
+    /// Resolving an unknown credential must produce NO capabilities, not the
+    /// default role. This is the classic RBAC bug - "unknown user gets the
+    /// default" - and it is one line away at all times.
+    #[test]
+    fn an_unknown_credential_has_no_capabilities_at_all() {
+        assert!(!Principal::Anonymous.can(Capability::View));
+        assert!(!Principal::Anonymous.can(Capability::RunAgent));
+        assert_eq!(Principal::Anonymous.label(), "anonymous");
+        assert!(Principal::Anonymous.account_id().is_none());
+    }
 }
 
 #[cfg(test)]

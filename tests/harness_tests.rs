@@ -7525,8 +7525,296 @@ async fn test_new_builtin_skills_are_served_by_the_live_api() {
 }
 
 // ============================================================================
-// Round 5 red-team regressions (security fixes)
+// Wave 16: the account system, driven over the real HTTP surface
+//
+// Every assertion here was first reproduced by hand against a running binary
+// (see Progress.md wave 16). The point of turning them into integration tests is
+// that the access matrix is exactly the thing a future edit can silently break:
+// one route added to the table, one capability moved, and a viewer can suddenly
+// flip the permission policy to yolo.
 // ============================================================================
+
+/// Build a router whose state carries a real account database.
+///
+/// In-memory on purpose: a file-backed DB in a test is a `database is locked`
+/// waiting to happen, because the schema initialisation races the previous
+/// run's still-open connection.
+async fn account_router_with_db() -> (String, tokio::task::JoinHandle<()>) {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let dir = std::env::temp_dir().join(format!("harness-acct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = dir.clone();
+    let mut state = AppState::new(cfg);
+    // The state constructor leaves `db` empty; install it the way the real
+    // binaries do so the account system is actually enforcing.
+    state.db = Some(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    (format!("http://{}", addr), h)
+}
+
+/// POST JSON and return `(status, body)`.
+async fn post_json(base: &str, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
+    let mut req = reqwest::Client::new()
+        .post(format!("{base}{path}"))
+        .json(&body);
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let res = req.send().await.unwrap();
+    let status = res.status().as_u16();
+    let parsed = res.json::<Value>().await.unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+/// GET and return `(status, body)`.
+async fn get_json(base: &str, path: &str, token: Option<&str>) -> (u16, Value) {
+    let mut req = reqwest::Client::new().get(format!("{base}{path}"));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let res = req.send().await.unwrap();
+    let status = res.status().as_u16();
+    let parsed = res.json::<Value>().await.unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+async fn status_only(base: &str, method: reqwest::Method, path: &str, token: Option<&str>) -> u16 {
+    let mut req = reqwest::Client::new().request(method, format!("{base}{path}"));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn test_account_bootstrap_then_the_access_matrix() {
+    let (base, srv) = account_router_with_db().await;
+
+    // --- 1. Before any account exists, nothing is gated ---------------------
+    let (status, body) = get_json(&base, "/api/sessions", None).await;
+    assert_eq!(status, 200, "single-user local mode must stay open: {body:?}");
+    let (status, setup) = get_json(&base, "/api/auth/setup", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(setup["accounts_exist"], Value::Bool(false));
+
+    // --- 2. Bootstrap the first admin, and it signs in ----------------------
+    let (status, created) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 200, "the first account must be creatable with no credential: {created:?}");
+    let admin_token = created["token"].as_str().expect("setup signs the admin in").to_string();
+    assert_eq!(created["account"]["role"], "admin");
+
+    // --- 3. Setup must now refuse forever -----------------------------------
+    let (status, _) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "attacker", "password": "another-pass-1", "confirm": "another-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 409, "setup must close once an account exists");
+
+    // --- 4. Anonymous is now blocked everywhere ------------------------------
+    for path in ["/api/sessions", "/api/metrics", "/api/config", "/api/accounts", "/api/tools"] {
+        let code = status_only(&base, reqwest::Method::GET, path, None).await;
+        assert_eq!(code, 401, "anonymous must not reach {path}");
+    }
+
+    // --- 5. Create the operator and the viewer ------------------------------
+    let (status, _) = post_json(
+        &base,
+        "/api/accounts",
+        Some(&admin_token),
+        json!({"username": "bob", "password": "operator-pass-1", "role": "operator"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = post_json(
+        &base,
+        "/api/accounts",
+        Some(&admin_token),
+        json!({"username": "vera", "password": "viewer-pass-123", "role": "viewer"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (_, bob) = post_json(&base, "/api/auth/login", None, json!({"username":"bob","password":"operator-pass-1"})).await;
+    let bob_token = bob["token"].as_str().unwrap().to_string();
+    let (_, vera) = post_json(&base, "/api/auth/login", None, json!({"username":"vera","password":"viewer-pass-123"})).await;
+    let vera_token = vera["token"].as_str().unwrap().to_string();
+
+    // --- 6. THE ACCESS MATRIX ---------------------------------------------
+    // (endpoint, viewer expected, operator expected, admin expected)
+    let cases: &[(&str, u16, u16, u16)] = &[
+        // Reading: every role.
+        ("/api/sessions", 200, 200, 200),
+        ("/api/metrics", 200, 200, 200),
+        ("/api/permissions", 200, 200, 200),
+        ("/api/tools", 200, 200, 200),
+        // Machine settings: admin only.
+        ("/api/config", 403, 403, 200),
+        // Accounts: admin only.
+        ("/api/accounts", 403, 403, 200),
+    ];
+    for (path, viewer, operator, admin) in cases {
+        let v = status_only(&base, reqwest::Method::GET, path, Some(&vera_token)).await;
+        let o = status_only(&base, reqwest::Method::GET, path, Some(&bob_token)).await;
+        let a = status_only(&base, reqwest::Method::GET, path, Some(&admin_token)).await;
+        assert_eq!((v, o, a), (*viewer, *operator, *admin), "matrix row for {path}");
+    }
+
+    // --- 7. The escalations that must never work ---------------------------
+    let yolo = json!({"mode": "yolo"});
+    for (label, tok) in [("viewer", &vera_token), ("operator", &bob_token)] {
+        let (status, _) = post_json(&base, "/api/security/permissions", Some(tok), yolo.clone()).await;
+        assert_eq!(status, 403, "{label} must not be able to set yolo");
+        let (status, _) = post_json(
+            &base,
+            "/api/accounts",
+            Some(tok),
+            json!({"username": "minted", "password": "minted-pass-1", "role": "admin"}),
+        )
+        .await;
+        assert_eq!(status, 403, "{label} must not be able to mint an account");
+        let (status, _) = post_json(&base, "/api/sessions/create", Some(tok), json!({})).await;
+        assert_eq!(status, if label == "operator" { 200 } else { 403 }, "{label} run-agent boundary");
+    }
+
+    // --- 8. Disabling an account kills its live session at once -------------
+    let vera_id = {
+        let (_, list) = get_json(&base, "/api/accounts", Some(&admin_token)).await;
+        list["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["username"] == "vera")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(status_only(&base, reqwest::Method::GET, "/api/auth/me", Some(&vera_token)).await, 200);
+    let (status, _) = post_json(&base, &format!("/api/accounts/{vera_id}"), Some(&admin_token), json!({"disabled": true})).await;
+    assert_eq!(status, 200);
+    let code = status_only(&base, reqwest::Method::GET, "/api/auth/me", Some(&vera_token)).await;
+    assert_eq!(code, 401, "a disabled account's session must die immediately");
+    let (status, _) = post_json(&base, "/api/auth/login", None, json!({"username":"vera","password":"viewer-pass-123"})).await;
+    assert_eq!(status, 403, "a disabled account must not be able to sign in");
+
+    // --- 9. A role change takes effect on the very next request -------------
+    let bob_id = {
+        let (_, list) = get_json(&base, "/api/accounts", Some(&admin_token)).await;
+        list["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["username"] == "bob")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (status, _) = post_json(&base, &format!("/api/accounts/{bob_id}"), Some(&admin_token), json!({"role": "viewer"})).await;
+    assert_eq!(status, 200);
+    let code = status_only(&base, reqwest::Method::POST, "/api/sessions/create", Some(&bob_token)).await;
+    assert_eq!(code, 403, "a demotion must not wait for the token to be reissued");
+
+    // --- 10. Logout kills the token, and so does a wrong password -----------
+    let (status, _) = post_json(&base, "/api/auth/logout", Some(&bob_token), json!({})).await;
+    assert_eq!(status, 200);
+    let code = status_only(&base, reqwest::Method::GET, "/api/auth/me", Some(&bob_token)).await;
+    assert_eq!(code, 401, "logout must invalidate the token");
+    let (status, _) = post_json(&base, "/api/auth/login", None, json!({"username":"admin","password":"not-the-password"})).await;
+    assert_eq!(status, 401, "a wrong password is a 401, and it is not a 500");
+
+    // --- 11. The last admin cannot delete itself out of their own install ---
+    let admin_id = {
+        let (_, list) = get_json(&base, "/api/accounts", Some(&admin_token)).await;
+        list["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["username"] == "admin")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let code = status_only(&base, reqwest::Method::DELETE, &format!("/api/accounts/{admin_id}"), Some(&admin_token)).await;
+    assert_eq!(code, 409, "the last administrator must not be deletable");
+
+    srv.abort();
+}
+
+/// With no database installed, the account system is off entirely - which is the
+/// state of every existing install and must not change behaviour.
+#[tokio::test]
+async fn test_no_database_means_no_account_system() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    // Unauthenticated access must still work exactly as it did before.
+    let (status, _) = get_json(&base, "/api/sessions", None).await;
+    assert_eq!(status, 200, "an install with no DB must stay open");
+    let (status, _) = get_json(&base, "/api/config", None).await;
+    assert_eq!(status, 200, "an install with no DB must stay open");
+
+    // The account endpoints report "not set up" rather than erroring.
+    let (status, body) = get_json(&base, "/api/auth/setup", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["accounts_exist"], Value::Bool(false));
+
+    srv.abort();
+}
+
+/// The account surface must never echo a password hash.
+///
+/// The account JSON shape is written by hand precisely so a new field cannot
+/// leak material, and this test is the thing that catches an "add the field so
+/// the UI can show it" edit.
+#[tokio::test]
+async fn test_account_endpoints_never_leak_a_password_hash() {
+    let (base, srv) = account_router_with_db().await;
+    let (_, created) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    let admin_token = created["token"].as_str().unwrap().to_string();
+    let (_, _) = post_json(
+        &base,
+        "/api/accounts",
+        Some(&admin_token),
+        json!({"username": "bob", "password": "operator-pass-1", "role": "operator"}),
+    )
+    .await;
+
+    let (_, list) = get_json(&base, "/api/accounts", Some(&admin_token)).await;
+    let raw = serde_json::to_string(&list).unwrap();
+    for forbidden in ["password_hash", "passwordHash", "argon2", "token_digest", "$argon2id$"] {
+        assert!(
+            !raw.contains(forbidden),
+            "the account list must never carry {forbidden}: {raw}"
+        );
+    }
+    srv.abort();
+}
 
 /// The AES master key, the encrypted credential DB and a *renamed* copy all
 /// live inside `sandbox_root` on a default install, so the workspace explorer
@@ -8058,6 +8346,110 @@ async fn test_append_system_error_creates_its_element() {
 /// Round-17 QA P2-1: a follow-up sent while a turn runs had no optimistic
 /// bubble at all, so the user's words existed only in the small queue tray and
 /// the "Queued - runs next" badge (added by round 15) never rendered.
+/// Wave 16: the page must not make any `/api/*` request before the user is
+/// allowed to.
+///
+/// The account system introduced 401s for a previously-open install. The page's
+/// boot used to fire several requests at once, and the fetch wrapper answered
+/// every 401 with `promptForHarnessToken()` - a blocking `window.prompt` that
+/// never returns in a browser with nobody to answer it. The page load
+/// deadlocked: the UI served fine over HTTP (curl: 200 in 6 ms) while a real
+/// browser `navigate` timed out. The control that isolated it: the same page
+/// from a server answering 404 for `/api/*` loaded, and the same page answering
+/// 401 hung.
+///
+/// This pins the invariant the fix rests on: boot data fetches go through
+/// `bootstrapOnReady`, which queues rather than fires.
+#[tokio::test]
+async fn test_web_ui_boot_makes_no_api_request_before_identity_is_settled() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    let js = reqwest::Client::new()
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. The queue exists, and `bootstrapOnReady` is the only door through it.
+    assert!(
+        js.contains("function bootstrapOnReady(fn)"),
+        "boot data fetches must be deferrable through bootstrapOnReady"
+    );
+    assert!(
+        js.contains("const __bootstrapQueue = []"),
+        "the deferred queue must exist so nothing is lost and nothing fires early"
+    );
+    assert!(
+        js.contains("if (window.__bootstrapDone) { fn(); return; }"),
+        "a queued call must run immediately once boot has already happened"
+    );
+
+    // 2. The drain happens in bootstrapAfterAuth, exactly once.
+    let drain = js
+        .find("while (__bootstrapQueue.length)")
+        .expect("bootstrapAfterAuth must drain the queue");
+    assert!(
+        js[..drain].contains("if (window.__bootstrapDone) return;"),
+        "the drain must be guarded so boot never runs twice"
+    );
+
+    // 3. No unconditional top-level boot fetch may remain in a DOMContentLoaded
+    //    handler. The specific regression was `fetchAutomations();` sitting at the
+    //    top level of its own handler, which is the request the live browser
+    //    traffic log caught arriving beside `/api/auth/setup`.
+    for legacy in [
+        "\n    fetchAutomations();\n});",
+        "\n    fetchProjects();\n    fetchSessions();\n    fetchSkills();\n    loadConfig();",
+    ] {
+        assert!(
+            !js.contains(legacy),
+            "an unconditional boot fetch must not remain: {legacy:?}"
+        );
+    }
+
+    // 4. The fetch wrapper must never prompt on an install that uses accounts.
+    let wrapper = js
+        .find("window.fetch = function (input, init)")
+        .expect("the fetch wrapper must exist");
+    let body = &js[wrapper..(wrapper + 2600).min(js.len())];
+    assert!(
+        body.contains("if (installUsesAccounts())"),
+        "the wrapper must branch on the account system before it ever prompts"
+    );
+    assert!(
+        body.contains("return res; // the gate is the prompt; never open another"),
+        "on an account install a 401 must return, not block on a prompt"
+    );
+    let helper = js
+        .find("function installUsesAccounts()")
+        .expect("installUsesAccounts must exist");
+    let helper_body = &js[helper..(helper + 700).min(js.len())];
+    assert!(
+        helper_body.contains("accountsExistOnThisInstall || authGateShown"),
+        "the account-system check must read the boot-computed flag, not a guess"
+    );
+
+    // 5. initAuthGate must answer with the NATIVE fetch, or it would recurse
+    //    through its own wrapper on the very first request.
+    let gate = js
+        .find("async function initAuthGate()")
+        .expect("initAuthGate must exist");
+    let gate_body = &js[gate..(gate + 900).min(js.len())];
+    assert!(
+        gate_body.contains("__harnessNativeFetch('/api/auth/setup')"),
+        "the setup probe must bypass the wrapper that reads its result"
+    );
+
+    srv.abort();
+}
+
 /// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
 /// died - metrics every 2.5 s, update status every 1.2 s and the permission
 /// badge every 5 s, about 86 requests a minute on an idle page with no session,

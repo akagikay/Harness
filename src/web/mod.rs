@@ -68,6 +68,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(handlers::get_index))
         .route("/static/style.css", get(handlers::get_style))
         .route("/static/app.js", get(handlers::get_script))
+        // Accounts: login and setup are public by design (see `route_capability`),
+        // everything after them is gated by the middleware.
+        .route("/api/auth/setup", get(handlers::auth_needs_setup).post(handlers::auth_setup))
+        .route("/api/auth/login", post(handlers::auth_login))
+        .route("/api/auth/logout", post(handlers::auth_logout))
+        .route("/api/auth/me", get(handlers::auth_me))
+        .route("/api/accounts", get(handlers::list_accounts).post(handlers::create_account))
+        .route(
+            "/api/accounts/:id",
+            post(handlers::update_account).delete(handlers::delete_account),
+        )
         // API routes
         .route("/api/sessions", get(handlers::list_sessions).post(handlers::create_session))
         .route("/api/sessions/create", post(handlers::create_idle_conversation))
@@ -247,7 +258,14 @@ fn security_for(state: &AppState) -> HttpSecurity {
         Err(_) => HttpSecurity::from_config("", "127.0.0.1"),
     };
     let config = Arc::clone(&state.config);
-    snapshot.with_live_token(Arc::new(move || live_auth_token(&config)))
+    let with_accounts = match state.db.clone() {
+        Some(db) => snapshot.with_accounts(Arc::new(db)),
+        // No database (an in-memory/embedded run): the account system is off and
+        // the pre-account rules apply unchanged, which is the correct answer for
+        // a process that cannot persist anything.
+        None => snapshot,
+    };
+    with_accounts.with_live_token(Arc::new(move || live_auth_token(&config)))
 }
 
 /// Token currently in force, read live from the config row.

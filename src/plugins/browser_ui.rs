@@ -2363,11 +2363,23 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                 .or_else(|| item.get("script"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            // A step's own default budget. `wait_ms` and `wait_for_text` read their budget
+            // from their `value` when given one, and otherwise fall back to a
+            // default chosen for that step - NOT to the caller's generic settle
+            // time. Round-18 P2-2: `wait_for_text` fell back to the 300 ms
+            // `interact` default, so the one interaction whose whole job is
+            // waiting had a third of a second to wait in, while
+            // `wait_for_selector` beside it got 5 000 ms.
             let step_default_wait = if interaction == "wait_ms" {
                 value
                     .as_deref()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(500)
+            } else if interaction == "wait_for_text" {
+                value
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(5000)
             } else {
                 default_wait_ms
             };
@@ -3901,7 +3913,16 @@ impl CdpBrowserSession {
                     }));
                 }
             }
-            if step.interaction != "wait_ms" && step.wait_ms > 0 {
+            // Every step gets a settle pump EXCEPT `wait_for_text`, which has already
+            // spent its whole budget inside the page. Round-18 P2-2: the step
+            // waited `wait_ms` in JS and then waited `wait_ms` again here, so a
+            // 15 s assertion took ~30 s against a 25 s default timeout and the
+            // browser was killed after the assertion had already been decided.
+            // The assertion already reports its own `waited_ms`, so a second
+            // pump adds nothing but the risk of being killed for time already
+            // served.
+            let is_self_timed = matches!(step.interaction.as_str(), "wait_for_text");
+            if step.interaction != "wait_ms" && step.wait_ms > 0 && !is_self_timed {
                 self.pump_events(step.wait_ms).await;
             }
             step_results.push(json!({

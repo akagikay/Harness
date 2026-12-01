@@ -4296,6 +4296,65 @@ select.form-input {
 .provider-test-status { padding: 8px 12px; border-radius: 6px; font-size: 0.77rem; font-family: var(--font-mono); }
 .provider-test-status.success { background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); color: var(--accent-green); }
 .provider-test-status.error { background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--accent-red); }
+
+/* ==========================================================================
+   The account gate (login) and the accounts admin page.
+   The gate covers the viewport and cannot be dismissed by clicking past it:
+   being able to would make it decoration rather than a boundary.
+   ========================================================================== */
+.auth-gate {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: color-mix(in srgb, var(--bg-base, #0b0d12) 88%, transparent);
+    backdrop-filter: blur(6px);
+    padding: 24px;
+}
+.auth-gate.hidden { display: none; }
+.auth-gate-card {
+    width: 100%;
+    max-width: 360px;
+    background: var(--bg-panel, #12151c);
+    border: 1px solid var(--border-subtle, #232936);
+    border-radius: 12px;
+    padding: 26px 24px 20px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+.auth-gate-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--accent, #6ea8fe);
+    font-weight: 650;
+    margin-bottom: 18px;
+}
+.auth-gate-title {
+    font-size: 1.15rem;
+    margin: 0 0 6px;
+}
+.auth-gate-sub {
+    font-size: 0.78rem;
+    color: var(--text-dim, #8b93a7);
+    margin: 0 0 18px;
+}
+.auth-gate-card .form-group { margin-bottom: 14px; }
+.auth-gate-submit { width: 100%; margin-top: 4px; }
+.auth-gate .provider-test-status { margin-top: 12px; }
+
+.settings-pref-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.settings-pref-actions .form-input { width: auto; min-width: 110px; }
+.btn-action-pill.danger {
+    color: var(--accent-red, #ef4444);
+    border-color: color-mix(in srgb, var(--accent-red, #ef4444) 40%, transparent);
+}
 .configured-providers-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
 .provider-card-item { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: #161722; border: 1px solid var(--border-card); border-radius: 10px; }
 .provider-card-item:hover { border-color: var(--border-hover); background: #191a26; }

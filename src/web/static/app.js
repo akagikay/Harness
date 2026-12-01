@@ -551,19 +551,433 @@ function __harnessApplyToken(input, init) {
 window.fetch = function (input, init) {
     const first = __harnessApplyToken(input, init);
     return __harnessNativeFetch(input, first.init).then(res => {
-        if (res.status === 401 && first.isApi && promptForHarnessToken()) {
-            // Rebuild the request so the freshly entered token is actually sent.
-            const retry = __harnessApplyToken(input, init);
-            return __harnessNativeFetch(input, retry.init);
+        if (res.status === 401 && first.isApi) {
+            // Three different 401s, and they need different responses:
+            //
+            // 1. This install uses accounts, and it is not the login/setup route:
+            //    re-show the gate (dropping a dead token if there was one) and
+            //    NEVER prompt. The account system's own gate IS the prompt.
+            // 2. This install uses accounts and this IS an auth route: a failed
+            //    login. Hand the 401 straight back so the form can show the
+            //    server's message - prompting here would block the form.
+            // 3. A legacy static-token install: ask for the token once, as before.
+            //
+            // THE BUG case 1 guards against was found live, and it is the reason
+            // the test is written the way it is: on an account install with no
+            // session, every boot request answered 401, and each one called
+            // `promptForHarnessToken()` -> a blocking `window.prompt` that never
+            // returns when nobody is there to answer it. The page load
+            // deadlocked - the UI served fine over HTTP (curl: 200 in 6 ms) while
+            // a real browser `navigate` timed out. The control that isolated it:
+            // the same page from a server answering 404 for `/api/*` loaded, and
+            // the same page answering 401 hung.
+            //
+            // `installUsesAccounts()` is deliberately conservative and reads the
+            // DOM + localStorage, so it is correct even during the earliest boot
+            // requests, before `initAuthGate` has finished its own fetch.
+            if (installUsesAccounts()) {
+                if (harnessSessionToken()) {
+                    localStorage.removeItem(SESSION_KEY);
+                    currentPrincipal = null;
+                    showAuthGate(true);
+                    setAuthGateMessage('Your session expired. Sign in again.', 'error');
+                }
+                return res; // the gate is the prompt; never open another
+            }
+            if (promptForHarnessToken()) {
+                // Rebuild the request so the freshly entered token is actually sent.
+                const retry = __harnessApplyToken(input, init);
+                return __harnessNativeFetch(input, retry.init);
+            }
         }
         return res;
     });
 };
+/// True for the auth routes themselves, so a failing login does not trigger the
+/// "session expired" path while the user is still typing their password.
+function urlIsAuthRoute(input) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    return url.indexOf('/api/auth/') !== -1;
+}
 // EventSource cannot send headers; append ?token= for SSE endpoints.
 function harnessSseUrl(url) {
     const token = harnessAuthToken();
     if (!token) return url;
     return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+}
+
+// ==========================================================================
+// Accounts: session token, login gate, access-level UI (wave 16)
+//
+// The static `harness_auth_token` and the session token share one bearer slot,
+// which is exactly why the session one wins when both exist: a login is the more
+// specific claim, and it carries a role the static token never could.
+// ==========================================================================
+const SESSION_KEY = 'harness_session_token';
+let accountsExistOnThisInstall = false;
+/// True once a login gate has been displayed on this page. When set, a 401 with
+/// a stored token means "your session died" and the gate must come back.
+let authGateShown = false;
+
+let currentPrincipal = null;      // /api/auth/me, refreshed on demand
+let authGateReady = false;
+/// True once this install is known to use the account system.
+///
+/// Set by `initAuthGate` (which runs at boot and is the first thing the page
+/// does), and also set immediately when a login form is shown or a session is
+/// found. Until it is set the fetch wrapper must never prompt for a token,
+/// because the app's boot requests fire before it is known - and a blocking
+/// `window.prompt` with nobody to answer it deadlocks the whole page load.
+///
+/// THE BUG THIS GUARDS: the page's boot fires several `/api/*` requests at once.
+/// On an account install with no session each of them answers 401, and the old
+/// code answered every one with `promptForHarnessToken()` -> `window.prompt`.
+/// That prompt never returns in a headless browser (or in any browser where the
+/// request arrives before the user can interact), so the page load hangs: the
+/// UI serves fine over HTTP while a real `navigate` to it times out. The
+/// measured proof was that the same page from a server answering 404 loaded,
+/// while one answering 401 hung.
+// (The account-system state flags live at the top of this block, next to
+// SESSION_KEY, because the fetch wrapper reads them and a `let` declared after
+// the wrapper would be in its temporal dead zone.)
+
+function harnessSessionToken() {
+    return localStorage.getItem(SESSION_KEY) || '';
+}
+/// Run `fn` once the app has been allowed to talk to the server.
+///
+/// Every place that used to fire a boot fetch now goes through this, so there is
+/// ONE rule - "no request until identity is settled" - instead of a rule that has
+/// to be remembered in each of the six `DOMContentLoaded` handlers. The deferred
+/// callbacks are held in a queue and drained by `bootstrapAfterAuth`, so nothing
+/// is lost and nothing fires early.
+const __bootstrapQueue = [];
+function bootstrapOnReady(fn) {
+    if (window.__bootstrapDone) { fn(); return; }
+    __bootstrapQueue.push(fn);
+}
+/// Does this installation use the account system?
+///
+/// Read from the DOM and the flag, so it is correct during the very first boot
+/// requests - before `initAuthGate` has finished its own fetch and set the flag.
+/// That window is exactly where the deadlock lived: the app's boot fired, several
+/// `/api/*` requests answered 401 at once, and the wrapper turned each into a
+/// blocking `window.prompt` that nobody was there to answer.
+///
+/// The account system being ON is what the login gate being VISIBLE means. When
+/// it is hidden, this page is either a no-accounts install or an already-signed-in
+/// one - and in the already-signed-in case a 401 means the session just died, so
+/// the gate must come back (which the caller does, by dropping the token and
+/// showing it).
+function installUsesAccounts() {
+    if (accountsExistOnThisInstall || authGateShown) return true;
+    const gate = document.getElementById('auth-gate');
+    // Gate element absent: this page never had the login markup, so it cannot be
+    // an account install in any meaningful sense.
+    if (!gate) return false;
+    return !gate.classList.contains('hidden');
+}
+function harnessAuthToken() {
+    // A login session outranks the legacy static token: one header, one bearer,
+    // and the session is the more specific claim.
+    return harnessSessionToken() || (localStorage.getItem('harness_auth_token') || '');
+}
+function signOut() {
+    const had = localStorage.getItem(SESSION_KEY);
+    localStorage.removeItem(SESSION_KEY);
+    currentPrincipal = null;
+    // The server-side half, so the token stops working on every other device.
+    if (had) {
+        try {
+            fetch('/api/auth/logout', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer ' + had }
+            }).catch(() => {});
+        } catch (_) {}
+    }
+    showAuthGate(true);
+}
+function setAuthGateMessage(text, kind) {
+    const el = document.getElementById('auth-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('hidden', !text);
+    el.classList.toggle('error', kind === 'error');
+}
+/// The gate is a modal because it must not be dismissable: being able to click
+/// past it would make it decoration rather than a boundary. It is only ever
+/// *shown* when the server says accounts exist and we hold no valid token.
+function showAuthGate(force) {
+    const gate = document.getElementById('auth-gate');
+    if (!gate) return;
+    if (!force && authGateReady) gate.classList.add('hidden');
+    else {
+        gate.classList.remove('hidden');
+        const u = document.getElementById('auth-username');
+        if (u && !u.value) u.focus();
+    }
+}
+function hideAuthGate() {
+    const gate = document.getElementById('auth-gate');
+    if (gate) gate.classList.add('hidden');
+    authGateReady = true;
+}
+/// Called once at boot: ask whether this install has accounts at all.
+///
+/// Resolves only when the app may boot. On a no-accounts install that is
+/// immediately. On an account install it does not resolve until the user has
+/// signed in, which is what keeps the app's own boot requests (and their 401s,
+/// and the blocking prompt those used to cause) from happening first.
+async function initAuthGate() {
+    let needsSetup = false;
+    let accountsExist = false;
+    try {
+        // `fetch` here is the WRAPPED one. If the wrapper ever tried to prompt on
+        // this call we would recurse, so it must be the native fetch: read the
+        // answer directly, before the account system is known to exist.
+        const res = await __harnessNativeFetch('/api/auth/setup');
+        if (res.ok) {
+            const d = await res.json();
+            accountsExist = !!d.accounts_exist;
+            needsSetup = !accountsExist;
+        } else if (res.status === 401) {
+            // A 401 from the setup route itself means the server is already
+            // enforcing on it, which only happens on an account install whose
+            // static token does not match. Treat it as "accounts exist".
+            accountsExist = true;
+        }
+    } catch (_) { /* offline or a proxy error: leave the app usable */ }
+    if (!accountsExist) {
+        accountsExistOnThisInstall = false;
+        hideAuthGate();
+        return;
+    }
+    // From here on the wrapper knows this install uses accounts, so it will
+    // never prompt - which is the whole fix for the boot deadlock.
+    accountsExistOnThisInstall = true;
+    authGateShown = true;
+    const token = harnessSessionToken();
+    if (token) {
+        const me = await refreshPrincipal();
+        if (me && me.is_account) {
+            hideAuthGate();
+            authGateShown = false;
+            document.dispatchEvent(new CustomEvent('harness:authenticated'));
+            return;
+        }
+    }
+    showAuthGate(true);
+    const sub = document.getElementById('auth-gate-sub');
+    if (sub && needsSetup) {
+        sub.textContent = 'Create the first account - it becomes the administrator.';
+    }
+    // Resolve on the first successful sign-in. `harness:authenticated` is
+    // dispatched by the login handler, so this promise settles exactly when the
+    // gate closes.
+    await new Promise((resolve) => {
+        document.addEventListener('harness:authenticated', resolve, { once: true });
+    });
+}
+async function refreshPrincipal() {
+    try {
+        const res = await fetch('/api/auth/me');
+        if (!res.ok) return null;
+        currentPrincipal = await res.json();
+        applyPrincipalToUi();
+        return currentPrincipal;
+    } catch (_) { return null; }
+}
+/// Reflect the access level in the UI: the accounts tab appears only for an
+/// admin, and everything a lower level may not do is disabled rather than
+/// hidden, so the UI never lies about why a control is unavailable.
+function applyPrincipalToUi() {
+    const nav = document.getElementById('settings-nav-accounts');
+    if (nav) nav.classList.toggle('hidden', !canDo('manage_accounts'));
+    const ident = document.getElementById('accounts-identity');
+    if (ident) {
+        if (!currentPrincipal) { ident.textContent = 'Determining who you are…'; return; }
+        ident.textContent = currentPrincipal.is_account
+            ? `Signed in as ${currentPrincipal.username} (${currentPrincipal.role || 'viewer'}).`
+            : `Using the local API token - operator access. Accounts: ${currentPrincipal.accounts_exist ? 'enabled' : 'not set up'}.`;
+    }
+    const addBtn = document.getElementById('btn-add-account');
+    if (addBtn) addBtn.classList.toggle('hidden', !canDo('manage_accounts'));
+    const form = document.getElementById('accounts-add-form');
+    if (form) form.classList.toggle('hidden', !canDo('manage_accounts'));
+}
+function canDo(cap) {
+    if (!currentPrincipal) return false;
+    const caps = currentPrincipal.capabilities || [];
+    return caps.includes(cap);
+}
+
+/// Wire the login form and the account administration list.
+function bindAccountUi() {
+    const form = document.getElementById('auth-form');
+    if (form && !form.dataset.bound) {
+        form.dataset.bound = '1';
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const user = document.getElementById('auth-username');
+            const pass = document.getElementById('auth-password');
+            setAuthGateMessage('Signing in…');
+            try {
+                const res = await fetch('/api/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username: user.value.trim(), password: pass.value })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    setAuthGateMessage(data.error || 'Sign-in failed.', 'error');
+                    return;
+                }
+                // The token is the credential from here on; keep it in localStorage
+                // like the static token so a reload does not sign you out.
+                localStorage.setItem(SESSION_KEY, data.token);
+                pass.value = '';
+                setAuthGateMessage('');
+                accountsExistOnThisInstall = true;
+                await refreshPrincipal();
+                hideAuthGate();
+                // Re-render the surfaces that were rendered before the identity
+                // was known, so a page loaded straight into a session shows the
+                // right thing rather than an anonymous placeholder.
+                document.dispatchEvent(new CustomEvent('harness:authenticated'));
+                if (typeof fetchSessions === 'function') fetchSessions();
+                if (typeof loadConfig === 'function') loadConfig();
+                showToast('Signed in as ' + (data.account && data.account.username) + '.', 'success');
+            } catch (err) {
+                setAuthGateMessage('Sign-in error: ' + err.message, 'error');
+            }
+        });
+    }
+
+    const addBtn = document.getElementById('btn-add-account');
+    if (addBtn && !addBtn.dataset.bound) {
+        addBtn.dataset.bound = '1';
+        addBtn.addEventListener('click', () => {
+            const form2 = document.getElementById('accounts-add-form');
+            if (form2) form2.classList.toggle('hidden');
+        });
+    }
+    const createBtn = document.getElementById('btn-create-account');
+    if (createBtn && !createBtn.dataset.bound) {
+        createBtn.dataset.bound = '1';
+        createBtn.addEventListener('click', async () => {
+            const status = document.getElementById('accounts-status');
+            const username = document.getElementById('acct-new-username').value.trim();
+            const password = document.getElementById('acct-new-password').value;
+            const confirm = document.getElementById('acct-new-confirm').value;
+            const role = document.getElementById('acct-new-role').value;
+            if (password !== confirm) {
+                if (status) { status.textContent = 'The two passwords do not match.'; status.classList.remove('hidden'); status.classList.add('error'); }
+                return;
+            }
+            try {
+                const res = await fetch('/api/accounts', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password, role })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    if (status) { status.textContent = data.error || 'Could not create the account.'; status.classList.remove('hidden'); status.classList.add('error'); }
+                    return;
+                }
+                if (status) { status.textContent = 'Account created.'; status.classList.remove('hidden'); status.classList.remove('error'); }
+                document.getElementById('acct-new-username').value = '';
+                document.getElementById('acct-new-password').value = '';
+                document.getElementById('acct-new-confirm').value = '';
+                loadAccountsList();
+            } catch (err) {
+                if (status) { status.textContent = 'Error: ' + err.message; status.classList.remove('hidden'); status.classList.add('error'); }
+            }
+        });
+    }
+    // The account list is rendered on demand, not at boot: an admin is the only
+    // one who needs it, and a viewer opening Settings must not trigger an
+    // endpoint they are not allowed to call.
+    const nav = document.getElementById('settings-nav-accounts');
+    if (nav && !nav.dataset.bound) {
+        nav.dataset.bound = '1';
+        nav.addEventListener('click', () => { if (canDo('manage_accounts')) loadAccountsList(); });
+    }
+}
+
+/// Render the account table. Role changes, disables and deletions each name
+/// the endpoint they hit, so a failure is attributable rather than generic.
+async function loadAccountsList() {
+    const host = document.getElementById('accounts-list');
+    if (!host) return;
+    if (!canDo('manage_accounts')) {
+        host.innerHTML = '<p class="form-hint">Only an administrator can manage accounts.</p>';
+        return;
+    }
+    host.innerHTML = '<p class="form-hint">Loading accounts…</p>';
+    let data;
+    try {
+        const res = await fetch('/api/accounts');
+        if (!res.ok) { host.innerHTML = '<p class="form-hint">Could not load accounts (HTTP ' + res.status + ').</p>'; return; }
+        data = await res.json();
+    } catch (err) {
+        host.innerHTML = '<p class="form-hint">Could not load accounts: ' + err.message + '</p>';
+        return;
+    }
+    const accounts = data.accounts || [];
+    if (accounts.length === 0) {
+        host.innerHTML = '<p class="form-hint">No accounts yet. Use <strong>+ Add Account</strong> to create the first one - it becomes an administrator.</p>';
+        return;
+    }
+    host.innerHTML = accounts.map(a => `
+        <div class="settings-pref-card" data-account-id="${a.id}">
+            <div class="settings-pref-meta">
+                <span class="settings-pref-title">${a.username}</span>
+                <span class="settings-pref-desc">${a.role} &middot; ${a.disabled ? 'disabled' : 'active'}${a.last_login_at ? ' &middot; last sign-in ' + new Date(a.last_login_at).toLocaleString() : ''}</span>
+            </div>
+            <div class="settings-pref-actions">
+                <select class="form-input" data-role-select>
+                    <option value="viewer" ${a.role === 'viewer' ? 'selected' : ''}>viewer</option>
+                    <option value="operator" ${a.role === 'operator' ? 'selected' : ''}>operator</option>
+                    <option value="admin" ${a.role === 'admin' ? 'selected' : ''}>admin</option>
+                </select>
+                <button type="button" class="btn-action-pill" data-account-disable>${a.disabled ? 'Enable' : 'Disable'}</button>
+                <button type="button" class="btn-action-pill danger" data-account-delete>Delete</button>
+            </div>
+        </div>`).join('');
+    host.querySelectorAll('[data-account-id]').forEach(card => {
+        const id = card.getAttribute('data-account-id');
+        const username = card.querySelector('.settings-pref-title').textContent;
+        const roleSel = card.querySelector('[data-role-select]');
+        if (roleSel) roleSel.addEventListener('change', async () => {
+            const res = await fetch('/api/accounts/' + encodeURIComponent(id), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ role: roleSel.value })
+            });
+            if (res.ok) showToast(`${username} is now ${roleSel.value}.`, 'success');
+            else showToast('Could not change the role (HTTP ' + res.status + ').', 'error');
+            loadAccountsList();
+        });
+        const disBtn = card.querySelector('[data-account-disable]');
+        if (disBtn) disBtn.addEventListener('click', async () => {
+            const disabling = disBtn.textContent.trim() === 'Disable';
+            const res = await fetch('/api/accounts/' + encodeURIComponent(id), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ disabled: disabling })
+            });
+            if (res.ok) { showToast(`${username} ${disabling ? 'disabled' : 'enabled'}. Disabling signs that account out everywhere.`, 'success'); loadAccountsList(); }
+            else showToast('Could not update the account (HTTP ' + res.status + ').', 'error');
+        });
+        const delBtn = card.querySelector('[data-account-delete]');
+        if (delBtn) delBtn.addEventListener('click', async () => {
+            if (!window.confirm(`Delete the account "${username}"? This cannot be undone.`)) return;
+            const res = await fetch('/api/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
+            if (res.ok) { showToast(`${username} deleted.`, 'success'); loadAccountsList(); }
+            else showToast('Could not delete (HTTP ' + res.status + ').', 'error');
+        });
+    });
 }
 
 // ==========================================================================
@@ -1406,6 +1820,27 @@ function getDefaultReasoningBadgeMeta(spec) {
 document.addEventListener('DOMContentLoaded', () => {
     seedExperimentalModelCaches();
     document.querySelectorAll('.ui-select').forEach(bindCustomSelect);
+    // The gate decides whether the app is usable at all, so it goes first: an
+    // install with accounts must not fire its normal boot requests (and get a
+    // wall of 401s) before the user has signed in.
+    //
+    // THIS IS THE FIX FOR A REAL WAVE-16 REGRESSION. The app's boot used to fire
+    // unconditionally, so on an account install every one of those requests came
+    // back 401 - and the fetch wrapper answered each one by calling
+    // `promptForHarnessToken()`, which is a blocking `window.prompt`. In a
+    // browser with nobody to answer it the prompt never returns, so the page
+    // load deadlocked: the UI served fine over HTTP (curl got 200 in 6ms) while
+    // a real `navigate` to it timed out. The gate now BLOCKS boot until the user
+    // is signed in, so there is no 401 to answer and no prompt to block on.
+    initAuthGate().then(() => {
+        if (accountsExistOnThisInstall) {
+            // Signed out: wait for the login, then run the boot.
+            document.addEventListener('harness:authenticated', () => bootstrapAfterAuth(), { once: true });
+        } else {
+            bootstrapAfterAuth();
+        }
+    });
+    bindAccountUi();
 
     initCombobox(
         'cfg-model',
@@ -1546,23 +1981,11 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Three clocks used to run at fixed rates from page load until the tab died:
-    // metrics every 2.5 s, update status every 1.2 s and the permission badge
-    // every 5 s - roughly 86 requests a minute on an idle page with no session,
-    // and none of them stopped when the tab was hidden. Each poll now asks two
-    // questions before it ticks: is there anything to observe, and is anyone
-    // looking. A hidden tab cannot show any of this, so the request is pure cost.
-    startAdaptivePoll('metrics', fetchMetrics, 2500, 15000,
-        () => isMainSessionRunning || activeSubagentsCount > 0);
-    startAdaptivePoll('update', fetchUpdateStatus, 1200, 30000,
-        () => updateStatus.phase !== 'idle' && updateStatus.phase !== 'up_to_date');
-    // A turn starting is the event that makes the fast rates matter again, and
-    // waiting out a 30 s slow tick to notice it defeats the point.
-    const wakePollsOnTurnStart = () => Object.values(adaptivePolls).forEach(p => p && p.wake());
-    window.addEventListener('harness:turn-started', wakePollsOnTurnStart);
-    document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) wakePollsOnTurnStart();
-    });
+    // The data fetches and the long-lived pollers that used to run here now live in
+    // `bootstrapAfterAuth`, so they start only once the caller is allowed to make
+    // requests. On a no-accounts install that is immediately; on an account
+    // install it is after sign-in, which is what stops the boot from drowning in
+    // 401s (and from the blocking prompt those used to trigger).
     const hideUpdateDrawer = document.getElementById('update-drawer-close');
     if (hideUpdateDrawer) {
         hideUpdateDrawer.addEventListener('click', () => {
@@ -1570,12 +1993,6 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('update-drawer')?.classList.add('hidden');
         });
     }
-    fetchProjects();
-    fetchSessions();
-    fetchSkills();
-    loadConfig();
-    // Non-blocking: surface a newer GitHub release if one exists.
-    checkForHarnessUpdate();
 
     // Auto-grow textarea & Prompt Autocomplete
     taskInput.addEventListener('input', () => {
@@ -1745,13 +2162,10 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     syncSidebarToggleLabel();
     window.addEventListener('resize', syncSidebarToggleLabel);
-    // Keep the "N awaiting approval" badge truthful machine-wide: a run blocked on a
-    // prompt in a session the user is not looking at must still be visible, so the
-    // local set is rebuilt from the server periodically (round-10 UX P2-6). The
-    // rate is adaptive - see `startAdaptivePoll` - not a fixed 5 s clock, because
-    // a badge with nothing pending does not need a request every 5 seconds.
-    startAdaptivePoll('perms-badge', seedPermissionsFromServer, 5000, 15000,
-        () => __pendingPerms.size > 0);
+    // The "N awaiting approval" badge is kept truthful machine-wide by an adaptive
+    // poll started in `bootstrapAfterAuth` (round-10 UX P2-6, then wave 15's
+    // adaptive poller). It is NOT started here: a signed-out visitor must cost
+    // the server nothing.
     if (btnSidebarToggle) btnSidebarToggle.addEventListener('click', toggleSidebar);
     if (btnExpandSidebar) btnExpandSidebar.addEventListener('click', toggleSidebar);
     if (btnMobileSidebar) btnMobileSidebar.addEventListener('click', toggleSidebar);
@@ -2881,6 +3295,55 @@ document.addEventListener('DOMContentLoaded', () => {
     // Global keyboard shortcuts
     window.addEventListener('keydown', handleGlobalKeydown);
 });
+
+/// The app's real boot: the data fetches and the long-lived pollers.
+///
+/// Everything above is wiring - listeners, labels, toggles - which needs no
+/// credential and must happen as soon as the DOM is there so the UI responds to
+/// input immediately. This half is what actually talks to the server, and it runs
+/// only once the caller is allowed to.
+///
+/// The split exists because of a real wave-16 defect: with accounts enabled, the
+/// fetches fired during boot, every answer was a 401, and the fetch wrapper
+/// answered each one with a blocking `window.prompt` - which never returns in a
+/// browser with nobody to answer it, hanging the page load. Serving fine over
+/// HTTP while a real `navigate` times out is exactly how that presented.
+function bootstrapAfterAuth() {
+    if (window.__bootstrapDone) return; // idempotent: never run the boot twice
+    window.__bootstrapDone = true;
+
+    // Drain everything that asked to run once identity was settled.
+    while (__bootstrapQueue.length) {
+        const fn = __bootstrapQueue.shift();
+        try { fn(); } catch (_) {}
+    }
+    fetchMetrics();
+    // Live auto-update progress (download %, verify, install, restart).
+    fetchUpdateStatus();
+    fetchProjects();
+    fetchSessions();
+    fetchSkills();
+    loadConfig();
+    // Non-blocking: surface a newer GitHub release if one exists.
+    if (typeof checkForHarnessUpdate === 'function') checkForHarnessUpdate();
+    if (typeof refreshPermissionBadge === 'function') refreshPermissionBadge();
+    if (typeof refreshPrincipal === 'function') refreshPrincipal();
+    // Long-lived pollers. They are started here rather than at DOMContentLoaded
+    // so a signed-out visitor costs the server nothing at all.
+    startAdaptivePoll('metrics', fetchMetrics, 2500, 15000,
+        () => isMainSessionRunning || activeSubagentsCount > 0);
+    startAdaptivePoll('update', fetchUpdateStatus, 1200, 30000,
+        () => updateStatus.phase !== 'idle' && updateStatus.phase !== 'up_to_date');
+    const wakePollsOnTurnStart = () => Object.values(adaptivePolls).forEach(p => p && p.wake());
+    window.addEventListener('harness:turn-started', wakePollsOnTurnStart);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) wakePollsOnTurnStart();
+    });
+    startAdaptivePoll('perms-badge', seedPermissionsFromServer, 5000, 15000,
+        () => __pendingPerms.size > 0);
+    // Anything else the app wanted to do once it had data.
+    document.dispatchEvent(new CustomEvent('harness:bootstrap-complete'));
+}
 
 function closeAllPopovers() {
     [
@@ -13760,7 +14223,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (cancelBtn) cancelBtn.addEventListener('click', hideAutomationEditor);
     const saveBtn = document.getElementById('btn-save-automation');
     if (saveBtn) saveBtn.addEventListener('click', saveAutomationFromForm);
-    fetchAutomations();
+    // The automation list is boot data, so it waits like everything else (wave 16):
+    // an account install must not spend a request before the user has signed in.
+    // This is the one fetch that was left behind when boot moved into
+    // `bootstrapAfterAuth`, and it is what the live browser run caught - the
+    // request log showed `GET /api/automations` arriving alongside
+    // `/api/auth/setup`, which is exactly the wall-of-401s shape.
+    bootstrapOnReady(fetchAutomations);
 });
 // Sidebar automations category
 function renderSidebarAutomations() {

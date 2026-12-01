@@ -1,5 +1,6 @@
 pub mod config;
 pub mod db;
+pub mod accounts;
 pub mod engine;
 pub mod models;
 pub mod plugins;

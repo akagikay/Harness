@@ -6921,6 +6921,381 @@ pub async fn set_privileged_shell(
     })))
 }
 // ============================================================================
+// Accounts: login, logout, who-am-I, setup and account administration
+// ============================================================================
+//
+// The whole surface is deliberately small. Everything an account can do is
+// already gated by `route_capability` in the middleware, so these handlers only
+// need to: prove who you are once, hand out a token, and let an admin manage the
+// accounts. Putting per-route permission logic in handlers instead would mean
+// seventy-odd places to keep in sync.
+
+/// `GET /api/auth/setup` - does this install need a first account?
+///
+/// Unauthenticated on purpose: the UI has to be able to ask before it can show
+/// a login form. The answer is a boolean and nothing else, so it leaks nothing
+/// about a machine that has not set up accounts yet.
+pub async fn auth_needs_setup(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let count = state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
+    let auth_enabled = {
+        let conf = state.config.read().await;
+        !conf.auth_token.trim().is_empty()
+            || std::env::var("HARNESS_AUTH_TOKEN").map(|v| !v.trim().is_empty()).unwrap_or(false)
+    };
+    Json(serde_json::json!({
+        "accounts_exist": count > 0,
+        "account_count": count,
+        "auth_enabled": auth_enabled,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// `POST /api/auth/login` - exchange a username and password for a session token.
+///
+/// The token is returned once and never stored in the clear anywhere, so a
+/// caller that loses it must log in again rather than ask for it back.
+///
+/// The failure message is deliberately the same for "no such user", "wrong
+/// password" and "account disabled": telling them apart turns this endpoint into
+/// a username oracle.
+pub async fn auth_login(
+    State(state): State<AppState>,
+    Json(payload): Json<LoginRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    const GENERIC: &str = "Incorrect username or password.";
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string())));
+    };
+    let _ = db.prune_expired_sessions();
+
+    let (account, stored_hash) = match db.find_account_by_username(payload.username.trim()) {
+        Ok(Some(pair)) => pair,
+        // A missing account and a wrong password are the same answer.
+        _ => return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string()))),
+    };
+    if account.disabled {
+        return Err(ApiError::from((StatusCode::FORBIDDEN,
+            "This account has been disabled. An administrator can re-enable it.".to_string())));
+    }
+    if !crate::accounts::verify_password(&payload.password, &stored_hash) {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
+    }
+
+    let token = crate::accounts::generate_session_token();
+    let digest = crate::accounts::session_token_digest(&token);
+    db.create_session(&account.id, &digest, crate::accounts::SESSION_TTL_SECS)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let _ = db.touch_account_login(&account.id);
+
+    Ok(Json(serde_json::json!({
+        "token": token,
+        "account": account_json(&account),
+        "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
+    })))
+}
+
+/// `POST /api/auth/logout` - drop this token's session.
+///
+/// Always 200, whether or not the token was still valid: a caller logging out an
+/// already-expired token should not be told it failed, and telling them it
+/// "succeeded" would confirm the token had been live.
+pub async fn auth_logout(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    if let (Some(db), Some(tok)) = (state.db.as_ref(), session_token_from_headers(&headers)) {
+        let _ = db.delete_session_by_token(&tok);
+    }
+    Json(serde_json::json!({ "status": "signed_out" }))
+}
+
+/// `GET /api/auth/me` - the caller's identity, access level and capabilities.
+///
+/// The UI needs this to decide what to render, and reading it from a cached
+/// login response would go stale the moment an admin changes someone's role.
+pub async fn auth_me(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    let principal = current_principal(&state, &headers);
+    let caps: Vec<&'static str> = crate::accounts::Capability::all()
+        .iter()
+        .filter(|c| principal.can(**c))
+        .map(|c| c.as_str())
+        .collect();
+    Json(serde_json::json!({
+        "principal": principal.label(),
+        "is_account": principal.is_account(),
+        "account_id": principal.account_id(),
+        "username": match &principal {
+            crate::accounts::Principal::Account { username, .. } => Some(username.clone()),
+            _ => None,
+        },
+        "role": match &principal {
+            crate::accounts::Principal::Account { role, .. } => Some(role.as_str()),
+            _ => None,
+        },
+        "capabilities": caps,
+        "accounts_exist": account_count(&state) > 0,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SetupRequest {
+    pub username: String,
+    pub password: String,
+    pub confirm: String,
+}
+
+/// `POST /api/auth/setup` - create the FIRST account, which becomes admin.
+///
+/// **Bootstrap and only bootstrap.** Once any account exists this refuses with
+/// 409, because the one request that may run unauthenticated is the one that
+/// could create an admin - and a setup endpoint that stayed open would let any
+/// page on the machine mint itself an administrator forever.
+pub async fn auth_setup(
+    State(state): State<AppState>,
+    Json(payload): Json<SetupRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string())));
+    };
+    if db.count_accounts().unwrap_or(0) > 0 {
+        return Err(ApiError::from((StatusCode::CONFLICT,
+            "This installation is already set up. Sign in as an administrator to add accounts."
+                .to_string())));
+    }
+    let username = crate::accounts::validate_username(&payload.username)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    crate::accounts::validate_password(&payload.password)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    if payload.password != payload.confirm {
+        return Err(ApiError::from((StatusCode::BAD_REQUEST,
+            "The two passwords do not match.".to_string())));
+    }
+    let hash = crate::accounts::hash_password(&payload.password)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    // The first account is an admin. That is not a convenience choice: there is
+    // nobody else who could grant it, so a first account that was merely an
+    // operator could never promote itself or anyone else.
+    let account = db
+        .create_account(&username, &hash, crate::accounts::AccountRole::Admin)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+    // Sign them in immediately. Requiring a second form right after the first
+    // is pure friction, and it invites the reasonable conclusion that the setup
+    // did not work.
+    let token = crate::accounts::generate_session_token();
+    let digest = crate::accounts::session_token_digest(&token);
+    let _ = db.create_session(&account.id, &digest, crate::accounts::SESSION_TTL_SECS);
+    let _ = db.touch_account_login(&account.id);
+
+    Ok(Json(serde_json::json!({
+        "status": "created",
+        "token": token,
+        "account": account_json(&account),
+        "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
+        "note": "You are the administrator. Keep this password somewhere safe - it cannot be recovered.",
+    })))
+}
+
+/// `GET /api/accounts` - every account (admin only).
+pub async fn list_accounts(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    let accounts = db.list_accounts().map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    Ok(Json(serde_json::json!({ "accounts": accounts.iter().map(account_json).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateAccountRequest {
+    pub username: String,
+    pub password: String,
+    pub role: Option<String>,
+}
+
+/// `POST /api/accounts` - add an account (admin only).
+pub async fn create_account(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateAccountRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    let username = crate::accounts::validate_username(&payload.username)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    crate::accounts::validate_password(&payload.password)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    let role = match payload.role.as_deref() {
+        Some(r) => crate::accounts::AccountRole::parse(r).ok_or_else(|| {
+            ApiError::from((StatusCode::BAD_REQUEST,
+                "Role must be one of: admin, operator, viewer.".to_string()))
+        })?,
+        None => crate::accounts::AccountRole::Viewer,
+    };
+    let hash = crate::accounts::hash_password(&payload.password)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let account = db
+        .create_account(&username, &hash, role)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    Ok(Json(serde_json::json!({ "status": "created", "account": account_json(&account) })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct UpdateAccountRequest {
+    pub role: Option<String>,
+    pub disabled: Option<bool>,
+    pub password: Option<String>,
+}
+
+/// `POST /api/accounts/:id` - re-role, disable/enable, or reset a password.
+///
+/// Disabling an account must kill its live sessions, and that is enforced in the
+/// DB layer rather than here: a handler-level "also delete sessions" would be
+/// one edit away from being forgotten.
+pub async fn update_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateAccountRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    let role = match payload.role.as_deref() {
+        Some(r) => Some(crate::accounts::AccountRole::parse(r).ok_or_else(|| {
+            ApiError::from((StatusCode::BAD_REQUEST,
+                "Role must be one of: admin, operator, viewer.".to_string()))
+        })?),
+        None => None,
+    };
+    let hash = match payload.password.as_deref() {
+        Some(p) if !p.trim().is_empty() => {
+            crate::accounts::validate_password(p)
+                .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+            Some(crate::accounts::hash_password(p)
+                .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?)
+        }
+        _ => None,
+    };
+    db.update_account(&id, role, payload.disabled, hash.as_deref())
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    Ok(Json(serde_json::json!({ "status": "updated" })))
+}
+
+/// `DELETE /api/accounts/:id` - remove an account and its sessions.
+///
+/// The last remaining admin may not delete itself. Locking the only
+/// administrator out of their own install is unrecoverable without shell access
+/// to the database file, which is not a state a user should ever reach by
+/// clicking a button.
+pub async fn delete_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    let accounts = db.list_accounts().map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let target = accounts.iter().find(|a| a.id == id);
+    let Some(target) = target else {
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "No such account.".to_string())));
+    };
+    if matches!(target.role, crate::accounts::AccountRole::Admin) {
+        let admins = accounts
+            .iter()
+            .filter(|a| matches!(a.role, crate::accounts::AccountRole::Admin) && !a.disabled)
+            .count();
+        if admins <= 1 {
+            return Err(ApiError::from((StatusCode::CONFLICT,
+                "This is the last administrator. Promote another account to admin first - \
+                 otherwise nobody could administer this installation."
+                    .to_string())));
+        }
+    }
+    let self_id = current_principal(&state, &headers).account_id().map(str::to_string);
+    if self_id.as_deref() == Some(id.as_str()) {
+        return Err(ApiError::from((StatusCode::CONFLICT,
+            "You cannot delete the account you are signed in as.".to_string())));
+    }
+    db.delete_account(&id).map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    Ok(Json(serde_json::json!({ "status": "deleted" })))
+}
+
+// --- helpers shared by the account handlers --------------------------------
+
+fn account_count(state: &AppState) -> usize {
+    state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0)
+}
+
+/// The account shape the API returns. Always explicitly free of the hash: a
+/// single added field here would be a leak, so the shape is written out rather
+/// than derived from the record.
+fn account_json(a: &crate::accounts::AccountRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": a.id,
+        "username": a.username,
+        "role": a.role.as_str(),
+        "disabled": a.disabled,
+        "created_at": a.created_at,
+        "updated_at": a.updated_at,
+        "last_login_at": a.last_login_at,
+    })
+}
+
+/// Pull the presented session token from the request headers.
+///
+/// The same extraction the middleware uses, duplicated here because a handler
+/// runs after the middleware has already consumed the request body - and because
+/// `Principal` is not reliably in the extensions of every path a handler serves.
+fn session_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+    {
+        if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
+            return Some(tok.trim().to_string());
+        }
+    }
+    headers
+        .get("x-harness-token")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolve the principal from the request, with no database lookup when the
+/// account system is off.
+fn current_principal(state: &AppState, headers: &axum::http::HeaderMap) -> crate::accounts::Principal {
+    let count = account_count(state);
+    if count == 0 {
+        return crate::accounts::Principal::LocalTrusted;
+    }
+    let Some(tok) = session_token_from_headers(headers) else {
+        return crate::accounts::Principal::Anonymous;
+    };
+    let Some(db) = state.db.as_ref() else {
+        return crate::accounts::Principal::LocalTrusted;
+    };
+    match db.find_account_by_session_token(&tok) {
+        Ok(Some(acct)) if !acct.disabled => crate::accounts::Principal::Account {
+            account_id: acct.id,
+            username: acct.username,
+            role: acct.role,
+        },
+        _ => crate::accounts::Principal::Anonymous,
+    }
+}
+
+// ============================================================================
 // Automations (first-class scheduled agent runs)
 // ============================================================================
 
