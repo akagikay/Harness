@@ -116,6 +116,20 @@ impl HttpSecurity {
     pub fn resolve_principal(&self, token: Option<&str>) -> Principal {
         resolve_principal(self, self.db.as_deref(), token)
     }
+
+    /// Resolve the caller's principal, reusing a count the caller already has.
+    ///
+    /// The middleware used to answer "does this install have accounts?" and then
+    /// call `resolve_principal`, which answered the same question again - and
+    /// `token_is_known` looked the session up a third time, so a single request
+    /// cost two `COUNT(*)` queries and two joins. The principal already carries
+    /// everything the identification step needs (an account means the token
+    /// resolved, `Anonymous` means it did not, `LocalTrusted` means there are no
+    /// accounts at all), so the answer can be derived from it rather than
+    /// recomputed.
+    pub fn resolve_principal_with(&self, token: Option<&str>, accounts_exist: bool) -> Principal {
+        resolve_principal_inner(self, self.db.as_deref(), token, accounts_exist)
+    }
 }
 
 impl HttpSecurity {
@@ -528,7 +542,18 @@ pub fn resolve_principal(
     token: Option<&str>,
 ) -> Principal {
     let account_count = db.map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
-    if account_count == 0 {
+    resolve_principal_inner(security, db, token, account_count > 0)
+}
+
+/// The resolution itself, with the "are there accounts" answer supplied by the
+/// caller so it is not asked twice (see `HttpSecurity::resolve_principal_with`).
+fn resolve_principal_inner(
+    security: &HttpSecurity,
+    db: Option<&crate::db::HarnessDb>,
+    token: Option<&str>,
+    accounts_exist: bool,
+) -> Principal {
+    if !accounts_exist {
         return Principal::LocalTrusted;
     }
 
@@ -630,16 +655,21 @@ pub async fn security_middleware(
         let expected = security
             .effective_token()
             .filter(|t| !t.trim().is_empty());
+        // ONE count, and the principal is resolved from it directly - the
+        // identification step used to look the session up a second and third
+        // time (see `resolve_principal_with`).
         let accounts_exist = security.account_count() > 0;
+        let principal = security.resolve_principal_with(presented.as_deref(), accounts_exist);
 
         // 2a) Identification.
+        //
+        // `Anonymous` is the only "not authenticated" answer, and the principal
+        // is authoritative: `Account` means the session token resolved,
+        // `StaticToken` means the configured bearer did, and `LocalTrusted` means
+        // this install has no accounts at all (single-user mode). So the check is
+        // a single pattern match rather than a second opinion on the same tokens.
         let authenticated = if accounts_exist {
-            match presented.as_deref() {
-                Some(tok) if !tok.trim().is_empty() => {
-                    security.token_is_known(tok) || expected.as_deref().is_some_and(|e| tokens_match(tok, e))
-                }
-                _ => false,
-            }
+            !matches!(principal, Principal::Anonymous)
         } else {
             // Single-user local mode: no accounts, so the static token is the
             // only thing there can be, and it is optional exactly as before.
@@ -664,10 +694,8 @@ pub async fn security_middleware(
             return resp;
         }
 
-        // 2b) Authorisation. The principal is resolved once here and attached to
-        // the request so handlers can read it; 401 vs 403 is the distinction
-        // that tells the UI whether to show a login form or a "not allowed".
-        let principal = security.resolve_principal(presented.as_deref());
+        // 2b) Authorisation, against the same principal the identification step used -
+        // one lookup, one answer, and no way for the two to disagree.
         if let Some(needed) = required {
             if !principal.can(needed) {
                 return crate::web::handlers::ApiError::from((

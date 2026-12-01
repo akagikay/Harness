@@ -2681,3 +2681,49 @@ a comparison that is only correct one way round is how an expiry check silently
 stops expiring anything. The invariant is now a test, so a future
 `to_rfc3339_opts(SecondsFormat::AutoSi)` or a switch to local time fails loudly
 instead of quietly extending every session forever.
+---
+
+## Wave 20 - the account system asked the same question three times per request
+
+The performance lens I could not get a critic for, so I measured it myself. The
+short answer: the account system adds no measurable overhead at this scale —
+300 authenticated requests on the enforcing path ran at 16.3 ms/req, and the
+no-accounts control ran at 21.8 ms/req, which is the same number once you account
+for a fresh curl process being spawned per request. A `SELECT COUNT(*)` over a
+one-row table is not the problem.
+
+Reading the path for the reason it felt wrong anyway found a real duplication:
+
+```
+security.account_count()          -> SELECT COUNT(*) FROM accounts
+security.token_is_known(tok)      -> JOIN accounts + account_sessions
+security.resolve_principal(tok)   -> SELECT COUNT(*) FROM accounts   (again)
+                                      JOIN accounts + account_sessions (again)
+```
+
+**Two counts and two joins per request**, because identification and
+authorisation each recomputed the answer the other already had. The reason it
+mattered is not the query cost — it is that two independent lookups of the same
+fact is two places for them to disagree, and I had written a comment claiming the
+split was deliberate ("two independent gates... how a system ends up with an
+authenticated caller who can still do anything"). That comment was rationalising
+a structure that was costing work and buying nothing.
+
+The fix derives both answers from **one** principal. `Anonymous` is the only
+"not authenticated" answer, and the principal is authoritative: `Account` means
+the session token resolved, `StaticToken` means the configured bearer did, and
+`LocalTrusted` means this install has no accounts at all. So identification
+becomes a single pattern match against the value authorisation was already going
+to use — which is what makes it impossible for the two to disagree, rather than
+merely unlikely.
+
+Measured after: one count, one join, and the full three-role matrix unchanged —
+anonymous 401 everywhere, viewer and operator 200 on reads they may see and 403 on
+`/api/config` and `/api/accounts`, admin 200 throughout, `set yolo` still
+401/403/403/200, `sessions/create` still viewer-403/operator-200, capabilities
+still 11/9/1. A garbage token and an empty bearer both 401.
+
+The honesty note: the query reduction is real but the latency reduction was
+**not measurable**, because process spawn dominated the measurement. I am
+recording the duplication as a correctness-structure fix, not a speed fix, and
+saying so rather than claiming a number I did not get.
