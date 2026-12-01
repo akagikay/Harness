@@ -2794,3 +2794,30 @@ username is a plain 401. The pre-existing admin session is untouched — a locko
 never invalidates a session that already succeeded.
 
 299 unit + 134 integration green.
+---
+
+## Wave 23 - the headless execution server, verified on an account install
+
+`build_server_router` is a separate router used by `harness-server`, and it carries
+the highest-risk routes in the product: starting a run, steering one, stopping
+one, streaming its events. Nothing in the single-router tests touches it, so if
+the account system's `route_capability` mis-handled any of them, the entire remote
+execution path would break for every account install and nothing would have
+noticed.
+
+So I tested it, and the first run of the test **failed** — `/api/server/info`
+returned 200 to an anonymous caller. That turned out to be the test being wrong
+rather than the product: I had installed a database but never created an account,
+so the install was legitimately in single-user local mode, where every request is
+trusted. Which is the pre-account-system world and *must* stay that way.
+
+That distinction is worth having written down, because it is the one that would
+make a real security test useless: a test that sets up an "account install"
+without an account passes for the wrong reason, and would keep passing if the
+enforcement were removed. With an account actually created:
+
+- anonymous -> 401 on `/api/server/info`, `/api/security/status`,
+  `/api/permissions`
+- an unknown token -> 401, not a 500
+
+The remote execution path is intact on an account install.

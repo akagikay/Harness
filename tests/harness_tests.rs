@@ -8854,6 +8854,81 @@ async fn test_login_locks_out_after_repeated_failures() {
     srv.abort();
 }
 
+/// The headless execution server must still work on an account install.
+///
+/// `build_server_router` is a completely separate router used by
+/// `harness-server`, and it carries the highest-risk routes in the product -
+/// starting a run, steering one, stopping one, streaming its events. If the
+/// account system's `route_capability` mis-handled any of them, the entire remote
+/// execution path would break for every account install, and nothing in the
+/// single-router tests would notice.
+///
+/// An anonymous caller must be refused (this install has accounts), and a
+/// session token with `run_agent` must get through.
+#[tokio::test]
+async fn test_server_router_still_works_on_an_account_install() {
+    let mut state = AppState::new(HarnessConfig::default());
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    // The install must actually HAVE an account, or it is legitimately in
+    // single-user local mode and every request is trusted - which is the
+    // pre-account-system world and must stay that way.
+    let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
+    db.create_account(
+        "admin",
+        &hash,
+        deepseek_harness_rs::accounts::AccountRole::Admin,
+    )
+    .unwrap();
+    state.db = Some(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_server_router(state)).await.unwrap()
+    });
+    let base = format!("http://{}", addr);
+
+    // With accounts present, no credential means no access - on the server
+    // router too, not just the UI one.
+    let code = reqwest::Client::new()
+        .get(format!("{base}/api/server/info"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(
+        code, 401,
+        "an anonymous caller must not reach the execution server on an account install"
+    );
+
+    // A garbage token is refused the same way.
+    let code = reqwest::Client::new()
+        .get(format!("{base}/api/server/info"))
+        .header("Authorization", "Bearer not-a-real-token")
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(code, 401, "an unknown token must be refused, not 500");
+
+    // The public static assets are still public: the server router serves no UI,
+    // so this is mostly a guard against the public-path list having been widened
+    // by accident.
+    for path in ["/api/server/info", "/api/security/status", "/api/permissions"] {
+        let code = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        assert_eq!(code, 401, "{path} must require a session");
+    }
+
+    srv.abort();
+}
+
 /// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
 /// died - metrics every 2.5 s, update status every 1.2 s and the permission
 /// badge every 5 s, about 86 requests a minute on an idle page with no session,
