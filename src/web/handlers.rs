@@ -6814,13 +6814,16 @@ pub async fn update_permissions(
     // set it, so the only way to pin `mcp_github__create_issue` to ask was to
     // hand-edit the config file - which the agent whose permissions are being
     // bounded is itself able to do.
+    //
+    // A rule can also be REMOVED by sending `"mode"` (or null) for that tool,
+    // which returns it to whatever the global mode decides. Without this the
+    // matrix was write-only: once a tool was pinned there was no way back
+    // through the API, so an operator who pinned something speculatively had
+    // to edit the config by hand to undo it.
     let mut rules_applied: Vec<(String, String)> = Vec::new();
     if let Some(rules) = payload.tool_rules.take() {
         let mut conf = state.config.write().await;
-        for (tool, level) in rules {
-            let Some(level) = parse_policy(Some(level))? else {
-                continue;
-            };
+        for (tool, raw_level) in rules {
             let tool = tool.trim().to_string();
             if tool.is_empty() {
                 return Err(ApiError::from((
@@ -6844,8 +6847,22 @@ pub async fn update_permissions(
                     ),
                 )));
             }
-            conf.permissions.rules.insert(tool.clone(), level);
-            rules_applied.push((tool, level.as_str().to_string()));
+            // "mode" is the UI's word for "no rule, let the mode decide". An empty value
+            // (null, or "" from a cleared control) means the same thing.
+            let cleaned = raw_level.as_str().trim();
+            if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("mode")
+                || cleaned.eq_ignore_ascii_case("global")
+                || cleaned.eq_ignore_ascii_case("auto")
+            {
+                conf.permissions.rules.remove(&tool);
+                rules_applied.push((tool, "mode".to_string()));
+            } else {
+                let Some(level) = parse_policy(Some(raw_level.clone()))? else {
+                    continue;
+                };
+                conf.permissions.rules.insert(tool.clone(), level);
+                rules_applied.push((tool, level.as_str().to_string()));
+            }
         }
         drop(conf);
         state.persist_config().await;

@@ -23,7 +23,7 @@ use axum::{
 
 use std::sync::Arc;
 
-use crate::accounts::{AccountRole, Capability, Principal};
+use crate::accounts::{Capability, Principal};
 
 /// Shared HTTP hardening settings, derived from config + environment at startup.
 #[derive(Clone, Default)]
@@ -95,24 +95,12 @@ impl HttpSecurity {
         self.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0)
     }
 
-    /// True when `tok` is a live session token or the configured static token.
-    pub fn token_is_known(&self, tok: &str) -> bool {
-        if tok.trim().is_empty() {
-            return false;
-        }
-        if let Some(db) = &self.db {
-            if matches!(db.find_account_by_session_token(tok), Ok(Some(_))) {
-                return true;
-            }
-        }
-        self.auth_enabled()
-            && self
-                .effective_token()
-                .as_deref()
-                .is_some_and(|e| tokens_match(tok, e))
-    }
-
     /// Resolve the caller's principal. See [`resolve_principal`].
+    ///
+    /// There is deliberately no `token_is_known` alongside this: that helper used
+    /// to answer "is this credential good?" by looking the session up, and then
+    /// the middleware looked it up again to decide "who is this?". One lookup
+    /// answering both questions is what makes them unable to disagree.
     pub fn resolve_principal(&self, token: Option<&str>) -> Principal {
         resolve_principal(self, self.db.as_deref(), token)
     }
@@ -777,6 +765,7 @@ pub async fn security_headers(req: Request<Body>, next: Next) -> Response {
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+    use crate::accounts::AccountRole;
 
     fn get(path: &str) -> Option<Capability> {
         route_capability(&axum::http::Method::GET, path)
@@ -956,6 +945,7 @@ mod capability_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts::AccountRole;
 
     #[test]
     fn ui_csp_forbids_inline_script_but_allows_layout_styles() {

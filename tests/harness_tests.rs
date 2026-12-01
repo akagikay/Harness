@@ -8561,6 +8561,49 @@ async fn test_effective_permissions_are_readable_and_per_tool_rules_apply() {
         .unwrap();
     assert_eq!(res.status(), 400, "an unrecognised policy word must be refused");
 
+    // --- 5. A RULE CAN BE REMOVED ----------------------------------------
+    // Without this the matrix was write-only: once a tool was pinned there was
+    // no way back through the API, so an operator who pinned something
+    // speculatively had to edit the config by hand to undo it. "mode" is the
+    // UI's word for "no rule, let the global mode decide".
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/security/permissions"))
+        .json(&json!({ "tool_rules": { "write_file": "mode" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "removing a rule must work");
+    let after_removal: Value = res.json().await.unwrap();
+    assert!(
+        after_removal["permissions"]["rules"].get("write_file").is_none(),
+        "a rule sent as \"mode\" must be removed, not stored: {}",
+        after_removal["permissions"]["rules"]
+    );
+
+    // And the tool must now follow the mode again, not the removed rule.
+    let res = reqwest::Client::new()
+        .get(format!("{base}/api/security/permissions"))
+        .send()
+        .await
+        .unwrap();
+    let final_state: Value = res.json().await.unwrap();
+    let write_file = final_state["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "write_file")
+        .expect("write_file is a registered tool");
+    assert_eq!(
+        write_file["pinned"],
+        Value::Bool(false),
+        "a removed rule must leave the tool unpinned"
+    );
+    // Under `autonomous` a workspace write is allowed, so the tool runs again.
+    assert_eq!(
+        write_file["policy"], "allow",
+        "with the rule removed the mode must decide again"
+    );
+
     srv.abort();
 }
 
@@ -8662,6 +8705,68 @@ async fn test_reasoning_drawer_gets_the_same_replay_guard_as_the_answer() {
     assert!(
         js.contains("appendMessageDelta(data.delta || '', isReplay)"),
         "the answer bubble's replay guard must survive"
+    );
+
+    srv.abort();
+}
+
+/// The per-tool permission matrix must be REVERSIBLE.
+///
+/// It shipped with three options (allow/ask/deny) and a server that only ever
+/// MERGES rules, so a pin was permanent through the UI: an operator who pinned
+/// something speculatively had to edit the config file to undo it. The fourth
+/// option ("Mode" = no rule, let the mode decide) and the server-side removal are
+/// the fix, and this pins both halves.
+#[tokio::test]
+async fn test_permission_rules_can_be_removed_from_the_ui() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    let js = reqwest::Client::new()
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. The "Mode" option must exist in the rendered row, and must be the
+    //    DEFAULT for an unpinned tool (so the page shows the truth, not a lie).
+    let render = js
+        .find("function renderToolRuleRow(t)")
+        .expect("renderToolRuleRow must exist");
+    let body = &js[render..(render + 1400).min(js.len())];
+    assert!(
+        body.contains("${seg('mode')}"),
+        "the row must offer a 'Mode' option, or a rule can never be removed"
+    );
+    assert!(
+        body.contains("(val === 'mode' ? 'active' : '')"),
+        "an unpinned tool must show 'Mode' as the active choice"
+    );
+    assert!(
+        body.contains("from the mode"),
+        "an unpinned row must say its policy comes from the mode"
+    );
+
+    // 2. The payload collector must send that value through, not drop it.
+    let collect = js
+        .find("function collectToolRules()")
+        .expect("collectToolRules must exist");
+    let collect_body = &js[collect..(collect + 700).min(js.len())];
+    assert!(
+        collect_body.contains("rules[name] = active.getAttribute('data-val')"),
+        "the selected value (including 'mode') must reach the payload"
+    );
+
+    // 3. The label map must know the word, or the button renders blank.
+    assert!(
+        js.contains("mode: 'Mode'"),
+        "the policy label map must know the 'mode' value"
     );
 
     srv.abort();

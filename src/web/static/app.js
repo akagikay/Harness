@@ -12599,7 +12599,7 @@ const TIER_LABELS = {
     high_risk: 'high risk',
     meta: 'harness internal',
 };
-const POLICY_LABELS = { allow: 'Allow', ask: 'Ask', deny: 'Deny' };
+const POLICY_LABELS = { mode: 'Mode', allow: 'Allow', ask: 'Ask', deny: 'Deny' };
 
 /// Render one row per tool, each with a three-way segmented control.
 /// `data-tool` carries the name and `data-policy` the current decision, so
@@ -12607,15 +12607,18 @@ const POLICY_LABELS = { allow: 'Allow', ask: 'Ask', deny: 'Deny' };
 function renderToolRuleRow(t) {
     const tier = TIER_LABELS[t.tier] || t.tier;
     const pinned = !!t.pinned;
-    const seg = (val) => `<button type="button" class="seg-btn ${t.policy === val ? 'active' : ''}" data-val="${val}">${POLICY_LABELS[val]}</button>`;
+    // "mode" is the absence of a rule: the global permission mode decides. It is
+    // the default for an unpinned tool, and offering it explicitly is what makes
+    // the matrix reversible - without it a pin was permanent through the UI.
+    const seg = (val) => `<button type="button" class="seg-btn ${pinned ? (t.policy === val ? 'active' : '') : (val === 'mode' ? 'active' : '')}" data-val="${val}">${POLICY_LABELS[val]}</button>`;
     return `
         <div class="permission-row" data-tool="${t.name}">
             <div class="perm-info">
                 <strong>${t.name}${pinned ? ' <span class="perm-pinned-badge" title="A per-tool rule is deciding this">pinned</span>' : ''}</strong>
-                <span>${tier} &middot; currently runs as <strong>${POLICY_LABELS[t.policy] || t.policy}</strong></span>
+                <span>${tier} &middot; currently runs as <strong>${POLICY_LABELS[t.policy] || t.policy}</strong>${pinned ? '' : ' (from the mode)'}</span>
             </div>
             <div class="segmented-control" data-policy="tool:${t.name}">
-                ${seg('allow')}${seg('ask')}${seg('deny')}
+                ${seg('mode')}${seg('allow')}${seg('ask')}${seg('deny')}
             </div>
         </div>`;
 }

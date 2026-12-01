@@ -2727,3 +2727,35 @@ The honesty note: the query reduction is real but the latency reduction was
 **not measurable**, because process spawn dominated the measurement. I am
 recording the duplication as a correctness-structure fix, not a speed fix, and
 saying so rather than claiming a number I did not get.
+---
+
+## Wave 21 - the permission matrix was write-only
+
+I shipped the per-tool permission rules in wave 17 and then read my own UI again
+looking for what was missing. The matrix had three options - Allow, Ask, Deny -
+and `collectToolRules` always sent a value for every tool, while
+`POST /api/security/permissions` only ever *merged* into the rules map. So:
+
+**once a tool was pinned, there was no way back.** Not through the API, and not
+through the UI. An operator who pinned `web_fetch` to "ask" while deciding
+whether they trusted it had to edit the config file - which the agent whose
+permissions are being bounded can itself write - to change their mind. A gate you
+cannot open is not a gate.
+
+The fix is a fourth option that means *no rule*: "Mode", which returns the tool to
+whatever the global mode decides. The server accepts it as `"mode"` (also `""`,
+`null`, or `global`) and removes the entry rather than storing it; the UI renders
+it as the default for an unpinned tool so the page shows the truth instead of
+lying ("Mode" selected, though nothing is said) and labels the effective policy
+as coming from the mode.
+
+Verified live: pin `web_fetch` to deny -> `policy=deny pinned=True`; send
+`"mode"` -> `rules: {}`, `policy=allow pinned=False`; a garbage policy word is
+still 400 and an unknown tool name is still 400.
+
+Also cleaned up the dead code the wave-20 restructure left behind: `token_is_known`
+existed only to answer a question the principal already answered, so it is gone
+with a comment explaining why there is deliberately no such helper beside
+`resolve_principal`.
+
+299 unit + 133 integration green.
