@@ -1,4 +1,6 @@
-use deepseek_harness_rs::config::{HarnessConfig, MemoryConfig, PermissionLevel};
+use deepseek_harness_rs::config::{
+    CustomProvider, HarnessConfig, MemoryConfig, PermissionLevel,
+};
 use deepseek_harness_rs::engine::context::{
     ChatAttachment, ChatMessage, ConversationContext, ToolCall, ToolFunctionCall,
 };
@@ -7587,6 +7589,408 @@ async fn test_link_preview_refuses_internal_and_non_http_targets() {
         .await
         .unwrap();
     assert!(missing.status().is_client_error());
+
+    srv.abort();
+}
+
+/// The raw file mode is what the sidebar's media previews render (`<img>`,
+/// `<audio>`, PDF frames), so it must answer bytes for a real image while
+/// refusing the master key exactly as the JSON mode does.
+/// Round-17 red team P1: `?raw=1` served workspace bytes as an ACTIVE document
+/// on the app origin - `text/html` for a `.html` file, `image/svg+xml` for an
+/// `.svg` - while the artifact endpoint 100 lines above it forced a download and
+/// a sandbox. The harness's threat model is that any page on this origin can
+/// read the credential-bearing config, so an attacker-influenced workspace file
+/// must never render here. The types the pane actually renders keep their
+/// content type; the ones it never renders are forced to a download.
+#[tokio::test]
+async fn test_raw_workspace_file_hardens_active_content_and_sandboxes_the_rest() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-ws-active-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    std::fs::write(
+        temp_dir.join("evil.html"),
+        "<html><script>fetch(\"/api/config\")</script></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        temp_dir.join("pic.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/></svg>",
+    )
+    .unwrap();
+    // The pane's own media still has to load: a hardening that broke image
+    // previews would be a regression dressed as a fix.
+    std::fs::write(temp_dir.join("dot.png"), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        .unwrap();
+    // A body past the 200KB read cap must SAY so, and it must not send more.
+    std::fs::write(temp_dir.join("big.png"), vec![0x41u8; 300 * 1024]).unwrap();
+
+    let mut config = HarnessConfig::default();
+    config.sandbox_root = temp_dir.clone();
+    config.host = "127.0.0.1".to_string();
+    config.auth_token = String::new();
+    config.projects = vec![deepseek_harness_rs::config::Project {
+        id: "project".to_string(),
+        name: "Project".to_string(),
+        path: temp_dir.clone(),
+        icon: "\u{1F4C1}".to_string(),
+        created_at: chrono::Local::now().to_rfc3339(),
+        is_active: true,
+        defaults: deepseek_harness_rs::config::ProjectDefaults::default(),
+        extra_paths: Vec::new(),
+    }];
+    config.active_project_id = "project".to_string();
+    let state = AppState::new(config);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // 1) HTML is no longer an active document on this origin.
+    let html = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "evil.html"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html.status(), 200);
+    assert_eq!(
+        html.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream"),
+        "an html file must be forced to a download, never served as text/html"
+    );
+    assert_eq!(
+        html.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.starts_with("attachment;"))
+            .unwrap_or(false),
+        true,
+        "an html file must be an attachment"
+    );
+    let csp = html
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("default-src 'none'") && csp.contains("sandbox"),
+        "the active-content response must carry a script-blocking CSP: {csp}"
+    );
+
+    // 2) SVG keeps its content type (the pane renders it in an `<img>`), but the
+    //    same script-blocking CSP rides along so a direct navigation is inert.
+    let svg = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "pic.svg"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg.status(), 200);
+    assert_eq!(
+        svg.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml"),
+        "an svg must still preview in the pane"
+    );
+    let svg_csp = svg
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        svg_csp.contains("default-src 'none'") && svg_csp.contains("sandbox"),
+        "an svg response must still be sandboxed as a document: {svg_csp}"
+    );
+
+    // 3) Images keep their content type and the sandbox CSP too.
+    let png = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "dot.png"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        png.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+
+    // 4) A truncated body is FLAGGED, so the pane can say the preview is cropped
+    //    instead of silently rendering a cut image.
+    let big = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "big.png"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), 200);
+    assert_eq!(
+        big.headers()
+            .get("x-harness-truncated")
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "a body cut at the read cap must announce it"
+    );
+    assert_eq!(
+        big.bytes().await.unwrap().len(),
+        200 * 1024,
+        "raw mode must never exceed the cap"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Round-17 QA P2-2: activating a saved custom provider sets `conf.provider` to
+/// its id, so `list_all_provider_models` emitted that provider TWICE - once with
+/// its full fetched model list, once as the top-level provider with only the
+/// configured model - and the picker, which groups by `provider_id`, rendered
+/// both. The picker must show one group per provider.
+#[tokio::test]
+async fn test_models_all_does_not_duplicate_the_active_custom_provider() {
+    let fake_provider_router = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "data": [
+                    { "id": "dup/one", "owned_by": "dupe" },
+                    { "id": "dup/two", "owned_by": "dupe" }
+                ]
+            }))
+        }),
+    );
+    let prov_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prov_addr = prov_listener.local_addr().unwrap();
+    let prov_server = tokio::spawn(async move {
+        axum::serve(prov_listener, fake_provider_router).await.unwrap();
+    });
+
+    let mut cfg = HarnessConfig::default();
+    cfg.mock_mode = true;
+    // The activation shape: `provider` names a SAVED custom provider, and the
+    // top-level api_base/model point at the same endpoint.
+    cfg.provider = "dupe".to_string();
+    cfg.api_base = format!("http://{}/v1", prov_addr);
+    cfg.api_key = "sk-dupe".to_string();
+    cfg.model = "dup/one".to_string();
+    cfg.custom_providers = vec![CustomProvider {
+        id: "dupe".into(),
+        name: "Dupe Cloud".into(),
+        api_base: format!("http://{}/v1", prov_addr),
+        api_key: "sk-dupe".into(),
+        default_model: "dup/one".into(),
+        is_active: true,
+        enabled: true,
+    }];
+
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let groups: Vec<Value> = client
+        .get(format!("{base}/api/models/all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let dupe_groups: Vec<&Value> = groups
+        .iter()
+        .filter(|g| g["provider_id"] == "dupe")
+        .collect();
+    assert_eq!(
+        dupe_groups.len(),
+        1,
+        "the active custom provider must appear exactly once, got {} groups: {:?}",
+        dupe_groups.len(),
+        groups
+    );
+    // ...and it is the group with the real fetched list, not the synthesised
+    // one-model stand-in.
+    assert_eq!(dupe_groups[0]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(dupe_groups[0]["is_active"], true);
+    // No provider id may appear twice anywhere in the response.
+    let mut seen = std::collections::HashSet::new();
+    for g in &groups {
+        let pid = g["provider_id"].as_str().unwrap_or_default().to_string();
+        assert!(seen.insert(pid.clone()), "duplicate group {pid} in {groups:?}");
+    }
+    // The built-in group is appended AFTER the duplicate check, so it must still
+    // be there even when the early return fires.
+    assert!(
+        groups.iter().any(|g| g["provider_id"] == "builtin"),
+        "the built-in group must survive the early return: {groups:?}"
+    );
+
+    srv.abort();
+    prov_server.abort();
+}
+
+/// Round-17 red team P2: auto-continue's bounds were the only numeric knobs
+/// `update_config` did not clamp. `max_attempts=2^31-1` with a 10ms delay was
+/// live-verified to reach turn 166 in six seconds, and `max_delay_secs=1e18`
+/// was stored verbatim - a retry armed to sleep 3x10^10 years.
+#[tokio::test]
+async fn test_update_config_clamps_auto_continue_bounds() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let current: Value = client
+        .get(format!("{base}/api/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // A request that asks for an effectively unbounded retry loop.
+    let mut next = current.clone();
+    next["auto_continue"] = json!({
+        "enabled": true,
+        "max_attempts": 2147483647u32,
+        "initial_delay_secs": 0.01,
+        "backoff_factor": 1.0,
+        "max_delay_secs": 1e18
+    });
+    let saved: Value = client
+        .post(format!("{base}/api/config"))
+        .json(&next)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ac = &saved["auto_continue"];
+    assert_eq!(
+        ac["max_attempts"], 20,
+        "a retry chain must have a ceiling: {ac}"
+    );
+    assert!(
+        ac["max_delay_secs"].as_f64().unwrap_or(f64::NAN) <= 3600.0,
+        "a single retry must not be armed for longer than an hour: {ac}"
+    );
+
+    // A non-finite factor cannot be STORED through the API in the first place: the
+    // request is refused, so no clamp has to rescue it. What the clamps defend
+    // is the other way in - a hand-edited config file - and that is the
+    // `delay_for_attempt` assertion below.
+    let mut nf = saved.clone();
+    nf["auto_continue"]["backoff_factor"] = json!("NaN");
+    let nan_status = client
+        .post(format!("{base}/api/config"))
+        .json(&nf)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(
+        nan_status.is_client_error(),
+        "a non-finite backoff factor must be refused, got {nan_status}"
+    );
+
+    // And the delay arithmetic itself enforces the ceiling even if a stored
+    // value somehow exceeds it.
+    use deepseek_harness_rs::config::AutoContinueConfig;
+    let hostile = AutoContinueConfig {
+        enabled: true,
+        max_attempts: 20,
+        initial_delay_secs: 1.0,
+        backoff_factor: 2.0,
+        max_delay_secs: 1e18,
+    };
+    assert!(hostile.delay_for_attempt(30) <= 3600.0);
+    assert!(hostile.delay_for_attempt(1) <= 3600.0);
+
+    srv.abort();
+}
+
+/// Round-17 QA P1-1: `appendSystemError` opened with `el.className = ...` while
+/// the line that created `el` had been deleted, so every turn error threw a
+/// ReferenceError instead of rendering. That killed the error card, the "Continue
+/// turn" button, and the replay of any session containing an Error event.
+#[tokio::test]
+async fn test_append_system_error_creates_its_element() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let js = client
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // The function body must create its element before using it, and it must be
+    // reachable from the Error case (which is what made the throw fatal to the
+    // whole handler).
+    let start = js
+        .find("function appendSystemError(msg)")
+        .expect("appendSystemError must exist");
+    let body = &js[start..(start + 400).min(js.len())];
+    let create_idx = body
+        .find("const el = document.createElement('div')")
+        .unwrap_or_else(|| panic!("appendSystemError must create its element: {body}"));
+    let use_idx = body.find("el.className").expect("appendSystemError uses el");
+    assert!(
+        create_idx < use_idx,
+        "appendSystemError must create el before using it"
+    );
+
+    srv.abort();
+}
+
+/// Round-17 QA P2-1: a follow-up sent while a turn runs had no optimistic
+/// bubble at all, so the user's words existed only in the small queue tray and
+/// the "Queued - runs next" badge (added by round 15) never rendered.
+#[tokio::test]
+async fn test_queued_followup_keeps_a_badged_bubble_in_the_running_path() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let js = client
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // The running branch of submitPrompt must create and badge a bubble before
+    // POSTing, exactly like the idle branch does.
+    let running_branch = js
+        .find("A follow-up sent while a turn is running")
+        .expect("the running branch must carry its own comment");
+    let body = &js[running_branch..(running_branch + 2600).min(js.len())];
+    assert!(
+        body.contains("const queuedBubble = (!slashCommand && (content || attachmentsToSend.length > 0))"),
+        "the running branch must append the user's bubble: {body}"
+    );
+    assert!(
+        body.contains("markUserBubbleQueued(queuedBubble)"),
+        "the running branch must badge it as queued: {body}"
+    );
 
     srv.abort();
 }

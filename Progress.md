@@ -2087,3 +2087,88 @@ and have not reported yet.
 
 264 unit + 118 integration, 68/68 on the release gate, `node --check` clean,
 zero replacement characters in every edited file.
+---
+
+# Round 17 - the two critics finally reported, and both found real bugs
+
+Five attempts lost to provider 429s, then both critics ran to completion in the
+same window and between them filed **two P1s**. Both are fixed, each with a
+live reproduction and a regression test.
+
+## Red team
+
+**P1 - `?raw=1` served workspace bytes as an ACTIVE document on the app origin.**
+The raw mode I added in v1.3.0 answered `image/svg+xml` for an `.svg` and
+`text/html` for an `.html` with no CSP and no `Content-Disposition`, while
+`get_artifact` - 100 lines above it in the same file - already had the complete
+hardening block (octet-stream + attachment + `default-src 'none'; sandbox`).
+The harness's own threat model is that any page on this origin can read the
+credential-bearing config, so an attacker-influenced workspace file (a
+`write_file` from an injected prompt is enough) must never render there.
+
+Fixed by mirroring the sibling's discipline, with one refinement the critic's
+own recommendation does not have: the types the pane actually RENDERS keep their
+content type, because a hardening that broke image previews would be a
+regression dressed as a fix. So html/xml/js/css are forced to a download and
+sandboxed; SVG keeps `image/svg+xml` (it renders in an `<img>`) but carries the
+same `default-src 'none'; sandbox` response CSP, so a direct navigation is inert
+and an `<img>` load is unaffected. Verified live: `evil.html` -> octet-stream +
+attachment + sandbox CSP; `pic.svg` -> `image/svg+xml` + sandbox CSP, and it
+still renders; `dot.png` unchanged.
+
+**P2 - the release gate could hang forever.** `Req` ran curl with no
+`--max-time`/`--connect-timeout`, so a wedged stub holds the gate (and the
+release) indefinitely, and port 8419 was asserted free with no liveness check on
+a premise I had verified stale. **P2 - the raw truncation header was written but
+never arrived**, so a truncated image rendered silently cropped. **P2 -
+auto-continue's bounds were the only numeric knobs nothing clamped**: the critic
+armed a chain with `max_attempts=2^31-1` and a 10ms delay and live-verified
+**turn 166 in under six seconds**, and `max_delay_secs=1e18` was stored verbatim
+- a retry armed to sleep 3x10^10 years. Fixed in `update_config` (ceiling of 20
+attempts, hour-long delay ceiling, finite guard) AND in `delay_for_attempt`
+itself, because that function is also reachable with a hand-edited config file.
+**P3 - `[label](javascript:...)` rendered as a corrupted `click me)` fragment**
+(the lazy regex cut at the first paren inside the URL) - now the construct is
+consumed whole and degrades to plain text. **P3 - dead sidebar-automation code**
+from the v1.2.0 restructure, including a monkey-patched `renderAutomations`.
+
+## QA & UX
+
+**P1-1 - a failed turn rendered NOTHING.** `appendSystemError` opened with
+`el.className = ...` while the line that created `el` was missing - deleted in
+the round-15 commit that added the Continue button. So every turn error threw a
+ReferenceError, which meant no red error card, no "Task failed" footer, no
+Continue button, and the replay of any session containing an Error event aborted
+at the first Error. That silently took the round-15 Continue feature off the UI.
+One line, live-verified: the red card renders and "Continue turn" is visible.
+
+**P1-2 - reopening a finished session and sending a follow-up duplicated every
+earlier answer.** The SSE history replay re-rendered each stored `MessageDelta`
+as a brand-new bubble (N past turns -> N phantom answers on one follow-up). A
+replayed delta for a turn whose bubble already exists is now dropped; a delta for
+a turn with no bubble is still the legitimate first draw of a reopened session.
+Live-verified: 3 turns replayed as exactly 3 bubbles, one follow-up adds exactly
+one.
+
+**P2-3 - auto-continue's recovery was invisible.** The terminal Error ended the
+SSE stream and nothing reopened it, so the Notice card arrived and the page went
+dead forever while the retry ran and completed server-side. The stream now holds
+open across the terminal status while a retry is armed (the attempt counter is
+not consumed by this, so the retry budget is unchanged). Live-verified: the full
+chain - "attempt 1 of 5 in 2.0s" -> "running now" -> the retry's own error ->
+attempt 2 in 4.0s -> 3 in 8.0s -> 4 in 16.0s - streaming into the open page.
+
+**P2-1 - a queued follow-up vanished from the transcript.** The running branch of
+`submitPrompt` had no optimistic bubble at all, so the round-15 "Queued - runs
+next" badge never rendered and the user's words existed only in the tray. Now the
+bubble is created and badged before the POST, exactly like the idle branch.
+Live-verified: the second bubble stays visible with its badge while the first
+turn runs.
+
+**P2-4 - path chips with the project-folder prefix 404'd** (`Project/pixel.png`
+vs the pane's project-root resolution) with an unexplained toast. The pane now
+retries without the leading folder. Live-verified: the chip opens and the image
+renders. **P3-1** - bare `pixel.png`/`sample.pdf` were prose while
+`Project/pixel.png` was a chip; the extension list now covers media and text.
+
+264 unit + 123 integration, 68/68 on the release gate, `node --check` clean.

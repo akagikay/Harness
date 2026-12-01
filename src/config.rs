@@ -420,18 +420,35 @@ impl Default for AutoContinueConfig {
 
 impl AutoContinueConfig {
     /// Delay before the given (1-based) attempt, already clamped.
+    ///
+    /// The ceiling is applied twice on purpose: `max_delay_secs` is an operator
+    /// setting that `update_config` clamps, but this function is also reachable
+    /// with a hand-edited config file, and a stored `1e18` used to be honoured
+    /// verbatim - a retry armed to sleep 3x10^10 years.
     pub fn delay_for_attempt(&self, attempt: u32) -> f64 {
+        let ceiling = if self.max_delay_secs.is_finite() && self.max_delay_secs > 0.0 {
+            self.max_delay_secs.min(MAX_AUTO_CONTINUE_DELAY_SECS)
+        } else {
+            MAX_AUTO_CONTINUE_DELAY_SECS
+        };
         if attempt <= 1 {
-            return self.initial_delay_secs.max(0.0);
+            return self.initial_delay_secs.max(0.0).min(ceiling);
         }
         let n = (attempt - 1).min(20) as i32;
         let grown = self.initial_delay_secs * self.backoff_factor.powf(n as f64);
         if !grown.is_finite() {
-            return self.max_delay_secs.max(0.0);
+            return ceiling;
         }
-        grown.min(self.max_delay_secs).max(0.0)
+        grown.min(ceiling).max(0.0)
     }
 }
+
+/// Hard ceiling on any single auto-continue wait, whatever the config says.
+/// A retry loop that can be armed to sleep for years is a retry loop that never
+/// runs again; an hour is already far past the point where a human should be
+/// told, and this value is unreachable from the Settings UI (`update_config`
+/// clamps `max_delay_secs` to it as well).
+pub const MAX_AUTO_CONTINUE_DELAY_SECS: f64 = 3600.0;
 
 /// Normalize an effort label to a canonical level, or `None` when unknown.
 pub fn normalize_reasoning_level(raw: &str) -> Option<&'static str> {

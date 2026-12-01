@@ -3930,29 +3930,47 @@ function createWorkspaceTreeNode(entry) {
     return node;
 }
 
+/// The pane resolves paths against the active PROJECT's folder, but a path the
+/// model writes into a message is usually written from the SANDBOX root - so
+/// `Project/pixel.png` is a perfectly good description of a file the pane fails
+/// to open (round-17 P2-4). When a direct lookup misses, the leading project
+/// folder name is dropped and the file is looked up inside the project root,
+/// which is where the same file lives in the tree.
+async function fetchWorkspaceFileWithFallback(path) {
+    const attempts = [path];
+    const parts = String(path).split(/[\\/]/);
+    if (parts.length > 1) attempts.push(parts.slice(1).join('/'));
+    for (let i = 0; i < attempts.length; i++) {
+        let url = `/api/workspace/file?path=${encodeURIComponent(attempts[i])}`;
+        if (currentSessionId) url += `&session_id=${encodeURIComponent(currentSessionId)}`;
+        const res = await fetch(url);
+        if (res.ok) return { res, path: attempts[i] };
+    }
+    return { res: null, path: attempts[0] };
+}
+
 async function openWorkspaceFile(path) {
     if (!path) return false;
     try {
-        let url = `/api/workspace/file?path=${encodeURIComponent(path)}`;
-        if (currentSessionId) url += `&session_id=${encodeURIComponent(currentSessionId)}`;
-        const res = await fetch(url);
-        if (!res.ok) return false;
+        const { res, path: resolved } = await fetchWorkspaceFileWithFallback(path);
+        if (!res) return false;
         const data = await res.json();
+        const openedPath = data.path || resolved || path;
         if (data.is_binary) {
             const mediaKind = mediaKindForPath(data.path || path);
             if (mediaKind) {
                 // A renderable binary (image, audio, video, PDF): show the
                 // thing itself, not a note that it is binary.
-                showFileInViewer(data.path || path, mediaKind, '');
-                renderMediaInViewer(data.path || path, mediaKind);
+                showFileInViewer(openedPath, mediaKind, '');
+                renderMediaInViewer(openedPath, mediaKind, data.truncated === true);
                 return true;
             }
-            showFileInViewer(data.path || path, 'binary', `[Binary file: ${formatBytes(data.size_bytes || 0)}]`);
+            showFileInViewer(openedPath, 'binary', `[Binary file: ${formatBytes(data.size_bytes || 0)}]`);
         } else {
             const content = data.truncated
                 ? `${data.content}\n\n... [Truncated at 200 KB; total size ${formatBytes(data.size_bytes || 0)}]`
                 : (data.content || '');
-            showFileInViewer(data.path || path, data.language || 'text', content);
+            showFileInViewer(openedPath, data.language || 'text', content);
         }
         refreshGithubLinkButtons();
         return true;
@@ -4093,7 +4111,7 @@ function workspaceRawUrl(path) {
 /// Render a media file in the viewer body. `is_binary` and the extension agree
 /// on which files reach here: the JSON envelope only reports a binary file, and
 /// this turns the ones with a known renderable type into a real preview.
-function renderMediaInViewer(path, kind) {
+function renderMediaInViewer(path, kind, truncated = false) {
     if (!fileViewerBody) return;
     const src = workspaceRawUrl(path);
     fileViewerBody.classList.remove('markdown-view');
@@ -4105,6 +4123,14 @@ function renderMediaInViewer(path, kind) {
         fileViewerBody.innerHTML = `<div class="file-viewer-media video-media"><video controls preload="none" src="${src}"></video></div>`;
     } else if (kind === 'pdf') {
         fileViewerBody.innerHTML = `<div class="file-viewer-media pdf-media"><iframe title="${escapeHtml(path)}" src="${src}"></iframe></div>`;
+    }
+    // A media preview drawn from a body that hit the 200KB read cap would be
+    // silently cropped - the raw endpoint says so with `x-harness-truncated`,
+    // but nothing read it. The JSON envelope already carries `truncated`, so it
+    // is passed in here and the user is told instead of shown a lying image.
+    if (truncated) {
+        fileViewerBody.insertAdjacentHTML('beforeend',
+            '<div class="link-preview-trunc">This file is larger than the 200 KB the reader loads, so the preview is cut short.</div>');
     }
     const media = fileViewerBody.querySelector('img, audio, video, iframe');
     if (media) {
@@ -5775,6 +5801,17 @@ async function submitPromptText(rawTask, clearInput = false) {
                     appendSystemError('Error: ' + err.message);
                 }
             } else {
+                // A follow-up sent while a turn is running: the user's words must
+                // stay on screen, badged "Queued - runs next", until the prompt
+                // is dequeued. The optimistic bubble is created BEFORE the POST,
+                // exactly as the idle branch does - the round-15 fix added the
+                // badge but only the idle path ever created a bubble for it, so
+                // the running path still showed the message nowhere but the
+                // tray (round-17 P2-1).
+                const queuedBubble = (!slashCommand && (content || attachmentsToSend.length > 0))
+                    ? appendUserMessage(content, null, true, attachmentsToSend)
+                    : null;
+                if (queuedBubble) markUserBubbleQueued(queuedBubble);
                 try {
                     const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/message`, {
                         method: 'POST',
@@ -5799,11 +5836,17 @@ async function submitPromptText(rawTask, clearInput = false) {
                     } else if (data.status === 'running' && data.turn_id) {
                         setSessionRunning(true);
                         activeTurnId = Number(data.turn_id);
-                        if (!slashCommand && (content || attachmentsToSend.length > 0)) {
+                        if (queuedBubble) upgradeUserBubbleTurnId(queuedBubble, data.turn_id);
+                        else if (!slashCommand && (content || attachmentsToSend.length > 0)) {
                             renderOrUpgradeUserMessage(data.turn_id, content, attachmentsToSend);
                         }
                     }
                 } catch (err) {
+                    // The server never took it: an optimistic bubble with nothing
+                    // behind it is a lie, so it comes back off.
+                    if (queuedBubble && queuedBubble.parentNode && queuedBubble.dataset.optimistic === '1') {
+                        queuedBubble.remove();
+                    }
                     appendSystemError('Error: ' + err.message);
                 }
             }
@@ -7166,7 +7209,15 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'MessageDelta':
-            appendMessageDelta(data.delta || '');
+            // A replayed delta must not mint a fresh bubble. The live path has
+            // `activeMessageBox` open from the running turn; a replay arrives
+            // with it null, and without a guard every stored answer re-renders
+            // as a new bubble on top of the transcript the client already drew
+            // (round-17 P1-2: one follow-up in a reopened session duplicated
+            // every earlier answer). A replayed delta therefore only ever
+            // attaches to the bubble for ITS OWN turn, and is dropped when the
+            // user has moved on to a different one.
+            appendMessageDelta(data.delta || '', isReplay);
             break;
 
         case 'PermissionRequested':
@@ -7391,7 +7442,22 @@ function appendReasoningDelta(delta) {
 }
 
 // Assistant Response Stream
-function appendMessageDelta(delta) {
+function appendMessageDelta(delta, isReplay = false) {
+    // A replayed delta must never mint a second bubble for a turn whose answer
+    // is already on screen. The server replays the whole stored history every
+    // time an event stream is opened, so the ordinary "reopen a finished
+    // conversation and ask a follow-up" flow used to re-render every earlier
+    // answer as a new bubble on top of the transcript the client had already
+    // drawn (round-17 P1-2: N past turns, N phantom answers). A delta whose
+    // turn already has a bubble is therefore dropped on replay; a delta for a
+    // turn with no bubble is the legitimate first draw of a reopened session
+    // and still renders.
+    if (isReplay && !activeMessageBox && activeTurnId) {
+        const alreadyDrawn = streamContainer.querySelector(
+            `.assistant-msg-bubble[data-turn-id="${activeTurnId}"]`
+        );
+        if (alreadyDrawn) return;
+    }
     if (!activeMessageBox) {
         activeMessageBox = document.createElement('div');
         activeMessageBox.className = 'message-bubble assistant-msg-bubble';
@@ -8540,6 +8606,7 @@ async function continueFailedTurn(btn) {
 }
 
 function appendSystemError(msg) {
+    const el = document.createElement('div');
     el.className = 'code-block-card';
     el.style.borderColor = 'var(--accent-red)';
     el.innerHTML = `
@@ -13061,7 +13128,12 @@ function formatInline(text) {
         return hold(`<code>${p1}</code>`);
     });
 
-    res = res.replace(/\[(.*?)\]\((.*?)\)/g, (match, label, url) => {
+    // The URL group allows ONE balanced paren pair: a script-scheme target whose
+    // payload contains parens used to be cut at the first `)`, leaving the
+    // remainder to re-enter the linkifier and render as a corrupted fragment.
+    // A labelled link whose target is not a web URL now consumes the whole
+    // construct and degrades to plain text.
+    res = res.replace(/\[([^\]]*)\]\(([^()\s]*(?:\([^()]*\)[^()\s]*)?)\)/g, (match, label, url) => {
         const normalizedUrl = url.trim().replace(/&amp;/g, '&');
         if (/^https?:\/\//i.test(normalizedUrl)) {
             // Remote links open in the sidebar: the harness fetches the page and
@@ -13086,7 +13158,7 @@ function formatInline(text) {
             return `${pre}${hold(`<a class="md-url-link" href="${bare}" target="_blank" rel="noopener" data-open-url="${bare}">${bare}</a>`)}${trailing}`;
         });
 
-    res = res.replace(/(^|[\s(])((?:[a-zA-Z0-9_\-.]+[\\/])+[a-zA-Z0-9_\-.]+\.[a-zA-Z0-9_]+|[a-zA-Z0-9_\-.]+\.(?:rs|toml|lock|json|md|html|css|js|ts|py|sh|yaml|yml))(?=[.,;:)]?(?:\s|$))/g,
+    res = res.replace(/(^|[\s(])((?:[a-zA-Z0-9_\-.]+[\\/])+[a-zA-Z0-9_\-.]+\.[a-zA-Z0-9_]+|[a-zA-Z0-9_\-.]+\.(?:rs|toml|lock|json|md|html|css|js|ts|py|sh|yaml|yml|png|jpg|jpeg|gif|webp|bmp|svg|ico|pdf|txt|csv|tsv|log|mp3|wav|ogg|m4a|mp4|webm))(?=[.,;:)]?(?:\s|$))/g,
         (match, pre, pathStr) => {
             return `${pre}${pathChip(pathStr)}`;
         });

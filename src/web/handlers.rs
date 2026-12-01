@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, mpsc, Mutex as TokioMutex};
 
 use crate::config::{
     CustomProvider, HarnessConfig, PermissionLevel, PermissionsConfig, SkillDefinition,
+    MAX_AUTO_CONTINUE_DELAY_SECS,
 };
 use crate::engine::context::{format_attachments_as_text, ChatAttachment, ChatMessage};
 use crate::engine::events::HarnessEvent;
@@ -890,6 +891,14 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String) {
         if !state.ensure_session_loaded(&session_id).await {
             return;
         }
+        // Two re-checks after the sleep, because the sleep is where the world
+        // can change under a retry that was already armed. The first is the
+        // config: turning auto-continue OFF while a retry sleeps must stop that
+        // retry, and only reading `status == "running"` here (as this did
+        // before) caught it by luck - when nothing else had started a turn.
+        if !{ state.config.read().await.auto_continue.enabled } {
+            return;
+        }
         let running = {
             let lock = state.sessions.read().await;
             lock.get(&session_id).map(|s| s.status == "running").unwrap_or(false)
@@ -1164,7 +1173,25 @@ pub async fn stream_session_events(
                             .unwrap_or(true)
                     };
                     if terminal {
-                        return None;
+                        // A failed turn used to end the stream here, and an
+                        // auto-continue retry that starts a second later had no
+                        // subscriber left: the Notice card arrived and then the
+                        // page went dead forever, while the retry ran and
+                        // completed server-side (round-17 QA P2-3). When a
+                        // retry is still armed, hold the stream open across the
+                        // terminal status so the retry's directive, deltas and
+                        // completion all reach the open page. The counter is
+                        // not consumed here, so this changes nothing about how
+                        // many retries run.
+                        let ac = { st.state.config.read().await.auto_continue.clone() };
+                        let attempts_left = {
+                            let lock = st.state.auto_continue_attempts.read().await;
+                            let used = lock.get(&st.session_id).copied().unwrap_or(0);
+                            ac.enabled && used < ac.max_attempts
+                        };
+                        if !attempts_left {
+                            return None;
+                        }
                     }
                     continue;
                 }
@@ -1541,6 +1568,33 @@ pub async fn update_config(
         crate::config::normalize_display_verbosity(&new_conf.display_verbosity);
     new_conf.send_mode = crate::config::normalize_send_mode(&new_conf.send_mode);
     new_conf.memory.max_tool_retries = new_conf.memory.max_tool_retries.min(10);
+    // Auto-continue's bounds were the only numeric knobs nothing clamped: the
+    // round-17 critic armed a chain with max_attempts=2^31-1 and a 10ms delay
+    // and reached turn 166 in six seconds, and stored max_delay_secs=1e18
+    // (a retry armed to sleep ~3x10^10 years). A retry LOOP needs a ceiling,
+    // and a non-finite value must never reach the arithmetic at all.
+    new_conf.auto_continue.max_attempts = new_conf.auto_continue.max_attempts.min(20);
+    for field in [
+        &mut new_conf.auto_continue.initial_delay_secs,
+        &mut new_conf.auto_continue.max_delay_secs,
+    ] {
+        if !field.is_finite() || *field < 0.0 {
+            *field = 0.0;
+        }
+    }
+    new_conf.auto_continue.initial_delay_secs =
+        new_conf.auto_continue.initial_delay_secs.min(3600.0);
+    new_conf.auto_continue.max_delay_secs = new_conf
+        .auto_continue
+        .max_delay_secs
+        .clamp(0.0, MAX_AUTO_CONTINUE_DELAY_SECS);
+    if !new_conf.auto_continue.backoff_factor.is_finite()
+        || new_conf.auto_continue.backoff_factor <= 0.0
+    {
+        new_conf.auto_continue.backoff_factor = 1.0;
+    }
+    new_conf.auto_continue.backoff_factor =
+        new_conf.auto_continue.backoff_factor.clamp(1.0, 10.0);
     // Clamp so truncation cannot be disabled into a no-op that grows payloads.
     new_conf.max_tool_output_bytes = new_conf.max_tool_output_bytes.clamp(1024, 1024 * 1024);
     new_conf.memory.max_context_tokens = effective_max_context_tokens(
@@ -2946,6 +3000,18 @@ pub async fn list_all_provider_models(
         } else {
             conf.provider.clone()
         };
+        // Activating a saved custom provider sets `conf.provider` to ITS id, so
+        // this block used to append a second group carrying the same
+        // `provider_id` as the one the loop above already produced - and the
+        // picker, which groups by that id, rendered the provider twice with its
+        // active model listed under both (round-17 P2-2). A custom provider
+        // that already speaks for this id wins; the top-level group only
+        // appears when no saved provider covers it. The built-in group is
+        // appended first so this early return cannot drop it.
+        if groups.iter().any(|g| g.provider_id == provider_id) {
+            groups.push(builtin_group());
+            return Json(groups);
+        }
         let mut models: Vec<RemoteModelItem> = Vec::new();
         if !conf.model.trim().is_empty() {
             let caps = resolve_model_capabilities(&conf.model, None);
@@ -2987,16 +3053,22 @@ pub async fn list_all_provider_models(
             models,
         });
     }
-    groups.push(ProviderModelsGroup {
+    groups.push(builtin_group());
+
+    Json(groups)
+}
+
+/// The trailing "Built-in Experimental" group, built in one place so the early
+/// return above and the fall-through below cannot drift apart.
+fn builtin_group() -> ProviderModelsGroup {
+    ProviderModelsGroup {
         provider_id: "builtin".to_string(),
         provider_name: "Built-in Experimental".to_string(),
         is_active: false,
         has_credentials: true,
         error: None,
         models: built_in_experimental_models(),
-    });
-
-    Json(groups)
+    }
 }
 
 #[derive(Serialize)]
@@ -6213,13 +6285,57 @@ pub async fn get_workspace_file(
     // secret-name check), so it cannot widen what is readable - it changes only
     // the shape of the answer for a file that was already answerable.
     if query.raw.as_deref() == Some("1") {
-        let ctype = content_type_for_path(&target);
+        let mime = content_type_for_path(&target);
+        // Active content served inline on the app origin would run script with
+        // full API access - the harness's own threat model is that any page on
+        // this origin can read the credential-bearing config and drive tools.
+        // This endpoint exists to feed `<img>`/`<audio>`/`<video>`/PDF frames,
+        // so the types the pane actually renders keep their content type; the
+        // types it never renders are forced to a download, exactly as
+        // `get_artifact` does 100 lines above.
+        let active_download_only = matches!(
+            mime.split(';').next().unwrap_or(""),
+            "text/html" | "application/xhtml+xml" | "text/xml" | "application/xml"
+                | "application/javascript" | "text/javascript" | "text/css"
+        );
+        if active_download_only {
+            let filename = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace-file")
+                .replace(['"', '\r', '\n'], "_");
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox".to_string(),
+                    ),
+                ],
+                buf,
+            )
+                .into_response());
+        }
+        // Everything else - images, audio, video, PDF, SVG, plain text - keeps
+        // its content type so the pane can render it, and every one of them
+        // carries a document CSP that blocks script and sandbox: the URL is
+        // public even when the shipped client only ever uses it in an `<img>`.
         // No-store: these are workspace bytes over a local socket, and a cached
         // body is a body nobody needs to keep.
         let mut resp = Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, ctype)
-            .header(header::CACHE_CONTROL, "no-store");
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+            );
         if truncated {
             resp = resp.header("x-harness-truncated", "1");
         }
