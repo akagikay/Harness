@@ -570,6 +570,36 @@ function harnessSseUrl(url) {
 // Automatic updates: live progress drawer (checkbox + download + install)
 // ==========================================================================
 let updateStatus = { phase: 'idle' };
+
+// ---------------------------------------------------------------------------
+// One adaptive poller, instead of fixed-rate clocks that never stop.
+//
+// A "fast" rate is justified only while the thing it observes is actually
+// happening; a "slow" rate is what an idle page deserves. `isUrgent` is the
+// predicate that decides which one applies, re-evaluated on every tick, so a
+// session that starts mid-tick is picked up by the next one - and `wake()`
+// closes that gap for the transitions the user is watching.
+// ---------------------------------------------------------------------------
+const adaptivePolls = Object.create(null);
+function startAdaptivePoll(name, tick, fastMs, slowMs, isUrgent) {
+    let timer = null;
+    const run = async () => {
+        schedule(isUrgent() ? fastMs : slowMs);
+        if (document.hidden) return; // invisible: not worth a request
+        try { await tick(); } catch (_) {}
+    };
+    const schedule = (ms) => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(run, ms);
+    };
+    schedule(fastMs);
+    const entry = {
+        wake() { schedule(fastMs); },
+        stop() { if (timer) clearTimeout(timer); timer = null; },
+    };
+    adaptivePolls[name] = entry;
+    return entry;
+}
 let updateDrawerDismissed = false;
 let updateRestartOverlayShown = false;
 
@@ -1516,11 +1546,23 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    fetchMetrics();
-    setInterval(fetchMetrics, 2500);
-    // Live auto-update progress (download %, verify, install, restart).
-    fetchUpdateStatus();
-    setInterval(fetchUpdateStatus, 1200);
+    // Three clocks used to run at fixed rates from page load until the tab died:
+    // metrics every 2.5 s, update status every 1.2 s and the permission badge
+    // every 5 s - roughly 86 requests a minute on an idle page with no session,
+    // and none of them stopped when the tab was hidden. Each poll now asks two
+    // questions before it ticks: is there anything to observe, and is anyone
+    // looking. A hidden tab cannot show any of this, so the request is pure cost.
+    startAdaptivePoll('metrics', fetchMetrics, 2500, 15000,
+        () => isMainSessionRunning || activeSubagentsCount > 0);
+    startAdaptivePoll('update', fetchUpdateStatus, 1200, 30000,
+        () => updateStatus.phase !== 'idle' && updateStatus.phase !== 'up_to_date');
+    // A turn starting is the event that makes the fast rates matter again, and
+    // waiting out a 30 s slow tick to notice it defeats the point.
+    const wakePollsOnTurnStart = () => Object.values(adaptivePolls).forEach(p => p && p.wake());
+    window.addEventListener('harness:turn-started', wakePollsOnTurnStart);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) wakePollsOnTurnStart();
+    });
     const hideUpdateDrawer = document.getElementById('update-drawer-close');
     if (hideUpdateDrawer) {
         hideUpdateDrawer.addEventListener('click', () => {
@@ -1704,9 +1746,12 @@ document.addEventListener('DOMContentLoaded', () => {
     syncSidebarToggleLabel();
     window.addEventListener('resize', syncSidebarToggleLabel);
     // Keep the "N awaiting approval" badge truthful machine-wide: a run blocked on a
-    // prompt in a session the user is not looking at must still be visible, and the
-    // local set is rebuilt from the server every few seconds (round-10 UX P2-6).
-    setInterval(() => { seedPermissionsFromServer(); }, 5000);
+    // prompt in a session the user is not looking at must still be visible, so the
+    // local set is rebuilt from the server periodically (round-10 UX P2-6). The
+    // rate is adaptive - see `startAdaptivePoll` - not a fixed 5 s clock, because
+    // a badge with nothing pending does not need a request every 5 seconds.
+    startAdaptivePoll('perms-badge', seedPermissionsFromServer, 5000, 15000,
+        () => __pendingPerms.size > 0);
     if (btnSidebarToggle) btnSidebarToggle.addEventListener('click', toggleSidebar);
     if (btnExpandSidebar) btnExpandSidebar.addEventListener('click', toggleSidebar);
     if (btnMobileSidebar) btnMobileSidebar.addEventListener('click', toggleSidebar);
@@ -5378,7 +5423,15 @@ function formatBytes(bytes) {
 // Session Execution & Stop Controls
 // ==========================================================================
 function setSessionRunning(isRunning) {
+    const was = isMainSessionRunning;
     isMainSessionRunning = !!isRunning;
+    // Every turn start funnels through here, so this is the one place the
+    // adaptive pollers need to be told that the fast rates are justified again.
+    // Without it, a turn that begins while metrics sits on its 15 s idle tick
+    // would report a stale CPU/RSS number for up to that long.
+    if (!was && isMainSessionRunning) {
+        window.dispatchEvent(new Event('harness:turn-started'));
+    }
     updateTaskRunningIndicator();
 }
 

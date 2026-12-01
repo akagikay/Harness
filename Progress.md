@@ -2347,3 +2347,59 @@ a load, because the page's own 700 ms script has not run yet - which is precisel
 why `wait_for_text` had to exist.
 
 All eight live cases now behave correctly. 275 unit + 125 integration green.
+---
+
+## Wave 15 - the idle page stopped making 86 requests a minute
+
+The `web-ui-perf` skill from wave 13 says: find the timer first. It was right,
+and it took thirty seconds to find.
+
+Three `setInterval`s started at page load and ran until the tab died:
+
+| poller | interval | idle cost |
+|---|---|---|
+| `fetchMetrics` | 2 500 ms | 24 req/min |
+| `fetchUpdateStatus` | 1 200 ms | 50 req/min |
+| `seedPermissionsFromServer` | 5 000 ms | 12 req/min |
+| **total** | | **86 req/min** |
+
+That is a page with **no session, nothing running, and nothing to show** - and
+none of the three stopped when the tab was hidden, so a backgrounded tab kept
+spending too.
+
+The fix is one `startAdaptivePoll(name, tick, fastMs, slowMs, isUrgent)` that
+asks two questions before each tick: *is there anything to observe* (the urgency
+predicate), and *is anyone looking* (`document.hidden`). Each poller's predicate
+is now the honest one:
+
+- **metrics** - fast only while a session or a subagent is running; that is the
+  only time a live CPU/RSS number means anything.
+- **update status** - fast only while an update is actually in flight; 1.2 s
+  polling to notice that nothing changed is indefensible.
+- **permission badge** - fast only while something is awaiting approval.
+
+A turn starting restores the fast rate immediately. `setSessionRunning` is the
+one place every turn funnels through, so it dispatches `harness:turn-started`
+and each poller wakes - otherwise a turn that begins while metrics sits on its
+idle tick would report stale CPU and RSS for that whole interval, which is
+exactly the kind of "the number was wrong" bug that costs more than the requests.
+
+### Measured live, on the real binary and a real Chrome
+
+| scenario | before | after |
+|---|---|---|
+| idle, visible tab, 60 s | 86 req | **10 req (0.167/s)** |
+| hidden tab, 30 s | ~43 req | **0 req** |
+| after the tab comes back | n/a | all 3 pollers fire immediately |
+| turn running | 24/min metrics | 24/min metrics (unchanged) |
+| heap / DOM | — | 1.9 MB heap, 1 737 nodes |
+
+One thing worth recording honestly: headless Chrome reports **every** tab as
+visible, so the hidden-tab row could not be measured by backgrounding. It was
+measured by making the page report what a background tab reports - real code,
+real browser, real server, with only the environment signal standing in for
+occlusion. That is inference-by-substitution, not the same as an occluded tab,
+and the log entry says so.
+
+275 unit + 126 integration green. All scratch processes and work directories
+removed.

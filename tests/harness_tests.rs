@@ -8058,6 +8058,96 @@ async fn test_append_system_error_creates_its_element() {
 /// Round-17 QA P2-1: a follow-up sent while a turn runs had no optimistic
 /// bubble at all, so the user's words existed only in the small queue tray and
 /// the "Queued - runs next" badge (added by round 15) never rendered.
+/// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
+/// died - metrics every 2.5 s, update status every 1.2 s and the permission
+/// badge every 5 s, about 86 requests a minute on an idle page with no session,
+/// none of which stopped when the tab was hidden. They are now one adaptive
+/// poller. This pins the contract that makes it correct rather than merely
+/// cheaper: a visible-but-idle page slows down, a hidden page stops entirely,
+/// and a turn that starts (or a tab that comes back) restores the fast rate.
+#[tokio::test]
+async fn test_web_ui_uses_adaptive_polls_not_fixed_clocks() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let js = client
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. No fixed-rate clock may survive on the three pollers it used to drive.
+    //    A `setInterval(fetchMetrics, ...)` is exactly the shape that never stops.
+    for legacy in [
+        "setInterval(fetchMetrics",
+        "setInterval(fetchUpdateStatus",
+    ] {
+        assert!(
+            !js.contains(legacy),
+            "a fixed clock on {legacy} must not survive: it never stops"
+        );
+    }
+
+    // 2. The adaptive poller must exist and gate on visibility.
+    let start = js
+        .find("function startAdaptivePoll(")
+        .expect("startAdaptivePoll must exist");
+    let body = &js[start..(start + 1200).min(js.len())];
+    assert!(
+        body.contains("if (document.hidden) return;"),
+        "a hidden tab must not spend a request: {body}"
+    );
+    assert!(
+        body.contains("schedule(isUrgent() ? fastMs : slowMs)"),
+        "the rate must follow the urgency predicate: {body}"
+    );
+
+    // 3. Each poller must name its urgency predicate, so a rate that never
+    //    slows down is visible in review rather than discovered in a profile.
+    for (name, predicate) in [
+        ("metrics", "isMainSessionRunning || activeSubagentsCount > 0"),
+        (
+            "update",
+            "updateStatus.phase !== 'idle' && updateStatus.phase !== 'up_to_date'",
+        ),
+        ("perms-badge", "__pendingPerms.size > 0"),
+    ] {
+        let call = js
+            .find(&format!("startAdaptivePoll('{name}'"))
+            .unwrap_or_else(|| panic!("the {name} poll must be registered"));
+        let window = &js[call..(call + 220).min(js.len())];
+        assert!(
+            window.contains(predicate),
+            "the {name} poll must gate on its own predicate ({predicate})"
+        );
+    }
+
+    // 4. A turn starting must restore the fast rate. Without the wake, a turn
+    //    that begins while metrics sits on its idle tick reports stale CPU and
+    //    RSS for up to that whole interval.
+    assert!(
+        js.contains("harness:turn-started"),
+        "starting a turn must wake the pollers"
+    );
+    let setter = js
+        .find("function setSessionRunning(isRunning)")
+        .expect("setSessionRunning must exist");
+    let setter_body = &js[setter..(setter + 600).min(js.len())];
+    assert!(
+        setter_body.contains("dispatchEvent(new Event('harness:turn-started'))"),
+        "setSessionRunning must wake the pollers when a turn starts, not only on a poll tick"
+    );
+
+    srv.abort();
+}
+
 #[tokio::test]
 async fn test_queued_followup_keeps_a_badged_bubble_in_the_running_path() {
     let state = AppState::new(HarnessConfig::default());
