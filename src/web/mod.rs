@@ -1,4 +1,5 @@
 pub mod handlers;
+pub mod link_preview;
 pub mod security;
 
 use axum::{
@@ -95,6 +96,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/workspace/github-link",
             get(handlers::get_workspace_github_link),
         )
+        // A link clicked in a message is fetched server-side and shown in the
+        // inspector pane: the harness needs the page text to have somewhere to
+        // put it, and the handler owns the host policy (see `link_preview`).
+        .route("/api/link/preview", get(handlers::get_link_preview))
         .route("/api/skills", get(handlers::list_skills).post(handlers::save_skill))
         .route("/api/skills/:name", delete(handlers::delete_skill))
         .route("/api/filesystem/browse", get(handlers::browse_filesystem))

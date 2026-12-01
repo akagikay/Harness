@@ -3942,6 +3942,14 @@ async function openWorkspaceFile(path) {
         if (!res.ok) return false;
         const data = await res.json();
         if (data.is_binary) {
+            const mediaKind = mediaKindForPath(data.path || path);
+            if (mediaKind) {
+                // A renderable binary (image, audio, video, PDF): show the
+                // thing itself, not a note that it is binary.
+                showFileInViewer(data.path || path, mediaKind, '');
+                renderMediaInViewer(data.path || path, mediaKind);
+                return true;
+            }
             showFileInViewer(data.path || path, 'binary', `[Binary file: ${formatBytes(data.size_bytes || 0)}]`);
         } else {
             const content = data.truncated
@@ -3953,6 +3961,89 @@ async function openWorkspaceFile(path) {
         return true;
     } catch (_) {
         return false;
+    }
+}
+
+// --- Opening links and files in the sidebar --------------------------------
+// A message's links and path chips open INSIDE the app: a URL is fetched
+// server-side and its text rendered in the inspector's browser pane, a path is
+// opened in the workspace viewer. The pane is expanded if the user had it
+// closed, and the right tab is selected, so "open in the sidebar" means one
+// click from anywhere.
+
+async function openLinkInSidebar(url) {
+    if (!url) return;
+    openInspector('browser');
+    const section = document.getElementById('inspector-section-link');
+    const urlLine = document.getElementById('link-preview-url');
+    const titleLine = document.getElementById('link-preview-title');
+    const body = document.getElementById('link-preview-body');
+    const liveBtn = document.getElementById('btn-link-open-live');
+    if (section) section.classList.remove('hidden');
+    if (urlLine) urlLine.textContent = url;
+    if (titleLine) titleLine.textContent = 'Loading...';
+    if (body) {
+        body.classList.remove('link-preview-error');
+        body.innerHTML = '<div class="inspector-empty">Loading...</div>';
+    }
+    if (liveBtn) {
+        liveBtn.onclick = () => window.open(url, '_blank', 'noopener');
+    }
+    try {
+        const res = await fetch(`/api/link/preview?url=${encodeURIComponent(url)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        renderLinkPreview(data);
+    } catch (e) {
+        if (titleLine) titleLine.textContent = 'Preview failed';
+        if (body) {
+            body.classList.add('link-preview-error');
+            body.innerHTML = `<div class="inspector-empty">Could not load this link: ${escapeHtml(e.message || String(e))}<br><a class="md-url-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">Open in a new tab instead</a></div>`;
+        }
+    }
+}
+
+function renderLinkPreview(data) {
+    const urlLine = document.getElementById('link-preview-url');
+    const titleLine = document.getElementById('link-preview-title');
+    const body = document.getElementById('link-preview-body');
+    const shown = data.final_url || data.url || '';
+    if (urlLine) {
+        urlLine.textContent = shown;
+        urlLine.title = shown;
+    }
+    if (data.error) {
+        if (titleLine) titleLine.textContent = 'Not shown';
+        if (body) {
+            body.classList.add('link-preview-error');
+            body.innerHTML = `<div class="inspector-empty">${escapeHtml(data.error)}</div>`;
+        }
+        return;
+    }
+    if (titleLine) titleLine.textContent = data.title || shown;
+    if (!body) return;
+    body.classList.remove('link-preview-error');
+    const text = (data.text || '').trim();
+    if (!text) {
+        body.innerHTML = '<div class="inspector-empty">This page returned no readable text.</div>';
+        return;
+    }
+    // The server already stripped every tag; this is a second, independent
+    // escape, so a hostile page cannot get markup into the pane by way of the
+    // reader either.
+    const trimmed = text.length > 20000 ? `${text.slice(0, 20000)}\n\n... [preview truncated]` : text;
+    body.textContent = trimmed;
+    if (data.truncated) {
+        body.insertAdjacentHTML('beforeend', '<div class="link-preview-trunc">Reader cut this page short.</div>');
+    }
+}
+
+async function openPathInSidebar(path) {
+    if (!path) return;
+    openInspector('workspace');
+    const ok = await openWorkspaceFile(path);
+    if (!ok) {
+        showToast(`Could not open ${path} in the workspace pane.`, 'error', 5000);
     }
 }
 
@@ -3972,6 +4063,60 @@ function showFileInViewer(path, language, content) {
     }
     renderFileViewerContent();
     workspaceFileViewer.classList.remove('hidden');
+}
+
+/// The file kinds the viewer renders with their own element rather than as
+/// text, mapped to the element that renders them. Everything else is text.
+const VIEWER_MEDIA_KINDS = [
+    { kind: 'image', tag: 'img', label: 'image' },
+    { kind: 'audio', tag: 'audio', label: 'audio' },
+    { kind: 'video', tag: 'video', label: 'video' },
+    { kind: 'pdf', tag: 'embed', label: 'pdf' }
+];
+
+/// Which media element (if any) a path renders as, from its extension.
+function mediaKindForPath(path) {
+    const ext = String(path || '').toLowerCase().split('.').pop();
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'].includes(ext)) return 'image';
+    if (['mp3', 'wav', 'ogg', 'm4a'].includes(ext)) return 'audio';
+    if (['mp4', 'webm'].includes(ext)) return 'video';
+    if (ext === 'pdf') return 'pdf';
+    return '';
+}
+
+/// Raw-bytes URL for a workspace file, used by the media elements below.
+/// The endpoint applies the same path containment and secret-name guards the
+/// JSON mode does, so a media URL is not a second door to the key file.
+function workspaceRawUrl(path) {
+    let url = `/api/workspace/file?raw=1&path=${encodeURIComponent(path)}`;
+    if (currentSessionId) url += `&session_id=${encodeURIComponent(currentSessionId)}`;
+    return url;
+}
+
+/// Render a media file in the viewer body. `is_binary` and the extension agree
+/// on which files reach here: the JSON envelope only reports a binary file, and
+/// this turns the ones with a known renderable type into a real preview.
+function renderMediaInViewer(path, kind) {
+    if (!fileViewerBody) return;
+    const src = workspaceRawUrl(path);
+    fileViewerBody.classList.remove('markdown-view');
+    if (kind === 'image') {
+        fileViewerBody.innerHTML = `<div class="file-viewer-media image-media"><img src="${src}" alt="${escapeHtml(path)}"></div>`;
+    } else if (kind === 'audio') {
+        fileViewerBody.innerHTML = `<div class="file-viewer-media audio-media"><audio controls preload="none" src="${src}"></audio></div>`;
+    } else if (kind === 'video') {
+        fileViewerBody.innerHTML = `<div class="file-viewer-media video-media"><video controls preload="none" src="${src}"></video></div>`;
+    } else if (kind === 'pdf') {
+        fileViewerBody.innerHTML = `<div class="file-viewer-media pdf-media"><iframe title="${escapeHtml(path)}" src="${src}"></iframe></div>`;
+    }
+    const media = fileViewerBody.querySelector('img, audio, video, iframe');
+    if (media) {
+        // A read failure (permissions, a file that vanished) must not leave a
+        // silently empty frame: say so where the file should be.
+        media.addEventListener('error', () => {
+            fileViewerBody.innerHTML = `<div class="inspector-empty">This file could not be loaded for preview.</div>`;
+        });
+    }
 }
 
 function renderFileViewerContent() {
@@ -12902,26 +13047,51 @@ function formatInline(text) {
         return key;
     };
     const fileIconSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+    const copyIconSvg = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+
+    // A path chip that OPENS the file in the workspace pane. Copy survives as
+    // its own nested button so the click that opens and the click that copies
+    // stay distinguishable: one click target cannot do both.
+    const pathChip = (pathStr) => hold(
+        `<span class="md-path-link" title="Click to open in the workspace pane" data-open-path="${pathStr}">${fileIconSvg}<span>${pathStr}</span><button type="button" class="md-path-copy" title="Copy path" data-copy-path="${pathStr}">${copyIconSvg}</button></span>`
+    );
 
     res = res.replace(/`([^`]+)`/g, (match, p1) => {
         const clean = p1.trim();
         if (/^(?:[\w.-]+[\\/])+[\w.-]+\.\w+$|^[\w-]+\.(?:rs|toml|lock|json|md|html|css|js|ts|py|sh|yaml|yml)$/.test(clean)) {
-            return hold(`<span class="md-path-link" title="Click to copy path" data-copy-path="${clean}">${fileIconSvg}<span>${clean}</span></span>`);
+            return pathChip(clean);
         }
         return hold(`<code>${p1}</code>`);
     });
 
     res = res.replace(/\[(.*?)\]\((.*?)\)/g, (match, label, url) => {
         const normalizedUrl = url.trim().replace(/&amp;/g, '&');
-        if (/^(?:https?:\/\/|\/|#)/i.test(normalizedUrl)) {
+        if (/^https?:\/\//i.test(normalizedUrl)) {
+            // Remote links open in the sidebar: the harness fetches the page and
+            // renders its text in the inspector pane, so a link read in a
+            // session does not drag the user to another browser tab and back.
+            return hold(`<a class="md-url-link" href="${url.trim()}" target="_blank" rel="noopener" data-open-url="${normalizedUrl}">${label}</a>`);
+        }
+        if (/^(?:\/|#)/i.test(normalizedUrl)) {
             return hold(`<a href="${url.trim()}" target="_blank" rel="noopener">${label}</a>`);
         }
         return hold(label);
     });
 
+    // Bare URLs used to render as inert text. Anything with an explicit scheme
+    // now opens in the sidebar like the markdown links do. The trailing
+    // punctuation is stripped off the link so "see https://x.com/y." does not
+    // carry the sentence's full stop into the request.
+    res = res.replace(/(^|[\s(])(https?:\/\/[^\s<>"'`)]+[^\s<>"'`).,;:!?])/gi,
+        (match, pre, urlStr) => {
+            const bare = urlStr.replace(/[.,;:!?]+$/, '');
+            const trailing = urlStr.slice(bare.length);
+            return `${pre}${hold(`<a class="md-url-link" href="${bare}" target="_blank" rel="noopener" data-open-url="${bare}">${bare}</a>`)}${trailing}`;
+        });
+
     res = res.replace(/(^|[\s(])((?:[a-zA-Z0-9_\-.]+[\\/])+[a-zA-Z0-9_\-.]+\.[a-zA-Z0-9_]+|[a-zA-Z0-9_\-.]+\.(?:rs|toml|lock|json|md|html|css|js|ts|py|sh|yaml|yml))(?=[.,;:)]?(?:\s|$))/g,
         (match, pre, pathStr) => {
-            return `${pre}${hold(`<span class="md-path-link" title="Click to copy path" data-copy-path="${pathStr}">${fileIconSvg}<span>${pathStr}</span></span>`)}`;
+            return `${pre}${pathChip(pathStr)}`;
         });
 
     res = res.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
@@ -14086,9 +14256,28 @@ document.addEventListener('click', (ev) => {
         copyCodeBlock(copyBtn);
         return;
     }
-    const pathLink = ev.target.closest?.('[data-copy-path]');
-    if (pathLink) {
-        copyPath(pathLink);
+    // The chip's own copy button first: it sits inside the openable chip, and
+    // `closest` from the button finds the button, so a copy never also opens.
+    const pathCopyBtn = ev.target.closest?.('[data-copy-path]');
+    if (pathCopyBtn) {
+        copyPath(pathCopyBtn);
+        return;
+    }
+    // A link clicked in a message opens in the sidebar. The left/plain click
+    // is intercepted; a modified click (new tab, new window, download) and the
+    // middle button keep their browser-native meaning.
+    const linkOpen = ev.target.closest?.('[data-open-url]');
+    if (linkOpen) {
+        if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button === 1) return;
+        ev.preventDefault();
+        openLinkInSidebar(linkOpen.getAttribute('data-open-url'));
+        return;
+    }
+    const pathOpen = ev.target.closest?.('[data-open-path]');
+    if (pathOpen) {
+        if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        ev.preventDefault();
+        openPathInSidebar(pathOpen.getAttribute('data-open-path'));
         return;
     }
     const presetBtn = ev.target.closest?.('button[data-preset]');

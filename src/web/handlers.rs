@@ -1,5 +1,5 @@
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -5704,7 +5704,15 @@ async fn resolve_contained_path(
     Ok(canonical_target)
 }
 
-fn content_type_for_path(path: &FsPath) -> &'static str {
+/// The one extension-to-MIME table, shared by the artifact endpoint and the
+/// workspace viewer's raw mode.
+///
+/// The media arms are what the sidebar's previews render: an image, an audio
+/// clip, a video or a PDF. An unknown extension answers
+/// `application/octet-stream` so a browser downloads it instead of rendering
+/// something nobody said it was. SVG is listed because an `<img>` never
+/// executes a script, and that is the only way it is ever served.
+pub(crate) fn content_type_for_path(path: &FsPath) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -5716,16 +5724,23 @@ fn content_type_for_path(path: &FsPath) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
         "md" | "markdown" => "text/markdown; charset=utf-8",
         "json" => "application/json; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "txt" | "log" | "csv" | "toml" | "yaml" | "yml" | "rs" | "xml" => {
-            "text/plain; charset=utf-8"
-        }
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "txt" | "log" | "csv" | "toml" | "yaml" | "yml" | "rs" | "py" | "sh" | "ts" | "tsx"
+        | "jsx" | "xml" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -5753,6 +5768,12 @@ fn language_for_path(path: &FsPath) -> &'static str {
         "ps1" => "powershell",
         "sql" => "sql",
         "xml" | "svg" => "xml",
+        // Media files have no syntax to label, so the viewer header says what
+        // they are rather than calling them text.
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => "image",
+        "mp3" | "wav" | "ogg" | "m4a" => "audio",
+        "mp4" | "webm" => "video",
+        "pdf" => "pdf",
         _ => "text",
     }
 }
@@ -6099,6 +6120,30 @@ pub async fn get_workspace_github_link(
 pub struct WorkspaceFileQuery {
     pub path: String,
     pub session_id: Option<String>,
+    /// `raw=1` answers with the file's bytes and a content type instead of the
+    /// JSON envelope, for the sidebar's media previews (`<img>`, `<audio>`,
+    /// `<video>`, PDF frames). Every guard below runs first, so the JSON mode
+    /// being safe is the same fact as the raw mode being safe.
+    pub raw: Option<String>,
+}
+
+/// `GET /api/link/preview?url=...` - fetch a page server-side and return its
+/// readable text for the inspector pane.
+///
+/// The host policy (http/https only, no loopback/link-local/private unless the
+/// operator opted in, bounded and re-validated redirects) lives in
+/// `link_preview`, which shares it with the `web_fetch` tool. Failures are data
+/// with an `error`, not an HTTP status, so the pane can explain itself.
+pub async fn get_link_preview(
+    Query(query): Query<LinkPreviewQuery>,
+) -> Result<Json<crate::web::link_preview::LinkPreview>, ApiError> {
+    let preview = crate::web::link_preview::fetch_link_preview(&query.url).await;
+    Ok(Json(preview))
+}
+
+#[derive(Deserialize)]
+pub struct LinkPreviewQuery {
+    pub url: String,
 }
 
 #[derive(Serialize)]
@@ -6115,7 +6160,7 @@ pub struct WorkspaceFileResponse {
 pub async fn get_workspace_file(
     State(state): State<AppState>,
     Query(query): Query<WorkspaceFileQuery>,
-) -> Result<Json<WorkspaceFileResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let rel = normalize_relative_path(&query.path)?;
     let sandbox = resolve_browsing_root(&state, query.session_id.as_deref()).await;
     let target = resolve_contained_path(&sandbox, &rel).await?;
@@ -6163,6 +6208,26 @@ pub async fn get_workspace_file(
         String::from_utf8_lossy(&buf).into_owned()
     };
 
+    // Raw mode: the bytes themselves, for the pane's `<img>`/`<audio>`/`<video>`/
+    // PDF frame. Reached only after every guard above (path containment and the
+    // secret-name check), so it cannot widen what is readable - it changes only
+    // the shape of the answer for a file that was already answerable.
+    if query.raw.as_deref() == Some("1") {
+        let ctype = content_type_for_path(&target);
+        // No-store: these are workspace bytes over a local socket, and a cached
+        // body is a body nobody needs to keep.
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ctype)
+            .header(header::CACHE_CONTROL, "no-store");
+        if truncated {
+            resp = resp.header("x-harness-truncated", "1");
+        }
+        return Ok(resp
+            .body(Body::from(buf))
+            .unwrap_or_else(|_| Response::new(Body::empty())));
+    }
+
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -6179,7 +6244,8 @@ pub async fn get_workspace_file(
         is_binary,
         language,
         content,
-    }))
+    })
+    .into_response())
 }
 
 // ============================================================================

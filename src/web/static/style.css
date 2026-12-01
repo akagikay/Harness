@@ -988,6 +988,110 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     color: #ffffff;
 }
 
+/* The copy affordance that lives inside an openable path chip. It has to look
+   like part of the chip and behave like a button, without stealing the chip's
+   own click. */
+.md-path-link .md-path-copy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: 2px;
+    padding: 1px 3px;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    opacity: 0.55;
+    cursor: pointer;
+}
+
+.md-path-link .md-path-copy:hover {
+    opacity: 1;
+    background: rgba(59, 130, 246, 0.24);
+}
+
+/* A URL rendered inline in a message: no underline until hovered, so a page
+   of prose with links in it still reads as prose. */
+a.md-url-link {
+    color: #7dd3fc;
+    text-decoration: none;
+    border-bottom: 1px dotted rgba(125, 211, 252, 0.45);
+    word-break: break-all;
+}
+
+a.md-url-link:hover {
+    color: #bae6fd;
+    border-bottom-color: #bae6fd;
+}
+
+/* Link preview pane (inspector > browser tab) */
+.link-preview-section .link-preview-url {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--text-muted, #94a3b8);
+    word-break: break-all;
+    padding: 0 10px;
+}
+
+.link-preview-section .link-preview-title {
+    padding: 2px 10px 6px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.link-preview-section .link-preview-body {
+    max-height: 320px;
+    overflow: auto;
+    padding: 8px 10px;
+    font-size: 0.76rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #cbd5e1;
+    border-top: 1px solid var(--border-card);
+}
+
+.link-preview-section .link-preview-body.link-preview-error {
+    color: #fca5a5;
+}
+
+.link-preview-trunc {
+    margin-top: 8px;
+    font-size: 0.68rem;
+    color: var(--text-muted, #94a3b8);
+}
+
+/* Media previews inside the workspace file viewer */
+.file-viewer-body .file-viewer-media {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 120px;
+    padding: 8px;
+}
+
+.file-viewer-body .file-viewer-media.image-media img {
+    max-width: 100%;
+    max-height: 60vh;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.file-viewer-body .file-viewer-media.audio-media audio,
+.file-viewer-body .file-viewer-media.video-media video {
+    width: 100%;
+    max-height: 50vh;
+}
+
+.file-viewer-body .file-viewer-media.pdf-media iframe {
+    width: 100%;
+    height: 60vh;
+    border: 0;
+    border-radius: 6px;
+    background: #0e1016;
+}
+
 /* Fenced Code Block Card */
 .code-block-card {
     background: #0e1016;

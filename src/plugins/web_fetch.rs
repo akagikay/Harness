@@ -12,7 +12,7 @@ use super::ToolPlugin;
 
 /// Hard cap on the buffered response body (4 MB). Anything larger is read
 /// partially and reported back with a visible truncation notice.
-const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// True when a host must not be fetched without an explicit opt-out.
 ///
@@ -27,7 +27,7 @@ const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Loopback and link-local are always refused; private ranges are refused too,
 /// because "internal" is exactly what an SSRF is for. An operator running the
 /// harness against a local provider can opt in with `HARNESS_FETCH_ALLOW_PRIVATE=1`.
-fn host_is_internal(host: &str) -> bool {
+pub(crate) fn host_is_internal(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
     let lower = h.to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") || lower == "::1" {
@@ -58,7 +58,7 @@ fn host_is_internal(host: &str) -> bool {
     false
 }
 
-fn private_hosts_allowed() -> bool {
+pub(crate) fn private_hosts_allowed() -> bool {
     std::env::var("HARNESS_FETCH_ALLOW_PRIVATE")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
         .unwrap_or(false)
@@ -68,7 +68,7 @@ fn private_hosts_allowed() -> bool {
 /// local files (`file:`), plaintext/credentialed schemes (`ftp:`, `data:`) and
 /// SSRF attempts through internal service schemes out of the tool - and the host
 /// must not be loopback, link-local or private unless the operator opted in.
-fn validate_fetch_url(url_str: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_fetch_url(url_str: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url_str).map_err(|_| {
         format!(
             "Invalid URL '{}': provide an http:// or https:// URL",
@@ -101,7 +101,7 @@ fn validate_fetch_url(url_str: &str) -> Result<reqwest::Url, String> {
 
 /// Read at most `cap` bytes of a response body (streamed, so a malicious
 /// `Content-Length` cannot exhaust memory) and report whether it was truncated.
-async fn read_body_capped(
+pub(crate) async fn read_body_capped(
     res: reqwest::Response,
     cap: usize,
 ) -> Result<(String, bool), String> {
@@ -413,7 +413,7 @@ mod harness_tests {
 }
 
 /// Lightweight, zero-dependency HTML to plain-text / readable markdown converter
-fn strip_html_tags(html: &str) -> String {
+pub(crate) fn strip_html_tags(html: &str) -> String {
     let mut output = String::with_capacity(html.len() / 2);
     let mut in_tag = false;
     let mut in_script_or_style = false;

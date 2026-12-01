@@ -7526,6 +7526,233 @@ async fn test_workspace_explorer_never_serves_the_master_key() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+/// A link clicked in a message opens INSIDE the app: the harness fetches the
+/// page and the inspector renders its text. That is a second fetcher, so it
+/// inherits `web_fetch`'s host policy instead of trusting the click. These
+/// cases must all answer 200 with a reason and no text, because the pane has
+/// to be able to explain itself.
+#[tokio::test]
+async fn test_link_preview_refuses_internal_and_non_http_targets() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // Unsupported schemes and internal hosts: the classic SSRF shapes. The
+    // harness must not read its own API, or the cloud metadata service, or a
+    // local file, because a user clicked a link.
+    for bad in [
+        "file:///C:/Windows/win.ini",
+        "javascript:alert(1)",
+        "ftp://example.com/x",
+        "http://127.0.0.1:1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.1.2.3/",
+    ] {
+        let resp = client
+            .get(format!("{base}/api/link/preview"))
+            .query(&[("url", bad)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "'{}' must answer as data, not an HTTP failure, so the pane can explain itself",
+            bad
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert!(
+            body["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "'{}' must carry a reason, got {body}",
+            bad
+        );
+        assert!(
+            body["text"].as_str().unwrap_or("").is_empty(),
+            "'{}' must not carry page text, got {body}",
+            bad
+        );
+    }
+
+    // A missing url parameter is a normal 4xx, not a panic.
+    let missing = client
+        .get(format!("{base}/api/link/preview"))
+        .send()
+        .await
+        .unwrap();
+    assert!(missing.status().is_client_error());
+
+    srv.abort();
+}
+
+/// The raw file mode is what the sidebar's media previews render (`<img>`,
+/// `<audio>`, PDF frames), so it must answer bytes for a real image while
+/// refusing the master key exactly as the JSON mode does.
+#[tokio::test]
+async fn test_workspace_file_raw_mode_serves_bytes_and_still_refuses_secrets() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-ws-raw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    // A 1x1 transparent PNG.
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89,
+    ];
+    std::fs::write(temp_dir.join("dot.png"), &png_bytes).unwrap();
+    std::fs::write(temp_dir.join("harness.key"), [0x5au8; 32]).unwrap();
+    std::fs::write(temp_dir.join("clip.mp3"), b"ID3fake-audio").unwrap();
+    std::fs::write(
+        temp_dir.join("doc.pdf"),
+        b"%PDF-1.4 fake pdf body for the content type check",
+    )
+    .unwrap();
+
+    let mut config = HarnessConfig::default();
+    config.sandbox_root = temp_dir.clone();
+    config.host = "127.0.0.1".to_string();
+    config.auth_token = String::new();
+    config.projects = vec![deepseek_harness_rs::config::Project {
+        id: "project".to_string(),
+        name: "Project".to_string(),
+        path: temp_dir.clone(),
+        icon: "\u{1F4C1}".to_string(),
+        created_at: chrono::Local::now().to_rfc3339(),
+        is_active: true,
+        defaults: deepseek_harness_rs::config::ProjectDefaults::default(),
+        extra_paths: Vec::new(),
+    }];
+    config.active_project_id = "project".to_string();
+    let state = AppState::new(config);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // 1) The image comes back as bytes with the right type...
+    let img = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "dot.png"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img.status(), 200, "an image must preview in the sidebar");
+    assert_eq!(
+        img.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "image/png"
+    );
+    assert_eq!(img.bytes().await.unwrap().to_vec(), png_bytes);
+
+    // 2) ...the same for audio and PDF, whose elements drive the pane...
+    let audio = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "clip.mp3"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audio.status(), 200);
+    assert_eq!(
+        audio.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("audio/mpeg")
+    );
+
+    let pdf = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "doc.pdf"), ("raw", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf.status(), 200);
+    assert_eq!(
+        pdf.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+
+    // 3) ...and the secret denylist still runs BEFORE the bytes are read, so
+    //    raw mode is not a second door to the master key.
+    for secret in ["harness.key", "../harness.key"] {
+        let resp = client
+            .get(format!("{base}/api/workspace/file"))
+            .query(&[("path", secret), ("raw", "1")])
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            resp.status(),
+            200,
+            "{secret} must not be readable in raw mode either"
+        );
+    }
+
+    // 4) The JSON mode is unchanged for the same image: still an envelope.
+    let json_mode = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "dot.png")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_mode.status(), 200);
+    let body: Value = json_mode.json().await.unwrap();
+    assert_eq!(body["is_binary"], true);
+    assert_eq!(body["language"], "image");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// The link pane and the URL linkifier ship with the UI: the section that
+/// renders a preview, the handler that opens a link in the sidebar, and the
+/// CSS that makes an inline URL look like a link rather than prose.
+#[tokio::test]
+async fn test_link_pane_and_url_links_ship_with_the_ui() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("id=\"inspector-section-link\""));
+    assert!(html.contains("id=\"link-preview-body\""));
+    assert!(html.contains("id=\"btn-link-open-live\""));
+
+    let js = client
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(js.contains("function openLinkInSidebar"));
+    assert!(js.contains("data-open-url"));
+    assert!(js.contains("data-open-path"));
+    // The linkifier must exist as its own pass, and the URL class must be
+    // styled: an unstyled bare URL is still inert-looking text.
+    let css = client
+        .get(format!("{base}/static/style.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(css.contains("a.md-url-link"));
+
+    srv.abort();
+}
+
 /// The DNS-rebinding guard must parse the `Host` header, not match a string
 /// prefix: `127.0.0.1.evil.com` starts with `127.` and is exactly the shape of
 /// a rebinding attack.

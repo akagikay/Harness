@@ -1946,3 +1946,81 @@ excluded port range and cannot be bound at all).
 **68 assertions, 0 failures**, on the release binary.
 
 261 unit + 115 integration, all green.
+---
+
+# Links and file paths now open in the sidebar (v1.3.0 candidate)
+
+## The ask
+
+> clickable hyperlinks for websites and files that open in the sidebar, and
+> file-type preview on the sidebar.
+
+Two things were true before this change: a bare URL in a message rendered as
+inert text (only `[markdown](links)` were clickable, and they left the app for a
+new browser tab), and a file path rendered as a chip that only COPIED the path.
+The workspace viewer could already show a text file, but an image came back as
+`[Binary file: 70 B]`.
+
+## What was built
+
+**Links open in the sidebar.** `/api/link/preview?url=...` fetches a page
+server-side and returns its readable text, title and final URL, and the
+inspector's browser tab has a new **Link** section that renders it. A click on a
+bare URL or a markdown link now expands the inspector, selects the browser tab,
+and fills that section; an "Open live" button is always there for the person who
+wants the real page. Failures are data, not HTTP errors - the pane says "HTTP
+404: ..." or "Refusing to fetch ..." and stays open, because a blank pane is a
+worse answer than a reason.
+
+**Paths open the file.** The path chip is now an open action (title: "Click to
+open in the workspace pane") and copy survives as its own nested button, so one
+click target is not asked to do two things. Clicking a path opens the workspace
+viewer and selects the workspace tab.
+
+**File-type preview.** The viewer renders images, audio, video and PDFs with
+their own elements, from a `raw=1` mode on `/api/workspace/file` that answers
+bytes with a content type. The extension table is the one that already existed
+for artifacts - extended, not duplicated - so the two endpoints cannot drift.
+An unknown extension answers `application/octet-stream`, which downloads rather
+than rendering something nobody said it was. SVG is served only as `image/svg+xml`
+into an `<img>`, where scripts do not execute.
+
+## The SSRF question, answered before it was asked
+
+A link preview is a second fetcher reachable by a click rather than by the
+model. It reuses `web_fetch`'s policy - http/https only, loopback/link-local/
+private refused unless `HARNESS_FETCH_ALLOW_PRIVATE=1`, bounded redirects with
+every hop re-validated - by making those helpers `pub(crate)` instead of
+inventing a weaker second door. Verified live: `file:///C:/Windows/win.ini`,
+`javascript:alert(1)`, `http://127.0.0.1:8392/api/config` (the harness's OWN API,
+which is exactly what the round-12 `web_fetch` finding was about) and
+`http://169.254.169.254/` all answer 200 with a reason and no text. The reader
+escapes the page text again on render, so a hostile page cannot get markup into
+the app by way of the reader either.
+
+## Verified live
+
+Real browser, real sandbox, real internet:
+
+- `formatInline` in the live page: bare URL -> `<a class="md-url-link"
+  data-open-url=...>`, markdown link likewise, paths -> chips with
+  `data-open-path` and a nested copy button.
+- A real click on the rendered link: inspector opened, browser tab selected,
+  reader showed `https://example.com/` + "Example Domain" + its text.
+- A click on a path chip: workspace tab selected, `hello.md` opened with its
+  markdown preview live (Preview/Raw button, rendered content).
+- `pixel.png` -> a real `<img>` that the browser decoded (200, image/png, 70
+  bytes, 1x1 natural dimensions), not a "[Binary file]" note.
+- The chip's copy button copies and does NOT also open the file.
+- The 404 for a path that is not in the workspace is honest: the endpoint
+  refuses, the toast says so, and no viewer opens.
+
+264 unit + 118 integration tests, 68/68 on the release gate, `node --check`
+clean, zero replacement characters in every edited file.
+
+## Still open
+
+Round 17's red-team and QA/UX critics have now died on provider HTTP 429 five
+times between them without reporting. An automation is scheduled to relaunch
+them; until one reports, the link-preview surface and the v1.2.0 UI have no
+adversarial review beyond my own live testing.
