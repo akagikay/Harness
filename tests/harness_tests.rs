@@ -7427,6 +7427,104 @@ async fn test_auto_skill_directives_are_not_injected_for_a_weak_match() {
     }
 }
 // ============================================================================
+// Regression: a new built-in skill must be reachable from the live HTTP API.
+//
+// Four skills (sql-tuning, benchmark-loop, permissions-audit, web-ui-perf) were
+// added for the tuning / permissions / resource lenses. A skill that is only
+// correct in `BUILTIN_SKILLS` but invisible over HTTP is a skill nobody can
+// turn on, so this drives the real router and reads the real endpoint.
+// ============================================================================
+
+#[tokio::test]
+async fn test_new_builtin_skills_are_served_by_the_live_api() {
+    use deepseek_harness_rs::builtin_skills::BUILTIN_SKILLS;
+    use deepseek_harness_rs::skill_router::{route_skills, RouterSettings, RoutableSkill};
+
+    let skills: Vec<RoutableSkill> = BUILTIN_SKILLS
+        .iter()
+        .map(RoutableSkill::from_builtin)
+        .collect();
+    for (prompt, expected) in [
+        (
+            "this sql query does a table scan, add an index",
+            "sql-tuning",
+        ),
+        (
+            "run a benchmark and measure the latency of this loop",
+            "benchmark-loop",
+        ),
+        (
+            "audit the permission model and which role can escalate",
+            "permissions-audit",
+        ),
+        (
+            "the web ui leaks memory, profile the request count",
+            "web-ui-perf",
+        ),
+    ] {
+        let matched = route_skills(prompt, &skills, RouterSettings::default());
+        let names: Vec<&str> = matched.iter().map(|m| m.name.as_str()).collect();
+        assert!(
+            names.contains(&expected),
+            "'{prompt}' should route to {expected}, got {names:?}"
+        );
+    }
+
+    // And the API layer: the real router, served over real HTTP.
+    let sandbox = std::env::temp_dir().join(format!("harness-skills-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sandbox);
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let sandbox_arg = std::env::temp_dir().join(format!(
+        "harness-skills-api-sb-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&sandbox_arg);
+    std::fs::create_dir_all(&sandbox_arg).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = sandbox_arg.clone();
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!("http://{}/api/skills", addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "GET /api/skills must succeed");
+    let body: Value = res.json().await.unwrap();
+    // The endpoint answers a bare JSON array (with or without a `skills`
+    // wrapper), so read the array wherever it is rather than assuming one.
+    let list = body
+        .pointer("/skills")
+        .or_else(|| body.as_array().map(|_| &body))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let names: Vec<String> = list
+        .iter()
+        .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .collect();
+    for expected in ["sql-tuning", "benchmark-loop", "permissions-audit", "web-ui-perf"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "{expected} must be listed by GET /api/skills (got: {names:?})"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&sandbox);
+    let _ = std::fs::remove_dir_all(&sandbox_arg);
+}
+
+// ============================================================================
 // Round 5 red-team regressions (security fixes)
 // ============================================================================
 

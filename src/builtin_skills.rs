@@ -465,6 +465,186 @@ The tool result must carry a `url` starting `/api/artifacts/`, and the image mus
 be the one you meant to send. Confirm the link's host is the repository you are
 actually working in before quoting it."#,
     },
+    BuiltinSkill {
+        name: "sql-tuning",
+        description: "Tune a database operation with measured before/after: query plans, indexes, and read/write counts, never at the cost of correctness.",
+        triggers: &[
+            "sql", "query", "database", "index", "optimize query", "slow query", "explain",
+            "n+1", "joins", "db tuning", "schema", "table scan", "rows read", "write amplification",
+        ],
+        content: r#"# SQL tuning skill
+
+Use when a database operation is slow, scans too much, or writes too much. The
+output is a *measured* delta, not a rewrite. Correctness is a hard constraint:
+a faster wrong answer is a regression, not a win.
+
+## Procedure
+1. **Reproduce with numbers.** Run the operation and capture the baseline: rows
+   returned, rows examined, reads and writes performed, and wall time. Use
+   `bash{command:"...", timeout_secs}`. A number you did not measure does not
+   exist - do not claim a speedup from a code read.
+2. **Find the plan, not the guess.** `EXPLAIN QUERY PLAN` (SQLite) / `EXPLAIN
+   ANALYZE` (Postgres) on the real statement with real data. A sequential scan
+   on a table that grows is the usual cause; an unused index is the second.
+3. **Qualify the predicate.** The index must match the WHERE, JOIN and ORDER BY
+   columns in an order the planner can use. Adding an index nobody queries is
+   not a fix.
+4. **Change ONE thing.** One index, one join rewrite, one batch. Two changes in
+   one round tell you nothing about which one helped.
+5. **Measure again, identically.** Same data, same warm-up, same counter. Record
+   reads/writes/rows/time for both runs.
+6. **Prove no regression.** Run the correctness checks that already exist
+   (`cargo test`, or the operation's own assertions) on the new shape. If any
+   fails, revert - the tuning is not applied.
+7. **Report the delta.** Say what changed, the two numbers, and what you could
+   not measure. If there is no measurable win, say so and stop.
+
+## Worked example: batching writes
+Round 0 - one INSERT per row inside a loop: N statements, N transactions, N
+fsyncs, N logical writes. Round 1 - a single multi-row INSERT inside one
+transaction: 1 statement, 1 fsync, but still N logical rows. Round 2 - group the
+rows by the key that is queried together, so the read side also stops scanning.
+Keep the round only if the correctness suite passes and the counters drop.
+
+## Tools
+`bash`, `read_file`, `edit_file`, `grep_search`, `list_dir`. Verify with the
+project's own tests; never edit test data to make a check pass."#,
+    },
+    BuiltinSkill {
+        name: "benchmark-loop",
+        description: "Run a measured optimization loop with a no-regression gate: baseline, one change, re-measure, keep only if it wins.",
+        triggers: &[
+            "benchmark", "measure", "profile", "optimize", "faster", "latency", "throughput",
+            "regression guard", "no regression", "tuning loop", "isolate the change",
+            "memory usage", "cpu usage", "rsi",
+        ],
+        content: r#"# Benchmark loop skill
+
+Use when improving performance, memory, or resource usage over several rounds.
+The discipline is what makes the rounds worth anything: without it, "we changed
+things until it felt faster" is indistinguishable from noise.
+
+## Procedure
+1. **One thing at a time.** Name the variable the round changes. If a round
+   cannot name its variable, it is not a round.
+2. **Baseline first, in writing.** Capture the metric before touching anything:
+   wall time, reads, writes, allocations, peak memory, or request count. Write
+   the number down - a memory of "it felt slow" is not a measurement.
+3. **Measure identically every round.** Same inputs, same warm-up, same
+   environment, same tool. A different environment invalidates the comparison.
+4. **Gate on quality.** Define the correctness check BEFORE the round and run it
+   after: `cargo test`, an integration suite, a golden output. A round that
+   improves the metric and breaks the gate is reverted, not shipped.
+5. **Keep or revert.** If the metric did not improve beyond noise, revert the
+   change and say so. A round that reverts is a result, not a failure.
+6. **Log the round.** Round number, the variable, the before number, the after
+   number, the gate result, and the verdict. That log IS the deliverable.
+7. **Stop when it stops paying.** Diminishing returns, a wall in the code, or a
+   metric that is already at the floor - report and stop. Do not invent rounds
+   to reach a target count.
+
+## Anti-patterns
+- Benchmarking an optimized (release) build against a debug build.
+- Measuring once and comparing two different runs.
+- Changing two things and attributing the win to the wrong one.
+- Declaring a win without running the correctness gate.
+- Deleting the baseline numbers once you have "better" ones.
+
+## Tools
+`bash` (to build, run, and measure), `read_file`, `edit_file`, `grep_search`,
+`create_artifact` (to record the round log). For an audit of what is actually
+slow see `/orchestrator`; for the RSI wave discipline see the `/rsi` directive."#,
+    },
+    BuiltinSkill {
+        name: "permissions-audit",
+        description: "Audit the permission and access-level model: prove each tool's effective decision, and find the rule that grants more than intended.",
+        triggers: &[
+            "permissions", "access levels", "roles", "rbac", "authorization",
+            "least privilege", "privilege escalation", "deny by default",
+            "sandbox escape", "security audit", "permission model", "capability",
+            "unauthorized", "account access", "who may",
+        ],
+        content: r#"# Permissions audit skill
+
+Use when adding or reviewing a permission, role, or access level. The question
+is never "what does the code intend?" - it is "what does the system actually
+decide, and can that be proven with evidence?".
+
+## Procedure
+1. **Map the decision surface.** Find every place a capability is decided, not
+   just the policy table: `grep_search{pattern:"permission|policy|allow|deny"}`.
+   A decision that lives in two places is a decision nobody owns.
+2. **Enumerate the subjects.** Every role, account type, mode, and the
+   unauthenticated/guest state. Missing states are where access leaks.
+3. **Enumerate the objects and actions.** Each tool, each route, each mutation.
+   For each subject/action pair, write the EXPECTED decision first, from the
+   stated model - before reading the code that implements it.
+4. **Prove it, don't read it.** Drive each pair end to end and record the
+   observed decision: the API call, the command, the config write. Where the
+   observed differs from the expected, that is the finding.
+5. **Check the deny path.** Deny must be the default for a subject with no
+   explicit grant, and changing one subject's rules must not change another's.
+6. **Check the escalation paths.** Can a lower level reach a higher one's action
+   through a different route: a direct object write, a queued job, an
+   automation, a subagent, a re-opened session, a cached decision?
+7. **Report per finding.** severity, the exact pair, expected vs observed, and
+   the smallest fix. Separate verified from inferred.
+
+## Common defects to look for
+- A default that grants because the lookup missed (allow on unknown).
+- A check that reads the mode but ignores per-tool rules.
+- A cached authorisation that outlives the change that revoked it.
+- A read-only mode that can still mutate through one unchecked handler.
+- An access level with no way to reach the UI that administers it.
+
+## Tools
+`grep_search`, `read_file`, `list_dir`, `bash` (to drive the live API and read
+the response codes). Report; do not edit, unless explicitly asked to fix."#,
+    },
+    BuiltinSkill {
+        name: "web-ui-perf",
+        description: "Profile a running web UI's resource cost in the browser: memory, CPU, requests, and long tasks, with before/after evidence.",
+        triggers: &[
+            "web ui performance", "memory leak", "heap growth", "rss memory",
+            "request count", "polling interval", "long task", "dom node count",
+            "resource usage", "profile the web ui", "cpu usage", "jank",
+        ],
+        content: r#"# Web UI performance skill
+
+Use when the web UI feels heavy, leaks memory, or costs more requests than it
+should. Profile in a real browser against a real running server - unit tests
+cannot see a retained event listener.
+
+## Procedure
+1. **Get a baseline.** Open the page and let it settle, then record with
+   `browser_ui{action:"eval", ...}`:
+   `performance.memory.usedJSHeapSize` (Chromium), a DOM node count via
+   `document.querySelectorAll('*').length`, and the request count from
+   `performance.getEntriesByType('resource').length`.
+2. **Find the timer first.** `grep_search{pattern:"setInterval|setTimeout|requestAnimationFrame"}` in the JS. An interval that survives a view change is the most
+   common cause of a warm, idle page that still burns CPU. Check that every
+   interval is cleared when its view unmounts.
+3. **Measure the interaction, not the page load.** Interact, then re-read
+   memory and node count. If both climb monotonically across repeats of the same
+   action, it is a leak; repeat enough times to see the trend, not one sample.
+4. **Look for the work.** `performance.getEntriesByType('measure')`,
+   `PerformanceObserver` for `longtask` entries, and `console.time` around the
+   suspect path. Over 50 ms is a long task and it is visible as jank.
+5. **Attack the cost, not the symptom.** Batch or debounce bursts; cancel
+   requests whose response nobody will read any more; stop re-rendering what
+   did not change; drop retained closures; close streams on view change.
+6. **Change one thing and re-measure identically.** Same page, same sequence,
+   same settling time. Report both numbers.
+7. **Prove no quality regression.** Re-run the UI's real flows in the browser
+   after the change. A faster page that stopped updating is worse than the slow
+   one.
+
+## Tools
+`browser_ui` (navigate, eval, interact, debug_audit), `read_file`, `grep_search`,
+`bash` (to build and serve). Where the browser is unavailable, say so and fall
+back to a static read of the polling and subscription code with the evidence
+labelled as inference."#,
+    },
 ];
 
 
@@ -481,6 +661,10 @@ mod tests {
             "swarm-review",
             "skill-authoring",
             "visual-delivery",
+            "sql-tuning",
+            "benchmark-loop",
+            "permissions-audit",
+            "web-ui-perf",
         ] {
             assert!(names.contains(&required), "missing built-in skill {required}");
         }
@@ -539,6 +723,23 @@ mod tests {
         assert!(by_name("reviewer").content.contains("Read-only"));
         assert!(by_name("skill-authoring").content.contains("/condense"));
         assert!(by_name("modify-harness").content.contains("/skill-authoring"));
+    }
+
+    #[test]
+    fn new_skills_claim_a_distinct_scope() {
+        // Each new skill names the neighbour that owns the adjacent scope, so a
+        // routing hit on one subject does not silently pull in a second skill
+        // that would do the same job differently.
+        let by_name = |n: &str| {
+            super::BUILTIN_SKILLS
+                .iter()
+                .find(|s| s.name == n)
+                .expect("skill present")
+        };
+        assert!(by_name("sql-tuning").content.contains("Correctness is a hard constraint"));
+        assert!(by_name("benchmark-loop").content.contains("Keep or revert"));
+        assert!(by_name("permissions-audit").content.contains("default"));
+        assert!(by_name("web-ui-perf").content.contains("gate on quality") || by_name("web-ui-perf").content.contains("regression"));
     }
 
     #[test]

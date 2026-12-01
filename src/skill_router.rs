@@ -762,6 +762,39 @@ mod tests {
     }
 
     #[test]
+    fn new_builtin_skills_route_on_their_own_subject() {
+        // The four skills added for the tuning / permissions / resource lenses must
+        // each be reachable from a message that names their subject, and must NOT
+        // be reachable from a message that names a different lens - otherwise they
+        // only ever appear as noise on someone else's turn.
+        let skills: Vec<RoutableSkill> = crate::builtin_skills::BUILTIN_SKILLS
+            .iter()
+            .map(RoutableSkill::from_builtin)
+            .collect();
+        let route = |msg: &str| -> Vec<String> {
+            route_skills(msg, &skills, RouterSettings::default())
+                .into_iter()
+                .map(|m| m.name)
+                .collect()
+        };
+
+        assert!(route("this sql query does a table scan, add an index")
+            .contains(&"sql-tuning".to_string()));
+        assert!(route("run a benchmark and measure the latency of this loop")
+            .contains(&"benchmark-loop".to_string()));
+        assert!(route("audit the permission model - which role can escalate")
+            .contains(&"permissions-audit".to_string()));
+        assert!(route("the web ui leaks memory, profile the request count")
+            .contains(&"web-ui-perf".to_string()));
+
+        // Off-subject messages must not pull them in.
+        let off = route("Refactor the router and run the tests to verify it");
+        for noise in ["sql-tuning", "permissions-audit", "web-ui-perf"] {
+            assert!(!off.contains(&noise.to_string()), "{noise} fired on an off-subject message");
+        }
+    }
+
+    #[test]
     fn definitions_and_builtins_both_route() {
         let builtin = RoutableSkill::from_builtin(&crate::builtin_skills::BUILTIN_SKILLS[0]);
         assert!(!builtin.triggers.is_empty());

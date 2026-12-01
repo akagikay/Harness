@@ -2257,3 +2257,46 @@ renders a junction as the directory it points at rather than a zero-byte file.
 
 269 unit + 124 integration, 68/68 on the release gate, `node --check` clean, zero
 replacement characters in every edited file.
+---
+
+## Wave 13 - four more skills, and the router did not eat them
+
+The ask was "add more skills". The gap was not the count - eleven shipped - it was
+that four subjects with recurring work had no skill at all, so every one of those
+turns started from zero:
+
+- **`sql-tuning`** - a database operation is tuned by *measured* delta, not by
+  rewrite. Correctness is a hard constraint, and the body says so in its first
+  paragraph. The asked-for RSI test ("make a messy database operation and ask a
+  model to optimize it over 10 rounds") is exactly this skill's worked example,
+  which is why the example is in the skill and not only in this log.
+- **`benchmark-loop`** - the RSI methodology itself, as a reusable skill: one
+  variable per round, baseline written down first, identical re-measurement, a
+  correctness gate defined before the round, and "keep or revert" as an explicit
+  step. A round that reverts is a result; a round that cannot name its variable
+  is not a round.
+- **`permissions-audit`** - write the expected decision for every
+  subject/action pair *before* reading the code that implements it, then drive
+  each pair and compare. This is the discipline the account system gets measured
+  against in wave 16.
+- **`web-ui-perf`** - find the timer first (`setInterval` that survives a view
+  change is the usual cause of a warm idle page that still burns CPU), then
+  measure identically and gate on quality.
+
+The real risk was the router, not the content. Triggers are expanded from
+phrases into individual words, so a phrase like "audit permissions" also
+contributes bare `audit`, and `web-ui-perf`'s original list used `perf`, `slow`,
+`ui`, `requests`, `memory`, `polling` - all broad enough to fire on someone
+else's turn. The trigger lists were tightened to multi-word subjects, and two
+tests pin the behaviour: each new skill routes on its own subject, and none of
+them fires on an off-subject message. `real_builtin_skills_route_end_to_end`
+still passes unchanged, which is the actual proof that the four additions did not
+pollute routing.
+
+Verified live at the HTTP layer, not just in-memory: a new integration test
+builds the real router, serves it on a loopback port, and asserts all four names
+come back from `GET /api/skills`. Skills are injected verbatim into context, so a
+skill that exists only in `BUILTIN_SKILLS` and never reaches the API is a skill
+nobody can turn on.
+
+New: 4 skills (11 -> 15), +1 unit test group, +1 live-HTTP integration test.
