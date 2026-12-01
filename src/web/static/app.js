@@ -1,6 +1,10 @@
 // Harness Client - Agentic Workspace Interface (Zero External Frameworks)
 
 let activeEventSource = null;
+// Which reasoning block of the current turn we are drawing. `IterationStep` starts
+// a new block, so a turn that loops has several; the replay guard in
+// `appendReasoningDelta` uses this to tell an already-drawn block from a new one.
+let activeReasoningBlockIndex = 0;
 let activeEventStreamSessionId = null;
 let currentSessionId = null;
 let activeReasoningDrawer = null;
@@ -5994,6 +5998,7 @@ function startNewConversation(knowledgeMode = false) {
     }
     renderProjectsList();
     streamContainer.innerHTML = '';
+    reasoningBlocksDrawn.clear();
     // The approvals still outstanding on the SERVER are not affected by opening a
     // different chat, so the badge must stay machine-wide (round-10 UX P2-6).
     refreshPermissionBadge();
@@ -7488,6 +7493,10 @@ function finalizeOrphanedStreamStates(outcome = 'stopped') {
 
 function replayHistoryEvents(events) {
     streamContainer.innerHTML = '';
+    // The transcript is empty, so nothing is "already drawn": forget the record of
+    // which reasoning blocks this client created, or the replay guard in
+    // `appendReasoningDelta` would drop everything and render an empty transcript.
+    reasoningBlocksDrawn.clear();
     // Opening a session does not resolve anything on the server: rebuild the badge
     // from `/api/permissions` so a prompt still waiting in ANOTHER session keeps
     // showing (round-10 UX P2-6).
@@ -7681,6 +7690,8 @@ function handleHarnessEvent(event, isReplay = false) {
         case 'UserMessage': {
             const turnId = Number(data.turn_id);
             if (turnId) activeTurnId = turnId;
+            // Each turn starts its own first reasoning block.
+            activeReasoningBlockIndex = 0;
             activeReasoningDrawer = null;
             activeMessageBox = null;
             const atts = Array.isArray(data.attachments) ? data.attachments : [];
@@ -7694,6 +7705,7 @@ function handleHarnessEvent(event, isReplay = false) {
         case 'SystemCommand': {
             const turnId = Number(data.turn_id);
             if (turnId) activeTurnId = turnId;
+            activeReasoningBlockIndex = 0;
             activeReasoningDrawer = null;
             activeMessageBox = null;
             renderSystemCommandBanner(data);
@@ -7741,12 +7753,18 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'IterationStep':
+            // A new loop iteration is a new reasoning block: the accordion starts
+            // again and the block index advances. The index is also what lets the
+            // replay guard tell this block from the one before it.
+            activeReasoningBlockIndex += 1;
             activeReasoningDrawer = null;
             activeMessageBox = null;
             break;
 
         case 'ThoughtDelta':
-            appendReasoningDelta(data.delta || '');
+            // `isReplay` is passed through so the accordion gets the same guard
+            // the answer bubble has (see `appendReasoningDelta`).
+            appendReasoningDelta(data.delta || '', isReplay);
             break;
 
         case 'MessageDelta':
@@ -7973,10 +7991,35 @@ function renderSystemCommandBanner(data) {
 }
 
 // Reasoning Stream (Accordion)
-function appendReasoningDelta(delta) {
+//
+// THE REPLAY GUARD HERE IS THE FIX FOR A REAL, USER-REPORTED BUG. `MessageDelta`
+// got its replay guard in round 17 (one follow-up in a reopened session no longer
+// duplicates every earlier answer). `ThoughtDelta` never got one, so the reasoning
+// accordion had exactly the defect the answer bubble used to have: the server
+// replays the whole stored history on every stream open - including the reconnect
+// the EventSource performs after any transient error - and each replay re-rendered
+// every stored reasoning trace into a NEW accordion on top of the ones already on
+// screen. The user saw it as "duplicated reasoning trace", with the previous turn's
+// reasoning ("The user said 'hii'...") sitting above the current turn's.
+//
+// A turn can hold MORE THAN ONE reasoning block: `IterationStep` starts a new one
+// for each loop iteration, so a turn that calls a tool twice has three. A guard
+// that drops a whole turn's reasoning once any of it is drawn would therefore lose
+// the later blocks on a legitimate reopen, so the guard is exact instead: it
+// counts how many blocks this turn already has on screen and only drops the ones
+// that were already drawn.
+const reasoningBlocksDrawn = new Map(); // turnId -> highest block index already drawn
+
+function appendReasoningDelta(delta, isReplay = false) {
+    if (isReplay && activeTurnId) {
+        const drawn = reasoningBlocksDrawn.get(String(activeTurnId)) ?? -1;
+        if (activeReasoningBlockIndex <= drawn) return; // already on screen
+    }
     if (!activeReasoningDrawer) {
         activeReasoningDrawer = document.createElement('details');
         activeReasoningDrawer.className = 'reasoning-accordion';
+        activeReasoningDrawer.dataset.turnId = String(activeTurnId ?? '');
+        activeReasoningDrawer.dataset.blockIndex = String(activeReasoningBlockIndex);
         activeReasoningDrawer.open = (activeDisplayVerbosity === 'verbose');
         activeReasoningDrawer.innerHTML = `
             <summary class="reasoning-summary">
@@ -7996,6 +8039,19 @@ function appendReasoningDelta(delta) {
             });
         }
         streamContainer.appendChild(activeReasoningDrawer);
+        if (activeTurnId) {
+            const key = String(activeTurnId);
+            const prev = reasoningBlocksDrawn.get(key) ?? -1;
+            reasoningBlocksDrawn.set(key, Math.max(prev, activeReasoningBlockIndex));
+            // Bounded: a 1000-turn session must not carry 1000 entries for a guard
+            // that only ever consults the current turn. Maps preserve insertion
+            // order, so dropping the oldest key is enough.
+            while (reasoningBlocksDrawn.size > 64) {
+                const oldest = reasoningBlocksDrawn.keys().next().value;
+                if (oldest === undefined) break;
+                reasoningBlocksDrawn.delete(oldest);
+            }
+        }
     }
     const body = activeReasoningDrawer.querySelector('.reasoning-body');
     body.textContent += delta;
@@ -9237,6 +9293,7 @@ async function loadHistoricalSession(id, task) {
     updateBreadcrumbSessionUI(task || 'Conversation');
     if (welcomeCanvas) welcomeCanvas.style.display = 'none';
     streamContainer.innerHTML = '';
+    reasoningBlocksDrawn.clear();
     // Any outstanding approval belonged to the stream we just discarded.
     clearAllPendingPermissions();
     activeReasoningDrawer = null;

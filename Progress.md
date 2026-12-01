@@ -2534,3 +2534,94 @@ than a mode plus a silently-forgotten rule set.
   eventual.
 
 296 unit + 131 integration green.
+---
+
+## Wave 18 - the duplicated reasoning trace, and the 27x write amplification
+
+Two real defects, both found by working the product rather than reading it.
+
+### 1. Every turn drew its reasoning twice
+
+The report was precise: the model reasons correctly, but the UI **displays a
+duplicated reasoning trace** - with the *previous* turn's reasoning ("The user
+said 'hii'...") sitting above the current turn's.
+
+The cause was an incomplete fix. Round 17 stopped `MessageDelta` from re-rendering
+every earlier answer on a reopened session, because the server replays the whole
+stored history on every stream open - including the reconnect the `EventSource`
+performs after any transient error. `ThoughtDelta` was never given the same
+guard, so the reasoning accordion had exactly the defect the answer bubble used
+to have. Each open added a fresh "Reasoning Trace" per stored trace, so a turn
+ended up with two and the previous turn's reasoning appeared above the current
+one's.
+
+The guard is not "drop a turn's reasoning once any of it is drawn", because a
+turn can hold several reasoning blocks - `IterationStep` starts a new one per loop
+iteration, and a turn that calls a tool twice has three. Dropping the whole turn
+would lose the later blocks on a legitimate reopen. So the guard is exact: it
+counts how many blocks this turn already has on screen and only drops the ones
+already drawn. Clearing the transcript clears the count, which is what lets a
+fresh open render everything.
+
+Verified live in a real browser, and the measurement is the point:
+
+```
+ONE open:            accordions = 3   turn1A=1  turn1B=1  turn2A=1  answers=2
+THREE opens:         accordions = 3   turn1A=1  turn1B=1  turn2A=1  answers=2
+```
+
+Identical after three opens - each stored trace appears exactly once. Before the
+fix, three opens gave nine. And the guard itself is shown to fire rather than to
+be merely present: replaying a block that is already on screen drops its text
+(`dupText: 0`) while a genuinely new block still renders and a live delta is
+never suppressed.
+
+One thing worth recording, because it cost most of the debugging time: the
+browser tool's `eval` runs each expression in an **isolated world**, so state
+cannot be observed across separate calls - `window.__marker` set in one eval is
+`undefined` in the next, and a module-level `let` reads back as its initial value.
+Every earlier attempt at this verification read 0 for that reason, not because the
+page was broken. The whole measurement has to happen inside one awaited
+expression.
+
+### 2. Persisting a session re-wrote its entire event log
+
+The RSI exercise: take a messy database operation and optimise it over rounds with
+no quality regression and fewer writes.
+
+`persist_session_snapshot` did `DELETE FROM conversation_events WHERE session_id
+= ?` followed by one INSERT per event - **every time**. A turn that appended one
+event re-wrote every event the session had ever recorded, which makes the total
+work across a session quadratic in its length. Measured with SQLite's own
+`total_changes` counter:
+
+```
+RSI: 7685 row writes for 40 turns x 5 events/turn
+     append-only would be 280; delete-and-reinsert is 4180
+```
+
+**A 27x amplification, entirely invisible to the caller.** The fix appends only
+the tail, truncates when the caller's history is shorter (undo), and rewrites in
+place only when the length is unchanged or the prefix changed.
+
+**The boundary check is load-bearing, and this test found it.** An append is only
+valid if the stored prefix is still the caller's prefix - and a count says nothing
+about that. My first version appended whenever the count was larger, and the
+round-trip test caught it immediately: a history whose earlier rows were
+re-serialised differently (a changed `max_steps`) has the same positions and
+different content, so appending onto it silently returned the OLD events. One row
+read at the boundary turns that into a correct rewrite.
+
+```
+RSI: 275 row writes for 40 turns x 5 events/turn
+     append-only costs 280; the old delete-and-reinsert cost 4180
+```
+
+275 against a floor of 280 - and better than the floor on no-op turns, which now
+write only the two non-event rows. The round-trip test covers every shape:
+growth, no-op, growth again, truncation, growth after truncation, in-place edit,
+and a re-serialised prefix. `ON CONFLICT(session_id, seq)` needs a UNIQUE index,
+so one is created - plus a migration that de-duplicates rows an older version may
+have left, since a doubled row would replay an event twice.
+
+298 unit + 132 integration green.

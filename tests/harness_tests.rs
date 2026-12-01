@@ -8564,6 +8564,109 @@ async fn test_effective_permissions_are_readable_and_per_tool_rules_apply() {
     srv.abort();
 }
 
+/// The reasoning accordion must get the same replay guard the answer bubble got.
+///
+/// Round 17 fixed `MessageDelta`: a reopened session used to duplicate every
+/// earlier answer, because the server replays the whole stored history on every
+/// stream open - including the reconnect the `EventSource` performs after any
+/// transient error. `ThoughtDelta` was never given the same guard, so the
+/// REASONING had exactly the defect the answer no longer had: every reconnect
+/// re-rendered every stored reasoning trace into a new accordion on top of the
+/// ones already on screen. The user saw it as "duplicated reasoning trace", with
+/// the previous turn's reasoning sitting above the current turn's.
+///
+/// The guard is per (turn, block): a turn with several `IterationStep` blocks has
+/// several accordions, and a reopen must recreate all of them, while a reconnect
+/// must add none.
+#[tokio::test]
+async fn test_reasoning_drawer_gets_the_same_replay_guard_as_the_answer() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    let js = reqwest::Client::new()
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. `ThoughtDelta` must forward the replay flag, the way `MessageDelta` does.
+    let call = js
+        .find("appendReasoningDelta(data.delta || ''")
+        .expect("the ThoughtDelta case must call appendReasoningDelta");
+    let call_line = js[call..(call + 80).min(js.len())].to_string();
+    assert!(
+        call_line.contains("isReplay"),
+        "ThoughtDelta must pass isReplay, otherwise the guard can never fire: {call_line}"
+    );
+
+    // 2. The accordion must be keyed by turn AND block, so a multi-iteration turn
+    //    is recreated fully on a reopen but never duplicated on a reconnect.
+    let decl = js
+        .find("function appendReasoningDelta(delta, isReplay = false)")
+        .expect("appendReasoningDelta must exist");
+    let body = &js[decl..(decl + 2400).min(js.len())];
+    assert!(
+        body.contains("if (isReplay && activeTurnId)"),
+        "the guard must fire only on replay"
+    );
+    assert!(
+        body.contains("if (activeReasoningBlockIndex <= drawn) return;"),
+        "an already-drawn block must be dropped, not appended twice"
+    );
+    assert!(
+        body.contains("dataset.blockIndex"),
+        "each accordion must carry its block index, or a multi-iteration turn loses its later blocks on a reopen"
+    );
+    assert!(
+        body.contains("dataset.turnId"),
+        "each accordion must be attributable to its turn"
+    );
+
+    // 3. Clearing the transcript must clear the drawn-set, or a fresh open would
+    //    render nothing (the guard would drop everything as already-drawn).
+    //    Search each DEFINITION that clears the transcript, so a call site is not
+    //    mistaken for a place the clear belongs.
+    for definition in [
+        "function replayHistoryEvents(",
+        "function startNewConversation(",
+    ] {
+        let at = js
+            .find(definition)
+            .unwrap_or_else(|| panic!("{definition} must be defined"));
+        let window = &js[at..(at + 900).min(js.len())];
+        assert!(
+            window.contains("reasoningBlocksDrawn.clear()"),
+            "{definition} clears the transcript and must therefore clear the drawn-set"
+        );
+    }
+
+    // 4. `IterationStep` starts a new block, so the index advances there and
+    //    nowhere else.
+    let iter = js
+        .find("case 'IterationStep':")
+        .expect("IterationStep must exist");
+    let iter_body = &js[iter..(iter + 400).min(js.len())];
+    assert!(
+        iter_body.contains("activeReasoningBlockIndex += 1"),
+        "IterationStep starts a new reasoning block and must advance the index"
+    );
+
+    // 5. The answer bubble's own guard must still be there - this fix must not
+    //    regress round 17's.
+    assert!(
+        js.contains("appendMessageDelta(data.delta || '', isReplay)"),
+        "the answer bubble's replay guard must survive"
+    );
+
+    srv.abort();
+}
+
 /// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
 /// died - metrics every 2.5 s, update status every 1.2 s and the permission
 /// badge every 5 s, about 86 requests a minute on an idle page with no session,
