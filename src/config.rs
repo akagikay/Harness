@@ -172,7 +172,32 @@ impl PermissionsConfig {
                 {
                     PermissionLevel::Deny
                 }
-                _ => PermissionLevel::Allow,
+                // An UNNAMED tool falls back to its declared tier, not to Allow.
+                //
+                // Autonomous used to answer `Allow` for anything outside the four
+                // groups above, which is a fail-open: adding a HighRisk tool (a new
+                // MCP server, a custom tool, a future builtin) silently granted it
+                // hands-free execution while the mode's own documentation promised
+                // "auto-approve safe and configured operations". A tool nobody
+                // thought about is precisely the one that should not be pre-approved.
+                _ => match default_perm {
+                    ToolPermission::ReadOnly | ToolPermission::Meta => PermissionLevel::Allow,
+                    ToolPermission::WorkspaceWrite => {
+                        if self.file_write_policy == PermissionLevel::Deny {
+                            PermissionLevel::Deny
+                        } else {
+                            PermissionLevel::Allow
+                        }
+                    }
+                    ToolPermission::ShellOrNetwork => {
+                        if self.web_policy == PermissionLevel::Deny {
+                            PermissionLevel::Deny
+                        } else {
+                            PermissionLevel::Ask
+                        }
+                    }
+                    ToolPermission::HighRisk => PermissionLevel::Ask,
+                },
             },
             PermissionMode::Auto => match default_perm {
                 ToolPermission::ReadOnly
@@ -1790,3 +1815,131 @@ mod subagent_effort_tests {
             "the default project must live inside the workspace the operator named"
         );
     }
+
+// ---------------------------------------------------------------------------
+// Wave 17: the permission policy must fail closed.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod permission_policy_tests {
+    use super::*;
+    use crate::plugins::contract::ToolPermission;
+
+    /// Autonomous mode used to answer `Allow` for any tool outside its four
+    /// hardcoded name groups. Adding a HighRisk tool (a new MCP server, a custom
+    /// tool, a future builtin) therefore granted it hands-free execution while
+    /// the mode's own documentation promised "auto-approve safe and configured
+    /// operations". A tool nobody thought about is precisely the one that should
+    /// not be pre-approved.
+    #[test]
+    fn autonomous_fails_closed_for_an_unknown_tool() {
+        let perms = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            ..Default::default()
+        };
+        assert_eq!(
+            perms.policy_for_contract("mcp_brand_new__delete_everything", &ToolPermission::HighRisk),
+            PermissionLevel::Ask,
+            "an unlisted HighRisk tool must not be auto-approved"
+        );
+        assert_eq!(
+            perms.policy_for_contract("mcp_brand_new__run", &ToolPermission::ShellOrNetwork),
+            PermissionLevel::Ask,
+            "an unlisted shell/network tool must not be auto-approved"
+        );
+        assert_eq!(
+            perms.policy_for_contract("brand_new_read_only", &ToolPermission::ReadOnly),
+            PermissionLevel::Allow,
+            "a genuinely read-only tool is still free to run"
+        );
+        assert_eq!(
+            perms.policy_for_contract("brand_new_meta", &ToolPermission::Meta),
+            PermissionLevel::Allow
+        );
+        assert_eq!(
+            perms.policy_for_contract("brand_new_writer", &ToolPermission::WorkspaceWrite),
+            PermissionLevel::Allow,
+            "a workspace write keeps the file_write policy's intent when it is not deny"
+        );
+    }
+
+    /// A workspace-write tool must still respect a `deny` file-write policy even
+    /// when it is not one of the four named tools.
+    #[test]
+    fn autonomous_still_honours_a_denied_group_policy_for_unknown_tools() {
+        let perms = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            file_write_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(
+            perms.policy_for_contract("brand_new_writer", &ToolPermission::WorkspaceWrite),
+            PermissionLevel::Deny
+        );
+        let perms = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            web_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(
+            perms.policy_for_contract("brand_new_fetcher", &ToolPermission::ShellOrNetwork),
+            PermissionLevel::Deny
+        );
+    }
+
+    /// A per-tool rule beats every mode, including yolo - that is the point of
+    /// having one, and it is what makes "pin the new MCP tool to ask" possible.
+    #[test]
+    fn a_per_tool_rule_beats_every_mode() {
+        for mode in [
+            PermissionMode::Yolo,
+            PermissionMode::Autonomous,
+            PermissionMode::Auto,
+            PermissionMode::Safe,
+            PermissionMode::ReadOnly,
+        ] {
+            let mut rules = std::collections::HashMap::new();
+            rules.insert("bash".to_string(), PermissionLevel::Deny);
+            let perms = PermissionsConfig {
+                mode,
+                rules,
+                ..Default::default()
+            };
+            assert_eq!(
+                perms.policy_for_contract("bash", &ToolPermission::ShellOrNetwork),
+                PermissionLevel::Deny,
+                "in {mode:?} a per-tool deny rule must win"
+            );
+        }
+    }
+
+    /// The dangerous tiers must resolve the same way in Safe and Autonomous.
+    ///
+    /// They legitimately DIFFER on `WorkspaceWrite` - Autonomous is hands-free and
+    /// honours `file_write_policy` (Allow by default), while Safe asks - so the
+    /// invariant worth pinning is the one that matters: nothing dangerous is
+    /// silently approved by either mode for a tool nobody configured.
+    #[test]
+    fn safe_and_autonomous_agree_on_the_dangerous_tiers() {
+        for tier in [ToolPermission::ShellOrNetwork, ToolPermission::HighRisk] {
+            let safe = PermissionsConfig {
+                mode: PermissionMode::Safe,
+                ..Default::default()
+            }
+            .policy_for_contract("brand_new_tool", &tier);
+            let auto = PermissionsConfig {
+                mode: PermissionMode::Autonomous,
+                ..Default::default()
+            }
+            .policy_for_contract("brand_new_tool", &tier);
+            assert_eq!(
+                safe, auto,
+                "{tier:?}: neither mode may silently approve an unknown dangerous tool"
+            );
+            assert_eq!(
+                auto,
+                PermissionLevel::Ask,
+                "{tier:?}: an unknown dangerous tool must ask, not run"
+            );
+        }
+    }
+}

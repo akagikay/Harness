@@ -2485,3 +2485,52 @@ before it can ever prompt.
 292 unit + 130 integration (baseline 269 + 124). Two new integration tests: the
 full access matrix driven over HTTP with a real account DB, and the boot-orders-
 no-request contract that pins the deadlock fix.
+---
+
+## Wave 17 - tools and permissions: three real gaps, one of them a fail-open
+
+The permission model was already granular (five tiers, five group policies,
+per-tool `rules`). Three things were genuinely broken.
+
+**P2 - Autonomous mode failed open on any tool it did not name.** `Safe` mode had
+a tier-based fallback for an unrecognised tool; `Autonomous` answered `Allow`.
+So adding a HighRisk tool - a new MCP server, a custom tool, a future builtin -
+granted it hands-free execution while the mode's own documentation promised
+"auto-approve safe and configured operations". A tool nobody thought about is
+precisely the one that should not be pre-approved. Unknown tools now fall back
+to their declared tier: read-only stays free, shell/network and high-risk ask,
+and a workspace write still honours a `deny` file-write policy.
+
+**P2 - `rules` existed in the config and nothing could set them.** The per-tool
+override was the only way to pin `mcp_github__create_issue` to ask, and the only
+way to do it was to hand-edit the config file - which the agent whose permissions
+are being bounded is itself able to write. `POST /api/security/permissions` now
+takes `tool_rules` and validates the names: a rule for a tool that cannot exist
+is refused with a 400 rather than stored looking like a decision that was made.
+
+**P3 - nothing reported the RESOLVED policy.** The mode and the four group
+policies describe an intent. `GET /api/security/permissions` now returns, per
+registered tool, its tier, the policy it would actually run under, and whether a
+rule pinned it. Reading it is `View` rather than settings authority - it is a
+description, not a decision, and a viewer is entitled to know what their own
+tools may do. It is read from the live registry, so it stays correct as MCP
+servers connect and drop.
+
+The Tools & Permissions page now renders that matrix - one row per tool, a
+three-way control each, `pinned` badges where a rule is what decided - and the
+existing Save posts it all in one request, so one save is one decision rather
+than a mode plus a silently-forgotten rule set.
+
+### Verified live
+
+- `GET` reports 19 tools with tiers and resolved policies on a default install.
+- Pinning `web_fetch` to deny under Autonomous: the POST echoes the rule, the GET
+  reports `policy=deny, pinned=true`, and the rule **survives** a later change
+  back to Safe - which is what makes pinning meaningful rather than cosmetic.
+- An unknown tool name returns 400; an unknown policy word returns 400.
+- In a real browser: opening Settings > Tools renders 19 rows, and the plugin's
+  own `assert_count` reads `count: 19` with `assertions_passed: true`. The text
+  is found with `waited_ms: 0`, so the load is immediate rather than merely
+  eventual.
+
+296 unit + 131 integration green.

@@ -3024,6 +3024,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     if (btnSavePermissions) btnSavePermissions.addEventListener('click', savePermissions);
+    const btnReloadPolicies = document.getElementById('btn-reload-perm-policies');
+    if (btnReloadPolicies) btnReloadPolicies.addEventListener('click', loadEffectivePolicies);
     if (btnNewSkill) btnNewSkill.addEventListener('click', () => showSkillEditor());
     if (btnRefreshSkills) btnRefreshSkills.addEventListener('click', fetchSkills);
     if (btnCancelSkill) btnCancelSkill.addEventListener('click', hideSkillEditor);
@@ -4802,6 +4804,12 @@ function switchSettingsTab(tabName = 'memory') {
                 ? `Active session: ${currentSessionId.slice(0, 8)}…`
                 : 'Send or open a session to compact context.';
         }
+    } else if (tab === 'tools') {
+        // The per-tool matrix is read from the server each time the tab opens:
+        // tools are registered and unregistered at runtime (MCP servers connect
+        // and drop), so a cached matrix would name tools that no longer exist
+        // and miss ones that just did.
+        loadEffectivePolicies();
     } else if (tab === 'providers') {
         renderConfiguredProviders();
     } else if (tab === 'orchestrator') {
@@ -12483,7 +12491,10 @@ async function savePermissions() {
         bash_policy: getSegActive('bash'),
         file_write_policy: getSegActive('file_write'),
         file_read_policy: getSegActive('file_read'),
-        web_policy: getSegActive('web')
+        web_policy: getSegActive('web'),
+        // Per-tool overrides ride along in the same request, so one save is one
+        // decision rather than a mode plus a silently-forgotten rule set.
+        tool_rules: collectToolRules(),
     };
 
     // `POST /api/config` ignores the permission policy on purpose (a stale
@@ -12513,6 +12524,94 @@ async function savePermissions() {
 
 function describePermissionMode(mode) {
     return { 'safe': 'Safe (Ask)', 'auto': 'Auto', 'autonomous': 'Autonomous', 'yolo': 'Yolo', 'read_only': 'Read Only' }[mode] || mode;
+}
+
+// ---------------------------------------------------------------------------
+// Per-tool permission overrides (wave 17)
+//
+// The global mode and the four group policies describe an INTENT. This section
+// shows the RESOLVED policy for every registered tool, with the tier it came
+// from, and lets an operator pin any one of them. Before this the only way to
+// do that was hand-editing the config file - which is itself writable by the
+// agent whose permissions are being bounded.
+// ---------------------------------------------------------------------------
+const TIER_LABELS = {
+    read_only: 'read-only',
+    workspace_write: 'writes files',
+    shell_or_network: 'shell / network',
+    high_risk: 'high risk',
+    meta: 'harness internal',
+};
+const POLICY_LABELS = { allow: 'Allow', ask: 'Ask', deny: 'Deny' };
+
+/// Render one row per tool, each with a three-way segmented control.
+/// `data-tool` carries the name and `data-policy` the current decision, so
+/// `collectToolRules` can read them back without keeping parallel state.
+function renderToolRuleRow(t) {
+    const tier = TIER_LABELS[t.tier] || t.tier;
+    const pinned = !!t.pinned;
+    const seg = (val) => `<button type="button" class="seg-btn ${t.policy === val ? 'active' : ''}" data-val="${val}">${POLICY_LABELS[val]}</button>`;
+    return `
+        <div class="permission-row" data-tool="${t.name}">
+            <div class="perm-info">
+                <strong>${t.name}${pinned ? ' <span class="perm-pinned-badge" title="A per-tool rule is deciding this">pinned</span>' : ''}</strong>
+                <span>${tier} &middot; currently runs as <strong>${POLICY_LABELS[t.policy] || t.policy}</strong></span>
+            </div>
+            <div class="segmented-control" data-policy="tool:${t.name}">
+                ${seg('allow')}${seg('ask')}${seg('deny')}
+            </div>
+        </div>`;
+}
+
+async function loadEffectivePolicies() {
+    const host = document.getElementById('perm-tool-rules');
+    if (!host) return;
+    host.innerHTML = '<p class="form-hint">Loading each tool\'s effective policy&hellip;</p>';
+    try {
+        const res = await fetch('/api/security/permissions');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const tools = Array.isArray(data.tools) ? data.tools : [];
+        if (tools.length === 0) {
+            host.innerHTML = '<p class="form-hint">No tools are registered on this installation.</p>';
+            return;
+        }
+        host.innerHTML = tools.map(renderToolRuleRow).join('');
+        bindSegmentedPolicyControls(host);
+        // The group rows above are re-synced from the same answer, so the page
+        // cannot show one policy here and another there.
+        if (typeof syncPermissionControls === 'function') syncPermissionControls();
+    } catch (e) {
+        host.innerHTML = `<p class="form-hint">Could not load the effective policies: ${e.message}</p>`;
+    }
+}
+
+/// Read the per-tool rows into the `tool_rules` payload the API expects.
+function collectToolRules() {
+    const host = document.getElementById('perm-tool-rules');
+    if (!host) return null;
+    const rules = {};
+    host.querySelectorAll('[data-tool]').forEach(row => {
+        const name = row.getAttribute('data-tool');
+        const active = row.querySelector('.segmented-control .seg-btn.active');
+        if (!name || !active) return;
+        rules[name] = active.getAttribute('data-val');
+    });
+    return Object.keys(rules).length ? rules : null;
+}
+
+/// Generic segmented-control activation for a policy value, scoped to a host.
+/// Kept separate from the global one so the tools page can re-bind its rows
+/// after every reload without touching the mode pill.
+function bindSegmentedPolicyControls(host) {
+    host.querySelectorAll('.segmented-control[data-policy^="tool:"]').forEach(ctl => {
+        ctl.querySelectorAll('.seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                ctl.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+            });
+        });
+    });
 }
 
 let cachedToolsList = [];

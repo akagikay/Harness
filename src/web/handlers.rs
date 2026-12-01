@@ -6735,6 +6735,10 @@ pub struct UpdatePermissionsRequest {
     pub file_write_policy: Option<String>,
     pub file_read_policy: Option<String>,
     pub web_policy: Option<String>,
+    /// Per-tool overrides, merged into the existing rules. A tool named here
+    /// beats the mode, whatever the mode is.
+    #[serde(default)]
+    pub tool_rules: Option<std::collections::HashMap<String, String>>,
 }
 
 /// `POST /api/security/permissions` - the only way to change the permission policy.
@@ -6748,7 +6752,7 @@ pub struct UpdatePermissionsRequest {
 /// the UI can verify instead of trusting.
 pub async fn update_permissions(
     State(state): State<AppState>,
-    Json(payload): Json<UpdatePermissionsRequest>,
+    Json(mut payload): Json<UpdatePermissionsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let parse_mode = |value: Option<String>| -> Result<Option<crate::config::PermissionMode>, ApiError> {
         match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -6784,33 +6788,86 @@ pub async fn update_permissions(
         }
     };
 
-    let effective = {
+    // The mode and the four group policies, exactly as before the per-tool rules
+    // were added: all of them are optional, and an absent one is left alone
+    // rather than reset to its default.
+    {
         let mut conf = state.config.write().await;
-        if let Some(mode) = parse_mode(payload.mode)? {
+        if let Some(mode) = parse_mode(payload.mode.clone())? {
             conf.permissions.mode = mode;
         }
-        if let Some(policy) = parse_policy(payload.bash_policy)? {
+        if let Some(policy) = parse_policy(payload.bash_policy.clone())? {
             conf.permissions.bash_policy = policy;
         }
-        if let Some(policy) = parse_policy(payload.file_write_policy)? {
+        if let Some(policy) = parse_policy(payload.file_write_policy.clone())? {
             conf.permissions.file_write_policy = policy;
         }
-        if let Some(policy) = parse_policy(payload.file_read_policy)? {
+        if let Some(policy) = parse_policy(payload.file_read_policy.clone())? {
             conf.permissions.file_read_policy = policy;
         }
-        if let Some(policy) = parse_policy(payload.web_policy)? {
+        if let Some(policy) = parse_policy(payload.web_policy.clone())? {
             conf.permissions.web_policy = policy;
         }
+    }
+
+    // Per-tool overrides. `rules` already existed in the config but nothing could
+    // set it, so the only way to pin `mcp_github__create_issue` to ask was to
+    // hand-edit the config file - which the agent whose permissions are being
+    // bounded is itself able to do.
+    let mut rules_applied: Vec<(String, String)> = Vec::new();
+    if let Some(rules) = payload.tool_rules.take() {
+        let mut conf = state.config.write().await;
+        for (tool, level) in rules {
+            let Some(level) = parse_policy(Some(level))? else {
+                continue;
+            };
+            let tool = tool.trim().to_string();
+            if tool.is_empty() {
+                return Err(ApiError::from((
+                    StatusCode::BAD_REQUEST,
+                    "A tool rule's name must not be empty.".to_string(),
+                )));
+            }
+            // Only the harness's own tool names and MCP server prefixes are
+            // accepted: a rule for a tool that cannot exist would sit in the
+            // config looking like a decision that had been made.
+            if !crate::plugins::is_builtin_tool_name(&tool)
+                && !tool.starts_with("mcp_")
+                && !tool.starts_with("custom_")
+                && tool != "mcp"
+            {
+                return Err(ApiError::from((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "'{}' is not a known tool name. Use a builtin tool, an `mcp_*` name, or `custom_*`.",
+                        tool
+                    ),
+                )));
+            }
+            conf.permissions.rules.insert(tool.clone(), level);
+            rules_applied.push((tool, level.as_str().to_string()));
+        }
+        drop(conf);
+        state.persist_config().await;
+    }
+
+    let effective = {
+        let conf = state.config.read().await;
         (
             conf.permissions.mode.as_str().to_string(),
             conf.permissions.bash_policy.as_str().to_string(),
             conf.permissions.file_write_policy.as_str().to_string(),
             conf.permissions.file_read_policy.as_str().to_string(),
             conf.permissions.web_policy.as_str().to_string(),
+            conf.permissions.rules.clone(),
         )
     };
     state.bump_config_revision().await;
     state.persist_config().await;
+    let mut rules_out: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for (k, v) in &effective.5 {
+        rules_out.insert(k.clone(), serde_json::Value::String(v.as_str().to_string()));
+    }
     Ok(Json(serde_json::json!({
         "status": "saved",
         "permissions": {
@@ -6819,8 +6876,52 @@ pub async fn update_permissions(
             "file_write_policy": effective.2,
             "file_read_policy": effective.3,
             "web_policy": effective.4,
+            "rules": rules_out,
         }
     })))
+}
+
+/// `GET /api/security/policies` - the policy each tool would actually run under.
+///
+/// The mode and the four group policies describe an INTENT; this reports the
+/// RESOLUTION, tool by tool, with the tier it came from. An operator looking at
+/// "Autonomous" cannot tell whether a freshly-registered MCP tool asks or runs,
+/// and that is exactly the question that matters. Reading it off the registry
+/// also means it stays correct as tools are added.
+pub async fn list_effective_policies(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let conf = state.config.read().await;
+    let registry = state.registry.read().await;
+    let mut tools: Vec<serde_json::Value> = Vec::new();
+    for contract in registry.get_contracts() {
+        let name = contract.name.clone();
+        let level = conf
+            .permissions
+            .policy_for_contract(&name, &contract.permission_level);
+        tools.push(serde_json::json!({
+            "name": name,
+            "tier": contract.permission_level.as_str(),
+            "category": contract.category,
+            "policy": level.as_str(),
+            // True when a per-tool rule is what decided it, so the UI can show
+            // "pinned" rather than implying the mode chose it.
+            "pinned": conf.permissions.rules.contains_key(&name),
+        }));
+    }
+    tools.sort_by(|a, b| {
+        a.get("name").and_then(|v| v.as_str()).unwrap_or("")
+            .cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    Json(serde_json::json!({
+        "mode": conf.permissions.mode.as_str(),
+        "group_policies": {
+            "bash_policy": conf.permissions.bash_policy.as_str(),
+            "file_write_policy": conf.permissions.file_write_policy.as_str(),
+            "file_read_policy": conf.permissions.file_read_policy.as_str(),
+            "web_policy": conf.permissions.web_policy.as_str(),
+        },
+        "rules": conf.permissions.rules,
+        "tools": tools,
+    }))
 }
 
 #[derive(Deserialize)]

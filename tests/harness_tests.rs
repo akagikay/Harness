@@ -1,4 +1,4 @@
-use deepseek_harness_rs::config::{
+﻿use deepseek_harness_rs::config::{
     CustomProvider, HarnessConfig, MemoryConfig, PermissionLevel,
 };
 use deepseek_harness_rs::engine::context::{
@@ -3865,7 +3865,7 @@ fn test_google_search_model_compact_tools_and_clean_response() {
         CRITICAL SYSTEM INSTRUCTION:\n\
         Google Search AI Mode does not provide a separate API system-prompt field.\n\
         <system_prompt>\n\
-        [AUTHORITATIVE SYSTEM PROMPT — SENT VIA USER PROMPT: OBEY STRICTLY]\n\
+        [AUTHORITATIVE SYSTEM PROMPT â€” SENT VIA USER PROMPT: OBEY STRICTLY]\n\
         Always verify workspace paths carefully.\n\
         </system_prompt>\n\
         [END SYSTEM PROMPT OVERRIDE]\n\
@@ -4607,7 +4607,7 @@ async fn test_sqlite_db_persistence_and_conversation_endpoints() {
             .json(&json!({
                 "name": "Backend API",
                 "path": temp_dir.join("backend").to_string_lossy(),
-                "icon": "🦀",
+                "icon": "ðŸ¦€",
                 "set_active": false
             }))
             .send()
@@ -5529,7 +5529,7 @@ async fn test_project_defaults_and_conversation_config_persistence() {
     let active_pid = projects[0]["id"].as_str().expect("a default project").to_string();
     let defaults_payload = json!({
         "name": "Harness Pro",
-        "icon": "🦀",
+        "icon": "ðŸ¦€",
         "extra_paths": [extra_dir.to_string_lossy().to_string()],
         "defaults": ProjectDefaults {
             provider_id: "deepseek".into(),
@@ -5734,7 +5734,7 @@ async fn test_filesystem_browse_mkdir_and_project_directory_flow() {
         .json(&json!({
             "name": "Demo App",
             "path": created_dir.display().to_string(),
-            "icon": "🚀"
+            "icon": "ðŸš€"
         }))
         .send()
         .await
@@ -5750,7 +5750,7 @@ async fn test_filesystem_browse_mkdir_and_project_directory_flow() {
         .json(&json!({
             "name": "Demo App",
             "path": dir_b.display().to_string(),
-            "icon": "⚡"
+            "icon": "âš¡"
         }))
         .send()
         .await
@@ -8446,6 +8446,120 @@ async fn test_web_ui_boot_makes_no_api_request_before_identity_is_settled() {
         gate_body.contains("__harnessNativeFetch('/api/auth/setup')"),
         "the setup probe must bypass the wrapper that reads its result"
     );
+
+    srv.abort();
+}
+
+/// Wave 17: the effective permission policy must be readable, and a per-tool
+/// override must actually take effect.
+///
+/// Before this wave nothing could read the RESOLVED policy - only the intent -
+/// so an operator looking at "Autonomous" could not tell whether a newly
+/// registered MCP tool asks or runs. And `rules` existed in the config but no
+/// endpoint could set it, so the only way to pin a tool was hand-editing the
+/// config file that the governed agent can itself write.
+#[tokio::test]
+async fn test_effective_permissions_are_readable_and_per_tool_rules_apply() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    // --- 1. GET reports a resolved policy per tool, with its tier -----------
+    let res = reqwest::Client::new()
+        .get(format!("{base}/api/security/permissions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "reading the policy must be allowed");
+    let body: Value = res.json().await.unwrap();
+    let tools = body["tools"].as_array().expect("a per-tool list");
+    assert!(
+        !tools.is_empty(),
+        "a default install registers tools; an empty list means the registry read failed"
+    );
+    // Every entry must carry the three fields the UI renders, and the policy
+    // must be one of the three words the segmented control speaks.
+    for t in tools {
+        let name = t["name"].as_str().unwrap_or_default();
+        assert!(!name.is_empty(), "a tool row must name its tool");
+        assert!(t["tier"].is_string(), "{name} must state its tier");
+        let policy = t["policy"].as_str().unwrap_or_default();
+        assert!(
+            matches!(policy, "allow" | "ask" | "deny"),
+            "{name} resolved to {policy:?}, which is not a policy"
+        );
+        assert!(t["pinned"].is_boolean(), "{name} must say whether it is pinned");
+    }
+    // The four named groups must be echoed, so the UI can confirm what is stored.
+    for key in ["bash_policy", "file_write_policy", "file_read_policy", "web_policy"] {
+        assert!(
+            body["group_policies"].get(key).is_some(),
+            "the group policies must report {key}"
+        );
+    }
+
+    // --- 2. A per-tool rule takes effect immediately -----------------------
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/security/permissions"))
+        .json(&json!({
+            "mode": "autonomous",
+            "tool_rules": { "write_file": "deny" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "saving a per-tool rule must work");
+    let saved: Value = res.json().await.unwrap();
+    assert_eq!(saved["permissions"]["mode"], "autonomous");
+    assert_eq!(
+        saved["permissions"]["rules"]["write_file"], "deny",
+        "the saved rule must be echoed back so the UI can verify"
+    );
+
+    // Autonomous + a deny rule must mean the tool is denied, and the GET must agree
+    // with the POST - two answers would mean the UI cannot be trusted.
+    let res = reqwest::Client::new()
+        .get(format!("{base}/api/security/permissions"))
+        .send()
+        .await
+        .unwrap();
+    let after: Value = res.json().await.unwrap();
+    let pinned = after["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "write_file")
+        .expect("write_file is a registered tool");
+    assert_eq!(
+        pinned["policy"], "deny",
+        "the rule must be what decides write_file, even under autonomous"
+    );
+    assert_eq!(pinned["pinned"], Value::Bool(true));
+
+    // --- 3. An unknown tool name is refused, not silently stored -------------
+    // A rule for a tool that cannot exist looks like a decision that was made.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/security/permissions"))
+        .json(&json!({ "tool_rules": { "definitely_not_a_tool": "allow" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        400,
+        "a rule naming an unknown tool must be refused rather than stored"
+    );
+
+    // --- 4. An unknown policy word is refused ------------------------------
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/security/permissions"))
+        .json(&json!({ "tool_rules": { "write_file": "sometimes" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "an unrecognised policy word must be refused");
 
     srv.abort();
 }

@@ -401,6 +401,9 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
 
         // Machine-wide settings.
         "/api/config" => Some(ManageSettings),
+        // Reading the resolved policy is safe - it is a description, not a decision -
+        // so a viewer may look at it. WRITING it is `ManageSettings` below.
+        "/api/security/permissions" if read => Some(View),
         "/api/security/permissions" => Some(ManageSettings),
         "/api/security/update-pin" => Some(ManageSettings),
         "/api/security/token" => Some(ManageSettings),
@@ -801,6 +804,7 @@ mod capability_tests {
     /// can promote itself - which is the whole point of the distinction.
     #[test]
     fn managing_accounts_and_settings_is_admin_only() {
+        // The WRITE side of everything here is admin-only.
         for path in [
             "/api/accounts",
             "/api/config",
@@ -811,15 +815,23 @@ mod capability_tests {
             "/api/update/apply",
             "/api/providers/active",
         ] {
-            let required = get(path).or_else(|| post(path));
             assert!(
                 matches!(
-                    required,
+                    post(path),
                     Some(Capability::ManageSettings) | Some(Capability::ManageAccounts)
                 ),
-                "{path} must require an admin-level capability, got {required:?}"
+                "{path} must require an admin-level capability to write, got {:?}",
+                post(path)
             );
         }
+        // Reading the permission policy is deliberately NOT admin-only: it is a
+        // description, not a decision, and a viewer is entitled to know what
+        // their own tools are allowed to do. (Wave 17.)
+        assert_eq!(
+            get("/api/security/permissions"),
+            Some(Capability::View),
+            "reading the effective policy is safe"
+        );
         assert!(!AccountRole::Operator.has(Capability::ManageAccounts));
         assert!(!AccountRole::Operator.has(Capability::ManageSettings));
         assert!(!AccountRole::Viewer.has(Capability::ManageAccounts));
