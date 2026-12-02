@@ -1649,6 +1649,80 @@ fn resolve_viewport(args: &Value) -> Result<ViewportConfig, String> {
     })
 }
 
+/// A short, human description of which assertions failed.
+///
+/// The JSON blob carries the detail; this is the one-line version, naming the
+/// interaction, what was expected and what was actually seen. An assertion that
+/// fails is only actionable if the caller can tell WHICH one - otherwise a
+/// summary line teaches only "something failed" (round-25 browser gap).
+fn describe_failed_assertions(results: &[Value]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for r in results {
+        let interaction = r
+            .get("interaction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let result = r.get("result").unwrap_or(&Value::Null);
+        if result.get("assertion_passed").and_then(|v| v.as_bool()) != Some(false) {
+            continue;
+        }
+        let expected = result
+            .get("expected")
+            .and_then(|v| v.as_str())
+            .map(|s| format!("expected '{s}'"))
+            .unwrap_or_default();
+        let actual = result
+            .get("actual_excerpt")
+            .and_then(|v| v.as_str())
+            .map(|s| format!("got '{}'", s.chars().take(60).collect::<String>()))
+            .unwrap_or_default();
+        let count = result
+            .get("count")
+            .and_then(|v| v.as_u64())
+            .map(|n| format!("count={n}"))
+            .unwrap_or_default();
+        let mut bits = vec![interaction];
+        if !expected.is_empty() {
+            bits.push(expected);
+        }
+        if !actual.is_empty() {
+            bits.push(actual);
+        }
+        if !count.is_empty() {
+            bits.push(count);
+        }
+        parts.push(bits.join(" "));
+    }
+    if parts.is_empty() {
+        return "(an assertion did not pass)".to_string();
+    }
+    parts.join("; ")
+}
+
+/// The clause that goes in a summary line for a workflow's assertions.
+///
+/// Every action that accepts `steps` runs them and then writes a one-line
+/// summary the model acts on. This is that line's verdict, and before wave 30 it
+/// was missing from `navigate`, `snapshot`, `screenshot` and `debug_audit`
+/// entirely: the assertions were recorded in the JSON, and the summary read as an
+/// unqualified success. A `navigate` whose check failed therefore reported an
+/// ordinary clean load.
+///
+/// Pure, so the contract is pinned by a test rather than only by a live browser.
+fn assertion_note(extra: &serde_json::Map<String, Value>) -> String {
+    let results: Vec<Value> = extra
+        .get("interaction_results")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    match extra.get("assertions_passed").and_then(|v| v.as_bool()) {
+        Some(true) => "assertions_passed=true".to_string(),
+        Some(false) => format!("ASSERTION FAILED: {}", describe_failed_assertions(&results)),
+        None => "no assertions".to_string(),
+    }
+}
+
 async fn execute_browser_action(
     action: &str,
     url: &str,
@@ -1861,11 +1935,18 @@ async fn execute_cdp_steps(
             let final_url = inv.get("url").and_then(|v| v.as_str()).unwrap_or(url).to_string();
             let counts = inv.get("counts").cloned().unwrap_or(json!({}));
             dom_summary = if let Some(results) = extra.get("interaction_results").and_then(|v| v.as_array()) {
+                // A FAILED ASSERTION MUST BE IN THE ONE LINE THE MODEL READS.
+                // This summary used to say "loaded X and executed N step(s)"
+                // whether or not the assertion passed, so a `navigate` with steps
+                // that failed reported an ordinary successful load and the failure
+                // lived only inside the JSON blob - which is not what a caller
+                // acting on the result sees (round-25 browser gap).
                 format!(
-                    "Loaded '{}' ({}) and executed {} workflow step(s) | links={} buttons={} inputs={} | console_errors={}",
+                    "Loaded '{}' ({}) and executed {} workflow step(s) | {} | links={} buttons={} inputs={} | console_errors={}",
                     title,
                     final_url,
                     results.len(),
+                    assertion_note(&extra),
                     counts.get("links").and_then(|v| v.as_u64()).unwrap_or(0),
                     counts.get("buttons").and_then(|v| v.as_u64()).unwrap_or(0),
                     counts.get("inputs").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -1914,14 +1995,18 @@ async fn execute_cdp_steps(
             let clip_note = element_selector
                 .map(|s| format!(" element '{}'", s))
                 .unwrap_or_default();
+            // A failed assertion must be in the summary, not only in the JSON:
+            // otherwise a screenshot whose check failed still reports an ordinary
+            // clean capture and the caller acts on a success that is not one.
             dom_summary = format!(
-                "Captured {}x{}{}{} screenshot of '{}' ({}) | console_errors={}",
+                "Captured {}x{}{}{} screenshot of '{}' ({}) | {} | console_errors={}",
                 viewport.width,
                 viewport.height,
                 if full_page { " full-page" } else { "" },
                 clip_note,
                 title,
                 final_url,
+                assertion_note(&extra),
                 session.console_errors.len()
             );
             extra.insert("final_url".into(), Value::String(final_url));
@@ -2051,11 +2136,12 @@ async fn execute_cdp_steps(
             }
 
             dom_summary = format!(
-                "Snapshot: {} interactive element(s) (of {}) on '{}' ({}) | overflow_x={} | console_errors={} | failed_requests={}",
+                "Snapshot: {} interactive element(s) (of {}) on '{}' ({}) | {} | overflow_x={} | console_errors={} | failed_requests={}",
                 elem_count,
                 total_interactive,
                 page_title,
                 final_url,
+                assertion_note(&extra),
                 overflow_x,
                 session.console_errors.len(),
                 session.failed_requests.len()
@@ -2125,10 +2211,11 @@ async fn execute_cdp_steps(
             let audit_passed = issues_count == 0;
 
             dom_summary = format!(
-                "Debug audit on '{}' ({}): issues={} | console_errors={} warnings={} exceptions={} | failed_requests={} | broken_images={} overflow_x={} zero_size={} clipped={} overlapping={}",
+                "Debug audit on '{}' ({}): issues={} | {} | console_errors={} warnings={} exceptions={} | failed_requests={} | broken_images={} overflow_x={} zero_size={} clipped={} overlapping={}",
                 title,
                 final_url,
                 issues_count,
+                assertion_note(&extra),
                 session.console_errors.len(),
                 session.console_warnings.len(),
                 session.uncaught_exceptions.len(),
@@ -2296,6 +2383,15 @@ struct InteractionStep {
     screenshot_name: Option<String>,
     full_page: Option<bool>,
     element_selector: Option<String>,
+    /// For `assert_count`: compare against the nodes a user can actually SEE
+    /// rather than every node the selector matches in the DOM.
+    ///
+    /// Round-25: `assert_count` counted `querySelectorAll(sel).length` - hidden
+    /// template rows included - while `assert_selector` beside it reported a
+    /// separate `visible_count`. So "the list has exactly 3 rows" passed on a
+    /// page holding three `display:none` rows and none on screen, and the two
+    /// assertions disagreed about what "3" meant.
+    visible_only: Option<bool>,
 }
 
 fn canonical_step_name(raw: &str) -> &str {
@@ -2401,6 +2497,10 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let visible_only = item
+                .get("visible")
+                .or_else(|| item.get("visible_only"))
+                .and_then(|v| v.as_bool());
 
             let step = InteractionStep {
                 interaction,
@@ -2415,6 +2515,7 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                 screenshot_name,
                 full_page,
                 element_selector,
+                visible_only,
             };
             validate_step(&step)?;
             steps.push(step);
@@ -2472,6 +2573,10 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        visible_only: args
+            .get("visible")
+            .or_else(|| args.get("visible_only"))
+            .and_then(|v| v.as_bool()),
     };
     validate_step(&step)?;
     Ok(vec![step])
@@ -4513,34 +4618,44 @@ impl CdpBrowserSession {
             // least N" floor are both first-class.
             "assert_count" => {
                 let expected_raw = step.value.as_deref().unwrap_or("").trim().to_string();
+                let visible_only = step.visible_only.unwrap_or(false);
                 format!(
                     r#"(() => {{
 {helpers}
   const expected = {expected};
   const selStr = {sel};
   if (!selStr) return {{ ok: false, error: 'assert_count requires a CSS selector' }};
-  let count = -1;
+  let nodes = [];
   try {{
-    count = document.querySelectorAll(selStr).length;
+    nodes = Array.from(document.querySelectorAll(selStr));
   }} catch (e) {{
     return {{ ok: false, error: 'Invalid selector: ' + e.message }};
   }}
+  // BOTH counts are always reported, so a caller can tell what it is looking at
+  // even when only one is compared. Before this, `count` was the matched-node
+  // total while `assert_selector` reported a separate `visible_count`, so the
+  // two assertions disagreed about what the same number meant.
+  const total = nodes.length;
+  const visible = nodes.filter(isElementVisible).length;
+  const compared = {visible_only} ? visible : total;
   const m = /^\s*(>=|<=|>|<)?\s*(\d+)\s*$/.exec(expected);
   if (!m) return {{ ok: false, error: 'assert_count expects a count like "3", ">3", ">=3", "<3" or "<=3"' }};
   const op = m[1] || '=';
   const want = parseInt(m[2], 10);
   let passed;
-  if (op === '=') passed = count === want;
-  else if (op === '>') passed = count > want;
-  else if (op === '>=') passed = count >= want;
-  else if (op === '<') passed = count < want;
-  else passed = count <= want;
+  if (op === '=') passed = compared === want;
+  else if (op === '>') passed = compared > want;
+  else if (op === '>=') passed = compared >= want;
+  else if (op === '<') passed = compared < want;
+  else passed = compared <= want;
   return {{
     ok: true,
     assertion_passed: passed,
     expected,
     op,
-    count,
+    count: compared,
+    total_count: total,
+    visible_count: visible,
     selector: selStr
   }};
 }})()"#,
@@ -4549,6 +4664,7 @@ impl CdpBrowserSession {
                         .unwrap_or_else(|_| "\"\"".to_string()),
                     sel = serde_json::to_string(step.selector.as_deref().unwrap_or(""))
                         .unwrap_or_else(|_| "\"\"".to_string()),
+                    visible_only = visible_only.to_string(),
                 )
             }
             // `assert_value` - "the search box now contains 'harness'". `fill`
@@ -5625,6 +5741,34 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// This module's own source, embedded at compile time.
+    ///
+    /// Several contracts here are about *what text a code arm emits* - which JS a
+    /// browser action builds, which clause a summary carries. Extracting them
+    /// into pure functions would be the better engineering, but those functions
+    /// close over the live session, and a half-done extraction that tests a copy
+    /// instead of the real thing is worse than an honest self-read. So the tests
+    /// below assert against the real source, and a rename that breaks a contract
+    /// fails loudly rather than silently reverting to the old behaviour.
+    const SELF_SOURCE: &str = include_str!("browser_ui.rs");
+
+    /// The source AFTER the last occurrence of a marker.
+    ///
+    /// Last, not first: a marker naming a page-JS builder also names a validation
+    /// arm earlier in the file, and the builder is the later one. (And a doc
+    /// comment that spells the marker out becomes the last occurrence itself, so
+    /// this comment deliberately does not.)
+    fn after_last<'a>(src: &'a str, marker: &str) -> &'a str {
+        let mut best: Option<usize> = None;
+        let mut from = 0usize;
+        while let Some(i) = src[from..].find(marker) {
+            best = Some(from + i);
+            from = from + i + marker.len();
+        }
+        let at = best.unwrap_or_else(|| panic!("no occurrence of {marker}"));
+        &src[at + marker.len()..]
+    }
+
     #[test]
     fn test_contract_and_schema_declarations() {
         let plugin = BrowserUiPlugin::new();
@@ -6357,5 +6501,149 @@ mod tests {
             .unwrap_err();
         assert!(big_err.contains("read limit"), "unexpected error: {}", big_err);
         assert_eq!(MAX_HTTP_BODY_BYTES, 8 * 1024 * 1024);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 30 - the browser's assertions must say what failed, and agree
+    // -----------------------------------------------------------------------
+
+    /// The one-line summary a model acts on must name a FAILED assertion.
+    ///
+    /// `navigate`, `snapshot`, `screenshot` and `debug_audit` all accept workflow
+    /// `steps` that may assert. Every one of them ran the assertions and wrote
+    /// `assertions_passed` into the JSON - and then built a summary that read as
+    /// an unqualified success. So a `navigate` whose check failed reported
+    /// "Loaded 'X' ... | console_errors=0" and the failure lived only in a blob
+    /// the caller acting on the result never opens.
+    #[test]
+    fn the_summary_names_a_failed_assertion() {
+        let failing = json!([
+            { "interaction": "click", "result": { "assertion_passed": false,
+              "expected": "Saved", "actual_excerpt": "still empty", "count": 0 } }
+        ]);
+        let d = describe_failed_assertions(failing.as_array().unwrap());
+        assert!(
+            d.contains("click") && d.contains("Saved"),
+            "the summary must name the interaction and what was expected: {d}"
+        );
+
+        // A passing run contributes nothing.
+        let passing = json!([
+            { "interaction": "click", "result": { "assertion_passed": true } }
+        ]);
+        assert!(
+            describe_failed_assertions(passing.as_array().unwrap()).starts_with('('),
+            "a passing assertion is not a failure"
+        );
+
+        // The note every summary carries, for all three states.
+        let mut extra = serde_json::Map::new();
+        extra.insert("assertions_passed".into(), json!(true));
+        assert_eq!(assertion_note(&extra), "assertions_passed=true");
+
+        let mut extra = serde_json::Map::new();
+        extra.insert("assertions_passed".into(), json!(false));
+        extra.insert("interaction_results".into(), json!(failing));
+        let note = assertion_note(&extra);
+        assert!(
+            note.starts_with("ASSERTION FAILED:") && note.contains("click"),
+            "a failure must be named, not merely flagged: {note}"
+        );
+
+        let extra = serde_json::Map::new();
+        assert_eq!(
+            assertion_note(&extra),
+            "no assertions",
+            "no steps means no claim either way"
+        );
+    }
+
+    /// `assert_count` and `assert_selector` must agree about what a number means.
+    ///
+    /// Before this, `assert_count` compared `querySelectorAll(sel).length` -
+    /// hidden nodes included - while `assert_selector` reported a separate
+    /// `visible_count`. So "3 rows" passed on a page with three `display:none`
+    /// rows and nothing on screen, and the two assertions disagreed about the
+    /// same selector.
+    #[test]
+    fn assert_count_reports_both_counts_and_honours_visible() {
+        // The flag is parsed from the array form under either name.
+        for (args, want) in [
+            (
+                json!({ "steps": [{ "interaction": "assert_count", "selector": "li", "value": "3", "visible": true }] }),
+                Some(true),
+            ),
+            (
+                json!({ "steps": [{ "interaction": "assert_count", "selector": "li", "value": "3", "visible_only": true }] }),
+                Some(true),
+            ),
+            (
+                json!({ "steps": [{ "interaction": "assert_count", "selector": "li", "value": "3", "visible": false }] }),
+                Some(false),
+            ),
+            (
+                json!({ "steps": [{ "interaction": "assert_count", "selector": "li", "value": "3" }] }),
+                None,
+            ),
+        ] {
+            let steps = parse_interaction_steps(&args, 300).expect("steps parse");
+            assert_eq!(steps[0].visible_only, want, "array-form flag: {args}");
+        }
+
+        // And from the single-step form, which is how `interact` is called.
+        let steps = parse_interaction_steps(
+            &json!({ "interaction": "assert_count", "selector": "li", "value": "3", "visible": true }),
+            300,
+        )
+        .unwrap();
+        assert_eq!(steps[0].visible_only, Some(true), "single-step form");
+
+        // The emitted JS reports both counts and filters by visibility when
+        // asked - using the SAME `isElementVisible` helper `assert_selector`
+        // uses, so the two assertions cannot drift apart again.
+        let src = SELF_SOURCE;
+        let count_arm = &after_last(src, "\"assert_count\" =>")[..2000];
+        assert!(
+            count_arm.contains("total_count") && count_arm.contains("visible_count"),
+            "assert_count must report both counts whatever is compared"
+        );
+        assert!(
+            count_arm.contains("nodes.filter(isElementVisible)"),
+            "assert_count must filter by the same visibility test the other assertions use"
+        );
+        assert!(
+            count_arm.contains("{visible_only}"),
+            "the comparison must be switchable, not hardcoded to one of the two"
+        );
+
+        // And the four summaries that used to omit the verdict all carry it.
+        //
+        // Anchored on each summary's own text rather than its action name: the
+        // same name also labels a validation arm that sits later in the file, so
+        // "last occurrence of the action" points at the wrong code.
+        for summary in [
+            "Loaded '{}' ({}) and executed {} workflow step(s)",
+            "Snapshot: {} interactive element(s)",
+            "Captured {}x{}{}{} screenshot of",
+            "Debug audit on '{}' ({})",
+        ] {
+            let at = src
+                .find(summary)
+                .unwrap_or_else(|| panic!("summary text missing: {summary}"));
+            let tail = &src[at..(at + 900).min(src.len())];
+            assert!(
+                tail.contains("assertion_note(&extra)"),
+                "the summary beginning {summary:?} must carry the assertions' verdict"
+            );
+        }
+        // Exactly four callers: one per summary, not a stray fifth. Counted in the
+        // production code only - `SELF_SOURCE` embeds this module's tests too,
+        // and those names would otherwise be counted as calls.
+        let code = &src[..src.find("mod tests {").unwrap_or(src.len())];
+        assert_eq!(
+            code.matches("assertion_note(&extra)").count(),
+            4,
+            "the four summary sites are the only callers"
+        );
     }
 }

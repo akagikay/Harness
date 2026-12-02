@@ -3143,3 +3143,67 @@ the scope cap was dead code nothing could reach. It now accepts either, which is
 what makes the cap real.
 
 308 unit + 142 integration green.
+---
+
+## Wave 30 - the browser's assertions stopped saying what failed
+
+Two defects, both found by re-reading the browser code I shipped in waves 13 and
+14. One is the kind of bug that makes a tool untrustworthy rather than wrong.
+
+### A failed assertion lived only in the JSON
+
+`assert_count`, `assert_value` and `wait_for_text` were added to the agent's
+workflow vocabulary in wave 14, and `navigate`, `snapshot`, `screenshot` and
+`debug_audit` all accept `steps` that may assert. Every one of them ran the
+assertions, wrote `assertions_passed` into the result object - **and then built a
+summary line that read as an unqualified success.**
+
+So a `navigate` whose check failed reported:
+
+```
+Loaded 'Trap' (http://...) and executed 1 workflow step(s) | links=1 buttons=1
+inputs=0 | console_errors=0
+```
+
+That is the line a caller acting on the result reads. The failure was in a blob
+it had no reason to open. **A tool that reports a clean run after a failed check
+is worse than one with no checks at all**, because it is a false signal rather
+than a missing one.
+
+Every summary now carries the verdict, and a failure names the interaction, what
+was expected and what was actually seen:
+
+```
+Loaded 'Trap' (...) and executed 1 workflow step(s) | ASSERTION FAILED:
+assert_text expected 'WRONG TITLE' got 'Count Trap' | ...
+```
+
+Verified live in Chrome on all four actions - `navigate`, `screenshot`,
+`snapshot`, `debug_audit` - each with a failing step and a passing one.
+
+### `assert_count` and `assert_selector` disagreed about a number
+
+`assert_count` compared `querySelectorAll(sel).length` - hidden nodes included -
+while `assert_selector` beside it reported a separate `visible_count`. So on a
+page holding three `display:none` rows and none on screen, `assert_count 3`
+**passed**. The two assertions meant different things by the same number.
+
+Both counts are now always reported and the comparison is switchable. On the
+trap page, verified live:
+
+- default: `assertion_passed: true, count: 3, total_count: 3, visible_count: 0`
+- `visible: true`: `assertion_passed: false, count: 0, total_count: 3, visible_count: 0`
+
+Note the default is deliberately unchanged. An assertion that silently started
+failing would be a worse regression than the bug, so this wave makes the two
+meanings visible and lets the caller pick, rather than deciding for them.
+
+One caveat on my own method: the `assert_count` and summary contracts are pinned
+by reading this module's own source at compile time (`include_str!`). That is a
+compromise - the real functions close over a live browser session, so extracting
+them into pure functions was not something I could do soundly in this wave, and
+a test against a copied string tests my copy rather than the shipped code. The
+live Chrome run above is what actually proves the behaviour; the source test is
+there to stop a rename from quietly reverting it.
+
+310 unit + 142 integration green.
