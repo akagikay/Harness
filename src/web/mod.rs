@@ -75,6 +75,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/logout", post(handlers::auth_logout))
         .route("/api/auth/me", get(handlers::auth_me))
         .route("/api/auth/password", post(handlers::change_own_password))
+        // Scoped per-account API keys: a key holds exactly the capabilities it
+        // was minted with, capped to the account that minted it.
+        .route("/api/auth/keys", get(handlers::list_api_keys).post(handlers::create_api_key))
+        .route("/api/auth/keys/:id/revoke", post(handlers::revoke_api_key))
         .route("/api/accounts", get(handlers::list_accounts).post(handlers::create_account))
         .route(
             "/api/accounts/:id",

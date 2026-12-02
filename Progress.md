@@ -3098,3 +3098,48 @@ first: `privileged_shell/enabled`, `auth_token_rotated`,
 action filter and the cap both reported correctly.
 
 305 unit + 141 integration green.
+---
+
+## Wave 29 - scoped API keys, so a script can act as an account
+
+The second gap the round-25 critic named: the only programmatic credential was
+the single global static bearer, which `resolve_principal` pins to Operator. Two
+consequences followed, and both are now gone.
+
+**A script could never act as a specific account.** Everything a script did
+happened at one fixed level and was attributable to nothing. Now a key is minted
+by an account, carries that account's identity, and appears in the owner's own
+key list.
+
+**Revoking one script meant breaking every script.** Rotating the global token
+was the only way, so one compromised script cost every other one. Now a key is
+revoked individually and takes effect on the next request.
+
+The design decision that makes a key "scoped" rather than merely named: **a key
+holds exactly the capabilities it was minted with, intersected with its
+account's role.** A read-only key on an admin account reads, and does nothing
+else. `Principal::ApiKey` is a separate variant rather than a flag on `Account`,
+because collapsing the two would make that impossible — which is the whole point.
+
+The same intersection binds minting: a caller may not delegate a capability it
+does not itself hold. That is what stops "create a key with everything" being a
+privilege-escalation route, and the handler enforces it in the *requested*
+capabilities rather than silently dropping the ones you lacked — a key that
+quietly lost a scope would be reported as scoped to something it was not.
+
+Verified live on an admin account: mint a read-only key; it returns 64 characters
+of hex; the record carries `capabilities: ["view"]` and no digest; it reads
+sessions (200) and is refused on POST sessions, GET config, POST permissions and
+GET accounts (all 403); it cannot mint `manage_settings` (403, *"You do not hold
+[manage_settings], so you cannot delegate it to a key."*) but can mint another
+read-only key; both appear in the owner's list; revoking the first makes it 401
+immediately; and the audit trail records the whole lifecycle —
+`api_key_created/reporting/scopes=view`, `api_key_created/also-reading/scopes=view`,
+`api_key_revoked/key-e4d4…`.
+
+One defect the test found in my own first cut: the key handlers resolved the
+credential as a *session* only, so an API key could never mint another key and
+the scope cap was dead code nothing could reach. It now accepts either, which is
+what makes the cap real.
+
+308 unit + 142 integration green.

@@ -7525,6 +7525,173 @@ pub async fn auth_setup(
     Ok(resp)
 }
 
+/// `GET /api/auth/keys` - the signed-in account's API keys.
+///
+/// Every role may see its own keys; that is what makes a key revocable without
+/// an administrator. Digests are never returned.
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string())));
+    };
+    let Some(principal) = resolve_any_credential(&state, &headers) else {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "Sign in to manage your API keys.".to_string())));
+    };
+    let account_id = principal.account_id().unwrap_or_default().to_string();
+    let keys = db
+        .list_api_keys(&account_id)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let public: Vec<_> = keys.iter().map(|k| k.to_public()).collect();
+    Ok(Json(serde_json::json!({ "keys": public })))
+}
+
+/// Resolve the principal from a bearer presented as either a login session OR a
+/// scoped API key.
+///
+/// The key handlers used to look the credential up as a SESSION only, which made
+/// an API key a leaf: it could never mint another key, so the scope cap below was
+/// dead code that no test could reach. Resolving both makes the cap real.
+fn resolve_any_credential(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Option<crate::accounts::Principal> {
+    let tok = session_token_from_headers(headers)?;
+    let db = state.db.as_ref()?;
+    if let Ok(Some(acct)) = db.find_account_by_session_token(&tok) {
+        return Some(crate::accounts::Principal::Account {
+            account_id: acct.id,
+            username: acct.username,
+            role: acct.role,
+        });
+    }
+    if let Ok(Some((acct, scopes, key_name))) = db.find_account_by_api_key(&tok) {
+        return Some(crate::accounts::Principal::ApiKey {
+            account_id: acct.id,
+            username: acct.username,
+            role: acct.role,
+            scopes,
+            key_name,
+        });
+    }
+    None
+}
+
+#[derive(Deserialize)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Optional TTL in seconds. Absent means "does not expire".
+    pub expires_in_secs: Option<i64>,
+}
+
+/// `POST /api/auth/keys` - mint a scoped API key.
+///
+/// The key's scope is capped to the caller's own: a caller cannot ask for a key
+/// broader than the account that is asking. That is what stops "create a key
+/// with everything" from being a privilege-escalation route.
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<CreateApiKeyRequest>,
+) -> Result<Response, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string())));
+    };
+    let Some(principal) = resolve_any_credential(&state, &headers) else {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "Sign in to create an API key.".to_string())));
+    };
+    let name = payload.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(ApiError::from((StatusCode::BAD_REQUEST,
+            "A key name must be 1-64 characters.".to_string())));
+    }
+    // Parse the requested scopes, rejecting anything the account does not hold
+    // rather than silently dropping it: a key that quietly lost a capability
+    // would be reported as scoped to something it is not.
+    let mut scopes: Vec<crate::accounts::Capability> = Vec::new();
+    for raw in &payload.capabilities {
+        let wanted = crate::accounts::Capability::all()
+            .iter()
+            .copied()
+            .find(|c| c.as_str() == raw.trim());
+        let Some(cap) = wanted else {
+            return Err(ApiError::from((StatusCode::BAD_REQUEST, format!(
+                "[{}] is not a capability. Choose from: {}.",
+                raw.trim(),
+                crate::accounts::Capability::all().iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+            ))));
+        };
+        // BOTH bounds apply: the caller must hold the capability now (an
+        // account through its role, an API key through its own scopes), and it
+        // may not delegate more than it has. 
+        if !principal.can(cap) {
+            return Err(ApiError::from((StatusCode::FORBIDDEN, format!(
+                "You do not hold [{}], so you cannot delegate it to a key.",
+                cap.as_str()
+            ))));
+        }
+        if !scopes.contains(&cap) {
+            scopes.push(cap);
+        }
+    }
+    if scopes.is_empty() {
+        return Err(ApiError::from((StatusCode::BAD_REQUEST,
+            "A key must hold at least one capability.".to_string())));
+    }
+    let ttl = payload.expires_in_secs.filter(|s| *s > 0);
+    let (record, raw_key) = db
+        .create_api_key(principal.account_id().unwrap_or_default(), &name, &scopes, ttl)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    audit(&state, &principal.label(), "api_key_created", &record.name,
+        &format!("scopes={}", scopes.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(",")));
+    let mut resp = Json(serde_json::json!({
+        "key": raw_key,          // shown ONCE - only a digest is stored
+        "record": record.to_public(),
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+/// `POST /api/auth/keys/:id/revoke` - revoke one of the caller's own keys.
+pub async fn revoke_api_key(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string())));
+    };
+    let Some(principal) = resolve_any_credential(&state, &headers) else {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "Sign in to revoke your API keys.".to_string())));
+    };
+    let account_id = principal.account_id().unwrap_or_default().to_string();
+    // The account scope is enforced in the WHERE clause, so one account cannot
+    // revoke another's key by guessing an id.
+    let revoked = db
+        .revoke_api_key(&id, &account_id)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    if revoked {
+        audit(&state, &principal.label(), "api_key_revoked", &id, "");
+        Ok(Json(serde_json::json!({ "status": "revoked" })))
+    } else {
+        Err(ApiError::from((StatusCode::NOT_FOUND,
+            "No such key, or it was already revoked.".to_string())))
+    }
+}
+
 /// `GET /api/audit` - the recent audit trail (admin only).
 ///
 /// Before this, a privileged change left no trace: `POST /api/accounts/:id`

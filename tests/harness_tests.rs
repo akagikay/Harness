@@ -9474,6 +9474,185 @@ async fn test_a_user_can_change_their_own_password() {
     srv.abort();
 }
 
+/// A scoped API key must hold exactly what it was minted with - no more.
+///
+/// Before this, the only programmatic credential was the single global static
+/// bearer pinned to Operator: a script could never act AS A SPECIFIC ACCOUNT, so
+/// nothing it did was attributable, and revoking one script meant rotating the
+/// global token and breaking every other one. A key fixes both, but only if its
+/// scope is real. The two properties that make it real are pinned here: the key
+/// is narrowly scoped even on an admin account, and a key can never mint a
+/// broader key.
+#[tokio::test]
+async fn test_api_keys_are_scoped_and_cannot_escalate() {
+    let mut state = AppState::new(HarnessConfig::default());
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
+    db.create_account("admin", &hash, deepseek_harness_rs::accounts::AccountRole::Admin)
+        .unwrap();
+    state.db = Some(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap()
+    });
+    let base = format!("http://{}", addr);
+
+    let admin_token = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "bootstrap-pass-1"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Mint a READ-ONLY key on an ADMIN account.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/keys"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "name": "reporting", "capabilities": ["view"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "minting a key must work");
+    // The raw key is returned once, with no-store.
+    assert_eq!(
+        res.headers().get("cache-control").map(|v| v.to_str().unwrap_or("")),
+        Some("no-store"),
+        "the raw key must not be cached"
+    );
+    let body = res.json::<Value>().await.unwrap();
+    let key = body["key"].as_str().unwrap().to_string();
+    assert_eq!(key.len(), 64, "a key is 32 bytes of entropy, hex encoded");
+    // The record is the public shape - never the digest.
+    let record = &body["record"];
+    assert_eq!(record["name"], "reporting");
+    assert_eq!(record["capabilities"], json!(["view"]));
+    assert!(
+        record.get("key_digest").is_none() && record.get("digest").is_none(),
+        "the record must never carry the digest: {record}"
+    );
+
+    // The key can read, and cannot do anything else - NOTHING, despite being an
+    // admin account's key.
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("{base}/api/sessions"))
+            .header("Authorization", format!("Bearer {key}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "a view key can read the session list"
+    );
+    for (label, code) in [
+        (
+            "a view key must not start a session",
+            reqwest::Client::new()
+                .post(format!("{base}/api/sessions"))
+                .header("Authorization", format!("Bearer {key}"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+        ),
+        (
+            "a view key must not read the config",
+            reqwest::Client::new()
+                .get(format!("{base}/api/config"))
+                .header("Authorization", format!("Bearer {key}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+        ),
+        (
+            "a view key must not change permissions",
+            reqwest::Client::new()
+                .post(format!("{base}/api/security/permissions"))
+                .header("Authorization", format!("Bearer {key}"))
+                .json(&json!({"mode": "yolo"}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+        ),
+    ] {
+        assert_eq!(code, 403, "{label}");
+    }
+
+    // A key cannot mint a broader key than its own scope.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/keys"))
+        .header("Authorization", format!("Bearer {key}"))
+        .json(&json!({ "name": "escalate", "capabilities": ["manage_settings"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        403,
+        "a key must not mint a capability its own scope does not hold"
+    );
+
+    // An unknown capability name is a 400, not a silent drop.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/keys"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "name": "typo", "capabilities": ["manage_everything"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "an unknown capability must be refused");
+
+    // Revoking the key kills it immediately.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/keys/{}/revoke", record["id"].as_str().unwrap()))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("{base}/api/sessions"))
+            .header("Authorization", format!("Bearer {key}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "a revoked key must stop working at once"
+    );
+
+    // And the list is the public shape, showing `revoked`.
+    let keys = reqwest::Client::new()
+        .get(format!("{base}/api/auth/keys"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let list = keys["keys"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["revoked"], json!(true));
+
+    srv.abort();
+}
+
 /// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
 /// died - metrics every 2.5 s, update status every 1.2 s and the permission
 /// badge every 5 s, about 86 requests a minute on an idle page with no session,

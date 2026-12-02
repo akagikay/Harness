@@ -387,6 +387,35 @@ impl HarnessDb {
             CREATE INDEX IF NOT EXISTS idx_audit_log_created
                 ON audit_log(created_at DESC, id DESC);
 
+            -- Per-account API keys (wave 29).
+            --
+            -- BEFORE THIS, the ONLY programmatic credential was the single global
+            -- static bearer, which `resolve_principal` deliberately pins to
+            -- Operator. Two consequences followed: a script could never act AS A
+            -- SPECIFIC ACCOUNT (so nothing a script did could be attributed, and
+            -- everything it did mattered at one fixed level), and revoking one
+            -- script's access meant rotating the global token and breaking every
+            -- other script at once.
+            --
+            -- Digests again, for the same reason as the sessions: a leaked
+            -- harness.db must not hand out a working key. The capability LIST is
+            -- what makes a key scoped: one created for read-only reporting
+            -- holds exactly that, whatever its account could do.
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                key_digest TEXT NOT NULL UNIQUE,
+                capabilities TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_used_at TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_api_keys_account
+                ON api_keys(account_id, revoked ASC, created_at DESC);
+
             -- Accounts for the login system (wave 16). `password_hash` is an
             -- Argon2id PHF string: it embeds the algorithm, parameters and salt,
             -- so no other column is needed and no code path can recover the
@@ -1257,6 +1286,190 @@ impl HarnessDb {
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-account API keys (wave 29)
+    // -------------------------------------------------------------------------
+
+    /// Create an API key. Returns the record AND the RAW key, which is shown to
+    /// its owner exactly once and stored only as a digest.
+    ///
+    /// `capabilities` is the key's own scope, capped to the account's: a caller
+    /// cannot mint a key broader than the account that asked for it, which is
+    /// what stops "create a key with everything" from being a privilege-
+    /// escalation route.
+    pub fn create_api_key(
+        &self,
+        account_id: &str,
+        name: &str,
+        capabilities: &[crate::accounts::Capability],
+        ttl_secs: Option<i64>,
+    ) -> Result<(crate::accounts::ApiKeyRecord, String), String> {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let raw = hex::encode(bytes);
+        let digest = crate::accounts::session_token_digest(&raw);
+        let now = chrono::Utc::now();
+        let created = now.to_rfc3339();
+        let expires = ttl_secs.map(|s| (now + chrono::Duration::seconds(s)).to_rfc3339());
+        let caps_json = serde_json::to_string(capabilities).map_err(|e| e.to_string())?;
+        let id = format!("key-{}", crate::accounts::uuidish());
+
+        let record = crate::accounts::ApiKeyRecord {
+            id: id.clone(),
+            account_id: account_id.to_string(),
+            name: name.to_string(),
+            key_digest: digest.clone(),
+            capabilities: capabilities.to_vec(),
+            created_at: created,
+            expires_at: expires,
+            last_used_at: None,
+            revoked: false,
+        };
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO api_keys (id, account_id, name, key_digest, capabilities, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.id,
+                record.account_id,
+                record.name,
+                digest,
+                caps_json,
+                record.created_at,
+                record.expires_at
+            ],
+        )
+        .map_err(|e| format!("Failed to create the API key: {}", e))?;
+        Ok((record, raw))
+    }
+
+    /// List an account's keys. Never returns digests.
+    pub fn list_api_keys(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<crate::accounts::ApiKeyRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, account_id, name, key_digest, capabilities, created_at, expires_at, last_used_at, revoked
+                 FROM api_keys WHERE account_id = ?1 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![account_id], |r| {
+                let caps_json: String = r.get::<_, String>(4).unwrap_or_else(|_| "[]".to_string());
+                let caps: Vec<crate::accounts::Capability> =
+                    serde_json::from_str(&caps_json).unwrap_or_default();
+                Ok(crate::accounts::ApiKeyRecord {
+                    id: r.get::<_, String>(0).unwrap_or_default(),
+                    account_id: r.get::<_, String>(1).unwrap_or_default(),
+                    name: r.get::<_, String>(2).unwrap_or_default(),
+                    key_digest: r.get::<_, String>(3).unwrap_or_default(),
+                    capabilities: caps,
+                    created_at: r.get::<_, String>(5).unwrap_or_default(),
+                    expires_at: r.get::<_, Option<String>>(6).unwrap_or(None),
+                    last_used_at: r.get::<_, Option<String>>(7).unwrap_or(None),
+                    revoked: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Revoke one key. Returns whether a row changed.
+    ///
+    /// Soft delete rather than a row removal: `last_used_at` on a revoked key is
+    /// what tells you whether it was ever exercised, which is the first question
+    /// after a suspected leak.
+    pub fn revoke_api_key(&self, id: &str, account_id: &str) -> Result<bool, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE api_keys SET revoked = 1, last_used_at = ?1
+                 WHERE id = ?2 AND account_id = ?3 AND revoked = 0",
+                params![now, id, account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Resolve a raw key to its account and its own capability scope.
+    ///
+    /// An expired or revoked key is deleted lazily and answers `None`, so a key
+    /// that stopped being valid stops working on the next request rather than at
+    /// its recorded expiry.
+    pub fn find_account_by_api_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<(crate::accounts::AccountRecord, Vec<crate::accounts::Capability>, String)>, String> {
+        let digest = crate::accounts::session_token_digest(key);
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let row: Option<(String, String, String, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT account_id, name, capabilities, expires_at, revoked
+                 FROM api_keys WHERE key_digest = ?1",
+                params![digest],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((account_id, name, caps_json, expires_at, revoked)) = row else {
+            return Ok(None);
+        };
+        let expired = expires_at
+            .as_deref()
+            .map(|e| e < now.as_str())
+            .unwrap_or(false);
+        if revoked != 0 || expired {
+            // Lazy cleanup: a key that stopped being valid stops working now.
+            let _ = conn.execute(
+                "UPDATE api_keys SET revoked = 1 WHERE key_digest = ?1",
+                params![digest],
+            );
+            return Ok(None);
+        }
+        let caps: Vec<crate::accounts::Capability> =
+            serde_json::from_str(&caps_json).unwrap_or_default();
+        let account = conn
+            .query_row(
+                "SELECT id, username, role, disabled, created_at, updated_at, last_login_at
+                 FROM accounts WHERE id = ?1",
+                params![account_id],
+                |r| {
+                    Ok(crate::accounts::AccountRecord {
+                        id: r.get::<_, String>(0).unwrap_or_default(),
+                        username: r.get::<_, String>(1).unwrap_or_default(),
+                        role: crate::accounts::AccountRole::parse(
+                            &r.get::<_, String>(2).unwrap_or_default(),
+                        )
+                        .unwrap_or(crate::accounts::AccountRole::Viewer),
+                        disabled: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                        created_at: r.get::<_, String>(4).unwrap_or_default(),
+                        updated_at: r.get::<_, String>(5).unwrap_or_default(),
+                        last_login_at: r.get::<_, Option<String>>(6).unwrap_or(None),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(account) = account else { return Ok(None) };
+        if account.disabled {
+            return Ok(None);
+        }
+        let _ = conn.execute(
+            "UPDATE api_keys SET last_used_at = ?1 WHERE key_digest = ?2",
+            params![now, digest],
+        );
+        Ok(Some((account, caps, name)))
     }
 
     /// Drop every expired session. Called opportunistically on login.

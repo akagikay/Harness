@@ -409,6 +409,7 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // handler. Gating it at `ManageSettings` would make it admin-only, which
         // was the whole point of the feature.
         "/api/auth/password" => Some(View),
+        "/api/auth/keys" => Some(View),
         // The audit trail names which accounts changed what, so reading it is
         // itself a privileged read.
         "/api/audit" => Some(ManageAccounts),
@@ -559,6 +560,14 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     if path.starts_with("/api/accounts/") {
         return Some(ManageAccounts);
     }
+    // Managing your OWN API keys is not account administration: every role does
+    // it. Gating revoke at `ManageAccounts` would make a scoped key revocable
+    // only by an admin, which defeats the purpose of minting one. The account
+    // scope is enforced in the handler's WHERE clause, so one account cannot
+    // revoke another's key by guessing an id.
+    if path.starts_with("/api/auth/keys/") {
+        return Some(View);
+    }
 
     // Unrecognised `/api/*`: reads need a login at least, writes need full
     // settings authority. Nothing unlisted is silently public.
@@ -622,6 +631,22 @@ fn resolve_principal_inner(
             }
             // A disabled account's sessions were deleted with the disable, so
             // reaching here at all means a stale digest - treat it as unknown.
+            return Principal::Anonymous;
+        }
+        // THEN a scoped API key. The order matters: a key presents on the same
+        // bearer header as a session, and a key is the narrower, more specific
+        // claim, so it is resolved second only because the session lookup is the
+        // common case.
+        if let Ok(Some((acct, scopes, key_name))) = db.find_account_by_api_key(tok) {
+            if !acct.disabled {
+                return Principal::ApiKey {
+                    account_id: acct.id,
+                    username: acct.username,
+                    role: acct.role,
+                    scopes,
+                    key_name,
+                };
+            }
             return Principal::Anonymous;
         }
     }

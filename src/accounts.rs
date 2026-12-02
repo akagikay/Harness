@@ -205,6 +205,20 @@ pub enum Principal {
     /// [`route_capability`](crate::web::security::route_capability) explicitly
     /// exempts - login and setup.
     Anonymous,
+    /// A scoped API key presenting on behalf of an account.
+    ///
+    /// Deliberately NOT `Account`: a key's capability list is its OWN and narrower
+    /// than the account it belongs to, and collapsing the two would make "a
+    /// read-only key on an admin account" impossible - which is the whole point
+    /// of the feature (wave 29).
+    ApiKey {
+        account_id: String,
+        username: String,
+        /// The underlying account's role. A key can never exceed it.
+        role: AccountRole,
+        scopes: Vec<Capability>,
+        key_name: String,
+    },
     /// An authenticated account from a stored session.
     Account {
         account_id: String,
@@ -229,6 +243,12 @@ impl Principal {
             Principal::LocalTrusted => true,
             Principal::StaticToken => AccountRole::Operator.has(cap),
             Principal::Account { role, .. } => role.has(cap),
+            // A key holds EXACTLY its own scope, whatever its account could do.
+            // This is the intersection that makes a scoped key meaningful: a
+            // read-only key on an admin account can still read, and nothing else.
+            Principal::ApiKey { scopes, role, .. } => {
+                role.has(cap) && scopes.contains(&cap)
+            }
         }
     }
 
@@ -240,6 +260,10 @@ impl Principal {
             Principal::StaticToken => "api-token".to_string(),
             Principal::Account { username, role, .. } => {
                 format!("{} ({})", username, role.as_str())
+            }
+            // The key's name, so a log line says WHICH script acted.
+            Principal::ApiKey { username, key_name, .. } => {
+                format!("{}/key[{}]", username, key_name)
             }
         }
     }
@@ -253,11 +277,18 @@ impl Principal {
     /// True when the caller is a real, authenticated account with that id.
     pub fn account_id(&self) -> Option<&str> {
         match self {
-            Principal::Account { account_id, .. } if !account_id.is_empty() => {
+            Principal::Account { account_id, .. } | Principal::ApiKey { account_id, .. }
+                if !account_id.is_empty() =>
+            {
                 Some(account_id.as_str())
             }
             _ => None,
         }
+    }
+
+    /// True when the caller is a scoped API key rather than an interactive login.
+    pub fn is_api_key(&self) -> bool {
+        matches!(self, Principal::ApiKey { .. })
     }
 }
 
@@ -416,6 +447,108 @@ pub fn audit_event(actor: &str, action: &str, target: &str, detail: &str) -> Aud
         target: target.to_string(),
         detail: detail.to_string(),
         created_at: now_iso(),
+    }
+}
+
+/// A per-account API key, as stored. The key itself is never here: `key_digest`
+/// is a SHA-256 digest, so a leaked database does not hand out a working key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    pub key_digest: String,
+    /// The capabilities this key holds, as snake_case names. A key's scope is
+    /// deliberately independent of its account's role: a read-only key on an
+    /// admin account is the whole point.
+    pub capabilities: Vec<Capability>,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked: bool,
+}
+
+/// A key as returned to its owner: everything except the digest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyPublic {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    /// Owned strings rather than `&'static str`: this struct derives
+    /// `Deserialize` and a borrowed field would tie the deserializer's lifetime
+    /// to `'static`, which does not compile.
+    pub capabilities: Vec<String>,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked: bool,
+}
+
+impl ApiKeyRecord {
+    /// The owner-facing shape. Never carries `key_digest`.
+    pub fn to_public(&self) -> ApiKeyPublic {
+        ApiKeyPublic {
+            id: self.id.clone(),
+            account_id: self.account_id.clone(),
+            name: self.name.clone(),
+            capabilities: self.capabilities.iter().map(|c| c.as_str().to_string()).collect(),
+            created_at: self.created_at.clone(),
+            expires_at: self.expires_at.clone(),
+            last_used_at: self.last_used_at.clone(),
+            revoked: self.revoked,
+        }
+    }
+}
+
+#[cfg(test)]
+mod api_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_holds_exactly_its_own_scope() {
+        // A read-only key on an ADMIN account can still read, and nothing else.
+        // That is the whole point of the feature, and collapsing the key into
+        // `Account` would silently give it the account's full reach.
+        let p = Principal::ApiKey {
+            account_id: "a".into(),
+            username: "admin".into(),
+            role: AccountRole::Admin,
+            scopes: vec![Capability::View],
+            key_name: "reporting".into(),
+        };
+        assert!(p.can(Capability::View));
+        assert!(!p.can(Capability::RunAgent));
+        assert!(!p.can(Capability::ManageSettings));
+        assert!(!p.can(Capability::ManageAccounts));
+        assert!(p.is_api_key());
+        assert_eq!(p.account_id(), Some("a"));
+        // The label names the KEY, so a log line says which script acted.
+        assert_eq!(p.label(), "admin/key[reporting]");
+    }
+
+    #[test]
+    fn a_key_can_never_exceed_its_account() {
+        // The intersection is enforced in `can`, so even a hand-built principal
+        // with an impossible scope list is still bounded by the account.
+        let p = Principal::ApiKey {
+            account_id: "a".into(),
+            username: "vera".into(),
+            role: AccountRole::Viewer,
+            scopes: Capability::all().to_vec(),
+            key_name: "over-broad".into(),
+        };
+        assert!(p.can(Capability::View), "a viewer's key can read");
+        assert!(
+            !p.can(Capability::RunAgent),
+            "a key must not exceed the account that minted it"
+        );
+        assert!(!p.can(Capability::ManageTools));
+    }
+
+    #[test]
+    fn an_anonymous_principal_holds_nothing() {
+        assert!(!Principal::Anonymous.can(Capability::View));
+        assert!(!Principal::Anonymous.is_api_key());
     }
 }
 
