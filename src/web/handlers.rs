@@ -7053,17 +7053,16 @@ pub async fn set_privileged_shell(
 /// Unauthenticated on purpose: the UI has to be able to ask before it can show
 /// a login form. The answer is a boolean and nothing else, so it leaks nothing
 /// about a machine that has not set up accounts yet.
+///
+/// The count was in the body until round 24: "accounts_exist" is what the UI
+/// switches on, but `account_count` turned this into a free installation census
+/// for anyone who can reach the port - how many accounts, and whether a static
+/// bearer is configured - with no credential and no rate limit, because it is not
+/// on the throttled path. A boolean answers the UI's question exactly.
 pub async fn auth_needs_setup(State(state): State<AppState>) -> Json<serde_json::Value> {
     let count = state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
-    let auth_enabled = {
-        let conf = state.config.read().await;
-        !conf.auth_token.trim().is_empty()
-            || std::env::var("HARNESS_AUTH_TOKEN").map(|v| !v.trim().is_empty()).unwrap_or(false)
-    };
     Json(serde_json::json!({
         "accounts_exist": count > 0,
-        "account_count": count,
-        "auth_enabled": auth_enabled,
     }))
 }
 
@@ -7291,7 +7290,7 @@ mod login_throttle {
 pub async fn auth_login(
     State(state): State<AppState>,
     Json(payload): Json<LoginRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     const GENERIC: &str = "Incorrect username or password.";
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
@@ -7321,8 +7320,21 @@ pub async fn auth_login(
         }
     };
     if account.disabled {
-        return Err(ApiError::from((StatusCode::FORBIDDEN,
-            "This account has been disabled. An administrator can re-enable it.".to_string())));
+        // The SAME 401 as every other failure, and a recorded failure too.
+        //
+        // This used to answer 403 with "This account has been disabled", which
+        // made the endpoint an unlimited-rate username oracle: 401 = no such
+        // account, 403 = it exists and is disabled. Worse, this branch was the
+        // only one that did NOT call `record_failure`, so the sweep it enabled
+        // was not even rate-limited - the exact defence the throttle exists for,
+        // skipped by one branch (round-24 red team P3-2).
+        //
+        // The cost of the fix is that a genuinely disabled user is told nothing
+        // distinguishing. That is the right trade: the message tells them to
+        // contact an administrator, which is what they must do anyway, and the
+        // oracle is closed.
+        login_throttle::record_failure(&username);
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
     }
     if !crate::accounts::verify_password(&payload.password, &stored_hash) {
         login_throttle::record_failure(&username);
@@ -7336,11 +7348,37 @@ pub async fn auth_login(
         .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
     let _ = db.touch_account_login(&account.id);
 
-    Ok(Json(serde_json::json!({
+    let mut resp = Json(serde_json::json!({
         "token": token,
         "account": account_json(&account),
         "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
-    })))
+    }))
+    .into_response();
+
+    // ALSO SET THE TOKEN AS A COOKIE, and that cookie is what carries the SSE
+    // stream.
+    //
+    // `EventSource` cannot send an `Authorization` header, so the only way it can
+    // authenticate at all is a query-string token - and a query string is a place
+    // a credential must never live: it lands in proxy access logs, HAR exports,
+    // bug-report screenshots and browser history (round-24 red team P3-1). The UI
+    // used to append the session token, so every `GET /api/sessions/*/events`
+    // line exposed a full 30-day role-bearing token.
+    //
+    // A cookie is the fix, because the browser attaches it to same-origin
+    // requests automatically - including `EventSource`. `HttpOnly` also keeps it
+    // out of reach of any script on the page, which `localStorage` does not, and
+    // `SameSite=Strict` means it is never sent cross-origin, which the middleware
+    // already refuses anyway.
+    let cookie = format!(
+        "harness_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        token,
+        crate::accounts::SESSION_TTL_SECS
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(resp)
 }
 
 /// `POST /api/auth/logout` - drop this token's session.
@@ -7351,11 +7389,21 @@ pub async fn auth_login(
 pub async fn auth_logout(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-) -> Json<serde_json::Value> {
+) -> Response {
     if let (Some(db), Some(tok)) = (state.db.as_ref(), session_token_from_headers(&headers)) {
         let _ = db.delete_session_by_token(&tok);
     }
-    Json(serde_json::json!({ "status": "signed_out" }))
+    let mut resp = Json(serde_json::json!({ "status": "signed_out" })).into_response();
+    // Clear the cookie the login set. Without this, signing out removes the
+    // server-side session but the browser keeps sending the dead token, and every
+    // subsequent request looks like an unknown session rather than a clean
+    // 401 - so the UI shows the login prompt with a stale token that can never
+    // work again.
+    let clear = "harness_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+    if let Ok(value) = axum::http::HeaderValue::from_str(clear) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    resp
 }
 
 /// `GET /api/auth/me` - the caller's identity, access level and capabilities.
@@ -7405,7 +7453,7 @@ pub struct SetupRequest {
 pub async fn auth_setup(
     State(state): State<AppState>,
     Json(payload): Json<SetupRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
             "No account database on this installation.".to_string())));
@@ -7440,13 +7488,25 @@ pub async fn auth_setup(
     let _ = db.create_session(&account.id, &digest, crate::accounts::SESSION_TTL_SECS);
     let _ = db.touch_account_login(&account.id);
 
-    Ok(Json(serde_json::json!({
+    let mut resp = Json(serde_json::json!({
         "status": "created",
         "token": token,
         "account": account_json(&account),
         "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
         "note": "You are the administrator. Keep this password somewhere safe - it cannot be recovered.",
-    })))
+    }))
+    .into_response();
+    // The same cookie the login sets, so the freshly-created administrator is
+    // signed in with a credential that never has to appear in a URL.
+    let cookie = format!(
+        "harness_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        token,
+        crate::accounts::SESSION_TTL_SECS
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(resp)
 }
 
 /// `GET /api/accounts` - every account (admin only).
@@ -7643,6 +7703,23 @@ fn session_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String>
     {
         if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
             return Some(tok.trim().to_string());
+        }
+    }
+    // The login-session cookie. This is the path an `EventSource` takes: it
+    // cannot send a header, and putting the token in the query string put it in
+    // every access log (round-24 red team P3-1). The browser attaches this cookie
+    // to same-origin requests by itself, `EventSource` included.
+    if let Some(v) = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|h| h.to_str().ok())
+    {
+        for pair in v.split(';') {
+            if let Some(tok) = pair.trim().strip_prefix("harness_session=") {
+                let tok = tok.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
         }
     }
     headers

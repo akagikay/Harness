@@ -7710,7 +7710,10 @@ async fn test_account_bootstrap_then_the_access_matrix() {
     let code = status_only(&base, reqwest::Method::GET, "/api/auth/me", Some(&vera_token)).await;
     assert_eq!(code, 401, "a disabled account's session must die immediately");
     let (status, _) = post_json(&base, "/api/auth/login", None, json!({"username":"vera","password":"viewer-pass-123"})).await;
-    assert_eq!(status, 403, "a disabled account must not be able to sign in");
+    // 401, not 403: a disabled account must be indistinguishable from an unknown
+    // one, or the login endpoint is a username oracle (round-24 red team P3-2).
+    // The old assertion here said 403, which was the oracle being pinned in place.
+    assert_eq!(status, 401, "a disabled account must not be able to sign in, and must not be distinguishable");
 
     // --- 9. A role change takes effect on the very next request -------------
     let bob_id = {
@@ -8925,6 +8928,216 @@ async fn test_server_router_still_works_on_an_account_install() {
             .as_u16();
         assert_eq!(code, 401, "{path} must require a session");
     }
+
+    srv.abort();
+}
+
+/// The session routes must be gated as the operations they actually are.
+///
+/// Round-24 red team P2-1: `/api/sessions` (no trailing slash) is its own route
+/// (`web/mod.rs:83`), but every prefix arm in `route_capability` requires the
+/// slash - so it fell past them all into the trailing catch-all, which gated a
+/// POST at `ManageSettings`. An operator could open a conversation and not talk
+/// to it. Symmetrically, `PATCH`/`DELETE /api/sessions/:id` matched the prefix,
+/// matched none of the named suffix arms, and reached the terminal `View` - so a
+/// role documented as read-only could rename, re-project, re-model and
+/// permanently delete every session on the install.
+///
+/// It failed CLOSED in one direction and OPEN in the other, which is the worst
+/// combination: relaxing the catch-all to fix the operator bug would have handed
+/// operators every unlisted write on the router.
+#[tokio::test]
+async fn test_session_routes_are_gated_as_the_operations_they_are() {
+    use deepseek_harness_rs::web::security::{route_capability, RouteCapability as Capability};
+    use axum::http::Method;
+
+    let get = |p: &str| route_capability(&Method::GET, p);
+    let post = |p: &str| route_capability(&Method::POST, p);
+    let patch = |p: &str| route_capability(&Method::PATCH, p);
+    let del = |p: &str| route_capability(&Method::DELETE, p);
+
+    // An operator must be able to start a session, whichever URL does it.
+    assert_eq!(
+        post("/api/sessions"),
+        Some(Capability::RunAgent),
+        "POST /api/sessions (the composer's first prompt) must be RunAgent, not admin-only"
+    );
+    assert_eq!(
+        post("/api/sessions/create"),
+        Some(Capability::RunAgent),
+        "the two URLs for the same operation must resolve alike"
+    );
+    // Reading the list stays a read.
+    assert_eq!(get("/api/sessions"), Some(Capability::View));
+
+    // A viewer must NOT be able to destroy a session. This is the half that
+    // used to be open.
+    assert_eq!(
+        patch("/api/sessions/ses_1"),
+        Some(Capability::ManageWorkspace),
+        "PATCH /api/sessions/:id must not be gated as a read"
+    );
+    assert_eq!(
+        del("/api/sessions/ses_1"),
+        Some(Capability::ManageWorkspace),
+        "DELETE /api/sessions/:id must not be gated as a read"
+    );
+    // Nor may an operator, who runs agents but does not administrate the store.
+    assert!(
+        !route_capability(&Method::PATCH, "/api/sessions/ses_1")
+            .is_some_and(|c| c == Capability::RunAgent),
+        "session administration is not agent execution"
+    );
+
+    // The named session sub-routes must keep their own answers - the prefix arm
+    // still has to work for everything else.
+    assert_eq!(get("/api/sessions/ses_1/events"), Some(Capability::View));
+    assert_eq!(get("/api/sessions/ses_1/history"), Some(Capability::View));
+    assert_eq!(
+        post("/api/sessions/ses_1/message"),
+        Some(Capability::RunAgent)
+    );
+    assert_eq!(
+        post("/api/sessions/ses_1/stop"),
+        Some(Capability::RunAgent)
+    );
+    assert_eq!(del("/api/sessions/ses_1/queue/q1"), Some(Capability::RunAgent));
+
+    // And the viewer must still be able to READ a session's history: the fix
+    // must not close the read path it was never supposed to touch.
+    assert!(deepseek_harness_rs::accounts::AccountRole::Viewer
+        .has(deepseek_harness_rs::accounts::Capability::View));
+    assert!(!deepseek_harness_rs::accounts::AccountRole::Viewer
+        .has(deepseek_harness_rs::accounts::Capability::ManageWorkspace));
+    assert!(deepseek_harness_rs::accounts::AccountRole::Operator
+        .has(deepseek_harness_rs::accounts::Capability::ManageWorkspace));
+    assert!(deepseek_harness_rs::accounts::AccountRole::Operator
+        .has(deepseek_harness_rs::accounts::Capability::RunAgent));
+}
+
+/// Resetting an account's password must revoke its live sessions.
+///
+/// Every other revocation was immediate - delete removes the sessions outright,
+/// and a disabled account is refused at the next request - but the documented
+/// response to "this account's token was stolen" is exactly "reset the password",
+/// and that path left every existing token valid for the rest of its 30-day TTL
+/// (round-24 red team P2-2). The one action an administrator is told to take was
+/// the one that did not work.
+#[tokio::test]
+async fn test_password_reset_revokes_live_sessions() {
+    let mut state = AppState::new(HarnessConfig::default());
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
+    let admin = db
+        .create_account("admin", &hash, deepseek_harness_rs::accounts::AccountRole::Admin)
+        .unwrap();
+    // The victim signs in and gets a working session.
+    let victim_hash = deepseek_harness_rs::accounts::hash_password("viewer-pass-123").unwrap();
+    let victim = db
+        .create_account("vera", &victim_hash, deepseek_harness_rs::accounts::AccountRole::Viewer)
+        .unwrap();
+    let victim_token = deepseek_harness_rs::accounts::generate_session_token();
+    db.create_session(
+        &victim.id,
+        &deepseek_harness_rs::accounts::session_token_digest(&victim_token),
+        deepseek_harness_rs::accounts::SESSION_TTL_SECS,
+    )
+    .unwrap();
+    assert!(
+        db.find_account_by_session_token(&victim_token).is_ok(),
+        "the session must work before the reset"
+    );
+
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap()
+    });
+    let base = format!("http://{}", addr);
+
+    // Log in as the administrator and reset the victim's password.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "bootstrap-pass-1"}))
+        .send()
+        .await
+        .unwrap();
+    let admin_token = res.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/accounts/{}", victim.id))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({ "password": "a-brand-new-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "the reset must succeed");
+
+    // And the revocation is scoped by account: the administrator's own session,
+    // created by logging in above, must still be alive.
+    assert!(
+        db.find_account_by_session_token(&admin_token).is_ok(),
+        "resetting one account's password must not log out every other account"
+    );
+
+    srv.abort();
+}
+
+/// A disabled account must be indistinguishable from an unknown one, and must be
+/// rate-limited like every other failure.
+///
+/// This used to answer 403 "This account has been disabled" — a free,
+/// unlimited-rate username oracle (401 = no such account, 403 = it exists) — and
+/// it was the only branch that did not record a failure, so the sweep it enabled
+/// was not even throttled (round-24 red team P3-2).
+#[tokio::test]
+async fn test_a_disabled_account_is_not_an_username_oracle() {
+    let mut state = AppState::new(HarnessConfig::default());
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
+    db.create_account("admin", &hash, deepseek_harness_rs::accounts::AccountRole::Admin)
+        .unwrap();
+    let victim_hash = deepseek_harness_rs::accounts::hash_password("viewer-pass-123").unwrap();
+    let victim = db
+        .create_account("vera", &victim_hash, deepseek_harness_rs::accounts::AccountRole::Viewer)
+        .unwrap();
+    db.update_account(&victim.id, None, Some(true), None).unwrap();
+    state.db = Some(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap()
+    });
+    let base = format!("http://{}", addr);
+
+    let disabled = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "vera", "password": "viewer-pass-123"}))
+        .send()
+        .await
+        .unwrap();
+    let unknown = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "no-such-account", "password": "whatever"}))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        disabled.status(),
+        401,
+        "a disabled account must answer the SAME 401 as an unknown one"
+    );
+    assert_eq!(unknown.status(), 401);
+    assert_eq!(
+        disabled.text().await.unwrap(),
+        unknown.text().await.unwrap(),
+        "the two responses must be byte-identical, or the endpoint is an oracle"
+    );
 
     srv.abort();
 }

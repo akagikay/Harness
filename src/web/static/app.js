@@ -603,11 +603,23 @@ function urlIsAuthRoute(input) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
     return url.indexOf('/api/auth/') !== -1;
 }
-// EventSource cannot send headers; append ?token= for SSE endpoints.
+// EventSource cannot send headers, and that used to force the session token into
+// the URL - so every `GET /api/sessions/*/events` line in a proxy access log, HAR
+// export or bug-report screenshot carried a full, currently-valid, 30-day,
+// role-bearing token (round-24 red team P3-1).
+//
+// The login now ALSO sets that token as an `HttpOnly; SameSite=Strict` cookie, and
+// the browser attaches a same-origin cookie to `EventSource` requests by itself -
+// so the stream authenticates with no token in the URL at all, and the token is
+// additionally out of reach of any script on the page.
+//
+// The query-token path remains ONLY for the legacy static bearer, which never
+// belonged to an account and was the case this URL scheme was designed for. An
+// account session never appends anything.
 function harnessSseUrl(url) {
-    const token = harnessAuthToken();
-    if (!token) return url;
-    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+    const legacy = localStorage.getItem('harness_auth_token') || '';
+    if (!legacy) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(legacy);
 }
 
 // ==========================================================================

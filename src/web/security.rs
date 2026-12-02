@@ -24,6 +24,7 @@ use axum::{
 use std::sync::Arc;
 
 use crate::accounts::{Capability, Principal};
+pub use crate::accounts::Capability as RouteCapability;
 
 /// Shared HTTP hardening settings, derived from config + environment at startup.
 #[derive(Clone, Default)]
@@ -292,8 +293,29 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
     {
         return Some(v.trim().to_string());
     }
+    // The login-session cookie. An `EventSource` cannot send an `Authorization`
+    // header, and the token used to be appended to the URL instead - which put a
+    // full 30-day role-bearing token into every proxy access log, HAR export and
+    // bug-report screenshot (round-24 red team P3-1). The login now sets the
+    // token as an `HttpOnly; SameSite=Strict` cookie, the browser attaches it to
+    // same-origin requests by itself, and this is where it is read back.
+    if let Some(v) = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|h| h.to_str().ok())
+    {
+        for pair in v.split(';') {
+            if let Some(tok) = pair.trim().strip_prefix("harness_session=") {
+                let tok = tok.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
     // EventSource cannot set headers; a query token is honoured ONLY on the SSE
-    // routes, never on a JSON endpoint.
+    // routes, never on a JSON endpoint. This is now the legacy static-token path
+    // only - the account session travels as a cookie.
     if is_event_stream_path(req.uri().path()) {
         if let Some(q) = req.uri().query() {
             for pair in q.split('&') {
@@ -357,7 +379,14 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     // `POST /api/auth/login` is self-evidently public. `logout`, `me` and the
     // account routes are NOT in this list - every one of them needs a session.
     match path {
-        "/api/auth/login" | "/api/auth/setup" | "/api/auth/check-setup" => return None,
+        // Exactly the routes that exist (see `web/mod.rs`): `POST
+        // /api/auth/setup` is the first-account bootstrap, `GET /api/auth/setup`
+        // is the UI's "do I need to show a login form?" probe, and `POST
+        // /api/auth/login` is the login itself. A `check-setup` arm used to be
+        // listed here for a route that is mounted nowhere, which is how an
+        // exempt list becomes a place a future route can quietly hide
+        // (round-24 red team P3-4).
+        "/api/auth/login" | "/api/auth/setup" => return None,
         _ => {}
     }
     let _ = (read, path);
@@ -390,6 +419,17 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/permissions" => Some(View),
         "/api/accounts" if read => Some(ManageAccounts),
         "/api/search/test" => Some(ManageTools),
+        // `/api/sessions` WITHOUT the trailing slash is its own route
+        // (`GET`/`POST` in `web/mod.rs:83`), and the prefix arms below all
+        // require the slash - so without this arm it fell past every prefix and
+        // into the trailing catch-all, which gated a POST at `ManageSettings`.
+        // That made the composer's FIRST prompt on a brand-new conversation
+        // admin-only: an operator could open a chat and not talk to it
+        // (round-24 red team P2-1a). It is the same capability as
+        // `/api/sessions/create`, because it is the same operation reached by a
+        // different URL.
+        "/api/sessions" if read => Some(View),
+        "/api/sessions" if !read => Some(RunAgent),
 
         // Anything an operator drives.
         "/api/sessions/create" => Some(RunAgent),
@@ -464,7 +504,20 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         if rest.contains("/subagents/") {
             return Some(RunAgent);
         }
-        return Some(View);
+        // An unnamed session sub-route is a WRITE to stored workspace history,
+        // not a read. `PATCH`/`DELETE /api/sessions/:id` rename, re-project,
+        // re-model and permanently delete a session (`handlers.rs:4205`,
+        // `handlers.rs:4258`), and they used to land here - which handed a
+        // role documented as "read-only" the ability to destroy every session on
+        // the install (round-24 red team P2-1b).
+        //
+        // `ManageWorkspace` rather than `RunAgent`: operating an agent's turn
+        // and administrating the stored sessions are different permissions, and
+        // a viewer may read history without being able to run or destroy it.
+        if read {
+            return Some(View);
+        }
+        return Some(ManageWorkspace);
     }
     if path.starts_with("/api/skills/") {
         return Some(ManageSkills);

@@ -853,6 +853,29 @@ impl HarnessDb {
         args.push(Box::new(id.to_string()));
         conn.execute(&sql, rusqlite::params_from_iter(args.into_iter()))
             .map_err(|e| format!("Failed to update account: {}", e))?;
+        // A PASSWORD CHANGE MUST REVOKE THE ACCOUNT'S LIVE SESSIONS.
+        //
+        // Every other revocation here is immediate - delete removes the sessions
+        // outright, and a disabled account is refused at the next request - but
+        // resetting a password used to leave every existing token valid for the
+        // rest of its 30-day TTL. The documented response to "this account's
+        // token was stolen" is exactly "reset the password", so the one path an
+        // administrator is told to take was the one that did not work: the
+        // attacker kept the account's access level until the token expired on
+        // its own (round-24 red team P2-2).
+        //
+        // This is also why the enforcement cannot live in the handler: there is
+        // already a comment above `update_account` in `handlers.rs` claiming the
+        // DB layer revokes sessions, and a maintainer who trusted it while
+        // removing the disabled check in `find_account_by_session_token` would
+        // re-open a live P1. Make the comment true.
+        if password_hash.is_some() {
+            conn.execute(
+                "DELETE FROM account_sessions WHERE account_id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("Failed to revoke sessions for the updated account: {}", e))?;
+        }
         Ok(())
     }
 
