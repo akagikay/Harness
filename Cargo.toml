@@ -1,6 +1,6 @@
 [package]
 name = "deepseek-harness-rs"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 default-run = "harness"
 authors = ["Harness Team"]
