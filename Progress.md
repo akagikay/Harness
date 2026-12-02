@@ -3060,3 +3060,41 @@ one valid and the old one dead; the 409 carries its paragraph; onboarding is
 queued with no bare timer.
 
 305 unit + 140 integration green.
+---
+
+## Wave 28 - an audit trail, so "who did this?" is answerable
+
+The round-25 critic named two things the account system genuinely lacked, and this
+is the first: **an audit trail of admin actions**. Before it, `POST
+/api/accounts/:id` returned a bare status word and left no trace, so the question
+"why can this account run bash now?" was unanswerable after the fact.
+
+Every privileged action now writes one row: creating, re-roling, disabling or
+deleting an account; rotating the auth token; changing the permission mode or its
+per-tool rules; and enabling the uncontained shell. Five write sites, each with
+the actor's label and the specific thing that moved.
+
+Three decisions worth recording:
+
+- **The actor is the principal's label, not its id.** An audit row must still read
+  after the account it describes has been deleted - which is exactly when the
+  trail is most likely to be wanted. An id would have left the trail pointing at a
+  row that no longer exists.
+- **The audit write is deliberately outside the action's own transaction.** A
+  failure to record must not roll back the change being recorded, and recording
+  must not be able to fail the user's request. It is best-effort by design.
+- **It is a bounded ring buffer, not an append-only log.** An audit trail nobody
+  can read is theatre; one that grows without limit is a disk leak. 5,000 rows,
+  oldest-first eviction.
+
+The trail is itself admin-only, which matters: it names which accounts changed
+what, so it is sensitive. Reading it is gated at `ManageAccounts`, verified by
+both a live request from a viewer (403) and from an anonymous caller (401).
+
+Verified live with nine consecutive privileged actions, then read back newest
+first: `privileged_shell/enabled`, `auth_token_rotated`,
+`permissions_changed/mode=autonomous rules=[web_fetch=deny]`,
+`account_deleted/tmp`, `account_created/tmp/role=viewer`, and so on - with the
+action filter and the cap both reported correctly.
+
+305 unit + 141 integration green.

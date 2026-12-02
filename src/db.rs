@@ -363,6 +363,30 @@ impl HarnessDb {
             CREATE INDEX IF NOT EXISTS idx_automation_logs_started
                 ON automation_logs(started_at DESC);
 
+            -- Audit trail of account and permission changes (wave 28).
+            --
+            -- BEFORE THIS, POST /api/accounts/:id returned a bare status word and
+            -- left no trace of who changed what, so the question of why an account
+            -- can now do something was unanswerable after the fact. Every
+            -- privileged action writes one row: creating, re-roling, disabling or
+            -- deleting an account; rotating the auth token; changing the permission
+            -- mode or its per-tool rules; and enabling the uncontained shell.
+            --
+            -- A bounded ring buffer rather than an append-only log: an audit trail
+            -- nobody can read is theatre, and one that grows without limit is a
+            -- disk leak. AUDIT_LOG_CAP rows are kept.
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_log_created
+                ON audit_log(created_at DESC, id DESC);
+
             -- Accounts for the login system (wave 16). `password_hash` is an
             -- Argon2id PHF string: it embeds the algorithm, parameters and salt,
             -- so no other column is needed and no code path can recover the
@@ -1040,6 +1064,96 @@ impl HarnessDb {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Audit trail (wave 28)
+    // -------------------------------------------------------------------------
+
+    /// Append one audit row.
+    ///
+    /// Deliberately NOT part of the write it is auditing: a failure to record an
+    /// action must not undo the action. The caller logs first and acts second, or
+    /// logs independently; a best-effort write here is the right shape.
+    pub fn append_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let entry = crate::accounts::audit_event(actor, action, target, detail);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::append_audit_in(&conn, &entry)?;
+        // Bounded ring buffer: drop past the cap, oldest first.
+        let _ = conn.execute(
+            "DELETE FROM audit_log WHERE id <= (
+                 SELECT MAX(id) - ?1 FROM audit_log
+             )",
+            params![crate::accounts::AUDIT_LOG_CAP],
+        );
+        Ok(())
+    }
+
+    /// The append without the lock: for callers already holding one (a caller
+    /// wanting the audit write inside the same transaction as the action).
+    pub(crate) fn append_audit_in(
+        conn: &rusqlite::Connection,
+        entry: &crate::accounts::AuditEntry,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO audit_log (actor, action, target, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.actor,
+                entry.action,
+                entry.target,
+                entry.detail,
+                entry.created_at
+            ],
+        )
+        .map_err(|e| format!("Failed to write the audit log: {}", e))?;
+        Ok(())
+    }
+
+    /// The most recent audit rows, newest first. The limit is bounded so a query
+    /// string cannot ask for the whole table.
+    pub fn list_audit(
+        &self,
+        limit: usize,
+        action_filter: Option<&str>,
+    ) -> Result<Vec<crate::accounts::AuditEntry>, String> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, actor, action, target, detail, created_at FROM audit_log
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(crate::accounts::AuditEntry {
+                    id: r.get(0)?,
+                    actor: r.get(1)?,
+                    action: r.get(2)?,
+                    target: r.get(3)?,
+                    detail: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let entry = row.map_err(|e| e.to_string())?;
+            if let Some(filter) = action_filter {
+                if !entry.action.eq_ignore_ascii_case(filter.trim()) {
+                    continue;
+                }
+            }
+            out.push(entry);
+        }
+        Ok(out)
     }
 
     /// Issue a session. Returns the RAW token (shown to the user once) - only

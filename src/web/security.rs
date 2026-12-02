@@ -409,6 +409,9 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // handler. Gating it at `ManageSettings` would make it admin-only, which
         // was the whole point of the feature.
         "/api/auth/password" => Some(View),
+        // The audit trail names which accounts changed what, so reading it is
+        // itself a privileged read.
+        "/api/audit" => Some(ManageAccounts),
         "/api/onboarding" => Some(View),
         "/api/server/info" => Some(View),
         "/api/server/runs" if read => Some(View),

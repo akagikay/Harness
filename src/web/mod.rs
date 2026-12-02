@@ -80,6 +80,9 @@ pub fn build_router(state: AppState) -> Router {
             "/api/accounts/:id",
             post(handlers::update_account).delete(handlers::delete_account),
         )
+        // The audit trail is admin-only: it names which accounts changed what, so
+        // it is itself sensitive.
+        .route("/api/audit", get(handlers::list_audit))
         // API routes
         .route("/api/sessions", get(handlers::list_sessions).post(handlers::create_session))
         .route("/api/sessions/create", post(handlers::create_idle_conversation))

@@ -6752,6 +6752,7 @@ pub struct UpdatePermissionsRequest {
 /// the UI can verify instead of trusting.
 pub async fn update_permissions(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(mut payload): Json<UpdatePermissionsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let parse_mode = |value: Option<String>| -> Result<Option<crate::config::PermissionMode>, ApiError> {
@@ -6885,6 +6886,12 @@ pub async fn update_permissions(
     for (k, v) in &effective.5 {
         rules_out.insert(k.clone(), serde_json::Value::String(v.as_str().to_string()));
     }
+    // The permission policy is a security boundary, so every change to it
+    // gets a row naming what moved.
+    let changes = collect_permission_changes(&rules_applied, &effective);
+    if !changes.is_empty() {
+        audit(&state, &audit_actor(&state, &headers), "permissions_changed", "", &changes);
+    }
     Ok(Json(serde_json::json!({
         "status": "saved",
         "permissions": {
@@ -6992,6 +6999,7 @@ pub async fn update_pin(
 /// source immediately.
 pub async fn rotate_auth_token(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<RotateTokenRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let token = payload.token.trim().to_string();
@@ -7008,6 +7016,9 @@ pub async fn rotate_auth_token(
     }
     state.bump_config_revision().await;
     state.persist_config().await;
+    // A rotated token is the most consequential config change in the product -
+    // every existing bearer stops working at once - so it gets a row.
+    audit(&state, &audit_actor(&state, &headers), "auth_token_rotated", "", "");
     Ok(Json(serde_json::json!({ "status": "rotated" })))
 }
 
@@ -7020,6 +7031,7 @@ pub async fn rotate_auth_token(
 /// re-registers the tool registry immediately, so no restart is needed.
 pub async fn set_privileged_shell(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<PrivilegedShellRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     {
@@ -7029,6 +7041,10 @@ pub async fn set_privileged_shell(
     state.bump_config_revision().await;
     state.reload_plugins().await;
     state.persist_config().await;
+    // Enabling the uncontained shell is the single most dangerous setting in
+    // the product; it gets a row that says who and when.
+    audit(&state, &audit_actor(&state, &headers), "privileged_shell",
+        if payload.enabled { "enabled" } else { "disabled" }, "");
     Ok(Json(serde_json::json!({
         "allow_privileged_shell": payload.enabled,
         "warning": if payload.enabled {
@@ -7509,6 +7525,34 @@ pub async fn auth_setup(
     Ok(resp)
 }
 
+/// `GET /api/audit` - the recent audit trail (admin only).
+///
+/// Before this, a privileged change left no trace: `POST /api/accounts/:id`
+/// returned `{"status":"updated"}` and the question "why can this account run
+/// bash now?" was unanswerable after the fact (round-25 feature gap, wave 28).
+pub async fn list_audit(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database.".to_string())));
+    };
+    let entries = db
+        .list_audit(query.limit.unwrap_or(100), query.action.as_deref())
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    Ok(Json(serde_json::json!({
+        "entries": entries,
+        "cap": crate::accounts::AUDIT_LOG_CAP,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+    pub action: Option<String>,
+}
+
 /// `GET /api/accounts` - every account (admin only).
 pub async fn list_accounts(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(db) = state.db.as_ref() else {
@@ -7528,6 +7572,7 @@ pub struct CreateAccountRequest {
 /// `POST /api/accounts` - add an account (admin only).
 pub async fn create_account(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<CreateAccountRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(db) = state.db.as_ref() else {
@@ -7549,6 +7594,8 @@ pub async fn create_account(
     let account = db
         .create_account(&username, &hash, role)
         .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    audit(&state, &audit_actor(&state, &headers), "account_created", &username,
+        &format!("role={}", role.as_str()));
     Ok(Json(serde_json::json!({ "status": "created", "account": account_json(&account) })))
 }
 
@@ -7576,6 +7623,7 @@ pub struct UpdateAccountRequest {
 pub async fn update_account(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<UpdateAccountRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(db) = state.db.as_ref() else {
@@ -7627,6 +7675,12 @@ pub async fn update_account(
 
     db.update_account(&id, role, payload.disabled, hash.as_deref())
         .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let mut what: Vec<String> = Vec::new();
+    if payload.role.is_some() { what.push(format!("role={}", 
+        payload.role.as_deref().unwrap_or(""))); }
+    if payload.disabled.is_some() { what.push(format!("disabled={}", payload.disabled.unwrap())); }
+    if payload.password.is_some() { what.push("password_reset".to_string()); }
+    audit(&state, &audit_actor(&state, &headers), "account_updated", &id, &what.join(", "));
     Ok(Json(serde_json::json!({ "status": "updated" })))
 }
 
@@ -7667,6 +7721,7 @@ pub async fn delete_account(
             "You cannot delete the account you are signed in as.".to_string())));
     }
     db.delete_account(&id).map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    audit(&state, &audit_actor(&state, &headers), "account_deleted", &target.username, "");
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
@@ -7750,6 +7805,60 @@ pub struct ChangePasswordRequest {
 
 fn account_count(state: &AppState) -> usize {
     state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0)
+}
+
+/// Who is acting, for the audit trail.
+///
+/// The principal's LABEL, not its id: an audit row must still read after the
+/// account it describes has been deleted, which is exactly when the trail is most
+/// likely to be wanted. Best-effort by design - a failure to identify the actor
+/// must not undo the action being audited - so it falls back to `local`.
+fn audit_actor(state: &AppState, headers: &axum::http::HeaderMap) -> String {
+    current_principal(state, headers).label()
+}
+
+/// Write one audit row, best-effort.
+///
+/// The audit write is deliberately outside the action's own transaction: a
+/// failure to record must not roll back the change being recorded, and recording
+/// must not be able to fail the user's request.
+fn audit(state: &AppState, actor: &str, action: &str, target: &str, detail: &str) {
+    if let Some(db) = state.db.as_ref() {
+        let _ = db.append_audit(actor, action, target, detail);
+    }
+}
+
+/// A readable description of what a permission save changed.
+///
+/// The mode and the four group policies plus the per-tool rules are the whole
+/// policy; the audit row says which of them moved rather than dumping a JSON
+/// blob nobody reads a week later. Bounded, so a save with hundreds of rules
+/// cannot produce an unbounded row.
+fn collect_permission_changes(
+    rules_applied: &[(String, String)],
+    effective: &(
+        String,
+        String,
+        String,
+        String,
+        String,
+        std::collections::HashMap<String, crate::config::PermissionLevel>,
+    ),
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (tool, level) in rules_applied {
+        parts.push(format!("{tool}={level}"));
+    }
+    if parts.len() > 32 {
+        parts.truncate(32);
+        parts.push("...".to_string());
+    }
+    let mode = effective.0.clone();
+    let mut out = format!("mode={mode}");
+    if !parts.is_empty() {
+        out.push_str(&format!(" rules=[{}]", parts.join(", ")));
+    }
+    out
 }
 
 /// The account shape the API returns. Always explicitly free of the hash: a

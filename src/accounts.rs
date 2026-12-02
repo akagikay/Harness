@@ -388,6 +388,37 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// One audit entry, as stored and as returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+/// How many audit rows are kept. Oldest-first eviction, so the trail is a
+/// sliding window rather than a disk leak.
+pub const AUDIT_LOG_CAP: i64 = 5000;
+
+/// Write one audit row.
+///
+/// The actor is the principal's label rather than its id, so the entry survives
+/// the account being deleted. `detail` is written as it arrives and is bounded by
+/// the caller; a caller that forwards user input into it must bound it first.
+pub fn audit_event(actor: &str, action: &str, target: &str, detail: &str) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        actor: actor.to_string(),
+        action: action.to_string(),
+        target: target.to_string(),
+        detail: detail.to_string(),
+        created_at: now_iso(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

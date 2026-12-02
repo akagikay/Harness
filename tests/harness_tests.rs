@@ -9261,6 +9261,135 @@ async fn test_web_ui_states_the_real_reason_for_a_refusal() {
     srv.abort();
 }
 
+/// A privileged change must leave an audit row saying who did what.
+///
+/// Before this, `POST /api/accounts/:id` returned a bare status word and left no
+/// trace, so "why can this account run bash now?" was unanswerable after the
+/// fact. The trail is also itself privileged: it names which accounts changed
+/// what, so a viewer must not be able to read it.
+#[tokio::test]
+async fn test_privileged_changes_leave_an_audit_trail() {
+    let mut state = AppState::new(HarnessConfig::default());
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
+    db.create_account("admin", &hash, deepseek_harness_rs::accounts::AccountRole::Admin)
+        .unwrap();
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap()
+    });
+    let base = format!("http://{}", addr);
+
+    let admin_token = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "bootstrap-pass-1"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A viewer to prove the trail itself is privileged.
+    reqwest::Client::new()
+        .post(format!("{base}/api/accounts"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({"username": "vera", "password": "viewer-pass-123", "role": "viewer"}))
+        .send()
+        .await
+        .unwrap();
+    let vera_token = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "vera", "password": "viewer-pass-123"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Do each auditable thing once.
+    let victim = reqwest::Client::new()
+        .post(format!("{base}/api/accounts"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({"username": "bob", "password": "operator-pass-1", "role": "operator"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let post = |path: &str, body: Value| {
+        reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&body)
+            .send()
+    };
+    assert_eq!(post("/api/security/token", json!({"token": "a-rotated-token"})).await.unwrap().status(), 200);
+    assert_eq!(post("/api/security/privileged-shell", json!({"enabled": true})).await.unwrap().status(), 200);
+    assert_eq!(post("/api/security/permissions", json!({"mode": "autonomous"})).await.unwrap().status(), 200);
+    assert_eq!(
+        post(&format!("/api/accounts/{victim}"), json!({"role": "viewer"})).await.unwrap().status(),
+        200
+    );
+
+    // The trail records all of it, newest first.
+    let audit = reqwest::Client::new()
+        .get(format!("{base}/api/audit"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit.status(), 200);
+    let body = audit.json::<Value>().await.unwrap();
+    let entries = body["entries"].as_array().unwrap();
+    let actions: Vec<&str> = entries.iter().filter_map(|e| e["action"].as_str()).collect();
+    for expected in [
+        "account_created",
+        "account_updated",
+        "permissions_changed",
+        "privileged_shell",
+        "auth_token_rotated",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "{expected} must leave an audit row (got {actions:?})"
+        );
+    }
+    // Every row names the actor, and the cap is reported so a UI can bound it.
+    for e in entries {
+        assert!(!e["actor"].as_str().unwrap_or_default().is_empty());
+        assert!(e["created_at"].is_string());
+    }
+    assert_eq!(body["cap"], json!(deepseek_harness_rs::accounts::AUDIT_LOG_CAP));
+
+    // And the trail is itself admin-only.
+    let code = reqwest::Client::new()
+        .get(format!("{base}/api/audit"))
+        .header("Authorization", format!("Bearer {vera_token}"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(code, 403, "a viewer must not be able to read the audit trail");
+
+    srv.abort();
+}
+
 /// A user must be able to change their OWN password, without being an admin.
 ///
 /// The admin table could reset anyone's password - and that revoked every
