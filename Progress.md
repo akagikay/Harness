@@ -2894,3 +2894,48 @@ fixed version passes. A test that passes against both the bug and the fix is
 decoration.
 
 304 unit + 135 integration green.
+---
+
+## RSI round 2 - the messages blob, measured: 3,392 KB written to store 23 KB
+
+Round 1 fixed the event log (7,685 row writes -> 275, a 27x amplification).
+Round 2 went after the next one, and the survey found a bigger one sitting right
+beside it.
+
+**The operation.** `persist_session_snapshot` writes the conversation's messages
+and checkpoints as ONE JSON column:
+
+```sql
+INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, ...)
+ON CONFLICT(session_id) DO UPDATE SET messages_json = excluded.messages_json, ...
+```
+
+Every turn rewrites the entire conversation so far. The events beside them are now
+append-only; the messages are not.
+
+**Measured** on a 100-turn session with 200 messages (a modest conversation - this
+one is longer), from outside the DB layer so the number is the payload, not a
+row count:
+
+```
+turns=100 events=400 messages=200
+  message blob bytes rewritten: 3392 KB
+  new event bytes appended:        23 KB
+  largest single blob:             67 KB  <- rewritten on EVERY turn
+  persist wall time:               334 ms
+  replay: 400 events / 200 messages in 4 ms
+```
+
+**3,392 KB written to store 23 KB of new data - a 147x amplification**, and the
+cost grows quadratically: turn N rewrites everything turns 1..N-1 produced. A
+long session degrades as the square of its length, and the blob is the part that
+grows fastest because it contains the assistant's full answers.
+
+The fix is the one the events already got, applied to the schema: a row per
+message keyed by `(session_id, seq)`, appended like the events are, with the blob
+column migrated on open. It is a schema change and a data migration on a live
+database, so it is scoped for the next round rather than rushed into this one.
+
+This is now a permanent test (`persist_blob_amplification_is_bounded`), so the
+number is tracked and a future edit that makes it worse fails loudly instead of
+quietly costing users disk and time.

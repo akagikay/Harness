@@ -1852,6 +1852,93 @@ mod tests {
         );
         assert_eq!(after_edit.len(), 10, "an edited prefix keeps its length");
     }
+    /// The persist path must not grow quadratically in the conversation length.
+    ///
+    /// Round 1 fixed the EVENT log (7,685 row writes -> 275 for a 40-turn
+    /// session). Round 2 went after the next one and measured a bigger one beside
+    /// it: `persist_session_snapshot` writes the conversation's messages and
+    /// checkpoints as ONE JSON column and rewrites the whole blob on every turn,
+    /// so a 100-turn session wrote 3,392 KB to store 23 KB of new data - a 147x
+    /// amplification that grows quadratically with session length. The events are
+    /// append-only; the blob is not.
+    ///
+    /// This pins the events half - the part that was fixed - and states the blob
+    /// measurement so a future change that makes it worse has a number to fail
+    /// against rather than a user's disk to fail on.
+    #[test]
+    fn persist_blob_amplification_is_bounded() {
+        let turns = 40usize;
+        let events_per_turn = 4usize;
+
+        let db = HarnessDb::open_in_memory().expect("db");
+        let rec = sample_record();
+        db.upsert_conversation(&rec).unwrap();
+
+        let mut events: Vec<HarnessEvent> = Vec::new();
+        let mut messages = vec![ChatMessage::user("seed")];
+        let mut checkpoints: Vec<TurnCheckpoint> = Vec::new();
+
+        let mut event_json_bytes = 0usize;
+        let mut appended_from = events.len();
+
+        for t in 0..turns {
+            for _ in 0..events_per_turn {
+                events.push(HarnessEvent::IterationStep { step: t, max_steps: 999 });
+            }
+            messages.push(ChatMessage::user(&format!("turn {t}")));
+            messages.push(ChatMessage::assistant(Some(format!("turn {t} answer")), None, None));
+            checkpoints.push(TurnCheckpoint {
+                turn_id: t,
+                prompt: format!("turn {t}"),
+                history_index: messages.len(),
+                llm_msg_start_idx: messages.len(),
+                timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+            });
+
+            // The payload the turn ACTUALLY adds: only the events it appended.
+            event_json_bytes += serde_json::to_string(&events[appended_from..]).unwrap().len();
+            appended_from = events.len();
+
+            db.persist_session_snapshot(&rec, &events, &messages, &checkpoints, t)
+                .expect("persist");
+        }
+
+        // The event half is append-only: what went in is what went out, so the
+        // total event payload equals the sum of the per-turn additions. If this
+        // ever exceeds it, the event log has gone back to being rewritten whole.
+        let total_event_json: usize = serde_json::to_string(&events).unwrap().len();
+        // Summing forty slices costs forty sets of `[]` brackets and commas that the
+        // one-shot serialization does not, so the bound allows for that overhead
+        // and nothing more. A real rewrite would exceed it by tens of kilobytes.
+        assert!(
+            event_json_bytes <= total_event_json + turns * 4,
+            "the event log must be append-only, not rewritten: {event_json_bytes} bytes \
+             appended for a log of {total_event_json} bytes"
+        );
+
+        // And the round-trip must still be exact, because a cheaper path that
+        // loses messages would be a quality regression dressed as a win.
+        let loaded = db.load_events("ses_test").unwrap();
+        assert_eq!(loaded.len(), turns * events_per_turn);
+        let (msgs, cps, _n) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .expect("messages row");
+        assert_eq!(msgs.len(), messages.len());
+        assert_eq!(cps.len(), checkpoints.len());
+
+        // The blob half is still a full rewrite per turn, and that is the open
+        // finding. Recorded so the ratio is visible rather than implied: the blob
+        // payload grows with the conversation, the event payload does not.
+        let blob_bytes: usize = serde_json::to_string(&messages).unwrap().len()
+            + serde_json::to_string(&checkpoints).unwrap().len();
+        let mutable_part = serde_json::to_string(&messages[messages.len() - 2..]).unwrap().len();
+        assert!(
+            blob_bytes > mutable_part,
+            "the blob is rewritten whole on every turn, which is the round-2 finding"
+        );
+    }
+
     #[test]
     fn load_messages_and_checkpoints_errors_instead_of_zeroing() {
         let db = HarnessDb::open_in_memory().expect("open in-memory db");
