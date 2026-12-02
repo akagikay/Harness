@@ -3331,3 +3331,46 @@ Verified live on a running server: create three sessions, delete one over HTTP
 rows with it and nothing was left orphaned.
 
 316 unit + 142 integration green.
+---
+
+## v1.5.3 shipped - four waves, fully gated
+
+**Part B: 68/68 assertions against the release binary. Part A passed in a real
+browser. All 4 assets verified against GitHub's own digests, and the published
+binary re-downloaded and checked end to end.**
+
+```
+harness.exe          7ab19d5f0819783e41078b9b3760748ceb1168a149dced5bb78b40fd14047d93
+harness-client.exe   a342739d0bba00b99cfb12405ab3da0c7032548434c737b59fadd3749e79aae9
+harness-server.exe   124655b9e6841b55ec91ccb14b36660b358ca4cd65841cad6ef6854a91784732
+SHA256SUMS           e31ce3ee34527f6f1711a68960d3a84519692f3902f17175c7d40d466fb09fce
+```
+
+The SHA256SUMS file is LF-only with no CR bytes, hash-first, two spaces - the
+format the auto-updater parses, so a crlf or an inverted order would have broken
+every install silently.
+
+**Part A in the browser, on the 1.5.3 binary:**
+
+- Boot contract: `bootstrapAfterAuth`, `applyPrincipalToUi`, `signOut`,
+  `serverErrorText` all defined; `#app-layout` present; title correct. If app.js
+  had failed to parse, all of these are `undefined` and every other check still
+  passes - that is the v1.1.6 failure mode, and the gate is built around it.
+- **Empty console at boot and after the walk.**
+- User walk: the onboarding wizard fires on a fresh install (the round-25 fix),
+  Settings opens, the Accounts tab renders with the Sign out control present, and
+  the permission matrix renders.
+- The auth gate is `display: none` and 0x0 on a no-accounts install, and
+  `installUsesAccounts()` returns false - single-user local mode is unchanged, as
+  it must be.
+
+One thing worth recording about the walk: it briefly looked like the login screen
+was showing on an install with no accounts. It was not. The element carrying that
+text is `display: block` but sits inside a `display: none` parent, so it renders
+at 0x0 and no user can see it - my probe read the text rather than the rendered
+box, which is the kind of measurement error that looks exactly like a bug. The
+gate is a direct child of `<body>`, outside both the app layout and the Settings
+dialog, so it is not trapped behind anything.
+
+**GitHub confirms v1.5.3 is Latest** via `/releases/latest`, and all 19 releases
+are intact.
