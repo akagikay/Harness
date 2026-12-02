@@ -74,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/login", post(handlers::auth_login))
         .route("/api/auth/logout", post(handlers::auth_logout))
         .route("/api/auth/me", get(handlers::auth_me))
+        .route("/api/auth/password", post(handlers::change_own_password))
         .route("/api/accounts", get(handlers::list_accounts).post(handlers::create_account))
         .route(
             "/api/accounts/:id",

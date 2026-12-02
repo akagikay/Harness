@@ -7672,6 +7672,82 @@ pub async fn delete_account(
 
 // --- helpers shared by the account handlers --------------------------------
 
+/// `POST /api/auth/password` - change the SIGNED-IN account's own password.
+///
+/// This was the most obvious hole in the account system: an admin could reset
+/// anyone's password, but a user could not change their own. That matters because
+/// the admin reset path revokes every session (round-24 P2-2), so the only way a
+/// user could rotate a compromised password themselves was to ask an
+/// administrator to do it and be signed out everywhere as a result.
+///
+/// The current password is required, so a stolen session token alone cannot
+/// rotate the credential and lock the real owner out. After the change every
+/// OTHER session is dropped (the same revocation the admin path performs) and the
+/// caller is handed a fresh one, so they are not forced to log in again.
+pub async fn change_own_password(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string())));
+    };
+    let Some(tok) = session_token_from_headers(&headers) else {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "Sign in to change your password.".to_string())));
+    };
+    let Some(account) = db.find_account_by_session_token(&tok).ok().flatten() else {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "Sign in to change your password.".to_string())));
+    };
+    let Some(stored_hash) = db.find_account_by_username(&account.username).ok().flatten().map(|(_, h)| h) else {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "Could not verify the current password.".to_string())));
+    };
+    if !crate::accounts::verify_password(&payload.current_password, &stored_hash) {
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+            "The current password is not correct.".to_string())));
+    }
+    crate::accounts::validate_password(&payload.new_password)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+    // Revokes every session this account owns - the caller's included - which is
+    // exactly what a password rotation must do.
+    db.update_account(&account.id, None, None, Some(&crate::accounts::hash_password(&payload.new_password).map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?))
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+
+    // Re-issue for the caller so a self-service password change does not log
+    // them out of the tab they just used.
+    let token = crate::accounts::generate_session_token();
+    let digest = crate::accounts::session_token_digest(&token);
+    db.create_session(&account.id, &digest, crate::accounts::SESSION_TTL_SECS)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let _ = db.touch_account_login(&account.id);
+
+    let mut resp = Json(serde_json::json!({
+        "status": "changed",
+        "token": token,
+        "note": "Your password has been changed. Every other session has been signed out.",
+    }))
+    .into_response();
+    let cookie = format!(
+        "harness_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        token,
+        crate::accounts::SESSION_TTL_SECS
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
 fn account_count(state: &AppState) -> usize {
     state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0)
 }

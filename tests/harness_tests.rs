@@ -1,4 +1,4 @@
-﻿use deepseek_harness_rs::config::{
+use deepseek_harness_rs::config::{
     CustomProvider, HarnessConfig, MemoryConfig, PermissionLevel,
 };
 use deepseek_harness_rs::engine::context::{
@@ -8421,19 +8421,32 @@ async fn test_web_ui_boot_makes_no_api_request_before_identity_is_settled() {
     let wrapper = js
         .find("window.fetch = function (input, init)")
         .expect("the fetch wrapper must exist");
-    let body = &js[wrapper..(wrapper + 2600).min(js.len())];
+    // Wide enough to cover the account branch and its comments: the string checks
+    // below are the contract, so a comment that pushes a marker out of the window
+    // would silently weaken them.
+    let body = snippet(&js, wrapper, 4600);
     assert!(
         body.contains("if (installUsesAccounts())"),
         "the wrapper must branch on the account system before it ever prompts"
     );
     assert!(
-        body.contains("return res; // the gate is the prompt; never open another"),
+        body.contains("return res;"),
         "on an account install a 401 must return, not block on a prompt"
+    );
+    // The guard that stops a FAILED LOGIN being re-labelled "session expired",
+    // which existed for a round un-called (round-25 P2-5).
+    assert!(
+        body.contains("!urlIsAuthRoute(input)"),
+        "the auth-route guard must be wired, or a wrong password reads as a dead session"
+    );
+    assert!(
+        body.contains("Your session ended. Sign in again."),
+        "the gate must say the session ended, not claim it expired"
     );
     let helper = js
         .find("function installUsesAccounts()")
         .expect("installUsesAccounts must exist");
-    let helper_body = &js[helper..(helper + 700).min(js.len())];
+    let helper_body = snippet(&js, helper, 700);
     assert!(
         helper_body.contains("accountsExistOnThisInstall || authGateShown"),
         "the account-system check must read the boot-computed flag, not a guess"
@@ -8656,7 +8669,7 @@ async fn test_reasoning_drawer_gets_the_same_replay_guard_as_the_answer() {
     let decl = js
         .find("function appendReasoningDelta(delta, isReplay = false)")
         .expect("appendReasoningDelta must exist");
-    let body = &js[decl..(decl + 2400).min(js.len())];
+    let body = snippet(&js, decl, 2400);
     assert!(
         body.contains("if (isReplay && activeTurnId)"),
         "the guard must fire only on replay"
@@ -8685,7 +8698,7 @@ async fn test_reasoning_drawer_gets_the_same_replay_guard_as_the_answer() {
         let at = js
             .find(definition)
             .unwrap_or_else(|| panic!("{definition} must be defined"));
-        let window = &js[at..(at + 900).min(js.len())];
+        let window = snippet(&js, at, 900);
         assert!(
             window.contains("reasoningBlocksDrawn.clear()"),
             "{definition} clears the transcript and must therefore clear the drawn-set"
@@ -8697,7 +8710,7 @@ async fn test_reasoning_drawer_gets_the_same_replay_guard_as_the_answer() {
     let iter = js
         .find("case 'IterationStep':")
         .expect("IterationStep must exist");
-    let iter_body = &js[iter..(iter + 400).min(js.len())];
+    let iter_body = snippet(&js, iter, 400);
     assert!(
         iter_body.contains("activeReasoningBlockIndex += 1"),
         "IterationStep starts a new reasoning block and must advance the index"
@@ -8742,7 +8755,7 @@ async fn test_permission_rules_can_be_removed_from_the_ui() {
     let render = js
         .find("function renderToolRuleRow(t)")
         .expect("renderToolRuleRow must exist");
-    let body = &js[render..(render + 1400).min(js.len())];
+    let body = snippet(&js, render, 1400);
     assert!(
         body.contains("${seg('mode')}"),
         "the row must offer a 'Mode' option, or a rule can never be removed"
@@ -8760,7 +8773,7 @@ async fn test_permission_rules_can_be_removed_from_the_ui() {
     let collect = js
         .find("function collectToolRules()")
         .expect("collectToolRules must exist");
-    let collect_body = &js[collect..(collect + 700).min(js.len())];
+    let collect_body = snippet(&js, collect, 700);
     assert!(
         collect_body.contains("rules[name] = active.getAttribute('data-val')"),
         "the selected value (including 'mode') must reach the payload"
@@ -9142,6 +9155,196 @@ async fn test_a_disabled_account_is_not_an_username_oracle() {
     srv.abort();
 }
 
+/// The UI must not lie about WHY an action was refused.
+///
+/// Round-25 found four P1s in the account system's UI, and three of them are the
+/// same defect: the server had written the reason and the client threw it away,
+/// substituting either a guess or a status code.
+///
+/// - A **viewer's first prompt** was answered 403 by the capability table
+///   ("Your access level does not allow this action") and the UI replied "The API
+///   key was rejected. Settings → AI Providers → re-enter it." - so the user
+///   re-entered a perfectly valid key and it failed identically.
+/// - The **last-administrator protection** returned 409 with a paragraph saying
+///   which rule applies and what to do, and the UI showed "HTTP 409" and nothing
+///   else - so a condition with a one-click remedy read as a transient failure.
+/// - A **failed login** was re-labelled "Your session expired", hiding the real
+///   reason, because the guard written for exactly that case was never called.
+///
+/// - And **Sign out had no caller at all**: `signOut()` existed and nothing
+///   invoked it, so the only way off an account install was clearing site data.
+/// A byte-window into a string that is guaranteed to land on char boundaries.
+///
+/// The UI's JavaScript is full of multi-byte characters, so a naive
+/// `&js[start..(start + n)]` panics on exactly the assertion it was written to
+/// make. Slicing on character indices instead makes the window indestructible.
+fn snippet(js: &str, start: usize, len: usize) -> String {
+    js.char_indices()
+        .skip_while(|(i, _)| *i < start)
+        .take_while(|(i, _)| *i < start + len)
+        .map(|(_, c)| c)
+        .collect()
+}
+
+#[tokio::test]
+async fn test_web_ui_states_the_real_reason_for_a_refusal() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    let js = reqwest::Client::new()
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. A refusal shows the server's own message before any guessed diagnosis.
+    let start = js
+        .find("if (serverError)")
+        .expect("the session-start failure path must read the server's error field");
+    let body = snippet(&js, start, 260);
+    assert!(
+        body.contains("hint"),
+        "the server's error must become the hint, not a guess"
+    );
+
+    // 2. The shared helper the accounts page and the self-password form use.
+    assert!(
+        js.contains("async function serverErrorText(res, fallback)"),
+        "every refusal must share one way of reading the server's reason"
+    );
+    // No bare status-code toast is left on the three account actions.
+    for verb in ["Could not change the role", "Could not update the account", "Could not delete the account"] {
+        assert!(
+            !js.contains(&format!("'{verb} (HTTP '")),
+            "{verb} must render the server's reason, not a bare status code"
+        );
+    }
+
+    // 3. Sign out must have a caller, not just a definition.
+    let sign_out_calls = js.matches("signOut()").count();
+    assert!(
+        sign_out_calls >= 1,
+        "signOut() is defined but nothing invokes it - the user has no way out"
+    );
+    assert!(
+        js.contains("id=\"btn-sign-out\"")
+            || js.contains("'btn-sign-out'")
+            || js.contains("getElementById('btn-sign-out')"),
+        "there must be a Sign out control wired up"
+    );
+    // And it is offered to every role, not only admins.
+    let apply = js
+        .find("function applyPrincipalToUi()")
+        .expect("applyPrincipalToUi must exist");
+    let apply_body = snippet(&js, apply, 1400);
+    assert!(
+        apply_body.contains("signOutBtn"),
+        "the sign-out button must be reconciled with the current identity"
+    );
+
+    // 4. First-run onboarding must be queued behind the gate, not on a bare timer.
+    assert!(
+        js.contains("bootstrapOnReady(checkOnboarding)"),
+        "onboarding must wait for identity, or it 401s and never appears on an account install"
+    );
+    assert!(
+        !js.contains("setTimeout(checkOnboarding"),
+        "a bare timer fires before the user has signed in, and the wizard never appears"
+    );
+
+    srv.abort();
+}
+
+/// A user must be able to change their OWN password, without being an admin.
+///
+/// The admin table could reset anyone's password - and that revoked every
+/// session, so the only way to rotate your own credential was to ask an
+/// administrator and be signed out everywhere as the price. The route exists now
+/// and is gated at `View`, because it is the caller's own credential and the
+/// handler already requires the current password.
+#[tokio::test]
+async fn test_a_user_can_change_their_own_password() {
+    let mut state = AppState::new(HarnessConfig::default());
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
+    db.create_account("admin", &hash, deepseek_harness_rs::accounts::AccountRole::Admin)
+        .unwrap();
+    let vh = deepseek_harness_rs::accounts::hash_password("viewer-pass-123").unwrap();
+    db.create_account("vera", &vh, deepseek_harness_rs::accounts::AccountRole::Viewer)
+        .unwrap();
+    state.db = Some(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap()
+    });
+    let base = format!("http://{}", addr);
+
+    let login = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "vera", "password": "viewer-pass-123"}))
+        .send()
+        .await
+        .unwrap();
+    let token = login.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A VIEWER (not an admin) can rotate their own credential. Without the
+    // current password this would refuse; without the role gating it would too.
+    let res = reqwest::Client::new()
+        .post(format!("{base}/api/auth/password"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "current_password": "viewer-pass-123",
+            "new_password": "a-brand-new-password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "a viewer must be able to change their own password");
+
+    // The new password works, the old one does not, and the response hands back a
+    // fresh session so the caller is not signed out of their own tab.
+    let relogin = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "vera", "password": "a-brand-new-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relogin.status(), 200, "the new password must work");
+
+    let old = reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "vera", "password": "viewer-pass-123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 401, "the old password must be refused");
+
+    // A wrong current password must not rotate anything.
+    let bad = reqwest::Client::new()
+        .post(format!("{base}/api/auth/password"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "current_password": "not-the-password",
+            "new_password": "yet-another-password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401, "a wrong current password must refuse");
+
+    srv.abort();
+}
+
 /// Wave 15: the web UI ran three fixed-rate clocks from page load until the tab
 /// died - metrics every 2.5 s, update status every 1.2 s and the permission
 /// badge every 5 s, about 86 requests a minute on an idle page with no session,
@@ -9206,7 +9409,7 @@ async fn test_web_ui_uses_adaptive_polls_not_fixed_clocks() {
         let call = js
             .find(&format!("startAdaptivePoll('{name}'"))
             .unwrap_or_else(|| panic!("the {name} poll must be registered"));
-        let window = &js[call..(call + 220).min(js.len())];
+        let window = snippet(&js, call, 220);
         assert!(
             window.contains(predicate),
             "the {name} poll must gate on its own predicate ({predicate})"

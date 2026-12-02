@@ -2988,3 +2988,75 @@ here, so the append-only path is genuinely taking the boundary into account.
 
 305 unit + 138 integration green, including the round-trip assertions on every
 shape the migration has to handle.
+---
+
+## Round 25 - the UI was discarding the server's reasons
+
+A second critic pass, one at a time. It found **four P1s**, and the pattern across
+them is the same defect wearing different clothes: **the server had written the
+reason and the client threw it away.**
+
+### P1-1 — there was no Sign out button anywhere
+
+`signOut()` existed, was correct, and **had no caller**. Not in the top bar, the
+sidebar, the More popover, or the accounts page. Closing the tab left a 30-day
+`HttpOnly` cookie and a `localStorage` token both valid, on a possibly shared
+machine. It is the one control a login system must have, and every route beneath
+it already worked - the endpoint, the cookie clear, the revocation. Now there is
+a Sign out button on the Accounts page, visible to every role (a viewer must be
+able to leave too), with a confirm when a session is still running.
+
+### P1-2 — a viewer's first prompt blamed the API key
+
+`route_capability` gates `POST /api/sessions` at `RunAgent`, so a viewer gets
+403 *"Your access level does not allow this action (run_agent required)"*. The UI
+replied **"The API key was rejected. Settings → AI Providers → re-enter it."** —
+so the user opened Settings, re-entered a perfectly valid key, and it failed
+identically. The server knew the cause and wrote it in one sentence.
+
+Now the server's `error` field is read first and rendered verbatim; the guessed
+diagnoses are only the fallback, and the 401/403 hint says "your access level"
+rather than blaming the key.
+
+### P1-3 — the last-admin protection arrived as "HTTP 409"
+
+The server returns a paragraph: *"This is the last administrator. Promote another
+account to admin first - otherwise nobody could administer this installation."*
+The UI showed `Could not change the role (HTTP 409).` with that discarded, so a
+condition with a one-click remedy read as a transient failure. All three account
+actions now render the server's reason through one shared helper.
+
+### P1-4 — first-run onboarding never fired on an account install
+
+The wizard is the highest-leverage onboarding moment in the product - it is what
+gets a provider configured - and `setTimeout(checkOnboarding, 900)` fired before
+the person had typed a username. `checkOnboarding` calls `/api/onboarding`, gets a
+401, and returns silently. So a brand-new admin landed in a fully-rendered app
+with no provider and no prompt to configure one. On a no-accounts install the same
+timer worked, so the two install types diverged invisibly. It is now queued
+through `bootstrapOnReady`, which runs it the moment the user signs in.
+
+### P2-5 — a guard written for exactly this and never called
+
+`urlIsAuthRoute` existed solely so that a *failed login* would not be re-labelled
+"Your session expired" while the user was still typing their password - and
+`grep` returned exactly one hit: its own definition. Now it is wired, and the
+message says "Your session ended" rather than claiming a cause the server
+deliberately cannot distinguish.
+
+### Also, from the same review
+
+**A user can now change their own password** (`POST /api/auth/password`), which
+closes the gap the critic called out as the account system's most conspicuous
+hole: the admin reset was the only path, and it signed you out everywhere as the
+price. The new route requires the current password, revokes every *other*
+session, and hands back a fresh one so you stay signed in. Plus CSS for the
+`pinned` badge, which rendered in the tool name's own bold style and so read as
+part of the name.
+
+Verified live: the viewer's 403 now carries the server's real sentence; the
+self-password change works, refuses a wrong current password, and leaves the new
+one valid and the old one dead; the 409 carries its paragraph; onboarding is
+queued with no bare timer.
+
+305 unit + 140 integration green.

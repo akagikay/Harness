@@ -4355,6 +4355,25 @@ select.form-input {
     color: var(--accent-red, #ef4444);
     border-color: color-mix(in srgb, var(--accent-red, #ef4444) 40%, transparent);
 }
+
+/* The "pinned" marker in the per-tool permission matrix. It used to render in
+   the tool name's own bold style, so it read as part of the name rather than as
+   the status it is - and it is the only signal separating "a rule is deciding
+   this" from "the mode is deciding this" (round-25 P3-8). */
+.perm-pinned-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    font-size: 0.62rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--accent-amber, #e3b341);
+    background: color-mix(in srgb, var(--accent-amber, #e3b341) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-amber, #e3b341) 34%, transparent);
+    border-radius: 999px;
+    vertical-align: middle;
+}
 .configured-providers-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
 .provider-card-item { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: #161722; border: 1px solid var(--border-card); border-radius: 10px; }
 .provider-card-item:hover { border-color: var(--border-hover); background: #191a26; }

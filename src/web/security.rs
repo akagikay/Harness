@@ -403,6 +403,12 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // they are already signed into.
         "/api/auth/me" => Some(View),
         "/api/auth/logout" => Some(View),
+        // Changing the SIGNED-IN account's own password is not a settings change
+        // and not an account-administration action - it is the caller's own
+        // credential, and it already requires the current password inside the
+        // handler. Gating it at `ManageSettings` would make it admin-only, which
+        // was the whole point of the feature.
+        "/api/auth/password" => Some(View),
         "/api/onboarding" => Some(View),
         "/api/server/info" => Some(View),
         "/api/server/runs" if read => Some(View),

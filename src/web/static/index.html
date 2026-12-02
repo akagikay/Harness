@@ -978,11 +978,46 @@
                     <section class="settings-page hidden" id="settings-page-accounts">
                         <div class="settings-page-header">
                             <h4>Accounts & Access</h4>
-                            <button type="button" class="btn-primary" id="btn-add-account">+ Add Account</button>
+                            <div class="editor-save-group">
+                                <!-- Sign out is the one control a login system must
+                                     always have, and it had no caller anywhere in the
+                                     app: `signOut()` existed and nothing invoked it, so
+                                     the only way off an account install was to clear
+                                     site data by hand (round-25 P1-1). It is visible
+                                     to every role, not just admins - a viewer must be
+                                     able to sign out too. -->
+                                <button type="button" class="btn-secondary" id="btn-sign-out">Sign out</button>
+                                <button type="button" class="btn-primary" id="btn-add-account">+ Add Account</button>
+                            </div>
                         </div>
                         <div class="settings-toggles-row" id="accounts-identity-row">
                             <span class="form-hint" id="accounts-identity">Determining who you are&hellip;</span>
+                            <span class="form-hint" id="accounts-signedin-as"></span>
                         </div>
+                        <!-- Changing your own password. The admin table could already
+                             reset anyone's password - and that revoked every session,
+                             so the only way to rotate your own credential was to ask an
+                             administrator and be signed out everywhere. Now a user can
+                             do it, and it requires the current password so a stolen
+                             token alone cannot lock the real owner out. -->
+                        <div class="form-grid" id="accounts-self-form">
+                            <div class="form-group">
+                                <label for="acct-cur-password">Current password</label>
+                                <input type="password" id="acct-cur-password" class="form-input" autocomplete="current-password">
+                            </div>
+                            <div class="form-group">
+                                <label for="acct-new-password">New password</label>
+                                <input type="password" id="acct-new-password" class="form-input" autocomplete="new-password">
+                            </div>
+                            <div class="form-group">
+                                <label for="acct-confirm-password">Confirm new password</label>
+                                <input type="password" id="acct-confirm-password" class="form-input" autocomplete="new-password">
+                            </div>
+                            <div class="form-group">
+                                <button type="button" class="btn-primary" id="btn-change-password">Change my password</button>
+                            </div>
+                        </div>
+                        <div class="provider-test-status hidden" id="accounts-status" role="status"></div>
                         <div class="form-grid" id="accounts-add-form">
                             <div class="form-group">
                                 <label for="acct-new-username">Username</label>
@@ -1008,7 +1043,6 @@
                                 <button type="button" class="btn-primary" id="btn-create-account">Create account</button>
                             </div>
                         </div>
-                        <div class="provider-test-status hidden" id="accounts-status" role="status"></div>
                         <div class="settings-pref-list" id="accounts-list"></div>
                         <div class="settings-warning-card" id="accounts-modes-card" role="note">
                             <strong>What the levels mean.</strong> <strong>Viewer</strong> can look at sessions, history and files but cannot run the agent or change anything. <strong>Operator</strong> runs the agent, manages tools, skills, automations and projects, and answers permission prompts - but cannot change machine settings or manage accounts. <strong>Admin</strong> can do everything, including creating accounts. Your existing API token works as an operator, so scripts and the CLI keep working.

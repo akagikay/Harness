@@ -580,13 +580,20 @@ window.fetch = function (input, init) {
             // DOM + localStorage, so it is correct even during the earliest boot
             // requests, before `initAuthGate` has finished its own fetch.
             if (installUsesAccounts()) {
-                if (harnessSessionToken()) {
+                // NOT an auth route: a 401 here means the session died. The auth
+                // routes must be excluded, because a failed login is the user's
+                // own credentials being refused - and re-labelling that "session
+                // expired" hid the real message entirely. This guard was written
+                // for exactly this case and then never called (round-25 P2-5).
+                if (harnessSessionToken() && !urlIsAuthRoute(input)) {
                     localStorage.removeItem(SESSION_KEY);
                     currentPrincipal = null;
                     showAuthGate(true);
-                    setAuthGateMessage('Your session expired. Sign in again.', 'error');
+                    setAuthGateMessage('Your session ended. Sign in again.', 'error');
                 }
-                return res; // the gate is the prompt; never open another
+                // Whether or not a token was cleared, never open a second prompt
+                // on top of the gate.
+                return res;
             }
             if (promptForHarnessToken()) {
                 // Rebuild the request so the freshly entered token is actually sent.
@@ -602,6 +609,28 @@ window.fetch = function (input, init) {
 function urlIsAuthRoute(input) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
     return url.indexOf('/api/auth/') !== -1;
+}
+
+/// The server's own error sentence from a failed response, or a line with the
+/// status code when there is none.
+///
+/// The app's one error shape is `{"error": "..."}`, so this reads the reason the
+/// server actually gave instead of synthesising a guess. Used everywhere a
+/// refusal reaches the user (round-25 P1-2/P1-3).
+async function serverErrorText(res, fallback) {
+    try {
+        const parsed = await res.json();
+        if (parsed && parsed.error && String(parsed.error).trim()) {
+            return String(parsed.error);
+        }
+    } catch (_) {
+        // Not JSON: try plain text before giving up on the reason.
+        try {
+            const raw = (await res.text() || '').trim();
+            if (raw) return raw;
+        } catch (_) {}
+    }
+    return `${fallback} (HTTP ${res.status}).`;
 }
 // EventSource cannot send headers, and that used to force the session token into
 // the URL - so every `GET /api/sessions/*/events` line in a proxy access log, HAR
@@ -807,6 +836,20 @@ async function refreshPrincipal() {
 /// admin, and everything a lower level may not do is disabled rather than
 /// hidden, so the UI never lies about why a control is unavailable.
 function applyPrincipalToUi() {
+    // The self-service password form and Sign out only make sense for a real
+    // account. The static API token has no password to change and no session to
+    // end, so showing them would be a control that cannot work.
+    const isAccount = !!(currentPrincipal && currentPrincipal.is_account);
+    const selfForm = document.getElementById('accounts-self-form');
+    if (selfForm) selfForm.classList.toggle('hidden', !isAccount);
+    const signOutBtn = document.getElementById('btn-sign-out');
+    if (signOutBtn) signOutBtn.classList.toggle('hidden', !isAccount);
+    const asLabel = document.getElementById('accounts-signedin-as');
+    if (asLabel) {
+        asLabel.textContent = isAccount && currentPrincipal.username
+            ? `Signed in as ${currentPrincipal.username}.`
+            : '';
+    }
     const nav = document.getElementById('settings-nav-accounts');
     if (nav) nav.classList.toggle('hidden', !canDo('manage_accounts'));
     const ident = document.getElementById('accounts-identity');
@@ -919,6 +962,61 @@ function bindAccountUi() {
         nav.dataset.bound = '1';
         nav.addEventListener('click', () => { if (canDo('manage_accounts')) loadAccountsList(); });
     }
+
+    // Sign out, and change your own password. The first is the control a login
+    // system must have and never had (round-25 P1-1); the second closes the
+    // self-service gap that made the admin reset the only way to rotate a
+    // credential - which signed you out everywhere as the price.
+    const btnSignOut = document.getElementById('btn-sign-out');
+    if (btnSignOut && !btnSignOut.dataset.bound) {
+        btnSignOut.dataset.bound = '1';
+        btnSignOut.addEventListener('click', () => {
+            const running = typeof isMainSessionRunning !== 'undefined' && isMainSessionRunning;
+            if (running && !window.confirm('A session is still running. Sign out anyway?')) return;
+            signOut();
+        });
+    }
+    const btnChangePw = document.getElementById('btn-change-password');
+    if (btnChangePw && !btnChangePw.dataset.bound) {
+        btnChangePw.dataset.bound = '1';
+        btnChangePw.addEventListener('click', async () => {
+            const status = document.getElementById('accounts-status');
+            const cur = document.getElementById('acct-cur-password').value;
+            const np = document.getElementById('acct-new-password').value;
+            const cp = document.getElementById('acct-confirm-password').value;
+            if (!cur || !np) {
+                if (status) { status.textContent = 'Enter your current and new passwords.'; status.classList.remove('hidden'); status.classList.add('error'); }
+                return;
+            }
+            if (np !== cp) {
+                if (status) { status.textContent = 'The two new passwords do not match.'; status.classList.remove('hidden'); status.classList.add('error'); }
+                return;
+            }
+            btnChangePw.disabled = true;
+            try {
+                const res = await fetch('/api/auth/password', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ current_password: cur, new_password: np })
+                });
+                if (!res.ok) {
+                    if (status) { status.textContent = await serverErrorText(res, 'Could not change the password'); status.classList.remove('hidden'); status.classList.add('error'); }
+                    return;
+                }
+                const data = await res.json();
+                if (status) { status.textContent = 'Password changed. Every other session has been signed out.'; status.classList.remove('hidden'); status.classList.remove('error'); }
+                document.getElementById('acct-cur-password').value = '';
+                document.getElementById('acct-new-password').value = '';
+                document.getElementById('acct-confirm-password').value = '';
+                if (data.token) localStorage.setItem(SESSION_KEY, data.token);
+                showToast('Password changed. Other sessions were signed out.', 'success');
+            } catch (e) {
+                if (status) { status.textContent = 'Error: ' + e.message; status.classList.remove('hidden'); status.classList.add('error'); }
+            } finally {
+                btnChangePw.disabled = false;
+            }
+        });
+    }
 }
 
 /// Render the account table. Role changes, disables and deletions each name
@@ -971,8 +1069,15 @@ async function loadAccountsList() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ role: roleSel.value })
             });
+            // A refusal must carry the SERVER's reason, not just its status code. The
+            // last-administrator protection returns 409 with a paragraph saying
+            // which rule applies and what to do instead; this used to show
+            // "Could not change the role (HTTP 409)." with the explanation
+            // discarded, so the user saw a transient-looking failure for a
+            // condition with a one-click remedy (round-25 P1-3).
+            const resErr = async (r, what) => showToast(`${what} — ${await serverErrorText(r)}`, 'error');
             if (res.ok) showToast(`${username} is now ${roleSel.value}.`, 'success');
-            else showToast('Could not change the role (HTTP ' + res.status + ').', 'error');
+            else await resErr(res, 'Could not change the role');
             loadAccountsList();
         });
         const disBtn = card.querySelector('[data-account-disable]');
@@ -984,14 +1089,14 @@ async function loadAccountsList() {
                 body: JSON.stringify({ disabled: disabling })
             });
             if (res.ok) { showToast(`${username} ${disabling ? 'disabled' : 'enabled'}. Disabling signs that account out everywhere.`, 'success'); loadAccountsList(); }
-            else showToast('Could not update the account (HTTP ' + res.status + ').', 'error');
+            else await resErr(res, 'Could not update the account');
         });
         const delBtn = card.querySelector('[data-account-delete]');
         if (delBtn) delBtn.addEventListener('click', async () => {
             if (!window.confirm(`Delete the account "${username}"? This cannot be undone.`)) return;
             const res = await fetch('/api/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
             if (res.ok) { showToast(`${username} deleted.`, 'success'); loadAccountsList(); }
-            else showToast('Could not delete (HTTP ' + res.status + ').', 'error');
+            else await resErr(res, 'Could not delete the account');
         });
     });
 }
@@ -6462,18 +6567,41 @@ async function submitPromptText(rawTask, clearInput = false) {
             if (!res.ok) {
                 // Name the fix, not just the failure: the most common cause is an
                 // unconfigured provider, and the user needs to know where to go.
+                //
+                // THE SERVER'S OWN MESSAGE COMES FIRST. This used to substitute a
+                // guessed diagnosis for whatever the server said, and the guess was
+                // wrong in the case that matters most: `route_capability` gates
+                // `POST /api/sessions` at `RunAgent`, so a VIEWER sending a message
+                // gets 403 "Your access level does not allow this action (run_agent
+                // required)" - and the UI replied "The API key was rejected.
+                // Settings → AI Providers → re-enter it." The user went to Settings,
+                // re-entered a perfectly valid key, and it failed identically
+                // (round-25 P1-2). The server already knows the cause and writes it
+                // in one sentence; throwing that away was the UI lying about WHY.
                 let detail = '';
+                let serverError = '';
                 try { detail = (await res.text()) || ''; } catch (_) {}
-                let hint = 'Check Settings → AI Providers for a valid API key and model.';
+                try {
+                    const parsed = JSON.parse(detail);
+                    serverError = parsed && parsed.error ? String(parsed.error) : '';
+                } catch (_) {}
                 const low = detail.toLowerCase();
-                if (low.includes('provider') || low.includes('api key') || low.includes('no model')) {
+                let hint;
+                if (serverError) {
+                    hint = serverError;
+                } else if (low.includes('provider') || low.includes('api key') || low.includes('no model')) {
                     hint = 'No API key or model configured. Settings → AI Providers → add a provider, then try again.';
                 } else if (low.includes('project')) {
                     hint = 'The selected project is missing or unusable. Pick another project in the sidebar.';
                 } else if (res.status === 429) {
                     hint = 'The model provider is rate-limiting this key. Wait a moment, or use another provider.';
                 } else if (res.status === 401 || res.status === 403) {
-                    hint = 'The API key was rejected. Settings → AI Providers → re-enter it.';
+                    // Distinguish "your role may not do this" from "your key is
+                    // bad". A 403 from the capability table is the former, and the
+                    // server says so.
+                    hint = 'Your access level does not allow this action. An administrator can change it in Settings → Accounts.';
+                } else {
+                    hint = 'Check Settings → AI Providers for a valid API key and model.';
                 }
                 throw new Error(`Could not start a session (HTTP ${res.status}). ${hint}`);
             }
@@ -14931,7 +15059,20 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
     // Run after the initial config load settles.
-    setTimeout(checkOnboarding, 900);
+    //
+    // THIS USED TO BE A BARE `setTimeout`, WHICH SILENTLY BROKE FIRST-RUN
+    // ONBOARDING ON EVERY ACCOUNT INSTALL. The wizard is the highest-leverage
+    // onboarding moment in the product - it is what gets a provider configured -
+    // and the timer fired 900 ms after load, before the person had typed a
+    // username and password. `checkOnboarding` calls `/api/onboarding`, gets a
+    // 401 (no session yet) and returns silently, so the wizard never appeared and
+    // a brand-new admin landed in a fully-rendered app with no provider and no
+    // prompt to configure one (round-25 P1-4). On a no-accounts install the same
+    // timer worked, so the two install types diverged invisibly.
+    //
+    // `bootstrapOnReady` queues it: a no-accounts install runs it immediately
+    // (unchanged), an account install runs it the moment the user signs in.
+    bootstrapOnReady(checkOnboarding);
 });
 // ==========================================================================
 // Browser context menu (right-click on file/folder rows)
