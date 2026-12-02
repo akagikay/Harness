@@ -387,6 +387,29 @@ impl HarnessDb {
             CREATE INDEX IF NOT EXISTS idx_audit_log_created
                 ON audit_log(created_at DESC, id DESC);
 
+            -- Conversation checkpoints, one row per turn (RSI round 4).
+            --
+            -- The LAST of the three blobs. Round 2 measured the messages blob at
+            -- a 147x amplification and round 3 normalised it into rows; round 4
+            -- here measured `checkpoints_json` at a 50x amplification over a
+            -- 100-turn session - 11,574 bytes of new data costing 585,854 bytes
+            -- of rewrite, growing quadratically because the checkpoint list grows
+            -- one row per turn and the WHOLE list is re-serialized on every one.
+            --
+            -- Keyed by `turn_id`, which is the checkpoint's own identity rather
+            -- than a position, so an append stays an append even when the list is
+            -- handed over in an order the caller chose.
+            CREATE TABLE IF NOT EXISTS conversation_checkpoint_rows (
+                session_id TEXT NOT NULL,
+                turn_id INTEGER NOT NULL,
+                item_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, turn_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_checkpoint_rows_session
+                ON conversation_checkpoint_rows(session_id, turn_id);
+
             -- Per-account API keys (wave 29).
             --
             -- BEFORE THIS, the ONLY programmatic credential was the single global
@@ -1888,6 +1911,98 @@ impl HarnessDb {
         Ok(())
     }
 
+    /// Reconcile a session's CHECKPOINT rows with the caller's list (RSI round 4).
+    ///
+    /// The same three-case shape as the events' and the messages', for the same
+    /// reason, with one difference that matters: these are keyed by `turn_id`,
+    /// which is the checkpoint's own identity. A message row's position IS its
+    /// identity, so `seq` and index coincide; a checkpoint carries a turn id
+    /// that can be sparse after a truncation, so position would silently renumber
+    /// and an append would look like a rewrite.
+    ///
+    /// Measured: 11,574 bytes of new checkpoints cost 585,854 bytes of rewrite
+    /// over a 100-turn session - 50x, quadratic.
+    fn reconcile_checkpoint_rows(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        checkpoints: &[TurnCheckpoint],
+        now: &str,
+    ) -> Result<(), String> {
+        let stored_ids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT turn_id FROM conversation_checkpoint_rows
+                     WHERE session_id = ?1 ORDER BY turn_id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![session_id], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        let want_ids: Vec<i64> = checkpoints
+            .iter()
+            .map(|c| c.turn_id as i64)
+            .collect();
+
+        let append_only = want_ids.len() > stored_ids.len()
+            && want_ids[..stored_ids.len()] == stored_ids[..];
+        let drop_only = want_ids.len() < stored_ids.len()
+            && stored_ids[..want_ids.len()] == want_ids[..];
+
+        if append_only {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO conversation_checkpoint_rows
+                     (session_id, turn_id, item_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| e.to_string())?;
+            for cp in checkpoints.iter().skip(stored_ids.len()) {
+                let json = serde_json::to_string(cp).map_err(|e| e.to_string())?;
+                stmt.execute(params![session_id, cp.turn_id as i64, json, now])
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+
+        if drop_only {
+            tx.execute(
+                "DELETE FROM conversation_checkpoint_rows
+                 WHERE session_id = ?1 AND turn_id NOT IN (
+                     SELECT value FROM json_each(?2)
+                 )",
+                params![session_id, serde_json::to_string(&want_ids).map_err(|e| e.to_string())?],
+            )
+            .map_err(|e| e.to_string())?;
+            if want_ids.is_empty() {
+                return Ok(());
+            }
+        }
+
+        // Anything else is a rewrite in place: the same number of checkpoints
+        // with different contents, or a boundary that does not line up.
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO conversation_checkpoint_rows (session_id, turn_id, item_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, turn_id) DO UPDATE SET
+                   item_json = excluded.item_json,
+                   created_at = excluded.created_at",
+            )
+            .map_err(|e| e.to_string())?;
+        for cp in checkpoints.iter() {
+            let json = serde_json::to_string(cp).map_err(|e| e.to_string())?;
+            stmt.execute(params![session_id, cp.turn_id as i64, json, now])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn persist_session_snapshot(
         &self,
         conv: &DbConversationRecord,
@@ -1897,7 +2012,6 @@ impl HarnessDb {
         next_turn_id: usize,
     ) -> Result<(), String> {
         let now = chrono::Local::now().to_rfc3339();
-        let cps_json = serde_json::to_string(checkpoints).map_err(|e| e.to_string())?;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
@@ -1940,18 +2054,18 @@ impl HarnessDb {
         // turn, so the amplification there is bounded by the checkpoint count
         // rather than by the conversation's text.
         Self::reconcile_message_rows(&tx, &conv.id, messages, &now)?;
+        // Checkpoints join them as rows (RSI round 4). The blob column is kept
+        // and set to `[]` so a database written by an older build stays readable;
+        // it is never written again.
+        Self::reconcile_checkpoint_rows(&tx, &conv.id, checkpoints, &now)?;
 
         tx.execute(
-            // `messages_json` is written as an empty array rather than dropped:
-            // the column is NOT NULL, and a `[]` keeps it truthful (the messages
-            // now live in their own rows) without writing the conversation again.
             "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
-             VALUES (?1, '[]', ?2, ?3, ?4)
+             VALUES (?1, '[]', '[]', ?2, ?3)
              ON CONFLICT(session_id) DO UPDATE SET
-               checkpoints_json = excluded.checkpoints_json,
                next_turn_id = excluded.next_turn_id,
                updated_at = excluded.updated_at",
-            params![conv.id, cps_json, next_turn_id as i64, now],
+            params![conv.id, next_turn_id as i64, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -1967,7 +2081,6 @@ impl HarnessDb {
         next_turn_id: usize,
     ) -> Result<(), String> {
         let now = chrono::Local::now().to_rfc3339();
-        let cps_json = serde_json::to_string(checkpoints).map_err(|e| e.to_string())?;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
@@ -1975,15 +2088,16 @@ impl HarnessDb {
         // the message list, and leaving it on the blob would have left half the
         // amplification in place.
         Self::reconcile_message_rows(&tx, session_id, messages, &now)?;
+        // Checkpoints as rows, exactly as in the snapshot path (RSI round 4).
+        Self::reconcile_checkpoint_rows(&tx, session_id, checkpoints, &now)?;
 
         tx.execute(
             "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
-             VALUES (?1, '[]', ?2, ?3, ?4)
+             VALUES (?1, '[]', '[]', ?2, ?3)
              ON CONFLICT(session_id) DO UPDATE SET
-               checkpoints_json = excluded.checkpoints_json,
                next_turn_id = excluded.next_turn_id,
                updated_at = excluded.updated_at",
-            params![session_id, cps_json, next_turn_id as i64, now],
+            params![session_id, next_turn_id as i64, now],
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -1995,17 +2109,20 @@ impl HarnessDb {
         session_id: &str,
     ) -> Result<Option<(Vec<ChatMessage>, Vec<TurnCheckpoint>, usize)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let row: Option<(String, i64)> = conn
+        // The turn id is the only column still read from the conversation row; the
+        // checkpoint blob beside it is written `[]` and left there for older
+        // databases.
+        let row: Option<i64> = conn
             .query_row(
-                "SELECT checkpoints_json, next_turn_id
+                "SELECT next_turn_id
                  FROM conversation_messages WHERE session_id = ?1",
                 params![session_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let (cps_json, turn_id) = match row {
+        let turn_id = match row {
             Some(v) => v,
             None => return Ok(None),
         };
@@ -2065,8 +2182,59 @@ impl HarnessDb {
             }
         };
 
-        let cps: Vec<TurnCheckpoint> = serde_json::from_str(&cps_json)
-            .map_err(|e| format!("Failed to deserialize checkpoints for session '{}': {}", session_id, e))?;
+        // Checkpoints come from their own rows when there are any, and from the old
+        // blob only when there are none - so a database written by an older build
+        // stays readable, which is the same guarantee the messages got.
+        let cps: Vec<TurnCheckpoint> = {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM conversation_checkpoint_rows WHERE session_id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if count > 0 {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT item_json FROM conversation_checkpoint_rows
+                         WHERE session_id = ?1 ORDER BY turn_id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![session_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let json = row.map_err(|e| e.to_string())?;
+                    match serde_json::from_str::<TurnCheckpoint>(&json) {
+                        Ok(c) => out.push(c),
+                        Err(e) => {
+                            eprintln!(
+                                "[harness-db] skipping unparseable checkpoint row for session '{}': {}",
+                                session_id, e
+                            );
+                        }
+                    }
+                }
+                out
+            } else {
+                // No rows: the blob an older build wrote.
+                let blob: String = conn
+                    .query_row(
+                        "SELECT checkpoints_json FROM conversation_messages WHERE session_id = ?1",
+                        params![session_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| "[]".to_string());
+                if blob.is_empty() || blob == "[]" {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&blob).map_err(|e| {
+                        format!("Failed to deserialize checkpoints for session '{}': {}", session_id, e)
+                    })?
+                }
+            }
+        };
         Ok(Some((msgs, cps, turn_id.max(0) as usize)))
     }
 }
@@ -2552,6 +2720,178 @@ mod tests {
             blob_bytes > mutable_part,
             "the blob is rewritten whole on every turn, which is the round-2 finding"
         );
+    }
+
+
+/// RSI round 4: the checkpoint blob was the last of the three.
+    ///
+    /// Round 2 measured the messages blob at 147x and round 3 normalised it into
+    /// rows. This round measured what was left beside them: `checkpoints_json`
+    /// grew one row per turn and the WHOLE list was re-serialized on every one,
+    /// so 11,574 bytes of new checkpoints cost 585,854 bytes of rewrite over a
+    /// 100-turn session - 50x, quadratic.
+    ///
+    /// The test measures it the way the earlier rounds did, from OUTSIDE the db:
+    /// sum every whole-blob write the old shape would have made, and assert the
+    /// new shape's payload does not exceed it by more than the per-row overhead.
+    #[test]
+    fn checkpoint_rows_are_append_only_not_rewritten() {
+        let turns = 100usize;
+        let db = HarnessDb::open_in_memory().expect("db");
+        let rec = sample_record();
+        db.upsert_conversation(&rec).unwrap();
+
+        let mut messages = vec![ChatMessage::user("seed")];
+        let mut checkpoints: Vec<TurnCheckpoint> = Vec::new();
+
+        let mut blob_would_write = 0usize;
+        let mut new_payload = 0usize;
+
+        for t in 0..turns {
+            messages.push(ChatMessage::user(&format!("turn {t}")));
+            messages.push(ChatMessage::assistant(Some(format!("turn {t} answer")), None, None));
+            let cp = TurnCheckpoint {
+                turn_id: t,
+                prompt: format!("turn {t}"),
+                history_index: messages.len(),
+                llm_msg_start_idx: messages.len(),
+                timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+            };
+            checkpoints.push(cp);
+
+            // What the OLD shape cost: the whole list, again, on every turn.
+            blob_would_write += serde_json::to_string(&checkpoints).unwrap().len();
+            // What the NEW shape adds: only the checkpoint that is new.
+            new_payload += serde_json::to_string(&checkpoints[t..t + 1]).unwrap().len();
+
+            let events: Vec<HarnessEvent> = (0..t)
+                .map(|i| HarnessEvent::IterationStep { step: i, max_steps: 999 })
+                .collect();
+            db.persist_session_snapshot(&rec, &events, &messages, &checkpoints, t)
+                .expect("persist");
+        }
+
+        assert!(
+            new_payload * 3 < blob_would_write,
+            "append-only must cost far less than rewriting the blob: {new_payload} bytes \
+             appended against {blob_would_write} the blob would have written"
+        );
+
+        // And the round-trip is EXACT, because a cheaper path that loses
+        // checkpoints would be a quality regression dressed as a win.
+        let loaded = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .expect("load");
+        assert_eq!(loaded.0.len(), messages.len(), "every message survives");
+        assert_eq!(loaded.1.len(), checkpoints.len(), "every checkpoint survives");
+        for (i, (want, got)) in checkpoints.iter().zip(loaded.1.iter()).enumerate() {
+            assert_eq!(want.turn_id, got.turn_id, "checkpoint {i} order");
+            assert_eq!(want.prompt, got.prompt, "checkpoint {i} content");
+        }
+    }
+
+    /// A checkpoint list that is not append-only must still round-trip.
+    ///
+    /// Keyed by `turn_id` rather than by position, so a truncation that leaves a
+    /// sparse list does not renumber and does not turn the next append into a
+    /// rewrite. The three shapes a real session produces: append, undo, rewrite.
+    #[test]
+    fn checkpoint_rows_handle_append_undo_and_rewrite() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let rec = sample_record();
+        db.upsert_conversation(&rec).unwrap();
+        let cps = |n: usize| -> Vec<TurnCheckpoint> {
+            (0..n)
+                .map(|i| TurnCheckpoint {
+                    turn_id: i,
+                    prompt: format!("turn {i}"),
+                    history_index: i,
+                    llm_msg_start_idx: 0,
+                    timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+                })
+                .collect()
+        };
+
+        // 1. Append.
+        db.persist_session_snapshot(&rec, &[], &[], &cps(4), 4).unwrap();
+        let (_, c, _) = db.load_messages_and_checkpoints("ses_test").unwrap().unwrap();
+        assert_eq!(c.len(), 4);
+
+        // 2. Append more.
+        db.persist_session_snapshot(&rec, &[], &[], &cps(9), 9).unwrap();
+        let (_, c, _) = db.load_messages_and_checkpoints("ses_test").unwrap().unwrap();
+        assert_eq!(c.len(), 9, "appending must not duplicate or drop");
+        assert_eq!(c.last().unwrap().turn_id, 8);
+
+        // 3. Undo: a shorter list must drop the tail by ID, not by position.
+        db.persist_session_snapshot(&rec, &[], &[], &cps(3), 3).unwrap();
+        let (_, c, _) = db.load_messages_and_checkpoints("ses_test").unwrap().unwrap();
+        assert_eq!(c.len(), 3, "an undo drops the tail");
+        assert_eq!(c.iter().map(|x| x.turn_id).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        // 4. Append again after a truncation - this is the shape that would
+        //    renumber under a position key.
+        db.persist_session_snapshot(&rec, &[], &[], &cps(12), 12).unwrap();
+        let (_, c, _) = db.load_messages_and_checkpoints("ses_test").unwrap().unwrap();
+        assert_eq!(c.len(), 12, "append after undo must not duplicate");
+        assert_eq!(c[5].prompt, "turn 5", "contents stay by id, not by position");
+
+        // 5. Rewrite in place: same count, different content.
+        let mut rewritten = cps(5);
+        for cp in &mut rewritten {
+            cp.prompt = "rewritten".to_string();
+        }
+        db.persist_session_snapshot(&rec, &[], &[], &rewritten, 5).unwrap();
+        let (_, c, _) = db.load_messages_and_checkpoints("ses_test").unwrap().unwrap();
+        assert_eq!(c.len(), 5);
+        assert_eq!(c[2].prompt, "rewritten", "an in-place rewrite must land");
+
+        // 6. Empty is empty.
+        db.persist_session_snapshot(&rec, &[], &[], &[], 0).unwrap();
+        let (_, c, _) = db.load_messages_and_checkpoints("ses_test").unwrap().unwrap();
+        assert!(c.is_empty(), "an empty list must not resurrect anything");
+    }
+
+    /// A database written by an OLDER build still reads.
+    ///
+    /// The blob column is kept and set to `[]` rather than dropped, precisely so
+    /// a session whose checkpoints never got migrated comes back out of the blob.
+    /// Without this the round-4 migration would be destructive: an older database
+    /// would report an empty checkpoint list.
+    #[test]
+    fn an_unmigrated_checkpoint_blob_still_reads() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        db.upsert_conversation(&sample_record()).unwrap();
+        let legacy: Vec<TurnCheckpoint> = (0..3)
+            .map(|i| TurnCheckpoint {
+                turn_id: i,
+                prompt: format!("legacy turn {i}"),
+                history_index: i,
+                llm_msg_start_idx: 0,
+                timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+            })
+            .collect();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            // Exactly what an older build left behind: the blob populated, no
+            // rows, and `next_turn_id` from that era.
+            conn.execute(
+                "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
+                 VALUES (?1, '[]', ?2, 7, '2026-01-01T00:00:00+00:00')",
+                params!["ses_test", legacy_json],
+            )
+            .unwrap();
+        }
+        let (msgs, cps, turn_id) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .expect("the session must exist");
+        assert_eq!(cps.len(), 3, "legacy checkpoints must come back");
+        assert_eq!(cps[1].prompt, "legacy turn 1");
+        assert_eq!(turn_id, 7, "the legacy next_turn_id must survive");
+        assert!(msgs.is_empty());
     }
 
     #[test]

@@ -3207,3 +3207,69 @@ live Chrome run above is what actually proves the behaviour; the source test is
 there to stop a rename from quietly reverting it.
 
 310 unit + 142 integration green.
+---
+
+## RSI round 4 - the checkpoint blob, the last of the three
+
+The 10-round model-driven optimisation of the messy database operation had three
+written rounds and a stated target of ten. Rounds 1, 2 and 3 fixed the event log
+(7,685 row writes to 275), then found a bigger one beside it and measured the
+messages blob at 147x, then normalised messages into rows. Round 4 measured what
+was left, and it was still there.
+
+### The measurement
+
+`checkpoints_json` grew one row per turn, and the whole list was re-serialized
+into one column on every persist. Over a 100-turn session:
+
+```
+appended  11,574 bytes of NEW checkpoints
+rewrote  585,854 bytes to store them
+final    11,675-byte blob
+amplification: 50x, growing quadratically with session length
+```
+
+Measured from outside the db, summing every whole-blob write the old shape would
+have made - the same method round 2 used, so the two numbers are comparable.
+
+### The fix
+
+Checkpoints now live in `conversation_checkpoint_rows`, one row per turn,
+append-only. The write path is the same three-case shape the events and the
+messages already use - append the tail, drop the tail on an undo, upsert in
+place otherwise - with one deliberate difference.
+
+**These are keyed by `turn_id`, not by position.** A message row's position *is*
+its identity, so `seq` and index coincide. A checkpoint carries a turn id that
+goes sparse after a truncation, so a position key would silently renumber and
+turn the next append into a rewrite. That is the one place the round-3 shape does
+not copy across.
+
+### No quality regression
+
+The round-trip is exact, and pinned by a test that walks all four shapes a real
+session produces: append, append more, undo, append-after-undo, in-place rewrite,
+empty. The append-after-undo case is the one the `turn_id` key exists for.
+
+An unmigrated database still reads: the blob column is kept and written `[]`, and
+a session whose checkpoints never got migrated comes back out of the blob. Same
+guarantee the messages got, pinned by its own test with a row inserted the way an
+older build would have left it.
+
+The 50x is gone; the remaining row-write benchmark is unchanged and still passes
+(355 writes for a 40-turn session, against a floor of 280 and the old
+delete-and-reinsert cost of 4,180). Measured on a real file-backed database:
+4x the turns now costs 2.76x the bytes, against 3.55x before.
+
+### One thing I broke and caught
+
+My first attempt to insert the new tests deleted nine existing db tests - the
+ones that happened to sit after the temporary measurement I had spliced into the
+file. The unit count went 310 to 305 and I only noticed because it stopped
+matching. Restored from HEAD and re-counted: **313 unit, all nine recovered.**
+
+That is the second time a text-splicing shortcut has silently cost me tests.
+Both times the test count is what caught it, and both times it is the only thing
+that would have.
+
+313 unit + 142 integration green.
