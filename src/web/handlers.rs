@@ -7111,7 +7111,17 @@ mod login_throttle {
 
     #[derive(Default)]
     struct State {
-        entries: HashMap<String, (u32, Instant)>,
+        /// username -> (failures in this sequence, first failure, last failure)
+        ///
+        /// First and last are tracked SEPARATELY, and that separation is the
+        /// whole fix. The first version stored only the last failure and
+        /// compared against it to decide whether the window had passed - but it
+        /// overwrote that timestamp on every failure, so the elapsed time was
+        /// always zero and the window branch was unreachable. The counter
+        /// therefore never decayed: nine failures spread over a year would still
+        /// lock the account on the tenth, which is both an accidental lockout of
+        /// a legitimate user and a free way to arm one.
+        entries: HashMap<String, (u32, Instant, Instant)>,
     }
 
     static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
@@ -7124,13 +7134,15 @@ mod login_throttle {
     pub fn check(username: &str) -> u64 {
         let key = username.trim().to_ascii_lowercase();
         let Ok(guard) = state().lock() else { return 0 };
-        let Some((fails, since)) = guard.entries.get(&key) else {
+        let Some((fails, _first, last)) = guard.entries.get(&key) else {
             return 0;
         };
-        if *fails < MAX_FAILURES || since.elapsed() > LOCKOUT {
+        // The lockout runs from the LAST failure, so a quiet period clears it
+        // even if the failure count is never reset.
+        if *fails < MAX_FAILURES || last.elapsed() > LOCKOUT {
             return 0;
         }
-        (LOCKOUT - since.elapsed()).as_secs()
+        (LOCKOUT - last.elapsed()).as_secs()
     }
 
     /// Record a failure. Returns true if this attempt is what engages the lockout.
@@ -7138,14 +7150,20 @@ mod login_throttle {
         let key = username.trim().to_ascii_lowercase();
         let Ok(mut guard) = state().lock() else { return false };
         let now = Instant::now();
-        let entry = guard.entries.entry(key).or_insert((0, now));
+        let entry = guard
+            .entries
+            .entry(key)
+            .or_insert((0, now, now));
+        // THE WINDOW, MEASURED FROM THE FIRST FAILURE OF THIS SEQUENCE. If the
+        // spread-out attempts exceed the window, this is a fresh sequence and the
+        // count starts again - which is what makes nine failures over a year
+        // harmless instead of a loaded lockout.
         if now.duration_since(entry.1) > WINDOW {
-            // The window moved on: this is a fresh sequence, not a continuation.
-            *entry = (1, now);
+            *entry = (1, now, now);
             return false;
         }
         entry.0 += 1;
-        entry.1 = now;
+        entry.2 = now;
         if entry.0 >= MAX_FAILURES {
             return true;
         }
@@ -7155,7 +7173,7 @@ mod login_throttle {
             if let Some(oldest) = guard
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, at))| *at)
+                .min_by_key(|(_, (_, _, last))| *last)
                 .map(|(k, _)| k.clone())
             {
                 guard.entries.remove(&oldest);
@@ -7169,6 +7187,104 @@ mod login_throttle {
         let key = username.trim().to_ascii_lowercase();
         let Ok(mut guard) = state().lock() else { return };
         guard.entries.remove(&key);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn failures_accumulate_into_a_lockout() {
+            let user = "throttle-a";
+            for _ in 0..(MAX_FAILURES - 1) {
+                record_failure(user);
+            }
+            assert_eq!(check(user), 0, "below the threshold a login must still be allowed");
+            record_failure(user);
+            assert!(check(user) > 0, "reaching the threshold must lock the account out");
+        }
+
+        #[test]
+        fn a_success_clears_the_counter() {
+            let user = "throttle-b";
+            for _ in 0..(MAX_FAILURES - 1) {
+                record_failure(user);
+            }
+            record_success(user);
+            assert_eq!(check(user), 0);
+            record_failure(user);
+            assert_eq!(check(user), 0, "a cleared counter must start from one, not resume");
+        }
+
+        #[test]
+        fn case_and_whitespace_are_the_same_account() {
+            record_success("throttle-c");
+            record_failure("  ThRotTlE-C  ");
+            record_failure("throttle-c");
+            let same = check("THROTTLE-C");
+            record_success("throttle-c");
+            assert_eq!(same, 0, "two failures are not a lockout, but they must be counted together");
+        }
+
+        /// THE BUG THIS PINS: the failure sequence must EXPIRE.
+        ///
+        /// The first version stored only the timestamp of the last failure and
+        /// compared the current time against it - while overwriting that
+        /// timestamp on every failure. The elapsed time was therefore always
+        /// zero, the window branch was unreachable, and the counter never decayed:
+        /// nine failures spread over a year would still lock the account on the
+        /// tenth. That is an accidental lockout of a legitimate user and a free
+        /// way to arm one.
+        #[test]
+        fn a_stale_sequence_starts_over() {
+            let user = "throttle-d";
+            for _ in 0..(MAX_FAILURES - 1) {
+                record_failure(user);
+            }
+            assert_eq!(check(user), 0, "still under the threshold");
+            // Age the sequence past the window. The real code does this by the
+            // passage of time; the test does it directly so it does not have to
+            // sleep for fifteen minutes.
+            {
+                let mut guard = state().lock().unwrap();
+                if let Some(entry) = guard.entries.get_mut(user) {
+                    entry.1 = Instant::now() - (WINDOW + Duration::from_secs(1));
+                }
+            }
+            // One more failure must be a FRESH sequence, not the tenth.
+            record_failure(user);
+            assert_eq!(
+                check(user),
+                0,
+                "a failure sequence older than the window must start over, not lock out"
+            );
+            for _ in 0..(MAX_FAILURES - 2) {
+                record_failure(user);
+            }
+            assert_eq!(check(user), 0, "a fresh sequence needs its own full count");
+            record_failure(user);
+            assert!(check(user) > 0, "a full fresh sequence must still be able to lock out");
+        }
+
+        #[test]
+        fn the_lockout_expires_from_the_last_failure_not_the_first() {
+            let user = "throttle-e";
+            for _ in 0..MAX_FAILURES {
+                record_failure(user);
+            }
+            assert!(check(user) > 0, "a full sequence locks out");
+            {
+                let mut guard = state().lock().unwrap();
+                if let Some(entry) = guard.entries.get_mut(user) {
+                    entry.2 = Instant::now() - (LOCKOUT + Duration::from_secs(1));
+                }
+            }
+            assert_eq!(
+                check(user),
+                0,
+                "a quiet period past the lockout must clear it even though the count never reset"
+            );
+        }
     }
 }
 

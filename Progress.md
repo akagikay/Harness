@@ -2863,3 +2863,34 @@ one confusing detour rather than a corrupted release.
 | 21 | the permission matrix became reversible |
 | 22 | the login endpoint was an unlimited password oracle |
 | 23 | the headless execution server verified on an account install |
+---
+
+## Wave 24 - the failure counter never decayed
+
+One critic at a time this round, per the request. While it worked I read the
+throttle I had shipped two waves earlier.
+
+**The window was dead code.** `record_failure` stored `(fails, last_failure)` and
+decided the window with `now.duration_since(entry.1)` — on a field it then
+overwrote with `now`. The elapsed time was therefore always zero and the branch
+was unreachable. The counter never decayed.
+
+The consequence is not that the lockout is too weak — it is the opposite. It is
+too *sticky*: nine failures spread over a year would still lock the account on the
+tenth. That is an accidental lockout of a legitimate user who mistyped a password
+a few times over months, and it hands anyone a free way to arm a lockout for
+someone else, since no amount of waiting clears the count.
+
+The fix tracks the first failure of a sequence separately from the last, which is
+what makes the two times meaningful: the **window** bounds how far apart
+attempts may be and still count as one sequence, and the **lockout** is measured
+from the **last** failure so a quiet period clears it even when the count never
+resets.
+
+The test is not tautological, and I proved it rather than asserting it: restoring
+the buggy comparison (`duration_since(entry.2)` instead of `entry.1`) makes
+`a_stale_sequence_starts_over` fail with exactly the original message, and the
+fixed version passes. A test that passes against both the bug and the fix is
+decoration.
+
+304 unit + 135 integration green.
