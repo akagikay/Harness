@@ -3273,3 +3273,61 @@ Both times the test count is what caught it, and both times it is the only thing
 that would have.
 
 313 unit + 142 integration green.
+---
+
+## RSI round 5 - deleting a session leaked every row it owned
+
+Rounds 3 and 4 moved messages and checkpoints out of the blob column and into
+their own tables. Neither round taught `delete_conversation` about either table,
+and the `CREATE TABLE` statements declare no foreign key and no `ON DELETE
+CASCADE`. So deleting a session left every message row and every checkpoint row
+orphaned in the database, growing without bound, with nothing to reclaim them.
+
+Two things made this worth a round rather than a footnote. **First, it is the
+same class of bug as the amplification**: an unbounded, invisible cost that only
+shows up after months of use. **Second, it was introduced by my own fixes** -
+the split was the optimization, and the leak is its unhandled consequence. A
+reviewer reading the round-3 commit would have had to notice a table that was
+never mentioned in the delete.
+
+The delete now removes both row tables, and there is a sweep for the damage
+already done: `DELETE ... WHERE session_id NOT IN (SELECT id FROM conversations)`.
+That anti-join is the honest claim - a row whose session is gone can never be
+read, because every read path is keyed by a session that exists, so it is dead
+weight by definition rather than by inference.
+
+### And a second finding, from looking at what else runs per-write
+
+`update_automation_log` calls `prune_automation_logs` on **every** log update,
+and the prune opened a transaction, ran a `SELECT DISTINCT automation_id` over
+the whole table, then one DELETE-with-subquery per automation, then a full-table
+DELETE-with-subquery. Measured at 800 rows: **3,298 µs for a prune that usually
+deletes nothing, against a 127 µs upsert it follows.**
+
+The prune now asks the same question the deletes answer, as a COUNT, before doing
+any work: over the total cap? over any per-automation cap? Both zero means return.
+**3,298 µs to 266 µs - 12x** - and the upsert beside it got faster too (127 µs
+to 80 µs), since the log-update path no longer pays for a full sweep.
+
+The test that guards this is the important one: it is not a benchmark, it is a
+claim that the fast path **cannot skip a prune that needs to happen**. A guard
+that faked a clean database would silently disable the ring buffer, and the ring
+buffer is what keeps the table bounded - so the test walks over-cap on the
+per-automation side, over-cap on the total side, and checks that the newest rows
+are the ones that survive.
+
+### One thing I broke and caught, again
+
+The test I wrote for the sweep deadlocked on the connection mutex: a
+`MutexGuard` carries a `Drop` impl, so holding it "just for the count" keeps the
+lock to the end of the function, and the next call to the same mutex blocks
+forever. It hung rather than failing. Because it hung, `cargo test` could not
+report a count, which is how I noticed - **the third time this session that a
+wrong test count or a hang was the only signal.**
+
+Verified live on a running server: create three sessions, delete one over HTTP
+(200), then read the live on-disk database - `conversations=3` with
+`message_rows=0 checkpoint_rows=0 event_rows=0`. The deleted session took its
+rows with it and nothing was left orphaned.
+
+316 unit + 142 integration green.

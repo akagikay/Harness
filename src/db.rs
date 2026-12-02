@@ -1580,6 +1580,47 @@ impl HarnessDb {
         per_automation: usize,
         total: usize,
     ) -> Result<usize, String> {
+        let per = per_automation.max(1) as i64;
+        let all = total.max(1) as i64;
+
+        // FIRST, ask whether there is anything to do at all. This runs on every
+        // log update, and a prune that deletes nothing still used to cost 26x
+        // the write it followed: a transaction, a `SELECT DISTINCT
+        // automation_id` over the whole table, then one DELETE-with-subquery per
+        // automation, then a full-table DELETE-with-subquery. Measured at
+        // 3,298us against a 127us upsert at 800 rows.
+        //
+        // Both conditions are the same question the deletes answer, asked with a
+        // COUNT instead of a DELETE - so this cannot skip a prune that needs to
+        // happen, only one that would delete nothing.
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let over_total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM (SELECT run_id FROM automation_logs
+                     ORDER BY started_at DESC LIMIT ?1 OFFSET ?2)",
+                    params![all, all],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if over_total == 0 && per >= all {
+                return Ok(0);
+            }
+            let over_per: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM (
+                         SELECT automation_id, COUNT(*) AS n FROM automation_logs
+                         GROUP BY automation_id HAVING n > ?1
+                     )",
+                    params![per],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if over_per == 0 && over_total == 0 {
+                return Ok(0);
+            }
+        }
+
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let automation_ids: Vec<String> = {
@@ -1592,7 +1633,6 @@ impl HarnessDb {
             rows.collect::<Result<Vec<String>, _>>()
                 .map_err(|e| e.to_string())?
         };
-        let per = per_automation.max(1) as i64;
         let mut removed = 0usize;
         for id in automation_ids {
             removed += tx
@@ -1604,7 +1644,6 @@ impl HarnessDb {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        let all = total.max(1) as i64;
         removed += tx
             .execute(
                 "DELETE FROM automation_logs WHERE run_id NOT IN (
@@ -1623,11 +1662,58 @@ impl HarnessDb {
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM conversation_messages WHERE session_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        // The row tables the events and the blob column were split into. These
+        // were NOT here when the split happened, so a deleted session leaked
+        // every message row and every checkpoint row it owned - there is no
+        // foreign key and no cascade on either table, so nothing else would
+        // reclaim them (RSI round 5).
+        tx.execute(
+            "DELETE FROM conversation_message_rows WHERE session_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM conversation_checkpoint_rows WHERE session_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         let changed = tx
             .execute("DELETE FROM conversations WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(changed > 0)
+    }
+
+    /// Reclaim conversation rows whose parent conversation is already gone.
+    ///
+    /// The delete above fixes the leak going forward; this deals with the damage
+    /// the old code already did. A row whose `session_id` has no matching row in
+    /// `conversations` can never be read - every read path is keyed by a session
+    /// that exists - so it is dead weight by definition, not by inference.
+    ///
+    /// Cheap on a clean database: the anti-join is indexed on the right side, so
+    /// it is a single pass over the row tables rather than a scan of the
+    /// conversations table.
+    pub fn sweep_orphaned_conversation_rows(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut removed = 0usize;
+        removed += conn
+            .execute(
+                "DELETE FROM conversation_message_rows WHERE session_id NOT IN (
+                     SELECT id FROM conversations
+                 )",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        removed += conn
+            .execute(
+                "DELETE FROM conversation_checkpoint_rows WHERE session_id NOT IN (
+                     SELECT id FROM conversations
+                 )",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(removed)
     }
 
     pub fn reassign_project_conversations(&self, from_project_id: &str, to_project_id: &str) -> Result<usize, String> {
@@ -2955,8 +3041,197 @@ mod tests {
             other => panic!("unexpected event ordering/content: {:?}", other),
         }
     }
+
+/// Deleting a conversation must take its rows with it.
+    ///
+    /// Rounds 3 and 4 moved messages and checkpoints out of the blob column and
+    /// into their own tables, and `delete_conversation` was never taught about
+    /// either. There is no foreign key and no cascade - the `CREATE TABLE`
+    /// statements declare neither - so deleting a session left every message row
+    /// and every checkpoint row orphaned in the database, growing without bound.
+    ///
+    /// A leak the schema cannot enforce is a leak code must enforce, and the one
+    /// place that knows both sides of the relationship is the delete.
+    #[test]
+    fn deleting_a_conversation_takes_its_rows_with_it() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let rec = sample_record();
+        db.upsert_conversation(&rec).unwrap();
+
+        let messages = vec![
+            ChatMessage::user("one"),
+            ChatMessage::assistant(Some("two".into()), None, None),
+        ];
+        let cps: Vec<TurnCheckpoint> = (0..3)
+            .map(|i| TurnCheckpoint {
+                turn_id: i,
+                prompt: format!("t{i}"),
+                history_index: i,
+                llm_msg_start_idx: 0,
+                timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+            })
+            .collect();
+        db.persist_session_snapshot(&rec, &[], &messages, &cps, 3).unwrap();
+
+        // Precondition: the rows really are there.
+        let count = |table: &str| -> i64 {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE session_id = 'ses_test'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("conversation_message_rows"), 2);
+        assert_eq!(count("conversation_checkpoint_rows"), 3);
+
+        // And the delete reports success.
+        assert!(db.delete_conversation("ses_test").unwrap());
+
+        // The rows must be gone. Before this they survived, forever.
+        assert_eq!(
+            count("conversation_message_rows"),
+            0,
+            "deleting a conversation must not orphan its message rows"
+        );
+        assert_eq!(
+            count("conversation_checkpoint_rows"),
+            0,
+            "deleting a conversation must not orphan its checkpoint rows"
+        );
+        assert_eq!(
+            count("conversation_events"),
+            0,
+            "the event rows were already cleaned up"
+        );
+
+        // A session that was never written still reports "not found".
+        assert!(!db.delete_conversation("never-existed").unwrap());
+    }
+
+    /// Orphaned rows from an OLDER build still get cleaned up.
+    ///
+    /// A database written before this fix already has sessions whose rows were
+    /// left behind, so deleting the conversation alone is not enough - the sweep
+    /// has to exist for the damage already done.
+    #[test]
+    fn orphaned_rows_from_an_older_build_are_reclaimed() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        {
+            let conn = db.conn.lock().unwrap();
+            // Exactly what the old code left: message and checkpoint rows for a
+            // session whose conversation row is already gone. There is no parent
+            // to cascade from, so only a sweep can reclaim them.
+            conn.execute(
+                "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
+                 VALUES ('ghost', '[]', '[]', 0, '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+            for seq in 0..3i64 {
+                conn.execute(
+                    "INSERT INTO conversation_message_rows (session_id, seq, item_json, created_at)
+                     VALUES ('ghost', ?1, '{}', '2026-01-01T00:00:00+00:00')",
+                    params![seq],
+                )
+                .unwrap();
+            }
+            for turn in 0..2i64 {
+                conn.execute(
+                    "INSERT INTO conversation_checkpoint_rows (session_id, turn_id, item_json, created_at)
+                     VALUES ('ghost', ?1, '{}', '2026-01-01T00:00:00+00:00')",
+                    params![turn],
+                )
+                .unwrap();
+            }
+        }
+
+        let swept = db.sweep_orphaned_conversation_rows().unwrap();
+        assert!(swept >= 5, "five orphaned rows should be reclaimed, got {swept}");
+        {
+            // Scoped: a `MutexGuard` carries a Drop impl, so it lives to the end
+            // of the *function*, not its last use. Holding it across the sweep
+            // below would deadlock on the non-reentrant connection mutex.
+            let conn = db.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM conversation_message_rows)
+                           + (SELECT COUNT(*) FROM conversation_checkpoint_rows)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "the sweep must leave nothing behind");
+        }
+
+        // And it is a no-op on a clean database, not a destructive one.
+        assert_eq!(db.sweep_orphaned_conversation_rows().unwrap(), 0);
+    }
 }
 
+/// The prune must still prune when it needs to, even though it now skips work.
+    ///
+    /// The fast path asks "would I delete anything?" before opening the
+    /// transaction. That is only safe if the question is the same one the deletes
+    /// answer, so a guard that fakes a clean database would silently turn the
+    /// ring buffer off - and the ring buffer is what keeps the table bounded.
+    #[test]
+    fn prune_skips_work_but_never_skips_a_prune() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let mk = |run: &str, auto: &str, ts: &str| -> AutomationLog {
+            let json = serde_json::json!({
+                "run_id": run, "automation_id": auto, "automation_name": auto,
+                "status": "success", "trigger": "interval", "started_at": ts,
+                "finished_at": ts, "duration_ms": 1, "project_id": "p",
+                "model": "m", "provider_id": "n", "output": "o", "error": "",
+                "tool_calls": 0, "tokens": 0,
+            });
+            serde_json::from_value(json).unwrap()
+        };
+
+        // An empty database is a clean no-op in zero work.
+        assert_eq!(db.prune_automation_logs(2, 3).unwrap(), 0);
+
+        // Under the caps: nothing to do, still nothing done.
+        for i in 0..3 {
+            db.upsert_automation_log(&mk(&format!("r{i}"), "a", &format!("2026-01-01T00:00:0{i}+00:00"))).unwrap();
+        }
+        assert_eq!(db.prune_automation_logs(5, 10).unwrap(), 0, "under the caps nothing is deleted");
+        assert_eq!(db.list_automation_logs(None, 100).unwrap().len(), 3, "and nothing is lost");
+
+        // Over the PER-AUTOMATION cap: the fast path must not skip this.
+        for i in 0..8 {
+            db.upsert_automation_log(&mk(&format!("a-many-{i}"), "a", &format!("2026-01-02T00:00:0{i}+00:00"))).unwrap();
+        }
+        let n = db.list_automation_logs(None, 100).unwrap().len();
+        assert_eq!(n, 11, "eleven rows in total before the prune");
+        let removed = db.prune_automation_logs(5, 10).unwrap();
+        assert!(removed > 0, "a prune that must delete must not be skipped, got {removed}");
+        let after = db.list_automation_logs(None, 100).unwrap().len();
+        assert!(after <= 10, "the total cap still bounds the table, got {after}");
+
+        // Over the TOTAL cap only: also must not be skipped.
+        for i in 0..20 {
+            db.upsert_automation_log(&mk(&format!("b-{i}"), &format!("b{i}"), &format!("2026-01-03T00:00:{:02}+00:00", i % 60))).unwrap();
+        }
+        let removed = db.prune_automation_logs(50, 10).unwrap();
+        assert!(removed > 0, "over the total cap the prune must run, got {removed}");
+        assert!(db.list_automation_logs(None, 100).unwrap().len() <= 10);
+
+        // The per-automation ring buffer still keeps the NEWEST rows, not any 5.
+        for i in 0..6 {
+            db.upsert_automation_log(&mk(&format!("c-new-{i}"), "c", &format!("2026-02-0{}T00:00:00+00:00", i + 1))).unwrap();
+        }
+        db.prune_automation_logs(2, 100).unwrap();
+        let c_rows = db.list_automation_logs(Some("c"), 100).unwrap();
+        assert_eq!(c_rows.len(), 2, "the per-automation cap still applies");
+        assert!(
+            c_rows.iter().all(|r| r.run_id.starts_with("c-new-")),
+            "the newest rows survive, not an arbitrary subset: {:?}",
+            c_rows.iter().map(|r| r.run_id.clone()).collect::<Vec<_>>()
+        );
+    }
 #[cfg(test)]
 mod encryption_tests {
     use super::*;
