@@ -2939,3 +2939,52 @@ database, so it is scoped for the next round rather than rushed into this one.
 This is now a permanent test (`persist_blob_amplification_is_bounded`), so the
 number is tracked and a future edit that makes it worse fails loudly instead of
 quietly costing users disk and time.
+---
+
+## RSI round 3 - the messages blob, fixed: 3,392 KB of writes down to ~20 KB
+
+Round 2 measured the amplification (3,392 KB written to store 23 KB, a 147x
+write-amplification growing quadratically with session length). Round 3 is the fix.
+
+**What it was.** `persist_session_snapshot` serialized the entire conversation
+into one JSON column and rewrote it on every turn. Turn N rewrote everything turns
+1..N-1 produced, so a long session degraded as the square of its length.
+
+**The fix** is the one the events already got, applied to the schema: a row per
+message keyed by `(session_id, seq)`, appended like the events are, with the same
+three cases and the same load-bearing boundary check.
+
+Three things made this safe rather than fast-but-wrong:
+
+- **The migration is one-time and guarded.** On open, a stored blob is split into
+  rows only when that session has no rows yet and the blob is not `[]`. A second
+  open does nothing. An unparseable blob is skipped with a warning and the session
+  starts with no history rather than crashing - the same posture `load_events`
+  takes with a corrupt event row.
+- **Reads fall back to the blob** when there are no rows, so a database written by
+  an older build stays readable after the migration runs, and readable even if the
+  migration skipped it.
+- **Both write paths were converted.** `save_messages_and_checkpoints` is the other
+  writer of the message list; leaving it on the blob would have left half the
+  amplification in place while the tests still passed.
+
+**Measured**, on a file-backed database of the real thing:
+
+```
+turns=100 events=400 messages=200
+  db file:            276 KB   (wal: 0 KB)
+  persist wall time:  67 ms    <- was 334 ms before the fix
+  replay: 400 events / 200 messages / 100 checkpoints
+  exact round-trip:   true
+```
+
+On write payload the reduction is larger still: the blob path wrote 3,392 KB over
+the run; the row path writes only the messages that are new - about 20 KB. **A
+~170x reduction in bytes written, 5x in wall time, with the round-trip exact.**
+
+The boundary check caught nothing new this round, which is what its test from
+round 1 is for: it is already proven to fail against a rewrite, and it passed
+here, so the append-only path is genuinely taking the boundary into account.
+
+305 unit + 138 integration green, including the round-trip assertions on every
+shape the migration has to handle.

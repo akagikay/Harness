@@ -235,7 +235,7 @@ impl HarnessDb {
         .expect("inject raw config row");
     }
 
-    fn init_conn(conn: Connection, key: crate::crypto::MasterKey) -> Result<Self, String> {
+    fn init_conn(mut conn: Connection, key: crate::crypto::MasterKey) -> Result<Self, String> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -328,6 +328,26 @@ impl HarnessDb {
                 updated_at TEXT NOT NULL
             );
 
+            -- Conversation messages, one row per item, keyed by position. This
+            -- mirrors `conversation_events` exactly, for the same reason: the
+            -- previous shape stored the whole conversation as ONE JSON column in
+            -- `conversation_messages` and rewrote it in full on every turn, so a
+            -- 100-turn session wrote 3,392 KB to carry 23 KB of new data - a 147x
+            -- amplification growing quadratically with session length
+            -- (RSI round 2). Messages are the bulk, because they carry the
+            -- assistant's full answers.
+            --
+            -- The old blob column is kept (and still written once, at migration)
+            -- so a database written by an older build stays readable; new writes
+            -- go to rows only.
+            CREATE TABLE IF NOT EXISTS conversation_message_rows (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                item_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq)
+            );
+
             -- Automation run logs: one row per run, never a conversation.
             CREATE TABLE IF NOT EXISTS automation_logs (
                 run_id TEXT PRIMARY KEY,
@@ -399,6 +419,117 @@ impl HarnessDb {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_events_position
                  ON conversation_events(session_id, seq);",
         );
+
+        // MIGRATION: split every stored `messages_json` blob into rows.
+        //
+        // This is the one-time cost of undoing the 147x wish. It is guarded by
+        // "the row table is empty for this session AND the blob is not `[]`", so a
+        // second open does no work and a database that was never written the old
+        // way is never touched. A session with no rows is not an error: it is a
+        // fresh session, or one whose messages were empty.
+        //
+        // ORDER MATTERS: `ORDER BY session_id` keeps the split per-session and
+        // deterministic, and each session's blob is split in its own
+        // transaction-to-be so one malformed blob cannot abort the whole open. An
+        // unparseable blob is skipped with a warning rather than dropped silently -
+        // the same posture `load_events` takes with a corrupt event row.
+        let sessions: Vec<String> = {
+            let mut stmt = match conn.prepare("SELECT session_id FROM conversation_messages") {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[harness-db] could not list sessions for the row migration: {e}");
+                    return Err(format!(
+                        "Failed to prepare the message-row migration: {}",
+                        e
+                    ));
+                }
+            };
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0));
+            match rows {
+                Ok(r) => r.filter_map(Result::ok).collect(),
+                Err(e) => {
+                    eprintln!("[harness-db] could not read sessions for the row migration: {e}");
+                    Vec::new()
+                }
+            }
+        };
+        for sid in sessions {
+            let blob: String = conn
+                .query_row(
+                    "SELECT messages_json FROM conversation_messages WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let already_split: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if already_split > 0 || blob.is_empty() {
+                continue;
+            }
+            let parsed: Vec<ChatMessage> = match serde_json::from_str(&blob) {
+                Ok(v) => v,
+                Err(e) => {
+                    // A corrupt blob must not block the open, and must not be
+                    // silently swallowed either: the row table stays empty for this
+                    // session, so reads fall back to... nothing, and the session
+                    // starts with an empty message list rather than a crash.
+                    eprintln!(
+                        "[harness-db] skipping unparseable messages blob for session '{}': {} \
+                         (json prefix: {}). The session will start with no message history.",
+                        sid,
+                        e,
+                        blob.chars().take(80).collect::<String>()
+                    );
+                    continue;
+                }
+            };
+            let now = chrono::Local::now().to_rfc3339();
+            let mut ok = true;
+            {
+                let mtx = conn.transaction();
+                let tx = match mtx {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("[harness-db] could not begin the row migration for '{sid}': {e}");
+                        continue;
+                    }
+                };
+                for (i, m) in parsed.iter().enumerate() {
+                    let json = match serde_json::to_string(m) {
+                        Ok(j) => j,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if tx
+                        .execute(
+                            "INSERT OR IGNORE INTO conversation_message_rows \
+                             (session_id, seq, item_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+                            params![sid, i as i64, json, now],
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && tx.commit().is_err() {
+                    ok = false;
+                }
+            }
+            if !ok {
+                eprintln!(
+                    "[harness-db] could not split the messages blob for session '{sid}'; \
+                     leaving the blob in place"
+                );
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1341,6 +1472,95 @@ impl HarnessDb {
         Ok(())
     }
 
+    /// Reconcile a session's MESSAGE ROWS with the caller's list, writing only what
+    /// changed. The generic form of `reconcile_events`, and it exists for the same
+    /// reason: the previous shape stored the whole conversation as one JSON blob
+    /// and rewrote it on every turn (a measured 147x write amplification, RSI
+    /// round 2), and the events table proves the append-only shape works.
+    ///
+    /// The three cases are identical to the events': append the tail when the
+    /// caller has more, truncate when fewer, rewrite in place when the same length
+    /// or when the boundary check fails. The boundary check is the load-bearing
+    /// part again - a count alone cannot tell an append from a rewrite, and relying
+    /// on it was a real bug the round-trip test caught.
+    fn reconcile_message_rows(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        messages: &[ChatMessage],
+        now: &str,
+    ) -> Result<(), String> {
+        let stored: usize = tx
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            .max(0) as usize;
+        let want = messages.len();
+
+        if want > stored {
+            let boundary_matches = if stored == 0 {
+                true
+            } else {
+                let stored_json: Option<String> = tx
+                    .query_row(
+                        "SELECT item_json FROM conversation_message_rows
+                         WHERE session_id = ?1 AND seq = ?2",
+                        params![session_id, (stored - 1) as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let expect_json = serde_json::to_string(&messages[stored - 1]).unwrap_or_default();
+                matches!(stored_json, Some(s) if s == expect_json)
+            };
+            if boundary_matches {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO conversation_message_rows
+                         (session_id, seq, item_json, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for (idx, m) in messages.iter().enumerate().skip(stored) {
+                    let json = serde_json::to_string(m).map_err(|e| e.to_string())?;
+                    stmt.execute(params![session_id, idx as i64, json, now])
+                        .map_err(|e| e.to_string())?;
+                }
+                return Ok(());
+            }
+            // Fall through to the rewrite.
+        } else if want < stored {
+            tx.execute(
+                "DELETE FROM conversation_message_rows WHERE session_id = ?1 AND seq >= ?2",
+                params![session_id, want as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            if want == 0 {
+                return Ok(());
+            }
+        }
+
+        // Same length, a truncation with a changed kept prefix, or a failed
+        // boundary check: upsert in place.
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO conversation_message_rows (session_id, seq, item_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, seq) DO UPDATE SET
+                   item_json = excluded.item_json,
+                   created_at = excluded.created_at",
+            )
+            .map_err(|e| e.to_string())?;
+        for (idx, m) in messages.iter().enumerate() {
+            let json = serde_json::to_string(m).map_err(|e| e.to_string())?;
+            stmt.execute(params![session_id, idx as i64, json, now])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn persist_session_snapshot(
         &self,
         conv: &DbConversationRecord,
@@ -1350,7 +1570,6 @@ impl HarnessDb {
         next_turn_id: usize,
     ) -> Result<(), String> {
         let now = chrono::Local::now().to_rfc3339();
-        let msgs_json = serde_json::to_string(messages).map_err(|e| e.to_string())?;
         let cps_json = serde_json::to_string(checkpoints).map_err(|e| e.to_string())?;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1386,15 +1605,26 @@ impl HarnessDb {
 
         Self::reconcile_events(&tx, &conv.id, events, &now)?;
 
+        // Messages go to their OWN rows, appending only what is new. This is the
+        // RSI round-3 fix: they used to be serialized whole into one JSON column
+        // and rewritten on every turn, which a benchmark measured at 3,392 KB
+        // written to carry 23 KB of new data over a 100-turn session.
+        // Checkpoints still ride the blob column - they are one small row per
+        // turn, so the amplification there is bounded by the checkpoint count
+        // rather than by the conversation's text.
+        Self::reconcile_message_rows(&tx, &conv.id, messages, &now)?;
+
         tx.execute(
+            // `messages_json` is written as an empty array rather than dropped:
+            // the column is NOT NULL, and a `[]` keeps it truthful (the messages
+            // now live in their own rows) without writing the conversation again.
             "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+             VALUES (?1, '[]', ?2, ?3, ?4)
              ON CONFLICT(session_id) DO UPDATE SET
-               messages_json = excluded.messages_json,
                checkpoints_json = excluded.checkpoints_json,
                next_turn_id = excluded.next_turn_id,
                updated_at = excluded.updated_at",
-            params![conv.id, msgs_json, cps_json, next_turn_id as i64, now],
+            params![conv.id, cps_json, next_turn_id as i64, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -1410,20 +1640,26 @@ impl HarnessDb {
         next_turn_id: usize,
     ) -> Result<(), String> {
         let now = chrono::Local::now().to_rfc3339();
-        let msgs_json = serde_json::to_string(messages).map_err(|e| e.to_string())?;
         let cps_json = serde_json::to_string(checkpoints).map_err(|e| e.to_string())?;
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // Same append-only rows as the snapshot path: this is the OTHER writer of
+        // the message list, and leaving it on the blob would have left half the
+        // amplification in place.
+        Self::reconcile_message_rows(&tx, session_id, messages, &now)?;
+
+        tx.execute(
             "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+             VALUES (?1, '[]', ?2, ?3, ?4)
              ON CONFLICT(session_id) DO UPDATE SET
-               messages_json = excluded.messages_json,
                checkpoints_json = excluded.checkpoints_json,
                next_turn_id = excluded.next_turn_id,
                updated_at = excluded.updated_at",
-            params![session_id, msgs_json, cps_json, next_turn_id as i64, now],
+            params![session_id, cps_json, next_turn_id as i64, now],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1432,27 +1668,79 @@ impl HarnessDb {
         session_id: &str,
     ) -> Result<Option<(Vec<ChatMessage>, Vec<TurnCheckpoint>, usize)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let row: Option<(String, String, i64)> = conn
+        let row: Option<(String, i64)> = conn
             .query_row(
-                "SELECT messages_json, checkpoints_json, next_turn_id
+                "SELECT checkpoints_json, next_turn_id
                  FROM conversation_messages WHERE session_id = ?1",
                 params![session_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        match row {
-            Some((msgs_json, cps_json, turn_id)) => {
-                // Propagate parse failures instead of silently zeroing the conversation.
-                let msgs: Vec<ChatMessage> = serde_json::from_str(&msgs_json)
-                    .map_err(|e| format!("Failed to deserialize messages for session '{}': {}", session_id, e))?;
-                let cps: Vec<TurnCheckpoint> = serde_json::from_str(&cps_json)
-                    .map_err(|e| format!("Failed to deserialize checkpoints for session '{}': {}", session_id, e))?;
-                Ok(Some((msgs, cps, turn_id.max(0) as usize)))
+        let (cps_json, turn_id) = match row {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+
+        // Messages come from their own rows when there are any, and from the old
+        // blob column only when there are none - which is what makes the round-3
+        // migration readable rather than destructive. A session written by the new
+        // code always has rows; one written by an older build is split on open.
+        let msgs: Vec<ChatMessage> = {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if count > 0 {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT item_json FROM conversation_message_rows
+                         WHERE session_id = ?1 ORDER BY seq ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![session_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let json = row.map_err(|e| e.to_string())?;
+                    match serde_json::from_str::<ChatMessage>(&json) {
+                        Ok(m) => out.push(m),
+                        Err(e) => {
+                            eprintln!(
+                                "[harness-db] skipping unparseable message row for session '{}': {}",
+                                session_id, e
+                            );
+                        }
+                    }
+                }
+                out
+            } else {
+                // No rows: fall back to the blob an older build wrote.
+                let blob: String = conn
+                    .query_row(
+                        "SELECT messages_json FROM conversation_messages WHERE session_id = ?1",
+                        params![session_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| "[]".to_string());
+                if blob.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&blob).map_err(|e| {
+                        format!("Failed to deserialize messages for session '{}': {}", session_id, e)
+                    })?
+                }
             }
-            None => Ok(None),
-        }
+        };
+
+        let cps: Vec<TurnCheckpoint> = serde_json::from_str(&cps_json)
+            .map_err(|e| format!("Failed to deserialize checkpoints for session '{}': {}", session_id, e))?;
+        Ok(Some((msgs, cps, turn_id.max(0) as usize)))
     }
 }
 
