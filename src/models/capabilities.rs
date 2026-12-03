@@ -250,23 +250,380 @@ fn has_delimited_token(s: &str, token: &str) -> bool {
 /// A guess is still the right number for the internal compaction budget, so it
 /// stays available through `infer_model_context_window`; this is what the API
 /// reports, and it is `None` whenever the answer is not a fact.
+///
+/// BOTH readers below (`reported_model_context_window` and
+/// `infer_known_model_context_window`) call `extract_reported_context_window`,
+/// so there is exactly one place that knows where a provider states a window.
 pub fn reported_model_context_window(api_item: Option<&Value>) -> Option<usize> {
-    let item = api_item?;
-    let candidates = [
-        item.get("context_length"),
-        item.get("max_context_length"),
-        item.get("context_window"),
-        item.get("max_model_len"),
-        item.get("input_token_limit"),
-        item.get("max_input_tokens"),
-        item.get("top_provider").and_then(|tp| tp.get("context_length")),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        if let Some(len) = parse_plausible_context_len(cand) {
+    api_item.and_then(extract_reported_context_window)
+}
+
+/// The keys a provider has used, at the TOP level of a `/v1/models` entry, to
+/// state a model's context window. Order is the precedence: it is the order the
+/// original flat-only reader used, and it must stay first so every existing
+/// answer is byte-for-byte the same.
+const FLAT_CONTEXT_KEYS: &[&str] = &[
+    "context_length",
+    "max_context_length",
+    "context_window",
+    "max_model_len",
+    "input_token_limit",
+    "max_input_tokens",
+];
+
+/// Objects providers nest metadata in. NVIDIA NIM's entries in particular carry
+/// `metadata` (and sometimes `model_info`, `capabilities`, ...), and the real
+/// window sits in there under a name the flat list above never looked at.
+const NESTED_CONTEXT_OBJECTS: &[&str] = &[
+    "metadata",
+    "model_info",
+    "provider",
+    "capabilities",
+    "spec",
+    "properties",
+];
+
+/// Extra spellings for the same idea, read INSIDE the nested objects and inside
+/// `limits`-style arrays. Never read at the top level: adding them to the flat
+/// list would risk changing answers that only ever had the flat keys to look at.
+const WIDE_CONTEXT_KEYS: &[&str] = &[
+    "max_sequence_length",
+    "max_seq_len",
+    "max_position_embeddings",
+    "context_size",
+    "max_context_tokens",
+    "inputTokenLimit",
+];
+
+/// Keys that hold an array of `{"key"|"name": ..., "value"|"maximum": ...}`
+/// limit descriptors. Looked for at the top level and inside every nested
+/// object above.
+const LIMITS_ARRAY_KEYS: &[&str] = &["limits", "limits_sequences", "quota"];
+
+/// Compare a JSON key against a known spelling, ignoring separators and case so
+/// `maxModelLen`, `max-model-len` and `max_model_len` all match one entry.
+fn key_matches_known(known: &str, actual: &str) -> bool {
+    if known == actual {
+        return true;
+    }
+    known.chars().filter(|c| *c != '_' && *c != '-').eq(actual.chars().filter(|c| *c != '_' && *c != '-'))
+}
+
+/// Read one `{key|name, value|maximum}` descriptor list, e.g. NVIDIA's
+/// `"limits": [{"key": "max_model_len", "value": 1048576}]`.
+fn context_from_limits_array(arr: &Value) -> Option<usize> {
+    let entries = arr.as_array()?;
+    for entry in entries.iter().filter_map(|e| e.as_object()) {
+        let key = entry
+            .get("key")
+            .and_then(|v| v.as_str())
+            .or_else(|| entry.get("name").and_then(|v| v.as_str()));
+        let value = entry.get("value").or_else(|| entry.get("maximum"));
+        let (key, value) = match (key, value) {
+            (Some(k), Some(v)) => (k, v),
+            _ => continue,
+        };
+        let wanted = WIDE_CONTEXT_KEYS
+            .iter()
+            .chain(FLAT_CONTEXT_KEYS.iter())
+            .any(|known| key_matches_known(known, key));
+        if !wanted {
+            continue;
+        }
+        if let Some(len) = parse_plausible_context_len(value) {
             return Some(len);
         }
     }
     None
+}
+
+/// Read a context window out of ONE object (top level, or a nested metadata
+/// object): flat keys first in their established order, then the widened
+/// spellings.
+fn context_from_object(obj: &Value) -> Option<usize> {
+    for key in FLAT_CONTEXT_KEYS.iter().chain(WIDE_CONTEXT_KEYS.iter()) {
+        if let Some(v) = obj.get(*key) {
+            if let Some(len) = parse_plausible_context_len(v) {
+                return Some(len);
+            }
+        }
+    }
+    None
+}
+
+/// The context window a provider actually stated, wherever it stated it.
+///
+/// Order, deliberately: the flat keys exactly as they were (so nothing that
+/// already worked changes), then the nested metadata objects, then
+/// `limits`-style arrays. NVIDIA NIM nests the real figure (`metadata.max_model_len`,
+/// `metadata.context_length`, `metadata.max_position_embeddings`,
+/// `metadata.max_sequence_length`, ...) and that figure must win over the
+/// family guess further down this file - a guess keyed on the substring
+/// "nemotron" is not a number the provider told us.
+///
+/// Every candidate still goes through `parse_plausible_context_len`, so an
+/// implausible value is skipped rather than accepted.
+fn extract_reported_context_window(item: &Value) -> Option<usize> {
+    // (a) The existing flat keys, in their existing order - and only the original
+    //     pairing of `top_provider.context_length` for the nested-`context_length`
+    //     provider shape.
+    if let Some(v) = item.get("top_provider").and_then(|tp| tp.get("context_length")) {
+        if let Some(len) = parse_plausible_context_len(v) {
+            return Some(len);
+        }
+    }
+    if let Some(len) = context_from_object(item) {
+        return Some(len);
+    }
+
+    // (b) Nested metadata objects.
+    for name in NESTED_CONTEXT_OBJECTS {
+        if let Some(nested) = item.get(*name) {
+            if let Some(len) = context_from_object(nested) {
+                return Some(len);
+            }
+        }
+    }
+
+    // (c) `limits`-style arrays, at the top level and inside those same objects.
+    for name in LIMITS_ARRAY_KEYS {
+        if let Some(arr) = item.get(*name) {
+            if let Some(len) = context_from_limits_array(arr) {
+                return Some(len);
+            }
+        }
+    }
+    for obj_name in NESTED_CONTEXT_OBJECTS {
+        if let Some(nested) = item.get(*obj_name) {
+            for name in LIMITS_ARRAY_KEYS {
+                if let Some(arr) = nested.get(*name) {
+                    if let Some(len) = context_from_limits_array(arr) {
+                        return Some(len);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// What a model is for: it can hold a turn (`Conversational`), it exists to
+/// serve other models (`Auxiliary` - embeddings, rankers, rerankers, ...), or
+/// nothing recognisable was said (`Unknown`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    Conversational,
+    Auxiliary,
+    Unknown,
+}
+
+/// Lowercase + drop separators, so `"nv-embed"`, `"nv_embed"` and `"nvEmbed"`
+/// compare alike.
+fn canonical_model_type(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn decoded_model_kind(raw: &str) -> ModelKind {
+    let canonical = canonical_model_type(raw);
+    if canonical.is_empty() {
+        return ModelKind::Unknown;
+    }
+    // Auxiliary first: `ranking-vlm` and `nv-embed` are NVIDIA's spellings for
+    // non-turn models even though they contain a conversational word.
+    if AUXILIARY_TYPE_TOKENS
+        .iter()
+        .any(|token| canonical.contains(token))
+    {
+        return ModelKind::Auxiliary;
+    }
+    if CONVERSATIONAL_TYPE_TOKENS
+        .iter()
+        .any(|token| canonical.contains(token))
+    {
+        return ModelKind::Conversational;
+    }
+    ModelKind::Unknown
+}
+
+/// NVIDIA's model-type vocabulary (`model_type` / `type` / nested equivalents).
+const AUXILIARY_TYPE_TOKENS: &[&str] = &["embed", "rank", "rerank", "retrieval", "grounding"];
+const CONVERSATIONAL_TYPE_TOKENS: &[&str] = &[
+    "chat", "vlm", "completion", "qa", "instruct", "llm", "code", "reasoning", "base",
+];
+
+/// `pipeline_tag` / `pipeline` spellings that mean "produces text for a caller".
+const CONVERSATIONAL_PIPELINE_TAGS: &[&str] = &[
+    "textgeneration",
+    "text2text",
+    "chat",
+    "completion",
+    "instruct",
+    "summarization",
+    "translation",
+    "conversational",
+];
+/// `pipeline_tag` / `pipeline` spellings that mean "scores or embeds for other
+/// models" (the embedding / reranking / classifying end of the catalogue).
+const AUXILIARY_PIPELINE_TAGS: &[&str] = &[
+    "featureextraction",
+    "sentencesimilarity",
+    "similarity",
+    "embedding",
+    "embed",
+    "ranking",
+    "rerank",
+    "classification",
+    "fillmask",
+    "masked",
+    "clustering",
+    "retrieval",
+];
+
+/// Where a provider may state a model's type, most specific first.
+fn declared_model_type_scopes(item: &Value) -> Vec<String> {
+    let mut scopes: Vec<String> = Vec::new();
+    for key in ["model_type", "type"] {
+        if let Some(v) = item.get(key) {
+            if let Some(s) = v.as_str() {
+                scopes.push(s.to_string());
+            }
+        }
+    }
+    for container in ["metadata", "model_info", "capabilities", "provider"] {
+        if let Some(nested) = item.get(container) {
+            if let Some(s) = nested.get("model_type").and_then(|v| v.as_str()) {
+                scopes.push(s.to_string());
+            }
+            if let Some(s) = nested.get("type").and_then(|v| v.as_str()) {
+                scopes.push(s.to_string());
+            }
+        }
+    }
+    if let Some(arch) = item.get("architecture") {
+        if let Some(s) = arch.get("model_type").and_then(|v| v.as_str()) {
+            scopes.push(s.to_string());
+        }
+        if let Some(s) = arch.get("type").and_then(|v| v.as_str()) {
+            scopes.push(s.to_string());
+        }
+    }
+    scopes
+}
+
+/// Map a `pipeline_tag` / `pipeline` value to a kind.
+///
+/// Auxiliary is checked FIRST, and for the same reason `decoded_model_kind`
+/// checks it first: several auxiliary pipelines carry a conversational-looking
+/// name. HuggingFace spells an embedding model `feature-extraction` and a
+/// reranker `sentence-similarity`, and a tag like `text-classification` is a
+/// classifier, not something you can hold a turn with. An unrecognised tag is
+/// `Unknown`, which callers treat as selectable - a wrongly hidden model is a
+/// worse bug than a wrongly listed one.
+fn decoded_pipeline_kind(raw: &str) -> ModelKind {
+    let canonical = canonical_model_type(raw);
+    if canonical.is_empty() {
+        return ModelKind::Unknown;
+    }
+    if AUXILIARY_PIPELINE_TAGS
+        .iter()
+        .any(|token| canonical.contains(token))
+    {
+        return ModelKind::Auxiliary;
+    }
+    if CONVERSATIONAL_PIPELINE_TAGS
+        .iter()
+        .any(|token| canonical.contains(token))
+    {
+        return ModelKind::Conversational;
+    }
+    ModelKind::Unknown
+}
+
+/// Classify a model from provider metadata, then from its name as a last resort.
+///
+/// Precedence: provider-declared type field (top level or nested under
+/// `metadata` / `model_info` / `capabilities` / `provider` /
+/// `architecture.model_type`) -> `pipeline_tag` / `pipeline` ->
+/// `architecture.modality` (must name `text` on the output side) -> the id's own
+/// name. Anything unrecognised returns `Unknown`, and callers treat `Unknown` as
+/// selectable: a wrongly hidden model is a worse bug than a wrongly listed one.
+pub fn classify_model_kind(model_id: &str, api_item: Option<&Value>) -> ModelKind {
+    if let Some(item) = api_item {
+        // 1. Provider-declared model type.
+        for scope in declared_model_type_scopes(item) {
+            let kind = decoded_model_kind(&scope);
+            if kind != ModelKind::Unknown {
+                return kind;
+            }
+        }
+
+        // 2. Pipeline tags.
+        for key in ["pipeline_tag", "pipeline"] {
+            if let Some(v) = item.get(key).and_then(|v| v.as_str()) {
+                let kind = decoded_pipeline_kind(v);
+                if kind != ModelKind::Unknown {
+                    return kind;
+                }
+            }
+        }
+
+        // 3. Architecture modality: text must appear on the OUTPUT side.
+        let modality = item
+            .pointer("/architecture/modality")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("modality").and_then(|v| v.as_str()))
+            .or_else(|| item.pointer("/architecture/modalities").and_then(|v| v.as_str()))
+            .or_else(|| item.get("modalities").and_then(|v| v.as_str()));
+        if let Some(modality) = modality {
+            for side in modality.split("->").skip(1) {
+                let out = canonical_model_type(side);
+                if out.is_empty() {
+                    continue;
+                }
+                if out.contains("text") {
+                    return ModelKind::Conversational;
+                }
+                return ModelKind::Auxiliary;
+            }
+        }
+    }
+
+    // 4. Name / id heuristic, and only when it says something recognisable.
+    let lower = model_id.trim().to_ascii_lowercase();
+    let short = lower.rsplit('/').next().unwrap_or(&lower);
+    if AUXILIARY_TYPE_TOKENS
+        .iter()
+        .any(|token| short.contains(token))
+    {
+        return ModelKind::Auxiliary;
+    }
+    ModelKind::Unknown
+}
+
+/// True only when the model is positively a chat/completion/VLM model.
+pub fn is_conversational_model(model_id: &str, api_item: Option<&Value>) -> bool {
+    classify_model_kind(model_id, api_item) == ModelKind::Conversational
+}
+
+/// Whether the model may take part in a turn.
+///
+/// A model the user has already configured is never hidden, `Auxiliary` models
+/// are, and everything else (including `Unknown`) stays listed.
+pub fn is_model_selectable_for_turns(
+    model_id: &str,
+    api_item: Option<&Value>,
+    user_selected: bool,
+) -> bool {
+    if user_selected {
+        return true;
+    }
+    classify_model_kind(model_id, api_item) != ModelKind::Auxiliary
 }
 
 pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> usize {
@@ -282,20 +639,10 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
 /// window is 16k or 32k. A wrong number is worse than "ctx ?": the picker stated
 /// it as fact on every row, and the compaction budget was sized by it.
 pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>) -> Option<usize> {
+    // The provider's own number first: it beats the family guess below.
     if let Some(item) = api_item {
-        let candidates = [
-            item.get("context_length"),
-            item.get("max_context_length"),
-            item.get("context_window"),
-            item.get("max_model_len"),
-            item.get("input_token_limit"),
-            item.get("max_input_tokens"),
-            item.get("top_provider").and_then(|tp| tp.get("context_length")),
-        ];
-        for cand in candidates.into_iter().flatten() {
-            if let Some(len) = parse_plausible_context_len(cand) {
-                return Some(len);
-            }
+        if let Some(len) = extract_reported_context_window(item) {
+            return Some(len);
         }
     }
 
@@ -370,6 +717,14 @@ pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>
     }
 
     // NVIDIA Nemotron (check before Llama because some Nemotron variants have llama-3.x in their ID)
+    //
+    // These numbers stay exactly as they are: they are guesses keyed on the
+    // substring "nemotron", and a number nobody can verify must not be restated
+    // as fact. That is precisely why the API value is read FIRST, in
+    // `extract_reported_context_window` above: NVIDIA NIM states the real window
+    // in `metadata` / `model_info` / a `limits` array, and a provider's own
+    // figure wins over this table. When the provider says nothing, the guess
+    // below is still what the internal compaction budget uses.
     if short.contains("nemotron") {
         return Some(if short.contains("super") {
             262_144
@@ -462,6 +817,10 @@ pub fn infer_model_modalities(model_id: &str, api_item: Option<&Value>) -> Model
     let mut audio = false;
     let mut pdf = false;
     let mut tools = true;
+    // True once the provider itself declared whether tools are supported
+    // (`supported_parameters`, or `capabilities.tools`). Only then may tools
+    // stay on for a non-turn model.
+    let mut tools_declared_by_provider = false;
 
     let is_gemini_mm = short.contains("gemini-1.5")
         || short.contains("gemini-2.0")
@@ -607,6 +966,7 @@ pub fn infer_model_modalities(model_id: &str, api_item: Option<&Value>) -> Model
             {
                 from_api = true;
                 tools = v;
+                tools_declared_by_provider = true;
             }
         }
 
@@ -619,8 +979,16 @@ pub fn infer_model_modalities(model_id: &str, api_item: Option<&Value>) -> Model
             if !param_strs.is_empty() {
                 from_api = true;
                 tools = param_strs.iter().any(|p| p == "tools" || p == "tool_choice" || p == "functions");
+                tools_declared_by_provider = true;
             }
         }
+    }
+
+    // A model that exists to be called BY other models (embedding, ranking,
+    // rerank) does not drive tools. The provider's own declaration wins over
+    // this; a name heuristic alone never does.
+    if !tools_declared_by_provider && classify_model_kind(model_id, api_item) == ModelKind::Auxiliary {
+        tools = false;
     }
 
     ModelModalityCaps {
@@ -875,6 +1243,121 @@ mod tests {
         assert_eq!(infer_model_context_window("x-ai/grok-3", None), 131_072);
         assert_eq!(infer_model_context_window("x-ai/grok-4", None), 256_000);
         assert_eq!(infer_model_context_window("some-vendor/custom-model", None), 128_000);
+    }
+
+    /// A context window nested inside `metadata` must be read, because NVIDIA NIM
+    /// puts the real number there and the flat reader has never looked.
+    ///
+    /// This is the whole answer to "why does opencode say 1M and this harness say
+    /// 262k": `infer_known_model_context_window` only ever walked FLAT keys, so
+    /// for `nvidia/nemotron-3.5-super-vl` the provider's declared 1_048_576 was in
+    /// the response and simply never looked at - the answer came from the family
+    /// table's substring match on "nemotron" instead. Pinned here so a refactor
+    /// cannot quietly put the nested reader back behind the guess.
+    #[test]
+    fn ctx_1_context_window_from_nested_metadata() {
+        let realistic = json!({
+            "id": "nvidia/nemotron-3.5-super-vl",
+            "owned_by": "nvidia",
+            "metadata": {
+                "max_model_len": 1_048_576,
+                "context_length": 1_048_576,
+                "max_position_embeddings": 1_048_576,
+            },
+            "model_info": { "max_model_len": 1_048_576 },
+        });
+        assert_eq!(
+            reported_model_context_window(Some(&realistic)),
+            Some(1_048_576),
+            "the nested value must be read, not skipped for being one level down"
+        );
+        assert_eq!(
+            infer_known_model_context_window("nvidia/nemotron-3.5-super-vl", Some(&realistic)),
+            Some(1_048_576),
+        );
+        // And the win that matters: the API's number replaces the family guess.
+        assert_eq!(
+            infer_model_context_window("nvidia/nemotron-3.5-super-vl", Some(&realistic)),
+            1_048_576,
+            "a provider-declared window must beat the 262_144 the family table \
+             guesses for anything containing 'nemotron'"
+        );
+    }
+
+    /// The flat keys still win, and an implausible number is still ignored.
+    ///
+    /// The nested reader was added AFTER the flat list deliberately, so every
+    /// existing answer is byte-for-byte unchanged. This pins that ordering rather
+    /// than trusting it: a provider that states both must keep its flat answer,
+    /// and `{"context_length": 12}` must not be believed just because it was
+    /// present.
+    #[test]
+    fn ctx_2_flat_keys_still_take_precedence_and_implausible_values_are_ignored() {
+        let both = json!({
+            "context_length": 200_000,
+            "metadata": { "max_model_len": 1_048_576 },
+        });
+        assert_eq!(
+            reported_model_context_window(Some(&both)),
+            Some(200_000),
+            "the established flat keys must still be consulted first"
+        );
+
+        let absurd = json!({ "context_length": 12, "metadata": { "max_model_len": 1_048_576 } });
+        assert_eq!(
+            reported_model_context_window(Some(&absurd)),
+            Some(1_048_576),
+            "an implausible flat value must be ignored, and the plausible nested \
+             one used instead - not the fallback default"
+        );
+
+        // Nested spellings the flat list never knew.
+        let wide = json!({ "metadata": { "max_sequence_length": 512_000 } });
+        assert_eq!(reported_model_context_window(Some(&wide)), Some(512_000));
+
+        // An empty object is still "nothing known", not a panic or a zero.
+        assert_eq!(reported_model_context_window(Some(&json!({}))), None);
+        assert_eq!(reported_model_context_window(None), None);
+    }
+
+    /// A non-chat model must not be offered for running turns.
+    ///
+    /// The picker currently lists whatever a provider advertises, which includes
+    /// embeddings, rerankers and classifiers. Precedence is the provider's own
+    /// declared type, then `pipeline_tag`, then the architecture modality, then
+    /// the name as a last resort. When in doubt the model is KEPT: a wrongly
+    /// hidden model is a worse bug than a wrongly listed one.
+    #[test]
+    fn ctx_3_non_chat_models_are_not_selectable_for_turns() {
+        let embedding = json!({ "id": "nvidia/nv-embed", "model_type": "embedding" });
+        assert_eq!(classify_model_kind("nvidia/nv-embed", Some(&embedding)), ModelKind::Auxiliary);
+        assert!(!is_conversational_model("nvidia/nv-embed", Some(&embedding)));
+        assert!(!is_model_selectable_for_turns("nvidia/nv-embed", Some(&embedding), false));
+
+        // A DECLARED chat type beats a name that looks auxiliary.
+        let declared = json!({ "id": "weird-embed-looking", "model_type": "chat" });
+        assert_eq!(classify_model_kind("weird-embed-looking", Some(&declared)), ModelKind::Conversational);
+        assert!(is_model_selectable_for_turns("weird-embed-looking", Some(&declared), false));
+
+        // A pipeline tag alone is enough.
+        let piped = json!({ "id": "org/thing", "pipeline_tag": "feature-extraction" });
+        assert_eq!(classify_model_kind("org/thing", Some(&piped)), ModelKind::Auxiliary);
+        let piped2 = json!({ "id": "org/thing", "pipeline_tag": "text-generation" });
+        assert_eq!(classify_model_kind("org/thing", Some(&piped2)), ModelKind::Conversational);
+
+        // Unknown stays selectable: never hide on a guess.
+        let unknown = json!({ "id": "org/mystery" });
+        assert_eq!(classify_model_kind("org/mystery", Some(&unknown)), ModelKind::Unknown);
+        assert!(
+            is_model_selectable_for_turns("org/mystery", Some(&unknown), false),
+            "an unrecognised model must still be selectable - hiding on a guess is \
+             worse than listing something that turns out to be a chat model"
+        );
+
+        // And a model the user has already chosen is NEVER hidden, whatever it
+        // looks like.
+        assert!(is_model_selectable_for_turns("nvidia/nv-embed", Some(&embedding), true));
+        assert!(is_model_selectable_for_turns("nvidia/nv-embed", None, true));
     }
 
     #[test]
