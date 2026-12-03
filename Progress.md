@@ -4090,3 +4090,41 @@ from the window, and the tray's own stderr agreed with it.
   a stretched or empty frame. `FrameChannels` and the composite both already
   read `frame_stride`/`frame_height`, so the fix is to resize all three
   together on a resize event.
+
+---
+
+## Wave 7 dispatched: the surface becomes the local client
+
+The spec is at `C:\Users\Akagikay\AppData\Local\Temp\opencode\wave7-spec.md`, rewritten against what
+wave 6 actually left rather than the assumption it was first written under, and the live
+verification plan is at `C:\Users\Akagikay\AppData\Local\Temp\opencode\w7-verify.md`.
+
+What the spec pins down, because each of these would otherwise be decided implicitly by whoever
+writes the code:
+
+- **The API to drive, verified against the tree rather than guessed.** `GET /api/sessions` returns
+  `SessionSummary` sorted NEWEST FIRST already; `POST /api/sessions` with an empty `task` creates an
+  IDLE conversation rather than a run; `POST /api/sessions/:id/message` takes `content` +
+  `mode` in {queue, steer}; `GET /api/sessions/:id/events` is SSE in TWO shapes - the serialised
+  `HarnessEvent` live and `{"__replay": true, "event": ...}` for replayed history - and the stream
+  ENDS when the session leaves running, so a client must reconnect per turn. The full
+  `HarnessEvent` variant list is in the spec so the agent renders the ones that carry words rather
+  than inventing shapes.
+- **`reqwest::blocking` does not exist here.** reqwest is declared `default-features = false`, so
+  the blocking client is not compiled in. The obvious implementation - a blocking client on the
+  tray thread - would not build. `tokio` is a dependency, so the spec directs a dedicated thread
+  with its own current-thread runtime and an mpsc channel into the winit loop, and forbids blocking
+  the render path.
+- **The resize contract, because wave 6 recorded it as a trap.** `frame_texture`, `frame_pixels` and
+  `surface_config` are all sized at setup; the window is becoming resizable, so all three must
+  resize together or the frame stretches. The HiDPI question is named rather than left implicit:
+  `inner_size()` is physical and the layout is logical.
+- **glyphon's own renderer still cannot be used**, so the agent must not waste the wave trying to
+  make `TextAtlas` work with two wgpus in the tree.
+- **The security posture is unchanged and the surface is a client, not a second engine.** Nothing
+  may bypass the loopback API because it is local; a failed request says so in words.
+- **No new dependency** unless it cannot be built from what is already there.
+
+The verification plan also records the tray-menu recipe that wave 6 finally solved - `WM_RBUTTONDOWN`
+and nothing else works, and the first Down is absorbed while the menu finishes opening - so that is
+not rediscovered, and the correct handling of the `#32768` visibility trap.
