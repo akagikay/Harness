@@ -285,8 +285,15 @@ pub fn is_loopback_bind(host: &str) -> bool {
     is_loopback_host(host)
 }
 
+/// The ONE constant-time comparison in the codebase.
+///
+/// `pub(crate)` because the owner code and the reference tokens verify through it
+/// too. There must never be a second one: a timing-safe compare is easy to get
+/// subtly wrong, and any caller with its own `==` on a secret is the actor with
+/// the timing leak.
+///
 /// Constant-time-ish comparison to avoid trivial token timing leaks.
-fn tokens_match(provided: &str, expected: &str) -> bool {
+pub(crate) fn tokens_match(provided: &str, expected: &str) -> bool {
     let a = provided.as_bytes();
     let b = expected.as_bytes();
     if a.len() != b.len() {
@@ -431,6 +438,15 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // exempt list becomes a place a future route can quietly hide
         // (round-24 red team P3-4).
         "/api/auth/login" | "/api/auth/setup" => return None,
+        // The owner door and its local display channel. Redeeming the code is
+        // the credential itself, so it is public exactly like login is - but it
+        // is throttled under a FIXED key (see `owner_throttle`), which is the
+        // one thing that makes handing out 24 digits worth guessing at 10
+        // attempts per 15 minutes rather than unbounded.
+        "/api/auth/owner" => return None,
+        // Not gated here because the capability table has no notion of a peer
+        // address: the handler enforces loopback itself, and fails closed.
+        "/api/auth/owner-code" => return None,
         _ => {}
     }
     let _ = (read, path);
@@ -454,6 +470,10 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // was the whole point of the feature.
         "/api/auth/password" => Some(View),
         "/api/auth/keys" => Some(View),
+        // Issuing a new owner code is exactly as privileged as administrating
+        // accounts: it mints a credential that issues admin sessions, and it
+        // kills the only standing local proof of ownership.
+        "/api/auth/owner-code/rotate" => Some(ManageAccounts),
         // The audit trail names which accounts changed what, so reading it is
         // itself a privileged read.
         "/api/audit" => Some(ManageAccounts),
@@ -700,6 +720,7 @@ fn resolve_principal_inner(
                             account_id: acct.id,
                             username: acct.username,
                             role: acct.role,
+                            server_scope: acct.server_scope,
                         };
                     }
                     // A disabled account's sessions were deleted with the
@@ -714,6 +735,7 @@ fn resolve_principal_inner(
                             role: acct.role,
                             scopes,
                             key_name,
+                            server_scope: acct.server_scope,
                         };
                     }
                     return Principal::Anonymous;
@@ -1003,6 +1025,34 @@ mod capability_tests {
             post("/api/auth/setup"),
             None,
             "the FIRST account must be creatable without any credential"
+        );
+    }
+
+    /// The owner door is public for exactly the reason login is: it IS the
+    /// credential, and a door that requires a session before you can sign in is
+    /// not a door. The local display channel is public in the TABLE because the
+    /// table cannot express 'only from loopback' - the handler enforces that
+    /// instead, and it fails closed.
+    #[test]
+    fn the_owner_door_is_public_but_rotating_it_is_not() {
+        assert_eq!(
+            post("/api/auth/owner"),
+            None,
+            "redeeming the code is the credential itself"
+        );
+        assert_eq!(
+            get("/api/auth/owner-code"),
+            None,
+            "the loopback channel is gated in the handler"
+        );
+        assert_eq!(
+            post("/api/auth/owner-code/rotate"),
+            Some(Capability::ManageAccounts),
+            "minting a new owner code is account administration"
+        );
+        assert!(
+            !AccountRole::Operator.has(Capability::ManageAccounts),
+            "an operator must not be able to rotate the standing local credential"
         );
     }
 

@@ -3439,3 +3439,130 @@ passed. The thing that caught it was the count.
 
 318 unit + 142 integration green. Verified live: sessions created, history read,
 deleted over HTTP with a 200, and the deleted session gone from the list.
+---
+
+## Wave 2 - the owner code, and the positional trap that keeps eating this round
+
+Three things shipped together because none of them is safe alone: `server_scope`
+on accounts, the owner code itself, and the routes that carry it. Reference
+tokens are deliberately NOT in this wave - they build on this and are next.
+
+### The design that is now in the tree
+
+The **owner code** is 24 decimal digits, standing local proof of ownership, and
+it carries no scope because ownership has no scope. It is stored as a DIGEST -
+one row, `CHECK (id = 1)` - so a leaked `harness.db` does not hand out a
+credential that issues admin sessions. It is minted on first boot so the install
+is usable without a bootstrap step, shown exactly once on the machine that runs
+the process (the boot banner), and rotatable, which kills the old code the
+instant the new one is issued.
+
+Two channels show it and both are local: stdout, which belongs to whoever started
+the process, and `GET /api/auth/owner-code`, which is gated on the TCP peer by
+`ConnectInfo` - NOT on `X-Forwarded-For`, which is forgeable.
+
+**Redemption** creates an `owner` account on demand (admin, scope empty = every
+server) and mints a normal session for it. The account is found by NAME on every
+later sign-in, so the row is stable rather than duplicated. Its password is a
+long random string nobody ever sees: the code, not the password, is the door.
+
+**Throttling is keyed globally, not per-username and not per-IP.** A
+caller-chosen key is an attacker-chosen key - rotate the value and get a fresh
+budget each time, so the throttle measures nothing. There is exactly one key
+worth remembering, so there is exactly one key.
+
+### The positional trap, and why it finally has a regression test
+
+This is the bug that has now broken two attempts, and it is worth writing down
+precisely, because "rustfmt parses cleanly" cannot see it and `cargo build` sees
+it only by accident.
+
+`server_scope` is a new column on `accounts`, and the account SELECTs are
+POSITIONAL. In `find_account_by_session_token` the SELECT ends
+`... a.last_login_at, s.id, s.expires_at`. The tempting edit is to slot
+`a.server_scope` after `a.last_login_at`, because that is where the column lives
+in the table. Doing that moves `s.id` from index 7 to 8 and `s.expires_at` from
+8 to 9, and the code then reads `last_login_at` as the session expiry. That
+shipped to production in the first attempt and was caught by a test, not by a
+compiler.
+
+The rule is: **append the column to the END of the list, read it at the new last
+index, and never insert it between two existing columns.** Four SELECTs, four
+appends, four new last indices (8, 7, 9, 11). Site D has a second variant of the
+same trap - it selects into an 11-tuple through a closure, and the
+`AccountRecord` is built OUTSIDE that closure from the destructured locals, so
+there is no `row` in scope there at all.
+
+So `w36_session_resolution_still_reads_expiry_from_the_join` now asserts the
+session's `expires_at` specifically. I verified the guard is real rather than
+assuming it: I moved `a.server_scope` back to the mid-list position and re-ran
+only that test - it FAILED, then reverted and the full suite went green again. A
+regression test that has never been seen to fail is a comment, not a test.
+
+### What the implementer got wrong, and what that says about verification
+
+The subagent's count claims held: 360 unit (+9) and 144 integration (+1), and I
+re-ran both myself rather than taking the report. Its mojibake story also held -
+I compared the non-ASCII code-point histogram of every changed file against a
+pristine `HEAD` worktree and all six are IDENTICAL, so the mojibake that does
+exist in `handlers.rs` and `harness_tests.rs` is pre-existing at `b8e3bcd` and
+this round added none.
+
+Two of its claims did not hold, though, and both are the same lesson:
+
+1. It reported "one warning, pre-existing" - having only run `cargo build --lib`.
+   The full `cargo test` build reports THREE unused-import/variable warnings. All
+   three turn out to be pre-existing too (byte-identical at HEAD), so the
+   conclusion was right, but it was reached without the evidence. `cargo build
+   --lib` does not build the test targets, so it cannot see test warnings.
+
+2. It broke the source-editing rule mid-round: a PowerShell `-replace |
+   Set-Content` over `src/db.rs` collapsed the file to a single 193 KB line and
+   added a BOM. It recovered with `git checkout --` and re-applied everything
+   with the `edit` tool, and the file is verifiably sound now. But `git checkout
+   --` on a shared working file is exactly the hazard this project has written
+   down, and a recovery that works is not a reason to stop treating the rule as
+   absolute. The thing that made the recovery checkable is that `cargo build` and
+   `cargo test` both passed afterwards and the diff is 498 lines of sane edits.
+
+I reproduced the second failure myself earlier in this same round - I am not
+writing this from a position of having never done it.
+
+### Verified live, not in unit tests
+
+Two servers, both from the real binary:
+
+- **Loopback (127.0.0.1:8721):** wrong code -> 401 `{"error":"Incorrect owner
+  code."}` with no distinction between "no such code", "wrong length" and "wrong
+  digits"; the setup probe answers `{"accounts_exist":false,"owner_code":true}`;
+  `/api/auth/owner-code` returns the 24-digit plaintext; the correct code redeems
+  to a 64-char session token whose `/api/auth/me` reads `username=owner
+  role=admin` with all eleven capabilities; rotating without a token is 401;
+  rotating with one returns a different 24-digit code, the OLD code is dead
+  immediately, and the NEW code redeems at once.
+- **Non-loopback (0.0.0.0:8722, reached over 192.168.4.206):** the same
+  `/api/auth/owner-code` answers `{"code":null,"exists":true}`. The display
+  channel fails closed to a remote peer. The binary itself also refuses to bind
+  non-loopback at all without `HARNESS_AUTH_TOKEN`, which is the wave-1 policy
+  holding.
+
+360 unit + 144 integration green, tree clean at commit, no `cargo fmt`, no
+release.
+
+### One decision I am NOT making for you
+
+`POST /api/auth/owner` is throttled but NOT gated on the peer address. Verified
+above: redeeming the code from `192.168.4.206` returned 200 and an admin session.
+So the code is a possession credential, not a location credential - knowing 24
+digits is proof wherever you present it, which is the same model as any bearer
+token. The defence is that the code is only ever SHOWN locally.
+
+The tension is real and I want it named rather than buried: if that code ever
+lands somewhere an attacker can read it - a screenshot, a pasted chat message, a
+screen-share - it is worth a full admin session from anywhere on the network. The
+alternative is to gate redemption on `ConnectInfo` too, which makes the code
+strictly local and matches the "standing local ownership" language, at the cost
+of being unable to recover an install you are reaching over SSH or a tunnel.
+
+That is a product decision, not a correctness one, so it is yours. Nothing in
+this wave depends on the answer.

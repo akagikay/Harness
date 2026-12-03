@@ -13321,3 +13321,105 @@ fn test_send_image_header_parsing_never_panics_on_adversarial_bytes() {
         let _ = deepseek_harness_rs::plugins::send_image::image_dimensions(&tail);
     }
 }
+
+/// The owner code, end to end.
+///
+/// The router is built with `into_make_service_with_connect_info`, because the
+/// local display channel decides loopback from the TCP peer: a router without
+/// connect info carries no peer at all, and that must NOT read as local.
+#[tokio::test]
+async fn test_owner_code_redeems_an_owner_session() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let dir = std::env::temp_dir().join(format!("harness-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .unwrap();
+    });
+    let base = format!("http://{}", addr);
+
+    // --- 1. A wrong code is ONE opaque 401, not a progress report ------------
+    let (status, body) = post_json(
+        &base,
+        "/api/auth/owner",
+        None,
+        json!({"code": "000000000000000000000000"}),
+    )
+    .await;
+    assert_eq!(status, 401, "a wrong code must be refused: {body:?}");
+    assert_eq!(
+        body["error"], "Incorrect owner code.",
+        "every failure kind gets the same message - no oracle"
+    );
+    // A short code is refused the same way, and says nothing about the length.
+    let (status, body) = post_json(&base, "/api/auth/owner", None, json!({"code": "12345"})).await;
+    assert_eq!(status, 401, "{body:?}");
+    assert_eq!(body["error"], "Incorrect owner code.");
+
+    // --- 2. The local display channel, from loopback, shows the plaintext -----
+    let (status, shown) = get_json(&base, "/api/auth/owner-code", None).await;
+    assert_eq!(status, 200, "{shown:?}");
+    assert_eq!(shown["exists"], Value::Bool(true));
+    let code = shown["code"]
+        .as_str()
+        .expect("a fresh database has the plaintext this process minted")
+        .to_string();
+    assert_eq!(code.len(), 24, "24 decimal digits, got {code}");
+
+    // And the setup probe advertises the owner door without revealing anything.
+    let (status, setup) = get_json(&base, "/api/auth/setup", None).await;
+    assert_eq!(status, 200, "{setup:?}");
+    assert_eq!(setup["owner_code"], Value::Bool(true));
+    assert_eq!(setup["accounts_exist"], Value::Bool(false));
+
+    // --- 3. Redeem it: 200, a usable session token --------------------------
+    let (status, redeemed) = post_json(&base, "/api/auth/owner", None, json!({"code": code})).await;
+    assert_eq!(status, 200, "the code must redeem: {redeemed:?}");
+    let token = redeemed["token"]
+        .as_str()
+        .expect("a session token")
+        .to_string();
+    assert_eq!(redeemed["account"]["username"], "owner");
+    assert_eq!(redeemed["account"]["role"], "admin");
+    // The sign-in page may show it once, so the field is present when this
+    // process holds the plaintext.
+    assert_eq!(redeemed["owner_code_plaintext"], Value::String(code.clone()));
+
+    // --- 4. That token authenticates, as the owner account ------------------
+    let (status, me) = get_json(&base, "/api/auth/me", Some(&token)).await;
+    assert_eq!(status, 200, "{me:?}");
+    assert_eq!(me["username"], "owner");
+    let caps = me["capabilities"].as_array().unwrap();
+    assert!(
+        caps.iter().any(|c| c == "manage_accounts"),
+        "the owner is an administrator: {caps:?}"
+    );
+
+    // --- 5. Rotating is admin work, and the old code dies with it ------------
+    let (status, _) = post_json(&base, "/api/auth/owner-code/rotate", None, json!({})).await;
+    assert_eq!(status, 401, "rotating the owner code needs a credential");
+    let (status, rotated) =
+        post_json(&base, "/api/auth/owner-code/rotate", Some(&token), json!({})).await;
+    assert_eq!(status, 200, "{rotated:?}");
+    let fresh = rotated["code"]
+        .as_str()
+        .expect("a new plaintext")
+        .to_string();
+    assert_ne!(fresh, code, "rotation must issue a different code");
+    let (status, _) = post_json(&base, "/api/auth/owner", None, json!({"code": code})).await;
+    assert_eq!(status, 401, "the OLD code must stop working the instant rotation returns");
+    let (status, again) = post_json(&base, "/api/auth/owner", None, json!({"code": fresh})).await;
+    assert_eq!(status, 200, "the NEW code must redeem straight away: {again:?}");
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

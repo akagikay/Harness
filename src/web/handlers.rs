@@ -7650,8 +7650,13 @@ pub async fn set_privileged_shell(
 /// on the throttled path. A boolean answers the UI's question exactly.
 pub async fn auth_needs_setup(State(state): State<AppState>) -> Json<serde_json::Value> {
     let count = state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
+    // `owner_code` is the same boolean `accounts_exist` is: does an owner code
+    // exist on this install? It says nothing about WHICH code, and nothing about
+    // a machine without one beyond 'it has none'.
+    let owner_code = state.db.as_ref().map(|d| d.has_owner_code()).unwrap_or(false);
     Json(serde_json::json!({
         "accounts_exist": count > 0,
+        "owner_code": owner_code,
     }))
 }
 
@@ -7659,6 +7664,296 @@ pub async fn auth_needs_setup(State(state): State<AppState>) -> Json<serde_json:
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+}
+
+/// The key the owner door is throttled under.
+///
+/// FIXED, not caller-chosen. A per-username or per-IP key is an attacker-chosen
+/// key: an attacker rotates the value and gets a fresh budget each time, so the
+/// throttle measures nothing. The owner code is one credential on one install, so
+/// there is exactly one key worth remembering.
+const OWNER_THROTTLE_KEY: &str = "__owner__";
+
+/// The owner door's throttle, in its own state module.
+///
+/// The same SHAPE as `login_throttle` and deliberately not the same STATE: a
+/// door that refuses on a wrong username must not be able to burn the budget of
+/// the account login path, and vice versa. Two credentials, two budgets.
+mod owner_throttle {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub const MAX_FAILURES: u32 = 10;
+    pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+    pub const LOCKOUT: Duration = Duration::from_secs(15 * 60);
+    const MAX_ENTRIES: usize = 4096;
+
+    #[derive(Default)]
+    struct State {
+        entries: HashMap<String, (u32, Instant, Instant)>,
+    }
+
+    static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
+
+    fn state() -> &'static Mutex<State> {
+        STATE.get_or_init(|| Mutex::new(State::default()))
+    }
+
+    pub fn check(key: &str) -> u64 {
+        let k = key.to_string();
+        let Ok(guard) = state().lock() else { return 0 };
+        let Some((fails, _first, last)) = guard.entries.get(&k) else {
+            return 0;
+        };
+        if *fails < MAX_FAILURES || last.elapsed() > LOCKOUT {
+            return 0;
+        }
+        (LOCKOUT - last.elapsed()).as_secs()
+    }
+
+    pub fn record_failure(key: &str) -> bool {
+        let k = key.to_string();
+        let Ok(mut guard) = state().lock() else { return false };
+        let now = Instant::now();
+        let entry = guard.entries.entry(k).or_insert((0, now, now));
+        if now.duration_since(entry.1) > WINDOW {
+            *entry = (1, now, now);
+            return false;
+        }
+        entry.0 += 1;
+        entry.2 = now;
+        if entry.0 >= MAX_FAILURES {
+            return true;
+        }
+        if guard.entries.len() > MAX_ENTRIES {
+            if let Some(oldest) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, last))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+        }
+        false
+    }
+
+    pub fn record_success(key: &str) {
+        let k = key.to_string();
+        let Ok(mut guard) = state().lock() else { return };
+        guard.entries.remove(&k);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The mechanism, exercised on a DISTINCT key so the real
+        /// `OWNER_THROTTLE_KEY` budget is not burned for every other test in
+        /// this process - the pre-existing login test is already flaky for
+        /// exactly that reason.
+        #[test]
+        fn a_distinct_key_counts_failures_into_a_lockout() {
+            let key = "owner-throttle-test-key";
+            record_success(key);
+            for _ in 0..(MAX_FAILURES - 1) {
+                record_failure(key);
+            }
+            assert_eq!(check(key), 0, "below the threshold a redemption must still be allowed");
+            record_failure(key);
+            assert!(check(key) > 0, "reaching the threshold must lock the door");
+            record_success(key);
+            assert_eq!(check(key), 0, "a successful redemption clears the counter");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct OwnerCodeRequest {
+    pub code: String,
+}
+
+/// `POST /api/auth/owner` - redeem the 24-digit owner code for a session.
+///
+/// The code is the standing LOCAL proof of ownership, so this door issues an
+/// administrator. It is public exactly like `POST /api/auth/login` is - a door
+/// that requires a session before you can sign in is not a door - and it is
+/// throttled under a FIXED key rather than a caller-chosen one, which is the
+/// only shape of key an attacker cannot rotate (see `OWNER_THROTTLE_KEY`).
+///
+/// Every failure answers the SAME 401 with the SAME message. "No code minted",
+/// "wrong code" and "wrong length" are indistinguishable here for the same
+/// reason `auth_login` refuses to say them apart: three different answers turn
+/// this into a 24-digit oracle that reports its own progress.
+pub async fn auth_owner(
+    State(state): State<AppState>,
+    Json(payload): Json<OwnerCodeRequest>,
+) -> Result<Response, ApiError> {
+    const GENERIC: &str = "Incorrect owner code.";
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string(),
+        )));
+    };
+    let _ = db.prune_expired_sessions();
+
+    let wait = owner_throttle::check(OWNER_THROTTLE_KEY);
+    if wait > 0 {
+        return Err(ApiError::from((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed attempts. Try again in {} seconds.", wait),
+        )));
+    }
+
+    // Normalised first, so a code pasted with separators still works, and a
+    // wrong one simply fails to match rather than matching something else.
+    if !db.verify_owner_code(&payload.code) {
+        owner_throttle::record_failure(OWNER_THROTTLE_KEY);
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
+    }
+    owner_throttle::record_success(OWNER_THROTTLE_KEY);
+
+    // The owner account. Created on demand, and found again by NAME on every
+    // later redemption, so the row is stable rather than duplicated on each
+    // sign-in. Its password is a long random string that is never shown to
+    // anyone: the code, not the password, is the door.
+    const OWNER_USERNAME: &str = "owner";
+    let account = match db.find_account_by_username(OWNER_USERNAME) {
+        Ok(Some((existing, _))) => existing,
+        // A random password, never displayed: nobody signs in as `owner` with a
+        // password, they redeem the code.
+        _ => {
+            let secret = crate::accounts::generate_session_token();
+            let hash = crate::accounts::hash_password(&secret)
+                .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+            // An EMPTY scope: the owner may use every server.
+            match db.create_scoped_account(OWNER_USERNAME, &hash, crate::accounts::AccountRole::Admin, Vec::new()) {
+                Ok(acct) => acct,
+                // Raced with another redemption, or the row was deleted between
+                // the lookup and the insert. Re-read rather than failing.
+                Err(_) => db
+                    .find_account_by_username(OWNER_USERNAME)
+                    .ok()
+                    .flatten()
+                    .map(|(a, _)| a)
+                    .ok_or_else(|| {
+                        ApiError::from((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not establish the owner account.".to_string(),
+                        ))
+                    })?,
+            }
+        }
+    };
+    // The id the INSERT minted (an `acct-<random>` id like every other account)
+    // is used as-is, and the row is located by username next time, so the owner
+    // does not accumulate one account per redemption.
+    // The session is minted exactly the way `auth_login` mints one: a fresh raw
+    // token, its digest stored, and the standard TTL.
+    let token = crate::accounts::generate_session_token();
+    let digest = crate::accounts::session_token_digest(&token);
+    db.create_session(&account.id, &digest, crate::accounts::SESSION_TTL_SECS)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let _ = db.touch_account_login(&account.id);
+    audit(&state, "owner", "owner_code_redeemed", OWNER_USERNAME, "");
+
+    let mut body = serde_json::json!({
+        "token": token,
+        "account": account_json(&account),
+        "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
+    });
+    // The plaintext ONLY if THIS process minted or rotated the code. On a
+    // restart the digest is all that survives, so the field is omitted rather
+    // than sent as null: null would read as "there is no code" rather than
+    // "this process cannot show it".
+    if let Some(code) = db.owner_code_for_local_display() {
+        body["owner_code_plaintext"] = serde_json::json!(code);
+    }
+
+    let mut resp = Json(body).into_response();
+    // The same cookie `auth_login` sets, so the freshly-signed-in owner is not
+    // asked for a token the next page load.
+    let cookie = format!(
+        "harness_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        token,
+        crate::accounts::SESSION_TTL_SECS
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(resp)
+}
+
+/// `GET /api/auth/owner-code` - the machine-local display channel.
+///
+/// **Loopback only, and it fails closed.** The peer address comes from
+/// `ConnectInfo` and from nothing the client sent: no header can claim to be
+/// local. A router built without `into_make_service_with_connect_info` carries
+/// no peer at all, and that is NOT treated as local - it is treated as remote,
+/// so a mis-wired router answers `null` rather than a live credential.
+///
+/// `code` is the plaintext only when THIS process minted or rotated it. After a
+/// restart the digest is all that survives, so `code` is `null` while `exists`
+/// stays `true`: the honest answer is "rotate to issue a new one", not "the old
+/// one is recoverable".
+pub async fn auth_owner_code(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+) -> Json<serde_json::Value> {
+    let from_loopback = peer
+        .map(|axum::extract::ConnectInfo(addr)| crate::web::security::peer_is_loopback(addr.ip()))
+        .unwrap_or(false);
+    let Some(db) = state.db.as_ref() else {
+        return Json(serde_json::json!({ "code": null, "exists": false }));
+    };
+    let exists = db.has_owner_code();
+    let code = if from_loopback {
+        db.owner_code_for_local_display()
+    } else {
+        None
+    };
+    Json(serde_json::json!({ "code": code, "exists": exists }))
+}
+
+/// `POST /api/auth/owner-code/rotate` - issue a new owner code.
+///
+/// Admin-only (the capability `/api/accounts` gates on), because minting a
+/// standing local credential that issues admin sessions is account
+/// administration. The old code stops working the instant this returns, and the
+/// new plaintext is returned exactly once - from here on it exists only as a
+/// digest, so the caller must keep it or lose it.
+pub async fn rotate_owner_code(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string(),
+        )));
+    };
+    // The same resolution the account handlers use, so a missing or unresolvable
+    // credential answers the same 401 as it does there.
+    let principal = current_principal(&state, &headers);
+    if principal.account_id().is_none() {
+        return Err(ApiError::from((
+            StatusCode::UNAUTHORIZED,
+            "Sign in as an administrator to rotate the owner code.".to_string(),
+        )));
+    }
+    if !principal.can(crate::accounts::Capability::ManageAccounts) {
+        return Err(ApiError::from((
+            StatusCode::FORBIDDEN,
+            "Rotating the owner code requires the account-administration capability.".to_string(),
+        )));
+    }
+    let code = db
+        .rotate_owner_code()
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    audit(&state, &principal.label(), "owner_code_rotated", "", "");
+    Ok(Json(serde_json::json!({ "code": code })))
 }
 
 /// `POST /api/auth/login` - exchange a username and password for a session token.
@@ -8139,6 +8434,7 @@ fn resolve_any_credential(
             account_id: acct.id,
             username: acct.username,
             role: acct.role,
+            server_scope: acct.server_scope,
         });
     }
     if let Ok(Some((acct, scopes, key_name))) = db.find_account_by_api_key(&tok) {
@@ -8148,6 +8444,7 @@ fn resolve_any_credential(
             role: acct.role,
             scopes,
             key_name,
+            server_scope: acct.server_scope,
         });
     }
     None
@@ -8672,6 +8969,7 @@ fn current_principal(state: &AppState, headers: &axum::http::HeaderMap) -> crate
             account_id: acct.id,
             username: acct.username,
             role: acct.role,
+            server_scope: acct.server_scope,
         },
         _ => crate::accounts::Principal::Anonymous,
     }

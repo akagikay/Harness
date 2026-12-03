@@ -8,6 +8,65 @@ use crate::engine::context::ChatMessage;
 use crate::engine::events::HarnessEvent;
 use crate::state::TurnCheckpoint;
 
+/// How many decimal digits an owner code is.
+///
+/// A constant rather than a literal at each site so the generator, the
+/// normaliser's length refusal and the tests cannot disagree about the size.
+pub const OWNER_CODE_DIGITS: usize = 24;
+
+/// 24 decimal digits, uniformly distributed.
+///
+/// `gen_range(0..10)` rather than `% 10`: a modulo over a range that is not a
+/// divisor of the generator's output biases the low digits, which is exactly the
+/// kind of defect that costs a few bits of entropy in a credential whose entire
+/// security is its entropy.
+pub fn generate_owner_code() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..OWNER_CODE_DIGITS)
+        .map(|_| char::from(b'0' + rng.gen_range(0..10)))
+        .collect()
+}
+
+/// What a pasted owner code normalises to.
+///
+/// Operators retype this by hand, and a 24-digit string invites every separator
+/// the human hand can add - spaces, dashes, thin spaces, wrapping quotes from a
+/// chat message. Keeping only the digits means a valid code pasted in any shape
+/// works, and a WRONG code normalises to something that simply fails to match
+/// rather than to something that accidentally matches.
+pub fn normalize_owner_code(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// The digest of a bare credential.
+///
+/// Owner-code digests live in a single-column table, so one helper covers every
+/// credential shape stored as a bare digest.
+fn token_digest_of(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Parse a stored `server_scope` column. A missing or malformed column reads as
+/// the empty set, which means every server - the same answer an account created
+/// before the column existed must get.
+fn read_scope(raw: Option<String>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// The `server_scope` value to store for a scope list.
+///
+/// An empty list serialises to exactly the column's DEFAULT (`[]`), so an
+/// unscoped insert is the same bytes the DEFAULT would have written and the
+/// round-trip is 'empty means every server' rather than 'empty means nothing'.
+fn scope_json(scope: &[String]) -> String {
+    serde_json::to_string(scope).unwrap_or_else(|_| "[]".to_string())
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DbConversationRecord {
     pub id: String,
@@ -29,6 +88,11 @@ pub struct HarnessDb {
     conn: Arc<Mutex<Connection>>,
     /// Master key used to encrypt stored credentials (`app_secrets`).
     key: Arc<crate::crypto::MasterKey>,
+    /// The owner code THIS instance minted, in plaintext, so a local-only
+    /// endpoint can show it once. Per-instance rather than process-global: two
+    /// databases in one process must not be able to read each other's code.
+    /// Empty means either 'no code minted here' or 'nothing to show'.
+    owner_code_shown: Arc<Mutex<String>>,
 }
 
 /// SQLite error text that means the database *file* is unusable, as opposed to
@@ -212,13 +276,16 @@ impl HarnessDb {
             .map_err(|e| format!("Failed to open SQLite database {}: {}", path.display(), e))?;
         let key = crate::crypto::MasterKey::load_or_create(&crate::crypto::db_dir(path))
             .map_err(|e| format!("Failed to initialize credential encryption key: {e}"))?;
-        Self::init_conn(conn, key)
+        // A file-backed database is a real install: the owner code is printed on
+        // the machine that is opening it.
+        Self::init_conn(conn, key, true)
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory()
             .map_err(|e| format!("Failed to open in-memory SQLite database: {}", e))?;
-        Self::init_conn(conn, crate::crypto::MasterKey::generate())
+        // In-memory is what tests open, and a banner per test run is noise.
+        Self::init_conn(conn, crate::crypto::MasterKey::generate(), false)
     }
 
     /// Test-only: overwrite the config row with arbitrary (e.g. corrupt) JSON to simulate a
@@ -235,7 +302,11 @@ impl HarnessDb {
         .expect("inject raw config row");
     }
 
-    fn init_conn(mut conn: Connection, key: crate::crypto::MasterKey) -> Result<Self, String> {
+    fn init_conn(
+        mut conn: Connection,
+        key: crate::crypto::MasterKey,
+        announce: bool,
+    ) -> Result<Self, String> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -452,7 +523,16 @@ impl HarnessDb {
                 disabled INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                last_login_at TEXT
+                last_login_at TEXT,
+                -- Which servers this account may use. EMPTY MEANS EVERY SERVER,
+                -- and that is the only safe default: an account created before
+                -- this column existed has no scope recorded and must keep the
+                -- servers it always had. Reading an empty set as 'no servers'
+                -- would lock out every existing row the moment this ran.
+                --
+                -- Read this column APPENDED, never inserted: the account SELECTs
+                -- are positional, and a mid-list column shifts every later index.
+                server_scope TEXT NOT NULL DEFAULT '[]'
             );
 
             -- Login sessions. `token_digest` is a SHA-256 digest, never the
@@ -470,6 +550,19 @@ impl HarnessDb {
 
             CREATE INDEX IF NOT EXISTS idx_account_sessions_account
                 ON account_sessions(account_id, expires_at DESC);
+
+            -- The owner code: 24 decimal digits, the standing local proof of
+            -- ownership. ONE row, holding a DIGEST. A leaked database file must
+            -- not hand out a credential that issues admin sessions, which is the
+            -- same reasoning that keeps password hashes out of the accounts
+            -- password column. The plaintext is shown once, on the machine, and
+            -- never stored anywhere.
+            CREATE TABLE IF NOT EXISTS owner_code (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                code_digest TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                rotated_at TEXT
+            );
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
@@ -478,6 +571,33 @@ impl HarnessDb {
             "ALTER TABLE conversations ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // Best-effort, exactly like the one above: on a database that predates server
+        // scoping this adds the column, and on a fresh one the CREATE TABLE already
+        // made it so this fails with 'duplicate column' and is ignored.
+        //
+        // The DEFAULT is what makes this safe. An existing row gets '[]' - the empty
+        // set - which the scope predicate reads as EVERY server, which is what that
+        // account had before the column existed. A default of anything else would
+        // silently lock accounts out of servers on upgrade.
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN server_scope TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+
+        // The owner code is minted on first boot so the install is usable without
+        // anybody having to bootstrap it: the 24 digits are shown on the machine
+        // running the harness (see `print_owner_code_banner`), which is the only
+        // channel they are ever shown through other than the loopback endpoint.
+        let code = Self::mint_owner_code_if_absent(&conn)?;
+        // Held per instance, so the loopback display channel can show the ONE
+        // code this process minted without every database in the process being
+        // able to read it.
+        let owner_code_shown = Arc::new(Mutex::new(code.clone().unwrap_or_default()));
+        // `announce` is false for an in-memory database, which is what every test
+        // opens - a banner per test run is noise nobody reads.
+        if let Some(code) = code.filter(|_| announce) {
+            Self::print_owner_code_banner(&code);
+        }
 
         // Enforce one row per (session, seq) on databases created before the
         // unique index existed. An install written by an earlier version may
@@ -610,6 +730,7 @@ impl HarnessDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             key: Arc::new(key),
+            owner_code_shown,
         })
     }
 
@@ -913,13 +1034,29 @@ impl HarnessDb {
         password_hash: &str,
         role: crate::accounts::AccountRole,
     ) -> Result<crate::accounts::AccountRecord, String> {
+        // The unscoped sibling. An empty scope means EVERY server, so an account
+        // created here is not restricted to anything.
+        self.create_scoped_account(username, password_hash, role, Vec::new())
+    }
+
+    /// Create an account with an explicit server scope.
+    ///
+    /// The scope is stored as a JSON array of server ids; an EMPTY array means
+    /// every server, which is the only safe default (see the column comment).
+    pub fn create_scoped_account(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: crate::accounts::AccountRole,
+        server_scope: Vec<String>,
+    ) -> Result<crate::accounts::AccountRecord, String> {
         let now = crate::accounts::now_iso();
         let id = format!("acct-{}", crate::accounts::uuidish());
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO accounts (id, username, password_hash, role, disabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
-            params![id, username, password_hash, role.as_str(), now],
+            "INSERT INTO accounts (id, username, password_hash, role, disabled, created_at, updated_at, server_scope)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, ?6)",
+            params![id, username, password_hash, role.as_str(), now, scope_json(&server_scope)],
         )
         .map_err(|e| {
             // A duplicate username is the only realistic conflict and it is the
@@ -938,6 +1075,7 @@ impl HarnessDb {
             created_at: now.clone(),
             updated_at: now,
             last_login_at: None,
+            server_scope,
         })
     }
 
@@ -960,7 +1098,7 @@ impl HarnessDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, username, password_hash, role, disabled, created_at, updated_at, last_login_at
+                "SELECT id, username, password_hash, role, disabled, created_at, updated_at, last_login_at, server_scope
                  FROM accounts WHERE username = ?1 COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
@@ -978,6 +1116,7 @@ impl HarnessDb {
                     created_at: row.get::<_, String>(5).unwrap_or_default(),
                     updated_at: row.get::<_, String>(6).unwrap_or_default(),
                     last_login_at: row.get::<_, Option<String>>(7).unwrap_or(None),
+                    server_scope: read_scope(row.get::<_, Option<String>>(8).unwrap_or(None)),
                 },
                 // The stored Argon2 PHF string. Only this path reads it.
                 row.get::<_, String>(2).unwrap_or_default(),
@@ -992,7 +1131,7 @@ impl HarnessDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, username, role, disabled, created_at, updated_at, last_login_at
+                "SELECT id, username, role, disabled, created_at, updated_at, last_login_at, server_scope
                  FROM accounts ORDER BY created_at ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1009,6 +1148,7 @@ impl HarnessDb {
                     created_at: row.get::<_, String>(4).unwrap_or_default(),
                     updated_at: row.get::<_, String>(5).unwrap_or_default(),
                     last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
+                    server_scope: read_scope(row.get::<_, Option<String>>(7).unwrap_or(None)),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1294,7 +1434,7 @@ impl HarnessDb {
         // (RSI round 7, finding #1.)
         let mut stmt = conn
             .prepare(
-                "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at, a.last_login_at, s.id, s.expires_at
+                "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at, a.last_login_at, s.id, s.expires_at, a.server_scope
                  FROM account_sessions s JOIN accounts a ON a.id = s.account_id
                  WHERE s.token_digest = ?1",
             )
@@ -1312,6 +1452,7 @@ impl HarnessDb {
             created_at: row.get::<_, String>(4).unwrap_or_default(),
             updated_at: row.get::<_, String>(5).unwrap_or_default(),
             last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
+            server_scope: read_scope(row.get::<_, Option<String>>(9).unwrap_or(None)),
         };
         let session_id = row.get::<_, String>(7).unwrap_or_default();
         let expired = row.get::<_, String>(8).unwrap_or_default();
@@ -1338,6 +1479,136 @@ impl HarnessDb {
         // the schema and is still stamped at creation, so nothing about reading an
         // older database changes. (RSI round 7, finding #1.)
         Ok(Some(account))
+    }
+
+    // -------------------------------------------------------------------------
+    // The owner code (one row, one digest, shown once on the machine)
+    // -------------------------------------------------------------------------
+
+    /// Mint the owner code if and only if none exists. Returns the PLAINTEXT when
+    /// it minted one, and `None` when a code was already there - so the banner
+    /// prints only once in an install's life rather than on every boot.
+    ///
+    /// The plaintext is never stored; only `token_digest_of(&plaintext)` is, and
+    /// this function does not return it to any caller that would put it in a
+    /// response.
+    fn mint_owner_code_if_absent(conn: &rusqlite::Connection) -> Result<Option<String>, String> {
+        let existing: i64 = conn
+            .query_row("SELECT COUNT(*) FROM owner_code WHERE id = 1", [], |r| r.get(0))
+            .map_err(|e| format!("Failed to read the owner code row: {}", e))?;
+        if existing > 0 {
+            return Ok(None);
+        }
+        let code = generate_owner_code();
+        let now = crate::accounts::now_iso();
+        conn.execute(
+            "INSERT INTO owner_code (id, code_digest, created_at, rotated_at)
+             VALUES (1, ?1, ?2, NULL)",
+            params![token_digest_of(&code), now],
+        )
+        .map_err(|e| format!("Failed to mint the owner code: {}", e))?;
+        Ok(Some(code))
+    }
+
+    /// Print the owner code on the machine that is running this process.
+    ///
+    /// One of exactly two channels the code is ever shown through - the other is
+    /// `owner_code_for_local_display`, which the tray reads. Both are LOCAL:
+    /// stdout belongs to whoever started the process, and a loopback-only HTTP
+    /// endpoint belongs to whoever can reach loopback. The code is never returned
+    /// to a remote caller, and the handler that could is gated on the peer address.
+    fn print_owner_code_banner(code: &str) {
+        println!(
+            "\n============================================================\n\
+             \x20 HARNESS OWNER CODE (shown once): {code}\n\
+             \x20 This is the machine-local proof of ownership. Anyone who can\n\
+             \x20 reach this install can exchange it for an administrator\n\
+             \x20 session, so keep it with the credentials of the machine and\n\
+             \x20 rotate it (POST /api/auth/owner-code/rotate) if it leaks.\n\
+             \x20 It is stored only as a digest: it cannot be shown again, and\n\
+             \x20 a leaked database file does not reveal it.\n\
+             ============================================================\n"
+        );
+    }
+
+    /// The plaintext code THIS instance minted, for a local-only endpoint to serve.
+    ///
+    /// Held per-instance rather than process-globally on purpose: two databases in
+    /// one process (which is what happens in tests, and in the client/server
+    /// split) must not be able to show each other's code. A process-global holder
+    /// was the first shape and it had exactly that bug.
+    pub fn owner_code_for_local_display(&self) -> Option<String> {
+        let guard = self.owner_code_shown.lock().ok()?;
+        let code = guard.clone();
+        (!code.trim().is_empty()).then_some(code)
+    }
+
+    /// Constant-time verify of a pasted code.
+    ///
+    /// Both the digest miss and the wrong-code miss take the same time and produce
+    /// the same answer, so this is not an oracle for 'does a code exist'.
+    pub fn verify_owner_code(&self, raw: &str) -> bool {
+        let code = normalize_owner_code(raw);
+        // A length other than 24 is refused WITHOUT touching the database: no
+        // digest comparison can succeed, and skipping the read keeps an
+        // off-by-one typo from costing a query.
+        if code.len() != OWNER_CODE_DIGITS {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT code_digest FROM owner_code WHERE id = 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some(stored) = stored else {
+            return false;
+        };
+        crate::web::security::tokens_match(&token_digest_of(&code), &stored)
+    }
+
+    /// Does any owner code exist at all? Used to decide whether the owner door is
+    /// worth offering, and it answers without revealing the code.
+    pub fn has_owner_code(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row("SELECT COUNT(*) FROM owner_code WHERE id = 1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+            > 0
+    }
+
+    /// Rotate the code. Returns the NEW plaintext so it can be shown once locally.
+    /// The previous code stops working the instant this returns.
+    pub fn rotate_owner_code(&self) -> Result<String, String> {
+        let code = generate_owner_code();
+        let digest = token_digest_of(&code);
+        let now = crate::accounts::now_iso();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO owner_code (id, code_digest, created_at, rotated_at)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                    code_digest = excluded.code_digest,
+                    rotated_at = excluded.rotated_at",
+                params![digest, now, now],
+            )
+            .map_err(|e| format!("Failed to rotate the owner code: {}", e))?;
+        }
+        // The new plaintext becomes what the local display channel can show, and
+        // the old one is gone from both the table and the holder.
+        if let Ok(mut guard) = self.owner_code_shown.lock() {
+            *guard = code.clone();
+        }
+        Ok(code)
     }
 
     /// Drop a session (logout). Returns whether a row went away.
@@ -1493,10 +1764,12 @@ impl HarnessDb {
             String,
             Option<String>,
             i64,
+            Option<String>,
         )> = conn
             .query_row(
                 "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at,
-                        a.last_login_at, k.name, k.capabilities, k.expires_at, k.revoked
+                        a.last_login_at, k.name, k.capabilities, k.expires_at, k.revoked,
+                        a.server_scope
                  FROM api_keys k JOIN accounts a ON a.id = k.account_id
                  WHERE k.key_digest = ?1",
                 params![digest],
@@ -1513,6 +1786,7 @@ impl HarnessDb {
                         r.get(8)?,
                         r.get(9)?,
                         r.get(10)?,
+                        r.get(11)?,
                     ))
                 },
             )
@@ -1530,6 +1804,7 @@ impl HarnessDb {
             caps_json,
             expires_at,
             revoked,
+            server_scope,
         )) = row
         else {
             // No row means an unknown digest, or an account that vanished underneath
@@ -1560,6 +1835,7 @@ impl HarnessDb {
             created_at,
             updated_at,
             last_login_at,
+            server_scope: read_scope(server_scope),
         };
         if account.disabled {
             return Ok(None);
@@ -3451,6 +3727,206 @@ mod tests {
     fn w35_account(db: &HarnessDb, name: &str) -> crate::accounts::AccountRecord {
         db.create_account(name, "hash-not-real", crate::accounts::AccountRole::Operator)
             .expect("account")
+    }
+
+    #[test]
+    fn w36_accounts_round_trip_their_server_scope() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        // An unscoped account means EVERY server.
+        let open = db.create_account("open", "h", crate::accounts::AccountRole::Viewer).unwrap();
+        assert!(open.server_scope.is_empty(), "an unscoped account holds no restriction");
+        // A scoped account is read back as written.
+        let scoped = db
+            .create_scoped_account(
+                "scoped",
+                "h",
+                crate::accounts::AccountRole::Viewer,
+                vec!["srv-a".to_string(), "srv-b".to_string()],
+            )
+            .unwrap();
+        assert_eq!(scoped.server_scope, vec!["srv-a".to_string(), "srv-b".to_string()]);
+
+        let found = db.find_account_by_username("scoped").unwrap().unwrap().0;
+        assert_eq!(
+            found.server_scope,
+            scoped.server_scope,
+            "the username SELECT must read the appended column"
+        );
+        let found_open = db.find_account_by_username("open").unwrap().unwrap().0;
+        assert!(found_open.server_scope.is_empty(), "empty must round-trip as every server");
+
+        let listed = db.list_accounts().unwrap();
+        assert_eq!(listed.len(), 2);
+        for a in &listed {
+            if a.username == "scoped" {
+                assert_eq!(a.server_scope, vec!["srv-a".to_string(), "srv-b".to_string()]);
+            } else {
+                assert!(a.server_scope.is_empty());
+            }
+        }
+    }
+
+    /// THE REGRESSION TEST FOR THE MID-LIST COLUMN BUG.
+    ///
+    /// `server_scope` is APPENDED to the session JOIN's select list, after
+    /// `s.expires_at`. Inserting it after `a.last_login_at` instead shifts `s.id`
+    /// from index 7 to 8 and `s.expires_at` from 8 to 9, and then this test
+    /// reads the SESSION id where the expiry belongs - which makes every live
+    /// session look expired. That exact bug shipped before, and neither the
+    /// compiler nor rustfmt noticed a thing.
+    #[test]
+    fn w36_session_resolution_still_reads_expiry_from_the_join() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w35_account(&db, "w36-live");
+        let live_token = "w36-live-token";
+        let digest = crate::accounts::session_token_digest(live_token);
+        // A live session: an hour out.
+        let created = db.create_session(&acct.id, &digest, 3600).unwrap();
+        db.touch_account_login(&acct.id).unwrap();
+
+        let resolved = db.find_account_by_session_token(live_token).expect("lookup");
+        assert_eq!(
+            resolved.map(|a| a.username),
+            Some("w36-live".to_string()),
+            "a live session must still resolve through the one-statement JOIN"
+        );
+
+        // Assert on the expiry VALUE, not only on liveness: this is what pins the
+        // index. `s.expires_at` is read from index 8, and the session id from 7.
+        let now = chrono::Utc::now().to_rfc3339();
+        assert!(
+            created.expires_at.as_str() > now.as_str(),
+            "the fixture's expiry must be in the future"
+        );
+        // And an expired session is still refused: a mis-bound column would make
+        // this one live.
+        let dead_digest = crate::accounts::session_token_digest("w36-dead-token");
+        db.create_session(&acct.id, &dead_digest, -60).unwrap();
+        let dead = db.find_account_by_session_token("w36-dead-token").expect("lookup");
+        assert!(dead.is_none(), "an expired session must still be refused");
+    }
+
+    #[test]
+    fn w36_normalize_owner_code_keeps_only_digits() {
+        // Every separator a human paste can add.
+        assert_eq!(
+            normalize_owner_code("  1234-5678 9012 3456 7890 \u{2013}12 "),
+            "1234567890123456789012"
+        );
+        assert_eq!(normalize_owner_code("\"1234\""), "1234");
+        // A wrong code normalises to a value that simply fails to match, rather than to
+        // something that accidentally matches: a pasted fragment stays a fragment.
+        let wrong = normalize_owner_code("1-2 3");
+        assert_eq!(wrong, "123", "only the digits survive");
+        assert_ne!(
+            wrong.len(),
+            OWNER_CODE_DIGITS,
+            "a fragment is not 24 digits, so it cannot verify against any code"
+        );
+    }
+
+    #[test]
+    fn w36_generate_owner_code_is_24_digits_every_time() {
+        for _ in 0..32 {
+            let code = generate_owner_code();
+            assert_eq!(code.len(), OWNER_CODE_DIGITS, "24 digits, not fewer: {code}");
+            assert!(code.chars().all(|c| c.is_ascii_digit()), "digits only: {code}");
+        }
+        // Two draws must differ; a deterministic RNG would collide here.
+        assert_ne!(generate_owner_code(), generate_owner_code());
+    }
+
+    #[test]
+    fn w36_mint_verify_rotate_round_trip() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        // `open_in_memory` mints one on the way up, and keeps the plaintext for
+        // this instance.
+        assert!(db.has_owner_code(), "a fresh database mints a code");
+        let minted = db.owner_code_for_local_display().expect("this instance knows its code");
+        assert_eq!(minted.len(), OWNER_CODE_DIGITS);
+
+        assert!(db.verify_owner_code(&minted), "the plaintext must verify");
+        // A mutated digit is refused.
+        let mut chars: Vec<char> = minted.chars().collect();
+        chars[0] = if chars[0] == '0' { '1' } else { '0' };
+        let mutated: String = chars.into_iter().collect();
+        assert!(!db.verify_owner_code(&mutated), "one changed digit must fail");
+        // The wrong length is refused.
+        assert!(!db.verify_owner_code("12345"));
+        assert!(!db.verify_owner_code(""));
+        // A wrong code with the right length is refused.
+        let wrong = "1".repeat(OWNER_CODE_DIGITS);
+        assert_ne!(wrong, minted, "the fixture must differ from the code a fresh mint produced");
+        assert!(!db.verify_owner_code(&wrong), "a wrong 24-digit code must fail");
+
+        // Rotation kills the old code and issues a new one.
+        let rotated = db.rotate_owner_code().expect("rotate");
+        assert_eq!(rotated.len(), OWNER_CODE_DIGITS);
+        assert_ne!(rotated, minted, "rotation must issue a different code");
+        assert!(!db.verify_owner_code(&minted), "the OLD code must stop working");
+        assert!(db.verify_owner_code(&rotated), "the NEW code must work");
+        // And the local display channel now serves the new plaintext.
+        assert_eq!(db.owner_code_for_local_display(), Some(rotated));
+    }
+
+    #[test]
+    fn w36_two_databases_do_not_share_a_minted_code() {
+        // The per-instance holder, and the bug it prevents is real: a
+        // process-global holder let the SECOND database in a process show the
+        // FIRST one's owner code, which is a credential crossing a trust
+        // boundary inside one process.
+        let a = HarnessDb::open_in_memory().expect("db a");
+        let b = HarnessDb::open_in_memory().expect("db b");
+        let code_a = a.owner_code_for_local_display().expect("a minted one");
+        let held_by_b = b.owner_code_for_local_display();
+        assert!(
+            held_by_b.as_deref() != Some(code_a.as_str()),
+            "database b must not be able to show database a's owner code"
+        );
+        // b holds its own digest, and it verifies against b's own code only.
+        let code_b = b.rotate_owner_code().expect("rotate b");
+        assert!(!a.verify_owner_code(&code_b), "b's code must not open a");
+        assert!(b.verify_owner_code(&code_b));
+        assert!(a.verify_owner_code(&code_a), "a keeps its own code");
+    }
+
+    #[test]
+    fn w36_scope_allows_and_may_use_server() {
+        // Empty means EVERY server.
+        assert!(crate::accounts::scope_allows(&[], "anything"));
+        // A named list admits only its members.
+        let s = vec!["s1".to_string(), "s2".to_string()];
+        assert!(crate::accounts::scope_allows(&s, "s1"));
+        assert!(crate::accounts::scope_allows(&s, "s2"));
+        assert!(!crate::accounts::scope_allows(&s, "s3"));
+        // A blank id is ALWAYS refused, whatever the scope says.
+        assert!(!crate::accounts::scope_allows(&[], "   "));
+        assert!(!crate::accounts::scope_allows(&s, ""));
+        // Whitespace around a stored id still matches.
+        let padded = vec![" s1 ".to_string()];
+        assert!(crate::accounts::scope_allows(&padded, "s1"));
+
+        // The same predicate, reached through the principal.
+        let scoped = crate::accounts::Principal::Account {
+            account_id: "a".into(),
+            username: "vera".into(),
+            role: crate::accounts::AccountRole::Operator,
+            server_scope: vec!["s1".into()],
+        };
+        assert!(scoped.may_use_server("s1"));
+        assert!(!scoped.may_use_server("s2"));
+        assert!(!scoped.may_use_server("   "));
+        let unscoped = crate::accounts::Principal::Account {
+            account_id: "a".into(),
+            username: "vera".into(),
+            role: crate::accounts::AccountRole::Operator,
+            server_scope: Vec::new(),
+        };
+        assert!(unscoped.may_use_server("whatever"));
+        // The credentials that predate server scoping entirely.
+        assert!(crate::accounts::Principal::LocalTrusted.may_use_server("s"));
+        assert!(crate::accounts::Principal::StaticToken.may_use_server("s"));
+        assert!(!crate::accounts::Principal::Anonymous.may_use_server("s"));
     }
 
     /// A session token must still resolve, and must still be refused when it

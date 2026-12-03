@@ -193,6 +193,18 @@ impl AccountRole {
 /// Attached to the request by the auth middleware; handlers read it from
 /// extensions. `None` in extensions means the request never reached the
 /// middleware, which cannot happen on the API router.
+/// The single server-scope test: an empty list allows everything, otherwise the
+/// id must be named. Kept as a free function so `Principal::may_use_server`,
+/// reference-token minting and the account table can all call the SAME code
+/// rather than three copies that agree today and disagree after the next edit.
+pub fn scope_allows(scope: &[String], server_id: &str) -> bool {
+    let wanted = server_id.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    scope.is_empty() || scope.iter().any(|s| s.trim() == wanted)
+}
+
 #[derive(Debug, Clone)]
 pub enum Principal {
     /// No credential was presented, or it was not recognised.
@@ -218,12 +230,16 @@ pub enum Principal {
         role: AccountRole,
         scopes: Vec<Capability>,
         key_name: String,
+        /// Which servers this key may act against. Empty = every server.
+        server_scope: Vec<String>,
     },
     /// An authenticated account from a stored session.
     Account {
         account_id: String,
         username: String,
         role: AccountRole,
+        /// Which servers this account may use. Empty = every server.
+        server_scope: Vec<String>,
     },
     /// The legacy static bearer token. Kept at operator level so existing
     /// scripts, the CLI and any automation that already sends it keep working
@@ -289,6 +305,33 @@ impl Principal {
     /// True when the caller is a scoped API key rather than an interactive login.
     pub fn is_api_key(&self) -> bool {
         matches!(self, Principal::ApiKey { .. })
+    }
+
+    /// May this principal use `server_id`?
+    ///
+    /// ONE predicate, shared by the principal and by reference-token minting, so
+    /// the two can never drift apart. Two different answers to 'may this account
+    /// reach this server' is how a scoped invitation ends up granting more than
+    /// the account it creates could ever use.
+    ///
+    /// An empty scope means EVERY server, and it is only ever an empty scope when
+    /// the account was created without one - see `AccountRecord::server_scope`
+    /// for why that is the safe spelling rather than the reverse.
+    pub fn may_use_server(&self, server_id: &str) -> bool {
+        let wanted = server_id.trim();
+        if wanted.is_empty() {
+            return false;
+        }
+        match self {
+            // No credential, and the two credentials that predate server scoping
+            // entirely: the static bearer and single-user local mode both describe
+            // an install with one server, where the question does not arise.
+            Principal::Anonymous => false,
+            Principal::LocalTrusted | Principal::StaticToken => true,
+            Principal::Account { server_scope, .. } | Principal::ApiKey { server_scope, .. } => {
+                scope_allows(server_scope, wanted)
+            }
+        }
     }
 }
 
@@ -393,6 +436,8 @@ pub struct AccountRecord {
     pub created_at: String,
     pub updated_at: String,
     pub last_login_at: Option<String>,
+    /// Which servers this account may reach. Empty = every server.
+    pub server_scope: Vec<String>,
 }
 
 /// A row in `account_sessions` as returned to a caller, minus the digest.
@@ -515,6 +560,7 @@ mod api_key_tests {
             role: AccountRole::Admin,
             scopes: vec![Capability::View],
             key_name: "reporting".into(),
+            server_scope: vec![],
         };
         assert!(p.can(Capability::View));
         assert!(!p.can(Capability::RunAgent));
@@ -536,6 +582,7 @@ mod api_key_tests {
             role: AccountRole::Viewer,
             scopes: Capability::all().to_vec(),
             key_name: "over-broad".into(),
+            server_scope: vec![],
         };
         assert!(p.can(Capability::View), "a viewer's key can read");
         assert!(
@@ -717,6 +764,7 @@ mod tests {
             account_id: "x".into(),
             username: "v".into(),
             role: AccountRole::Viewer,
+            server_scope: vec![],
         }
         .can(Capability::View));
     }
