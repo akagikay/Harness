@@ -13347,78 +13347,75 @@ async fn test_owner_code_redeems_an_owner_session() {
     });
     let base = format!("http://{}", addr);
 
-    // --- 1. A wrong code is ONE opaque 401, not a progress report ------------
-    let (status, body) = post_json(
-        &base,
-        "/api/auth/owner",
-        None,
-        json!({"code": "000000000000000000000000"}),
-    )
-    .await;
-    assert_eq!(status, 401, "a wrong code must be refused: {body:?}");
-    assert_eq!(
-        body["error"], "Incorrect owner code.",
-        "every failure kind gets the same message - no oracle"
-    );
-    // A short code is refused the same way, and says nothing about the length.
-    let (status, body) = post_json(&base, "/api/auth/owner", None, json!({"code": "12345"})).await;
+    // --- 1. Nothing is minted at boot ---------------------------------------
+    let (status, shown) = get_json(&base, "/api/auth/owner-code", None).await;
+    assert_eq!(status, 200, "{shown:?}");
+    assert_eq!(shown["exists"], Value::Bool(false));
+    assert_eq!(shown["code"], Value::Null);
+
+    let (status, setup) = get_json(&base, "/api/auth/setup", None).await;
+    assert_eq!(status, 200, "{setup:?}");
+    assert_eq!(setup["owner_code"], Value::Bool(false));
+    assert_eq!(setup["accounts_exist"], Value::Bool(false));
+
+    // There is no code in existence, so a redemption attempt is refused with the
+    // one opaque message - no oracle for "does a code exist".
+    let (status, body) = post_json(&base, "/api/auth/owner", None, json!({"code": "123456789012345678901234"})).await;
     assert_eq!(status, 401, "{body:?}");
     assert_eq!(body["error"], "Incorrect owner code.");
 
-    // --- 2. The local display channel, from loopback, shows the plaintext -----
+    // --- 2. The operator generates one, locally ------------------------------
+    let (status, gen) = post_json(&base, "/api/auth/owner-code/generate", None, json!({})).await;
+    assert_eq!(status, 200, "{gen:?}");
+    let code = gen["code"].as_str().expect("a plaintext").to_string();
+    assert_eq!(code.len(), 24);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+
     let (status, shown) = get_json(&base, "/api/auth/owner-code", None).await;
     assert_eq!(status, 200, "{shown:?}");
     assert_eq!(shown["exists"], Value::Bool(true));
-    let code = shown["code"]
-        .as_str()
-        .expect("a fresh database has the plaintext this process minted")
-        .to_string();
-    assert_eq!(code.len(), 24, "24 decimal digits, got {code}");
+    assert_eq!(shown["code"], Value::String(code.clone()));
 
-    // And the setup probe advertises the owner door without revealing anything.
-    let (status, setup) = get_json(&base, "/api/auth/setup", None).await;
-    assert_eq!(status, 200, "{setup:?}");
-    assert_eq!(setup["owner_code"], Value::Bool(true));
-    assert_eq!(setup["accounts_exist"], Value::Bool(false));
-
-    // --- 3. Redeem it: 200, a usable session token --------------------------
+    // --- 3. Redeem it --------------------------------------------------------
     let (status, redeemed) = post_json(&base, "/api/auth/owner", None, json!({"code": code})).await;
     assert_eq!(status, 200, "the code must redeem: {redeemed:?}");
-    let token = redeemed["token"]
-        .as_str()
-        .expect("a session token")
-        .to_string();
+    let token = redeemed["token"].as_str().expect("a session token").to_string();
     assert_eq!(redeemed["account"]["username"], "owner");
     assert_eq!(redeemed["account"]["role"], "admin");
-    // The sign-in page may show it once, so the field is present when this
-    // process holds the plaintext.
     assert_eq!(redeemed["owner_code_plaintext"], Value::String(code.clone()));
 
-    // --- 4. That token authenticates, as the owner account ------------------
     let (status, me) = get_json(&base, "/api/auth/me", Some(&token)).await;
     assert_eq!(status, 200, "{me:?}");
     assert_eq!(me["username"], "owner");
     let caps = me["capabilities"].as_array().unwrap();
-    assert!(
-        caps.iter().any(|c| c == "manage_accounts"),
-        "the owner is an administrator: {caps:?}"
-    );
+    assert!(caps.iter().any(|c| c == "manage_accounts"), "the owner is an administrator: {caps:?}");
 
-    // --- 5. Rotating is admin work, and the old code dies with it ------------
-    let (status, _) = post_json(&base, "/api/auth/owner-code/rotate", None, json!({})).await;
-    assert_eq!(status, 401, "rotating the owner code needs a credential");
-    let (status, rotated) =
-        post_json(&base, "/api/auth/owner-code/rotate", Some(&token), json!({})).await;
-    assert_eq!(status, 200, "{rotated:?}");
-    let fresh = rotated["code"]
-        .as_str()
-        .expect("a new plaintext")
-        .to_string();
-    assert_ne!(fresh, code, "rotation must issue a different code");
-    let (status, _) = post_json(&base, "/api/auth/owner", None, json!({"code": code})).await;
-    assert_eq!(status, 401, "the OLD code must stop working the instant rotation returns");
-    let (status, again) = post_json(&base, "/api/auth/owner", None, json!({"code": fresh})).await;
-    assert_eq!(status, 200, "the NEW code must redeem straight away: {again:?}");
+    // --- 4. SINGLE USE: the same digits, again, are refused -------------------
+    let (status, again) = post_json(&base, "/api/auth/owner", None, json!({"code": code})).await;
+    assert_eq!(status, 401, "a redeemed code must be refused a second time: {again:?}");
+    assert_eq!(again["error"], "Incorrect owner code.");
+
+    // --- 5. The display channel stops advertising a dead code -----------------
+    let (status, shown) = get_json(&base, "/api/auth/owner-code", None).await;
+    assert_eq!(status, 200, "{shown:?}");
+    assert_eq!(shown["exists"], Value::Bool(false));
+    assert_eq!(shown["code"], Value::Null);
+
+    // --- 6. The door can be reopened, deliberately, on the machine -----------
+    let (status, gen2) = post_json(&base, "/api/auth/owner-code/generate", None, json!({})).await;
+    assert_eq!(status, 200, "{gen2:?}");
+    let code2 = gen2["code"].as_str().expect("a second plaintext").to_string();
+    assert_ne!(code2, code);
+    let (status, _) = post_json(&base, "/api/auth/owner", None, json!({"code": code2})).await;
+    assert_eq!(status, 200, "a freshly generated code must redeem");
+
+    // --- 7. A wrong code does not burn a live one -----------------------------
+    let (_status, gen3) = post_json(&base, "/api/auth/owner-code/generate", None, json!({})).await;
+    let code3 = gen3["code"].as_str().unwrap().to_string();
+    let (status, _) = post_json(&base, "/api/auth/owner", None, json!({"code": "999999999999999999999999"})).await;
+    assert_eq!(status, 401);
+    let (status, _) = post_json(&base, "/api/auth/owner", None, json!({"code": code3})).await;
+    assert_eq!(status, 200, "a failed attempt must not consume the outstanding code");
 
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&dir).await;

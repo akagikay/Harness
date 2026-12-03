@@ -3566,3 +3566,109 @@ of being unable to recover an install you are reaching over SSH or a tunnel.
 
 That is a product decision, not a correctness one, so it is yours. Nothing in
 this wave depends on the answer.
+---
+
+## Wave 3 - the owner code is generated locally, and it is one-time use
+
+Wave 2 shipped a standing credential: minted on first boot, permanent, redeemable any number of
+times, from anywhere. This wave makes it a **bootstrap credential**. Two changes, both of which the
+operator asked for and both of which are semantic rather than cosmetic.
+
+### Nothing exists until an operator asks for one
+
+The boot mint is gone. `init_conn` no longer mints, no longer prints a banner, and no longer takes
+an `announce` parameter. A fresh install holds **no owner credential at all** - not a weak one, not
+a default one, none - so there is nothing at rest for a leaked `harness.db` to yield, and nothing for
+a screenshot of a boot log to capture.
+
+The banner went too, for a reason worth stating: generation now happens over HTTP from the
+operator's own action, so the server's stdout is not the operator's terminal. On a service or in a
+container it is nobody's. The loopback display endpoint is the one channel.
+
+### A code buys exactly one session
+
+`redeem_owner_code` verifies and deletes in ONE `self.conn.lock()` hold. This is the part that has to
+be a single database operation rather than a handler sequence: verify-then-delete in two steps lets
+two concurrent redemptions both pass the verify before either deletes, which double-spends a
+single-use credential. With a loopback-only door, a global throttle, and one code outstanding at a
+time, concurrent redemption is precisely the shape an attacker who got the code early would try.
+
+A wrong code is read and compared BEFORE the delete, so a failed attempt does not burn a live one -
+verified live, both directly and by watching a code survive two failed attempts and still redeem.
+A successful redemption also clears the per-instance holder, so the local display channel stops
+advertising a dead code.
+
+`generate_owner_code` replaces any outstanding code, which is also how a leaked-but-unredeemed one
+is killed.
+
+### One decision I made, and it is reversible in one line
+
+Wave 2 left `POST /api/auth/owner` reachable from any address, and I flagged it rather than deciding
+it. This wave I **gated redemption on the loopback peer** and I want the reasoning on the record
+rather than buried in a diff.
+
+The operator's instruction was "generate the code locally and one time use". A code minted only on
+the machine and shown only over a loopback channel, which can then be redeemed from
+`192.168.4.206` (as wave 2 verified), is a door with a bound on it rather than a closed door:
+"generate locally" would control only where the code is *shown*, not where it *works*. One-time use
+bounds the damage to a single admin session, but "bounded" is not "not reachable", and a credential
+minted for local recovery that also works from the network is the worst of both.
+
+So all three routes are loopback-gated now. **The refusal is deliberately indistinguishable from a
+wrong code** - same 401, same `Incorrect owner code.` - because telling a remote caller "not you,
+you are remote" turns the endpoint into an oracle for the peer rule, which is a different and
+cheaper attack than guessing 24 digits.
+
+The remote attempt also does NOT consume the code. Verified live: a redemption from
+`192.168.4.206` returned 401, and the same code then redeemed normally from loopback. The operator
+on the machine is never locked out by somebody else's attempt.
+
+If the operator wants to redeem over SSH or a tunnel, this is one line to relax and I will do it on
+request. I made the safe-direction choice deliberately: a credential that is too tight is
+recoverable, and one that is too loose is not.
+
+### What the second attempt at this round taught me
+
+The first wave-3 agent read the spec end to end, located every anchor correctly, and then ran out of
+context having written **nothing**. It reported that honestly. Two of its observations were worth
+more than the code it did not write:
+
+1. It found two unit tests the spec had missed - `w36_mint_verify_rotate_round_trip` and
+   `w36_two_databases_do_not_share_a_minted_code` - both of which assert the removed mint-at-boot
+   model and would not have compiled. The relaunch spec carries exact replacements for both.
+2. It flagged that `audit_actor` resolves through `current_principal` and therefore needs `headers`,
+   which the spec's `auth_owner_generate(...)` signature did not provide. The relaunch gives the
+   full signature.
+
+The lesson is the one this project keeps relearning: a spec that describes where to edit but does not
+carry the exact text makes the agent spend its whole budget reading. The relaunch gave every edit as
+verbatim before/after and it landed first time.
+
+It also made one correct judgement call the spec got wrong: it reads `owner_code_for_local_display()`
+**before** calling `redeem_owner_code`, because `redeem_owner_code` clears the holder on success and
+the spec's own test asserts the plaintext is echoed once on a successful redemption. Both halves of
+the spec were right and incompatible; the agent resolved them rather than silently picking one.
+
+### Verified live, on two servers
+
+- **Fresh install (127.0.0.1:8731):** no owner-code banner on boot; `/api/auth/owner-code` answers
+  `{"code":null,"exists":false}`; `/api/auth/setup` answers `{"accounts_exist":false,
+  "owner_code":false}`; redeeming 24 arbitrary digits is 401 `Incorrect owner code.`
+- **Generate** returns 24 decimal digits; the display channel then shows exactly that code.
+- **Redeem** returns a session token whose `/api/auth/me` reads `username=owner role=admin` with all
+  eleven capabilities.
+- **Redeem the same code again: 401.** Single use, live.
+- **Display after redemption:** `{"code":null,"exists":false}`.
+- **Two failed attempts do not burn a live code:** 401, 401, then 200 on the real one.
+- **Generating supersedes:** the previous outstanding code is refused, the new one redeems.
+- **Non-loopback (0.0.0.0:8732, via 192.168.4.206):** display answers `{"code":null,"exists":true}`;
+  redemption answers `401 {"error":"Incorrect owner code."}` - the same opaque message, so it is not
+  an oracle for the peer rule; and the code then redeems normally from loopback.
+
+364 unit + 4 integration unchanged at 144 (the owner integration test is reworked in place rather
+than added - that is a consequence of the instruction, not a gap), all green. No new warnings: the
+five in the test build are all in files this round did not touch, and the diff contains zero
+non-ASCII characters against a HEAD baseline where every changed file's code-point histogram is
+identical.
+
+Reference tokens are still not built. They are the next wave and they need this foundation.

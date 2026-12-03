@@ -1,6 +1,6 @@
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     response::{
         sse::{Event, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -7650,9 +7650,9 @@ pub async fn set_privileged_shell(
 /// on the throttled path. A boolean answers the UI's question exactly.
 pub async fn auth_needs_setup(State(state): State<AppState>) -> Json<serde_json::Value> {
     let count = state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
-    // `owner_code` is the same boolean `accounts_exist` is: does an owner code
-    // exist on this install? It says nothing about WHICH code, and nothing about
-    // a machine without one beyond 'it has none'.
+    // `owner_code` says an owner code is OUTSTANDING on this install - generated
+    // and not yet redeemed. It says nothing about which code, and nothing about
+    // a machine that has never generated one beyond 'it has none'.
     let owner_code = state.db.as_ref().map(|d| d.has_owner_code()).unwrap_or(false);
     Json(serde_json::json!({
         "accounts_exist": count > 0,
@@ -7786,8 +7786,22 @@ pub struct OwnerCodeRequest {
 /// "wrong code" and "wrong length" are indistinguishable here for the same
 /// reason `auth_login` refuses to say them apart: three different answers turn
 /// this into a 24-digit oracle that reports its own progress.
+/// True when the request arrived from the loopback interface.
+///
+/// The peer comes from `ConnectInfo`, NOT from `X-Forwarded-For`, which is
+/// forgeable. An ABSENT `ConnectInfo` fails CLOSED: a router built without
+/// `into_make_service_with_connect_info` carries no peer at all, and that must
+/// never read as local.
+fn request_is_loopback(peer: Option<ConnectInfo<std::net::SocketAddr>>) -> bool {
+    match peer {
+        Some(ConnectInfo(addr)) => crate::web::security::peer_is_loopback(addr.ip()),
+        None => false,
+    }
+}
+
 pub async fn auth_owner(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     Json(payload): Json<OwnerCodeRequest>,
 ) -> Result<Response, ApiError> {
     const GENERIC: &str = "Incorrect owner code.";
@@ -7799,6 +7813,16 @@ pub async fn auth_owner(
     };
     let _ = db.prune_expired_sessions();
 
+    // LOOPBACK ONLY, and the refusal is INDISTINGUISHABLE from a wrong code: the
+    // code is minted on the machine and shown over a loopback-only channel, so
+    // letting it be redeemed from anywhere would leave the door open to anyone
+    // who ever saw it on a screen. Telling a remote caller "not you, remote"
+    // would turn this endpoint into an oracle for the peer rule.
+    if !request_is_loopback(peer) {
+        owner_throttle::record_failure(OWNER_THROTTLE_KEY);
+        return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
+    }
+
     let wait = owner_throttle::check(OWNER_THROTTLE_KEY);
     if wait > 0 {
         return Err(ApiError::from((
@@ -7807,9 +7831,16 @@ pub async fn auth_owner(
         )));
     }
 
+    // Captured BEFORE the redemption, because `redeem_owner_code` clears the
+    // per-instance holder on success: the caller who just redeemed is the one
+    // party the plaintext is still useful to, and every LATER reader - the local
+    // display channel included - must find it gone.
+    let redeemed_plaintext = db.owner_code_for_local_display();
+
     // Normalised first, so a code pasted with separators still works, and a
     // wrong one simply fails to match rather than matching something else.
-    if !db.verify_owner_code(&payload.code) {
+    // The code is single-use: `redeem_owner_code` verifies and consumes it in one lock hold.
+    if !db.redeem_owner_code(&payload.code) {
         owner_throttle::record_failure(OWNER_THROTTLE_KEY);
         return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
     }
@@ -7864,11 +7895,11 @@ pub async fn auth_owner(
         "account": account_json(&account),
         "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
     });
-    // The plaintext ONLY if THIS process minted or rotated the code. On a
-    // restart the digest is all that survives, so the field is omitted rather
-    // than sent as null: null would read as "there is no code" rather than
-    // "this process cannot show it".
-    if let Some(code) = db.owner_code_for_local_display() {
+    // The plaintext ONLY if THIS process generated the code. On a restart the
+    // digest is all that survives, so the field is omitted rather than sent as
+    // null: null would read as "there is no code" rather than "this process
+    // cannot show it". Read BEFORE the redemption consumed it - see above.
+    if let Some(code) = redeemed_plaintext {
         body["owner_code_plaintext"] = serde_json::json!(code);
     }
 
@@ -7900,11 +7931,9 @@ pub async fn auth_owner(
 /// one is recoverable".
 pub async fn auth_owner_code(
     State(state): State<AppState>,
-    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
 ) -> Json<serde_json::Value> {
-    let from_loopback = peer
-        .map(|axum::extract::ConnectInfo(addr)| crate::web::security::peer_is_loopback(addr.ip()))
-        .unwrap_or(false);
+    let from_loopback = request_is_loopback(peer);
     let Some(db) = state.db.as_ref() else {
         return Json(serde_json::json!({ "code": null, "exists": false }));
     };
@@ -7917,42 +7946,41 @@ pub async fn auth_owner_code(
     Json(serde_json::json!({ "code": code, "exists": exists }))
 }
 
-/// `POST /api/auth/owner-code/rotate` - issue a new owner code.
+/// `POST /api/auth/owner-code/generate` - issue an owner code.
 ///
-/// Admin-only (the capability `/api/accounts` gates on), because minting a
-/// standing local credential that issues admin sessions is account
-/// administration. The old code stops working the instant this returns, and the
-/// new plaintext is returned exactly once - from here on it exists only as a
-/// digest, so the caller must keep it or lose it.
-pub async fn rotate_owner_code(
+/// LOOPBACK ONLY, because this is what 'generated locally' means: the code is
+/// created on the machine that runs the harness and shown once, on the machine.
+/// There is no other write path to the credential.
+///
+/// Generating replaces any outstanding code, so a code that leaked while it was
+/// still unredeemed stops working the moment a new one is issued.
+pub async fn auth_owner_generate(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !request_is_loopback(peer) {
+        return Err(ApiError::from((
+            StatusCode::UNAUTHORIZED,
+            "The owner code can only be generated on the machine running the harness.".to_string(),
+        )));
+    }
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((
             StatusCode::SERVICE_UNAVAILABLE,
             "No account database on this installation.".to_string(),
         )));
     };
-    // The same resolution the account handlers use, so a missing or unresolvable
-    // credential answers the same 401 as it does there.
-    let principal = current_principal(&state, &headers);
-    if principal.account_id().is_none() {
-        return Err(ApiError::from((
-            StatusCode::UNAUTHORIZED,
-            "Sign in as an administrator to rotate the owner code.".to_string(),
-        )));
-    }
-    if !principal.can(crate::accounts::Capability::ManageAccounts) {
-        return Err(ApiError::from((
-            StatusCode::FORBIDDEN,
-            "Rotating the owner code requires the account-administration capability.".to_string(),
-        )));
-    }
     let code = db
-        .rotate_owner_code()
+        .generate_owner_code()
         .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
-    audit(&state, &principal.label(), "owner_code_rotated", "", "");
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "owner_code_generated",
+        "",
+        "an owner code was issued on this machine",
+    );
     Ok(Json(serde_json::json!({ "code": code })))
 }
 

@@ -473,7 +473,7 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // Issuing a new owner code is exactly as privileged as administrating
         // accounts: it mints a credential that issues admin sessions, and it
         // kills the only standing local proof of ownership.
-        "/api/auth/owner-code/rotate" => Some(ManageAccounts),
+        "/api/auth/owner-code/generate" => Some(ManageAccounts),
         // The audit trail names which accounts changed what, so reading it is
         // itself a privileged read.
         "/api/audit" => Some(ManageAccounts),
@@ -1034,7 +1034,7 @@ mod capability_tests {
     /// table cannot express 'only from loopback' - the handler enforces that
     /// instead, and it fails closed.
     #[test]
-    fn the_owner_door_is_public_but_rotating_it_is_not() {
+    fn the_owner_door_is_public_but_generating_it_is_not() {
         assert_eq!(
             post("/api/auth/owner"),
             None,
@@ -1046,13 +1046,13 @@ mod capability_tests {
             "the loopback channel is gated in the handler"
         );
         assert_eq!(
-            post("/api/auth/owner-code/rotate"),
+            post("/api/auth/owner-code/generate"),
             Some(Capability::ManageAccounts),
             "minting a new owner code is account administration"
         );
         assert!(
             !AccountRole::Operator.has(Capability::ManageAccounts),
-            "an operator must not be able to rotate the standing local credential"
+            "an operator must not be able to generate the standing local credential"
         );
     }
 

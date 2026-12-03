@@ -278,14 +278,14 @@ impl HarnessDb {
             .map_err(|e| format!("Failed to initialize credential encryption key: {e}"))?;
         // A file-backed database is a real install: the owner code is printed on
         // the machine that is opening it.
-        Self::init_conn(conn, key, true)
+        Self::init_conn(conn, key)
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory()
             .map_err(|e| format!("Failed to open in-memory SQLite database: {}", e))?;
-        // In-memory is what tests open, and a banner per test run is noise.
-        Self::init_conn(conn, crate::crypto::MasterKey::generate(), false)
+        // In-memory is what tests open.
+        Self::init_conn(conn, crate::crypto::MasterKey::generate())
     }
 
     /// Test-only: overwrite the config row with arbitrary (e.g. corrupt) JSON to simulate a
@@ -305,7 +305,6 @@ impl HarnessDb {
     fn init_conn(
         mut conn: Connection,
         key: crate::crypto::MasterKey,
-        announce: bool,
     ) -> Result<Self, String> {
         conn.execute_batch(
             "
@@ -584,20 +583,16 @@ impl HarnessDb {
             [],
         );
 
-        // The owner code is minted on first boot so the install is usable without
-        // anybody having to bootstrap it: the 24 digits are shown on the machine
-        // running the harness (see `print_owner_code_banner`), which is the only
-        // channel they are ever shown through other than the loopback endpoint.
-        let code = Self::mint_owner_code_if_absent(&conn)?;
-        // Held per instance, so the loopback display channel can show the ONE
-        // code this process minted without every database in the process being
-        // able to read it.
-        let owner_code_shown = Arc::new(Mutex::new(code.clone().unwrap_or_default()));
-        // `announce` is false for an in-memory database, which is what every test
-        // opens - a banner per test run is noise nobody reads.
-        if let Some(code) = code.filter(|_| announce) {
-            Self::print_owner_code_banner(&code);
-        }
+        // No owner code is minted here. None exists until an operator asks for
+        // one on the machine (see `generate_owner_code`), which is the whole
+        // point: an install that has never generated a code has nothing at rest
+        // for a leaked database file to yield.
+        //
+        // The holder starts EMPTY, and it is per-instance on purpose: two
+        // databases in one process - which is what tests, and the client/server
+        // split, do - must not be able to read each other's code. A
+        // process-global holder was the first shape and it had exactly that bug.
+        let owner_code_shown = Arc::new(Mutex::new(String::new()));
 
         // Enforce one row per (session, seq) on databases created before the
         // unique index existed. An install written by an earlier version may
@@ -1485,53 +1480,7 @@ impl HarnessDb {
     // The owner code (one row, one digest, shown once on the machine)
     // -------------------------------------------------------------------------
 
-    /// Mint the owner code if and only if none exists. Returns the PLAINTEXT when
-    /// it minted one, and `None` when a code was already there - so the banner
-    /// prints only once in an install's life rather than on every boot.
-    ///
-    /// The plaintext is never stored; only `token_digest_of(&plaintext)` is, and
-    /// this function does not return it to any caller that would put it in a
-    /// response.
-    fn mint_owner_code_if_absent(conn: &rusqlite::Connection) -> Result<Option<String>, String> {
-        let existing: i64 = conn
-            .query_row("SELECT COUNT(*) FROM owner_code WHERE id = 1", [], |r| r.get(0))
-            .map_err(|e| format!("Failed to read the owner code row: {}", e))?;
-        if existing > 0 {
-            return Ok(None);
-        }
-        let code = generate_owner_code();
-        let now = crate::accounts::now_iso();
-        conn.execute(
-            "INSERT INTO owner_code (id, code_digest, created_at, rotated_at)
-             VALUES (1, ?1, ?2, NULL)",
-            params![token_digest_of(&code), now],
-        )
-        .map_err(|e| format!("Failed to mint the owner code: {}", e))?;
-        Ok(Some(code))
-    }
-
-    /// Print the owner code on the machine that is running this process.
-    ///
-    /// One of exactly two channels the code is ever shown through - the other is
-    /// `owner_code_for_local_display`, which the tray reads. Both are LOCAL:
-    /// stdout belongs to whoever started the process, and a loopback-only HTTP
-    /// endpoint belongs to whoever can reach loopback. The code is never returned
-    /// to a remote caller, and the handler that could is gated on the peer address.
-    fn print_owner_code_banner(code: &str) {
-        println!(
-            "\n============================================================\n\
-             \x20 HARNESS OWNER CODE (shown once): {code}\n\
-             \x20 This is the machine-local proof of ownership. Anyone who can\n\
-             \x20 reach this install can exchange it for an administrator\n\
-             \x20 session, so keep it with the credentials of the machine and\n\
-             \x20 rotate it (POST /api/auth/owner-code/rotate) if it leaks.\n\
-             \x20 It is stored only as a digest: it cannot be shown again, and\n\
-             \x20 a leaked database file does not reveal it.\n\
-             ============================================================\n"
-        );
-    }
-
-    /// The plaintext code THIS instance minted, for a local-only endpoint to serve.
+    /// The plaintext code THIS instance generated, for a local-only endpoint to serve.
     ///
     /// Held per-instance rather than process-globally on purpose: two databases in
     /// one process (which is what happens in tests, and in the client/server
@@ -1543,10 +1492,10 @@ impl HarnessDb {
         (!code.trim().is_empty()).then_some(code)
     }
 
-    /// Constant-time verify of a pasted code.
+    /// Constant-time verify of a pasted code. Does NOT consume it.
     ///
-    /// Both the digest miss and the wrong-code miss take the same time and produce
-    /// the same answer, so this is not an oracle for 'does a code exist'.
+    /// The redeeming path is `redeem_owner_code`, which verifies and consumes in
+    /// one lock hold. This one is for callers that must look without spending.
     pub fn verify_owner_code(&self, raw: &str) -> bool {
         let code = normalize_owner_code(raw);
         // A length other than 24 is refused WITHOUT touching the database: no
@@ -1572,8 +1521,10 @@ impl HarnessDb {
         crate::web::security::tokens_match(&token_digest_of(&code), &stored)
     }
 
-    /// Does any owner code exist at all? Used to decide whether the owner door is
-    /// worth offering, and it answers without revealing the code.
+    /// Is an owner code OUTSTANDING - generated, not yet redeemed?
+    ///
+    /// After a redemption the answer is false, and that is the point: a consumed
+    /// code is not a code any more. This answers without revealing the code.
     pub fn has_owner_code(&self) -> bool {
         let Ok(conn) = self.conn.lock() else {
             return false;
@@ -1585,9 +1536,16 @@ impl HarnessDb {
             > 0
     }
 
-    /// Rotate the code. Returns the NEW plaintext so it can be shown once locally.
-    /// The previous code stops working the instant this returns.
-    pub fn rotate_owner_code(&self) -> Result<String, String> {
+    /// Issue an owner code. Returns the plaintext for the caller to show once.
+    ///
+    /// Generated ON THE MACHINE: this is the only write path to the credential, and
+    /// the handler that calls it is gated on the loopback peer.
+    ///
+    /// It REPLACES any outstanding code, so a code that leaked while it was still
+    /// unredeemed stops working the instant a new one is issued. The plaintext is
+    /// never stored - only `token_digest_of(&code)` is - so a leaked database file
+    /// does not yield a usable code.
+    pub fn generate_owner_code(&self) -> Result<String, String> {
         let code = generate_owner_code();
         let digest = token_digest_of(&code);
         let now = crate::accounts::now_iso();
@@ -1601,7 +1559,7 @@ impl HarnessDb {
                     rotated_at = excluded.rotated_at",
                 params![digest, now, now],
             )
-            .map_err(|e| format!("Failed to rotate the owner code: {}", e))?;
+            .map_err(|e| format!("Failed to generate the owner code: {e}"))?;
         }
         // The new plaintext becomes what the local display channel can show, and
         // the old one is gone from both the table and the holder.
@@ -1609,6 +1567,56 @@ impl HarnessDb {
             *guard = code.clone();
         }
         Ok(code)
+    }
+
+    /// Verify a pasted code AND consume it, in one lock hold.
+    ///
+    /// One-time use is a property of the DATABASE operation, not of the handler.
+    /// Verifying and then deleting in two steps would let two concurrent
+    /// redemptions both pass the verify before either deleted, which double-spends
+    /// a single-use credential - and with a loopback-only door and a global
+    /// throttle, concurrent redemption is exactly the shape an attacker who got the
+    /// code early would try. Both happen under one `self.conn.lock()`, so the
+    /// second caller finds no row.
+    ///
+    /// A successful redemption also clears the per-instance holder, so the local
+    /// display channel stops showing a code that no longer works.
+    ///
+    /// Both the digest miss and the wrong-code miss take the same time and produce
+    /// the same answer, so this is not an oracle for 'does a code exist'.
+    pub fn redeem_owner_code(&self, raw: &str) -> bool {
+        let code = normalize_owner_code(raw);
+        // A length other than 24 is refused WITHOUT touching the database.
+        if code.len() != OWNER_CODE_DIGITS {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        // Read and compare BEFORE deleting, so a wrong code does not burn a live one.
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT code_digest FROM owner_code WHERE id = 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some(stored) = stored else {
+            return false;
+        };
+        if !crate::web::security::tokens_match(&token_digest_of(&code), &stored) {
+            return false;
+        }
+        // Delete, not flag: an unconsumed code is the only kind there is, and the
+        // row's presence IS 'a code is outstanding'. The redemption itself is
+        // already in the audit log, which is where the trail belongs.
+        let _ = conn.execute("DELETE FROM owner_code WHERE id = 1", []);
+        drop(conn);
+        if let Ok(mut guard) = self.owner_code_shown.lock() {
+            guard.clear();
+        }
+        true
     }
 
     /// Drop a session (logout). Returns whether a row went away.
@@ -3837,57 +3845,92 @@ mod tests {
     }
 
     #[test]
-    fn w36_mint_verify_rotate_round_trip() {
-        let db = HarnessDb::open_in_memory().expect("db");
-        // `open_in_memory` mints one on the way up, and keeps the plaintext for
-        // this instance.
-        assert!(db.has_owner_code(), "a fresh database mints a code");
-        let minted = db.owner_code_for_local_display().expect("this instance knows its code");
-        assert_eq!(minted.len(), OWNER_CODE_DIGITS);
-
-        assert!(db.verify_owner_code(&minted), "the plaintext must verify");
-        // A mutated digit is refused.
-        let mut chars: Vec<char> = minted.chars().collect();
-        chars[0] = if chars[0] == '0' { '1' } else { '0' };
-        let mutated: String = chars.into_iter().collect();
-        assert!(!db.verify_owner_code(&mutated), "one changed digit must fail");
-        // The wrong length is refused.
-        assert!(!db.verify_owner_code("12345"));
-        assert!(!db.verify_owner_code(""));
-        // A wrong code with the right length is refused.
-        let wrong = "1".repeat(OWNER_CODE_DIGITS);
-        assert_ne!(wrong, minted, "the fixture must differ from the code a fresh mint produced");
-        assert!(!db.verify_owner_code(&wrong), "a wrong 24-digit code must fail");
-
-        // Rotation kills the old code and issues a new one.
-        let rotated = db.rotate_owner_code().expect("rotate");
-        assert_eq!(rotated.len(), OWNER_CODE_DIGITS);
-        assert_ne!(rotated, minted, "rotation must issue a different code");
-        assert!(!db.verify_owner_code(&minted), "the OLD code must stop working");
-        assert!(db.verify_owner_code(&rotated), "the NEW code must work");
-        // And the local display channel now serves the new plaintext.
-        assert_eq!(db.owner_code_for_local_display(), Some(rotated));
-    }
-
-    #[test]
-    fn w36_two_databases_do_not_share_a_minted_code() {
+    fn w37_two_databases_do_not_share_a_generated_code() {
         // The per-instance holder, and the bug it prevents is real: a
         // process-global holder let the SECOND database in a process show the
         // FIRST one's owner code, which is a credential crossing a trust
         // boundary inside one process.
         let a = HarnessDb::open_in_memory().expect("db a");
         let b = HarnessDb::open_in_memory().expect("db b");
-        let code_a = a.owner_code_for_local_display().expect("a minted one");
-        let held_by_b = b.owner_code_for_local_display();
+        // Neither has generated anything, so neither can show anything.
+        assert!(a.owner_code_for_local_display().is_none());
+        assert!(b.owner_code_for_local_display().is_none());
+        let code_a = a.generate_owner_code().expect("generate a");
         assert!(
-            held_by_b.as_deref() != Some(code_a.as_str()),
+            b.owner_code_for_local_display().as_deref() != Some(code_a.as_str()),
             "database b must not be able to show database a's owner code"
         );
         // b holds its own digest, and it verifies against b's own code only.
-        let code_b = b.rotate_owner_code().expect("rotate b");
-        assert!(!a.verify_owner_code(&code_b), "b's code must not open a");
-        assert!(b.verify_owner_code(&code_b));
-        assert!(a.verify_owner_code(&code_a), "a keeps its own code");
+        let code_b = b.generate_owner_code().expect("generate b");
+        assert!(!a.redeem_owner_code(&code_b), "b's code must not open a");
+        assert!(!b.redeem_owner_code(&code_a), "a's code must not open b");
+        assert!(b.redeem_owner_code(&code_b));
+        assert!(!a.redeem_owner_code(&code_b), "b's code is spent");
+    }
+
+    #[test]
+    fn w37_nothing_is_minted_at_boot() {
+        // The core of the round: a fresh install holds NO owner credential at
+        // rest. There is nothing for a leaked database file to yield.
+        let db = HarnessDb::open_in_memory().expect("db");
+        assert!(
+            !db.has_owner_code(),
+            "a fresh database must not mint an owner code"
+        );
+        assert!(db.owner_code_for_local_display().is_none());
+        assert!(!db.redeem_owner_code("000000000000000000000000"));
+    }
+
+    #[test]
+    fn w37_a_generated_code_is_single_use() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let code = db.generate_owner_code().expect("generate");
+        assert_eq!(code.len(), OWNER_CODE_DIGITS);
+        assert!(db.has_owner_code(), "an outstanding code exists");
+        assert!(db.redeem_owner_code(&code), "the code must redeem");
+        assert!(!db.has_owner_code(), "redemption consumes it");
+        assert!(
+            !db.redeem_owner_code(&code),
+            "the SAME code must be refused a second time - one-time use"
+        );
+        assert!(!db.verify_owner_code(&code), "and it no longer verifies either");
+    }
+
+    #[test]
+    fn w37_a_wrong_code_does_not_burn_a_live_one() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let code = db.generate_owner_code().expect("generate");
+        assert!(!db.redeem_owner_code("999999999999999999999999"));
+        assert!(!db.redeem_owner_code("12345"), "the wrong length is refused");
+        assert!(
+            db.redeem_owner_code(&code),
+            "a failed attempt must NOT consume the credential"
+        );
+    }
+
+    #[test]
+    fn w37_generating_replaces_an_outstanding_code() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let first = db.generate_owner_code().expect("first");
+        let second = db.generate_owner_code().expect("second");
+        assert_ne!(first, second);
+        assert!(
+            !db.redeem_owner_code(&first),
+            "generating is also how a leaked-but-unredeemed code is killed"
+        );
+        assert!(db.redeem_owner_code(&second));
+    }
+
+    #[test]
+    fn w37_the_holder_is_cleared_when_a_code_is_redeemed() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let code = db.generate_owner_code().expect("generate");
+        assert_eq!(db.owner_code_for_local_display(), Some(code.clone()));
+        assert!(db.redeem_owner_code(&code));
+        assert!(
+            db.owner_code_for_local_display().is_none(),
+            "the display channel must stop showing a dead code"
+        );
     }
 
     #[test]

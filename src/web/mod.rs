@@ -73,13 +73,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/setup", get(handlers::auth_needs_setup).post(handlers::auth_setup))
         .route("/api/auth/login", post(handlers::auth_login))
         // The owner code: redeem it for an owner session, read it back on the
-        // machine that minted it, and rotate it.
+        // machine that generated it, and generate a new one.
         .route("/api/auth/owner", post(handlers::auth_owner))
         .route("/api/auth/owner-code", get(handlers::auth_owner_code))
-        .route(
-            "/api/auth/owner-code/rotate",
-            post(handlers::rotate_owner_code),
-        )
+        .route("/api/auth/owner-code/generate", post(handlers::auth_owner_generate))
         .route("/api/auth/logout", post(handlers::auth_logout))
         .route("/api/auth/me", get(handlers::auth_me))
         .route("/api/auth/password", post(handlers::change_own_password))
