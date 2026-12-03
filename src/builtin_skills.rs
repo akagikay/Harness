@@ -128,7 +128,7 @@ could NOT verify, and never invent issues.
         name: "web-research",
         description: "Grounded research and Q&A: search and fetch sources, answer with citations, flag uncertainty.",
         triggers: &[
-            "research", "cite", "citation", "source", "reference", "web", "search", "look up",
+            "research", "cite", "citation", "reference", "web", "search", "look up",
             "latest", "news", "compare", "paper", "evidence", "online", "documentation",
         ],
         content: r#"# Web research skill
@@ -777,6 +777,47 @@ mod tests {
     /// generalists: "fix a bug" routes to `code`, "check this diff" routes to
     /// `reviewer`. The rule below is for everyone else.
     const GENERALIST_SKILLS: &[&str] = &["code", "reviewer", "web-research"];
+
+    /// Nouns too ambiguous to be a TRIGGER on their own.
+    ///
+    /// A trigger is a full-strength signal: one hit scores 1.2, and the
+    /// saturation constant was chosen so that a single hit lands BELOW the gate.
+    /// That arithmetic only holds if the hit is a distinctive word. `source` is
+    /// not one - in this codebase it means "the source code", "the sources of a
+    /// query", or "the primary source", so "compile the sources and run the
+    /// suites" scored `web-research` at 0.373 against a 0.35 gate and injected
+    /// a research skill into an ordinary build instruction.
+    ///
+    /// Unlike `GENERIC_TRIGGER_WORDS` above - which are the verbs any coding turn
+    /// is made of, so no specialist may claim them - these words are demoted for
+    /// the generalists too, because the ambiguity is theirs. They stay in the
+    /// description, where they are only a hint, and a hint alone can never reach
+    /// the gate. That asymmetry is the fix.
+    const AMBIGUOUS_NOUN_TRIGGERS: &[&str] = &["source", "sources"];
+
+    /// A single ambiguous noun must not be able to inject a skill.
+    ///
+    /// Pinned because the router change that caused it was itself correct:
+    /// the stemmer used to turn `sources` into `sourc`, which never matched the
+    /// `source` trigger. Fixing the stemmer is what exposed the trigger's
+    /// weakness, and a regression that only appears once something ELSE gets
+    /// fixed is exactly the kind that goes unnoticed.
+    #[test]
+    fn w1_sources_alone_does_not_route_to_web_research() {
+        for skill in super::BUILTIN_SKILLS {
+            for trig in skill.triggers.iter() {
+                assert!(
+                    !AMBIGUOUS_NOUN_TRIGGERS.contains(&&**trig),
+                    "'{}' is too ambiguous to be a trigger for '{}' - in this codebase \
+                     it means 'source code', 'the sources of a query' AND 'the primary \
+                     source', and as a full-strength trigger it fires on ordinary \
+                     engineering prose",
+                    trig,
+                    skill.name
+                );
+            }
+        }
+    }
 
     #[test]
     fn no_specialist_trigger_expands_to_a_generic_word() {

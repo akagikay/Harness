@@ -27,7 +27,13 @@
                 </div>
                 <div class="form-group">
                     <label for="auth-password">Password</label>
-                    <input type="password" id="auth-password" class="form-input" autocomplete="current-password" required>
+                    <div class="password-field">
+                        <input type="password" id="auth-password" class="form-input" autocomplete="current-password" required>
+                        <button type="button" class="password-toggle-btn" data-password-toggle="auth-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                            <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                            <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                        </button>
+                    </div>
                 </div>
                 <div class="form-group">
                     <button type="submit" class="btn-primary auth-gate-submit" id="auth-submit">Sign in</button>
@@ -332,6 +338,15 @@
                                 <span>Files</span>
                                 <span class="tab-count-badge hidden" id="inspector-files-badge">0</span>
                             </button>
+                            <!-- TAB 4: RSI REPORT. `/rsi` ends every wave with a fenced
+                                 `rsi-report` block, so the inspector is where the wave's
+                                 numbers live. Hidden like every other tab until it has
+                                 something to show, so a non-RSI session never carries a
+                                 dead panel claiming waves that did not happen. -->
+                            <button type="button" class="inspector-tab" data-inspector-tab="rsi" role="tab">
+                                <span>RSI</span>
+                                <span class="tab-count-badge hidden" id="inspector-rsi-badge">0</span>
+                            </button>
                         </div>
                         <button type="button" class="top-icon-btn" id="btn-close-inspector" title="Close Inspector">✕</button>
                     </div>
@@ -561,6 +576,24 @@
                                     </div>
                                 </div>
                                 <div class="file-viewer-body" id="file-viewer-body"></div>
+                            </div>
+                        </section>
+
+                        <!-- TAB 4: RSI REPORT. `/rsi` ends every improvement wave with a
+                             fenced `rsi-report` block (see src/state.rs); the panel shows
+                             the LAST one as the current wave and every earlier one as a
+                             compact history row, so a multi-wave run reads as progress
+                             rather than only its final answer. -->
+                        <section class="inspector-tab-panel hidden" id="inspector-tab-rsi">
+                            <div class="rsi-panel-head">
+                                <div class="rsi-panel-title-wrap">
+                                    <span class="rsi-panel-title">Recursive Self-Improvement</span>
+                                    <span class="rsi-panel-sub">Waves reported by the agent</span>
+                                </div>
+                                <button type="button" class="btn-mini-ghost" id="btn-rsi-clear" title="Clear the wave report for this session">Clear</button>
+                            </div>
+                            <div class="rsi-report-body" id="rsi-report-body">
+                                <div class="inspector-empty">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>
                             </div>
                         </section>
                     </div>
@@ -1003,15 +1036,33 @@
                         <div class="form-grid" id="accounts-self-form">
                             <div class="form-group">
                                 <label for="acct-cur-password">Current password</label>
-                                <input type="password" id="acct-cur-password" class="form-input" autocomplete="current-password">
+                                <div class="password-field">
+                                    <input type="password" id="acct-cur-password" class="form-input" autocomplete="current-password">
+                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-cur-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                        <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                    </button>
+                                </div>
                             </div>
                             <div class="form-group">
                                 <label for="acct-new-password">New password</label>
-                                <input type="password" id="acct-new-password" class="form-input" autocomplete="new-password">
+                                <div class="password-field">
+                                    <input type="password" id="acct-new-password" class="form-input" autocomplete="new-password">
+                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-new-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                        <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 11-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                    </button>
+                                </div>
                             </div>
                             <div class="form-group">
                                 <label for="acct-confirm-password">Confirm new password</label>
-                                <input type="password" id="acct-confirm-password" class="form-input" autocomplete="new-password">
+                                <div class="password-field">
+                                    <input type="password" id="acct-confirm-password" class="form-input" autocomplete="new-password">
+                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-confirm-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                        <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                    </button>
+                                </div>
                             </div>
                             <div class="form-group">
                                 <button type="button" class="btn-primary" id="btn-change-password">Change my password</button>
@@ -1032,12 +1083,24 @@
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label for="acct-new-password">Password</label>
-                                <input type="password" id="acct-new-password" class="form-input" autocomplete="new-password">
+                                <label for="acct-add-password">Password</label>
+                                <div class="password-field">
+                                    <input type="password" id="acct-add-password" class="form-input" autocomplete="new-password">
+                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-add-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                        <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                    </button>
+                                </div>
                             </div>
                             <div class="form-group">
                                 <label for="acct-new-confirm">Confirm password</label>
-                                <input type="password" id="acct-new-confirm" class="form-input" autocomplete="new-password">
+                                <div class="password-field">
+                                    <input type="password" id="acct-new-confirm" class="form-input" autocomplete="new-password">
+                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-new-confirm" aria-pressed="false" title="Show password" aria-label="Show password">
+                                        <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                                    </button>
+                                </div>
                             </div>
                             <div class="form-group">
                                 <button type="button" class="btn-primary" id="btn-create-account">Create account</button>

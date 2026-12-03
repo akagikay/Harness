@@ -90,6 +90,10 @@ let currentViewerPath = '';
 // Cached GitHub link for the open file, so the buttons answer instantly and the
 // "not a repo" state is discovered once, not on every click.
 let currentGithubFileUrl = null;
+// The `/rsi` wave reports seen in the current session, in the order they were
+// parsed. Reset on every session change - one session's waves are not
+// another's, and a stale panel would claim progress that never happened here.
+let rsiWaves = [];
 
 // DOM Elements
 const streamScrollArea = document.getElementById('stream-scroll-area');
@@ -147,6 +151,9 @@ const inspectorActivityDot = document.getElementById('inspector-activity-dot');
 const inspectorSwarmBadge = document.getElementById('inspector-swarm-badge');
 const inspectorBrowserBadge = document.getElementById('inspector-browser-badge');
 const inspectorFilesBadge = document.getElementById('inspector-files-badge');
+const inspectorRsiBadge = document.getElementById('inspector-rsi-badge');
+const rsiReportBody = document.getElementById('rsi-report-body');
+const btnRsiClear = document.getElementById('btn-rsi-clear');
 const inspectorAgentsSummary = document.getElementById('inspector-agents-summary');
 const inspectorSwarmTagsSection = document.getElementById('inspector-swarm-tags-section');
 const inspectorSwarmJobs = document.getElementById('inspector-swarm-jobs');
@@ -1000,7 +1007,13 @@ function bindAccountUi() {
         createBtn.addEventListener('click', async () => {
             const status = document.getElementById('accounts-status');
             const username = document.getElementById('acct-new-username').value.trim();
-            const password = document.getElementById('acct-new-password').value;
+            // NOT `acct-new-password`: that id belonged to the self-service
+            // "change my password" form too, and `getElementById` returns the
+            // FIRST one in the document - so the add-account form was reading the
+            // self-service field. Someone changing their own password and then
+            // creating an account got the account made with whatever was left in
+            // the other form's box, or with the empty string.
+            const password = document.getElementById('acct-add-password').value;
             const confirm = document.getElementById('acct-new-confirm').value;
             const role = document.getElementById('acct-new-role').value;
             if (password !== confirm) {
@@ -1020,7 +1033,7 @@ function bindAccountUi() {
                 }
                 if (status) { status.textContent = 'Account created.'; status.classList.remove('hidden'); status.classList.remove('error'); }
                 document.getElementById('acct-new-username').value = '';
-                document.getElementById('acct-new-password').value = '';
+                document.getElementById('acct-add-password').value = '';
                 document.getElementById('acct-new-confirm').value = '';
                 loadAccountsList();
             } catch (err) {
@@ -1035,6 +1048,13 @@ function bindAccountUi() {
     if (nav && !nav.dataset.bound) {
         nav.dataset.bound = '1';
         nav.addEventListener('click', () => { if (canDo('manage_accounts')) loadAccountsList(); });
+    }
+
+    // The RSI panel's own clear: the report is derived state, so an empty panel
+    // must be reachable again without reloading the session.
+    if (btnRsiClear && !btnRsiClear.dataset.bound) {
+        btnRsiClear.dataset.bound = '1';
+        btnRsiClear.addEventListener('click', () => clearRsiReportState());
     }
 
     // Sign out, and change your own password. The first is the control a login
@@ -1091,6 +1111,47 @@ function bindAccountUi() {
             }
         });
     }
+}
+
+/// Flip one password field between masked and plain text.
+///
+/// The field is found from the BUTTON's own `.password-field` wrapper rather
+/// than from the id in `data-password-toggle`, because the accounts page has a
+/// duplicate `acct-new-password` id (the self-service "New password" and the
+/// add-account "Password") and an id lookup would silently drive the wrong one.
+///
+/// Changing `input.type` moves the caret to the end of the value in several
+/// browsers, so the selection is captured before the flip and restored after -
+/// otherwise revealing a password mid-word throws the caret to the end and the
+/// next keystroke lands in the wrong place.
+function togglePasswordVisibility(btn) {
+    const field = btn.closest('.password-field');
+    if (!field) return;
+    const input = field.querySelector('input');
+    if (!input) return;
+
+    const wasSecret = input.type !== 'text';
+    // Captured BEFORE the flip: the selection belongs to the old field state.
+    const hadFocus = document.activeElement === input;
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+
+    input.type = wasSecret ? 'text' : 'password';
+
+    if (hadFocus) {
+        input.focus();
+        try {
+            // Only restore a range the browser actually reports for this type;
+            // `type="password"` rejects selection writes in some engines.
+            if (typeof start === 'number' && typeof end === 'number') {
+                input.setSelectionRange(start, end);
+            }
+        } catch (_) {}
+    }
+
+    btn.setAttribute('aria-pressed', wasSecret ? 'true' : 'false');
+    btn.setAttribute('aria-label', wasSecret ? 'Hide password' : 'Show password');
+    btn.title = wasSecret ? 'Hide password' : 'Show password';
 }
 
 /// The account's sign-in state as a BADGE, not a word in a description line.
@@ -3936,6 +3997,9 @@ function renderSwarmHeader() {
 }
 
 function resetInspectorState() {
+    // The wave reports belong to the session being left: keeping them would
+    // show the next session's panel a wave it never ran.
+    clearRsiReportState();
     toolCallsMap.clear();
     sessionSubagents.clear();
     swarmBoardMessages = [];
@@ -7127,20 +7191,29 @@ const MENTION_OPTIONS = [
     { name: '@workspace', desc: 'Current project workspace root', iconKey: 'workspace' }
 ];
 
+/// The slash commands the SERVER actually accepts, and nothing else.
+///
+/// The list used to advertise twelve entries and the server accepted six of
+/// them: `/summarize`, `/search`, `/test`, `/browser` and `/clear` were all
+/// phantom commands the server rejects outright, and `/search`, `/test` and
+/// `/review` were shadowing workspace skills of the same name (the server
+/// prefers the skill, so the UI was advertising an invocation it would not
+/// honour). See `is_known_builtin_slash_command` in src/state.rs.
+///
+/// `condense` and `debug` are kept as ALIASES below rather than deleted, so an
+/// operator's muscle memory does not silently break. Everything here is also
+/// reachable through the server's own directive text, so this array is a
+/// convenience for the autocomplete, not a second source of truth.
 const BUILTIN_SLASH_OPTIONS = [
+    { name: '/rsi', label: 'Recursive Self-Improvement', desc: 'Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources', iconKey: 'review' },
     { name: '/swarm', label: 'Multi-Agent Swarm', desc: 'Delegate multi-agent swarm workflow', iconKey: 'swarm' },
     { name: '/plan', label: 'Architecture Plan', desc: 'Formulate step-by-step architecture plan', iconKey: 'plan' },
     { name: '/compact', label: 'Compact Context', desc: 'Summarize and compact active context window', iconKey: 'compact' },
-    { name: '/debug', label: 'Debug & Diagnose', desc: 'Analyze failures, logs & root cause', iconKey: 'debug' },
-    { name: '/search', label: 'Live Web Search', desc: 'Perform live web documentation search', iconKey: 'search' },
+    { name: '/condense', label: 'Condense (alias of /compact)', desc: 'Alias of /compact: same command, old name', iconKey: 'compact' },
     { name: '/review', label: 'Code Review', desc: 'Audit diff, edge cases & code quality', iconKey: 'review' },
     { name: '/diagnose', label: 'System Diagnose', desc: 'Inspect system logs, errors & runtime health', iconKey: 'diagnose' },
-    { name: '/test', label: 'Run Tests', desc: 'Run test suite and verify integrity', iconKey: 'test' },
-    { name: '/browser', label: 'Browser UI Audit', desc: 'Audit UI with browser_ui screenshot & DOM check', iconKey: 'browser' },
-    { name: '/summarize', label: 'Summarize Changes', desc: 'Summarize active workspace changes', iconKey: 'summarize' },
-    { name: '/condense', label: 'Condense into Skill', desc: 'Condense this session workflow into a reusable skill', iconKey: 'skill' },
-    { name: '/rsi', label: 'Recursive Self-Improvement', desc: 'Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources', iconKey: 'review' },
-    { name: '/clear', label: 'Clear Session', desc: 'Reset conversation history and canvas', iconKey: 'clear' }
+    { name: '/debug', label: 'Debug (alias of /diagnose)', desc: 'Alias of /diagnose: same command, old name', iconKey: 'debug' },
+    { name: '/continue', label: 'Continue Task', desc: 'Carry an interrupted task forward', iconKey: 'plan' }
 ];
 
 function getSlashOptions() {
@@ -7292,11 +7365,11 @@ function selectAutocompleteItem(item) {
             const nextPos = beforeTrimmed.length;
             taskInput.setSelectionRange(nextPos, nextPos);
         }
-        if (item.name === '/clear') {
-            hideAutocompleteMenu();
-            startNewConversation();
-            return;
-        }
+        // There is deliberately no special case for a local-only command here:
+        // the server is the authority on what a slash command does, so every
+        // choice is dispatched as one. (`/clear` used to be handled purely in
+        // the client; the server no longer accepts it, so it is gone from the
+        // options list and the branch with it.)
         setComposerSlashCommand(item.name.slice(1), item);
         autoResizeTextarea();
         taskInput.focus();
@@ -8364,6 +8437,11 @@ function appendMessageDelta(delta, isReplay = false) {
     const raw = (content.getAttribute('data-raw') || '') + delta;
     content.setAttribute('data-raw', raw);
     content.innerHTML = renderMarkdown(raw);
+    // A `/rsi` wave ends with an `rsi-report` block, and the transcript is the
+    // only place it can come from, so the panel is fed from here - live and on
+    // replay alike. A message with no block is a no-op, which is what keeps the
+    // panel from clearing when the next ordinary turn streams.
+    ingestRsiReportBlocks(raw);
 }
 
 // ==========================================================================
@@ -14248,6 +14326,323 @@ function escapeHtml(str) {
 }
 
 // ==========================================================================
+// RSI wave reports (`/rsi` improvement waves)
+// ==========================================================================
+// The `/rsi` directive tells the model to finish each wave with a fenced block
+// of this exact shape:
+//
+//     ```rsi-report
+//     {"wave":1,"lens":"red team & security","metric":{"name":"auth queries per request","before":4,"after":2,"unit":"queries"},"fixes":3,"tests_green":326,"verified_live":true}
+//     ```
+//
+// One message can carry several (one per wave), so this parses ALL of them,
+// renders the LAST as the current wave and keeps the rest as history.
+//
+// Everything here is defensive. A block is emitted by a model, so it arrives
+// truncated mid-stream, with the wrong keys, with nulls, or inside a fence the
+// renderer already split across tool calls - and a panel that claims a wave
+// which did not finish is worse than no panel at all. Any block that does not
+// parse into a usable wave is dropped, and nothing throws.
+
+/// The keys a wave report must carry, with the type each must hold.
+/// Extra keys are fine (the model may add fields); a MISSING or wrongly typed
+/// key is what makes the block unusable, so it is ignored rather than guessed at.
+const RSI_REPORT_SHAPE = {
+    wave: 'number',
+    lens: 'string'
+};
+
+/// Is this a number the panel can actually show?
+/// `null` is the "not measurable" case the spec calls out: it comes back from a
+/// wave that could not measure its metric, and it must read as a sentence, not
+/// as the literal text "null".
+function rsiIsShownNumber(v) {
+    return typeof v === 'number' && Number.isFinite(v);
+}
+
+/// Pull every `rsi-report` block out of a message, newest-last, ignoring junk.
+///
+/// The scan walks each block's JSON object directly rather than matching to the
+/// next fence. That difference is the whole point: a lazy regex from one
+/// `\`\`\`rsi-report` to the next `\`\`\`` makes a TRUNCATED block swallow the
+/// fence of the wave that follows it, so a model that cuts wave 1 short and
+/// then reports wave 2 correctly loses wave 2 as well - the panel would show a
+/// wave 1 that never finished and nothing about the wave 2 that did. Here the
+/// walk is string-aware and depth-aware, so a fence found INSIDE an unfinished
+/// object ends this candidate and the scan resumes at that fence.
+///
+/// A block is a wave when its JSON object parses whole and carries the required
+/// keys. Whether the closing fence itself survived is not part of the report's
+/// data - a complete, valid object IS a finished wave - so a cut-off terminator
+/// does not discard it, and a truncated object is discarded because it never
+/// parsed.
+function extractRsiReportBlocks(text) {
+    const src = String(text == null ? '' : text);
+    const blocks = [];
+    const OPENER = '```rsi-report';
+    let from = 0;
+
+    while (from < src.length) {
+        const openAt = src.indexOf(OPENER, from);
+        if (openAt < 0) break;
+        // Newline that ends the opening fence line.
+        const lineEnd = src.indexOf('\n', openAt + OPENER.length);
+        if (lineEnd < 0) break;
+        // The JSON object is the block, so find its opening brace.
+        const braceAt = src.indexOf('{', lineEnd);
+        if (braceAt < 0) break;
+
+        // Walk the object: string-aware so a `}` inside a name does not close
+        // it, and depth-aware so a nested object does not end it either.
+        let depth = 0, inStr = false, escaped = false, end = -1, cutAt = -1;
+        for (let k = braceAt; k < src.length; k++) {
+            const ch = src[k];
+            if (inStr) {
+                // A JSON string cannot contain a raw newline, so a truncated one
+                // ends at the end of its line. Without this, an unterminated
+                // string swallows every following fence and the whole rest of
+                // the message - which is exactly how a cut-off wave hides the
+                // wave reported after it.
+                if (ch === '\n') { inStr = false; continue; }
+                if (escaped) escaped = false;
+                else if (ch === '\\') escaped = true;
+                else if (ch === '"') inStr = false;
+                continue;
+            }
+            if (ch === '"') { inStr = true; continue; }
+            if (ch === '{') { depth++; continue; }
+            if (ch === '}') { depth--; if (depth <= 0) { end = k + 1; break; } continue; }
+            if (ch === '`' && src.startsWith('```', k)) {
+                // A fence inside an unterminated object: this block was cut off
+                // and the next one has begun. Nothing in it is a wave.
+                cutAt = k;
+                break;
+            }
+        }
+
+        if (end >= 0) {
+            const body = src.slice(braceAt, end);
+            let parsed = null;
+            try {
+                parsed = JSON.parse(body);
+            } catch (_) {
+                // Malformed JSON: not a finished wave, so not a wave. Ignored
+                // silently - no panel entry, no error, no throw.
+                parsed = null;
+            }
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                // Required keys: a block missing one is a different object.
+                let usable = true;
+                for (const [key, type] of Object.entries(RSI_REPORT_SHAPE)) {
+                    if (typeof parsed[key] !== type) { usable = false; break; }
+                }
+                if (usable) blocks.push(normalizeRsiReport(parsed));
+            }
+            from = end;
+        } else if (cutAt >= 0) {
+            // Truncated block: drop it and resume at the fence that follows.
+            from = cutAt;
+        } else {
+            // Unterminated object with no fence after it: nothing further to find.
+            break;
+        }
+    }
+    return blocks;
+}
+
+/// Turn one parsed block into the shape the panel renders. Keeps the raw values
+/// so the renderer can decide how to phrase a missing number.
+function normalizeRsiReport(raw) {
+    const metric = (raw.metric && typeof raw.metric === 'object' && !Array.isArray(raw.metric))
+        ? raw.metric : null;
+    return {
+        wave: raw.wave,
+        lens: String(raw.lens || '').trim(),
+        metricName: metric && typeof metric.name === 'string' ? metric.name.trim() : '',
+        metricBefore: metric ? metric.before : null,
+        metricAfter: metric ? metric.after : null,
+        metricUnit: metric && typeof metric.unit === 'string' ? metric.unit.trim() : '',
+        // These are counts, and a count is a number. A string or null is not a
+        // wave result the panel can show as a number.
+        fixes: rsiIsShownNumber(raw.fixes) ? raw.fixes : null,
+        testsGreen: rsiIsShownNumber(raw.tests_green) ? raw.tests_green : null,
+        // Presence, not just truthiness: `verified_live: false` is a real answer
+        // ("this wave was not verified live") and must render as one, so the
+        // state never depends on colour alone.
+        verifiedLive: typeof raw.verified_live === 'boolean' ? raw.verified_live : null
+    };
+}
+
+/// Format `before → after unit` for one metric, in words when it is not measurable.
+function formatRsiMetricValue(wave) {
+    const before = rsiIsShownNumber(wave.metricBefore);
+    const after = rsiIsShownNumber(wave.metricAfter);
+    if (!before && !after) return 'not measurable';
+    const unit = wave.metricUnit ? ` ${wave.metricUnit}` : '';
+    const b = before ? wave.metricBefore : 'not measurable';
+    const a = after ? wave.metricAfter : 'not measurable';
+    return `${b} → ${a}${unit}`;
+}
+
+/// The signed change between the two measurements, or null when it cannot be
+/// computed. A DROP in "queries per request" is the win, and the arrow says
+/// which direction is good, so the number carries its sign and a plain-language
+/// direction rather than a bare red/green.
+function formatRsiMetricDelta(wave) {
+    if (!rsiIsShownNumber(wave.metricBefore) || !rsiIsShownNumber(wave.metricAfter)) return null;
+    const diff = wave.metricAfter - wave.metricBefore;
+    if (diff === 0) return 'no change';
+    const unit = wave.metricUnit ? ` ${wave.metricUnit}` : '';
+    return `${diff > 0 ? '+' : '−'}${Math.abs(diff)}${unit}${diff < 0 ? ' (lower is better)' : ''}`;
+}
+
+/// The current-wave card: the one wave the operator is looking at.
+function rsiCurrentWaveHtml(wave) {
+    const delta = formatRsiMetricDelta(wave);
+    const metricLabel = wave.metricName ? escapeHtml(wave.metricName) : 'Unnamed metric';
+    const unit = wave.metricUnit ? ` (${escapeHtml(wave.metricUnit)})` : '';
+    const fixes = rsiIsShownNumber(wave.fixes)
+        ? `${wave.fixes} fix${wave.fixes === 1 ? '' : 'es'} applied`
+        : 'fixes: not measurable';
+    const tests = rsiIsShownNumber(wave.testsGreen)
+        ? `${wave.testsGreen} tests green`
+        : 'tests green: not measurable';
+    const verified = wave.verifiedLive === null
+        ? '<span class="rsi-verified rsi-verified-unknown" title="The wave did not report whether it was verified live.">verified live: not stated</span>'
+        : (wave.verifiedLive
+            ? '<span class="rsi-verified rsi-verified-yes" title="This wave was verified against a live running system.">✓ verified live</span>'
+            : '<span class="rsi-verified rsi-verified-no" title="This wave was not verified live.">✕ not verified live</span>');
+    return `
+        <div class="rsi-current-card">
+            <div class="rsi-current-head">
+                <span class="rsi-wave-pill">Wave ${escapeHtml(wave.wave)}</span>
+                <span class="rsi-lens" title="${escapeHtml(wave.lens)}">${escapeHtml(wave.lens || 'no lens reported')}</span>
+            </div>
+            <dl class="rsi-stat-grid">
+                <div class="rsi-stat">
+                    <dt>Metric</dt>
+                    <dd title="${metricLabel}${unit}">${metricLabel}</dd>
+                </div>
+                <div class="rsi-stat">
+                    <dt>Value</dt>
+                    <dd class="rsi-metric-value">${escapeHtml(formatRsiMetricValue(wave))}</dd>
+                </div>
+                <div class="rsi-stat">
+                    <dt>Change</dt>
+                    <dd class="rsi-metric-delta">${delta ? escapeHtml(delta) : '<span class="rsi-delta-unknown">not measurable</span>'}</dd>
+                </div>
+                <div class="rsi-stat">
+                    <dt>Fixes</dt>
+                    <dd>${escapeHtml(fixes)}</dd>
+                </div>
+                <div class="rsi-stat">
+                    <dt>Tests</dt>
+                    <dd>${escapeHtml(tests)}</dd>
+                </div>
+                <div class="rsi-stat">
+                    <dt>Verification</dt>
+                    <dd>${verified}</dd>
+                </div>
+            </dl>
+        </div>
+    `;
+}
+
+/// A prior wave, one compact line. The newest prior wave is first, so the list
+/// reads newest-to-oldest under the current card.
+function rsiHistoryRowHtml(wave) {
+    const delta = formatRsiMetricDelta(wave);
+    const detail = [
+        formatRsiMetricValue(wave),
+        delta ? delta : null,
+        rsiIsShownNumber(wave.fixes) ? `${wave.fixes} fix${wave.fixes === 1 ? '' : 'es'}` : null,
+        rsiIsShownNumber(wave.testsGreen) ? `${wave.testsGreen} tests green` : null
+    ].filter(Boolean).join(' · ');
+    const verified = wave.verifiedLive === true
+        ? '<span class="rsi-verified rsi-verified-yes" title="Verified live">✓</span>'
+        : (wave.verifiedLive === false
+            ? '<span class="rsi-verified rsi-verified-no" title="Not verified live">✕</span>'
+            : '');
+    return `
+        <li class="rsi-history-row" title="${escapeHtml(`Wave ${wave.wave}${wave.lens ? ' — ' + wave.lens : ''}${wave.metricName ? ' — ' + wave.metricName : ''}`)}">
+            <span class="rsi-history-wave">Wave ${escapeHtml(wave.wave)}</span>
+            <span class="rsi-history-lens">${escapeHtml(wave.lens || 'no lens')}</span>
+            <span class="rsi-history-detail">${escapeHtml(detail)}</span>
+            ${verified}
+        </li>
+    `;
+}
+
+/// The history list: every wave that is not the current one.
+function rsiHistoricHtml(waves) {
+    if (waves.length === 0) return '';
+    return `
+        <div class="rsi-history">
+            <div class="rsi-history-head">Prior waves (${waves.length})</div>
+            <ul class="rsi-history-list">
+                ${waves.map(rsiHistoryRowHtml).join('')}
+            </ul>
+        </div>
+    `;
+}
+
+/// Paint the panel from the accumulated waves. The empty state is a sentence,
+/// not a blank pane, so the panel never looks broken before the first wave lands.
+function renderRsiReportPanel() {
+    if (rsiReportBody) {
+        if (!rsiWaves || rsiWaves.length === 0) {
+            rsiReportBody.innerHTML = '<div class="inspector-empty">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>';
+        } else {
+            // The LAST block in the message is the current wave; everything
+            // before it is history. Sorting is by wave number rather than parse
+            // order, so a model that emits them out of order still reads right.
+            const ordered = [...rsiWaves].sort((a, b) => (a.wave - b.wave));
+            const current = ordered[ordered.length - 1];
+            const prior = ordered.slice(0, -1).reverse();
+            rsiReportBody.innerHTML = rsiCurrentWaveHtml(current) + rsiHistoricHtml(prior);
+        }
+    }
+    if (inspectorRsiBadge) {
+        const n = rsiWaves ? rsiWaves.length : 0;
+        inspectorRsiBadge.textContent = String(n);
+        inspectorRsiBadge.classList.toggle('hidden', n === 0);
+    }
+}
+
+/// Feed a message's text into the wave history and repaint.
+///
+/// A message with NO block never touches the accumulator, which is what stops a
+/// later non-RSI turn from wiping the panel clean.
+function ingestRsiReportBlocks(text) {
+    let blocks;
+    try {
+        blocks = extractRsiReportBlocks(text);
+    } catch (_) {
+        // A parser bug must never break the transcript it is parsing.
+        return;
+    }
+    if (blocks.length === 0) return;
+    // Re-seen blocks (a replay of a turn already counted) must not duplicate a
+    // wave, so a block identical to one already in the history is skipped.
+    blocks.forEach(block => {
+        const dup = rsiWaves.some(w =>
+            w.wave === block.wave && w.lens === block.lens &&
+            w.metricBefore === block.metricBefore && w.metricAfter === block.metricAfter &&
+            w.fixes === block.fixes && w.testsGreen === block.testsGreen
+        );
+        if (!dup) rsiWaves.push(block);
+    });
+    renderRsiReportPanel();
+}
+
+/// Drop the wave history. Called when the session changes, because one
+/// session's waves are not another's.
+function clearRsiReportState() {
+    rsiWaves = [];
+    renderRsiReportPanel();
+}
+
+// ==========================================================================
 // Automations (first-class scheduled agent runs)
 // ==========================================================================
 let allAutomations = [];
@@ -15371,6 +15766,11 @@ document.addEventListener('click', (ev) => {
     const copyBtn = ev.target.closest?.('[data-copy-code]');
     if (copyBtn) {
         copyCodeBlock(copyBtn);
+        return;
+    }
+    const pwToggle = ev.target.closest?.('[data-password-toggle]');
+    if (pwToggle) {
+        togglePasswordVisibility(pwToggle);
         return;
     }
     // The chip's own copy button first: it sits inside the openable chip, and
