@@ -47,6 +47,11 @@ argon2 = "0.5"
 tray-icon = "0.19"
 winit = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The native surface's text. wgpu draws it; glyphon lays out the glyphs. Without a
+# text renderer a window can only name itself in its title, which is what the
+# tray surface did until this wave - a listing nobody can read is not a listing.
+wgpu = "24"
+glyphon = "0.7"
 
 [profile.release]
 opt-level = "z"
