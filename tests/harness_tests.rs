@@ -357,7 +357,7 @@ async fn test_session_swarm_and_metrics_endpoints() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -841,7 +841,7 @@ async fn test_tools_api_contract_endpoints() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -1179,7 +1179,7 @@ async fn test_session_multi_turn_queue_undo_fork_endpoints() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2061,7 +2061,7 @@ async fn test_compact_session_and_config_api_endpoints() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2230,7 +2230,7 @@ async fn test_model_reasoning_capabilities_endpoint() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2319,7 +2319,7 @@ async fn test_display_verbosity_default_and_config_normalization() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2398,7 +2398,7 @@ async fn test_send_mode_default_and_config_normalization() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2499,7 +2499,7 @@ async fn test_slash_command_system_directive_and_no_bogus_user_message() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2681,10 +2681,15 @@ async fn test_slash_command_system_directive_and_no_bogus_user_message() {
         .iter()
         .filter(|e| e["type"] == "SystemCommand")
         .collect();
-    assert_eq!(sys_cmds.len(), 3, "Expected plan, review, debug SystemCommand events");
+    assert_eq!(sys_cmds.len(), 3, "Expected plan, review, diagnose SystemCommand events");
     assert_eq!(sys_cmds[1]["data"]["command"], "review");
     assert_eq!(sys_cmds[1]["data"]["args"], "src/lib.rs");
-    assert_eq!(sys_cmds[2]["data"]["command"], "debug");
+    // `debug` is an ALIAS of `diagnose` after the wave-1 slash trim, so the
+    // command that reaches the model is the canonical one. Pinned because the
+    // same turn also proves the reverse direction: the trim removed the phantom
+    // `/summarize`, and a command the server does not know now degrades to an
+    // ordinary message rather than a directive that defines no task.
+    assert_eq!(sys_cmds[2]["data"]["command"], "diagnose");
     assert_eq!(sys_cmds[2]["data"]["args"], "token expiry");
 
     let user_msgs: Vec<&Value> = history_final
@@ -2850,7 +2855,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -3047,7 +3052,7 @@ async fn test_unlimited_autonomous_turns_and_max_tool_retries_default() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -3125,7 +3130,7 @@ async fn test_auto_context_window_detection_and_smart_compaction() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -3407,7 +3412,7 @@ async fn test_google_search_model_web_endpoints() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -3993,7 +3998,7 @@ async fn test_background_swarm_default_wait_title_and_coordinator_metadata() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let swarm_json: Value = reqwest::Client::new()
@@ -4061,7 +4066,7 @@ async fn test_model_modality_capabilities_inference_and_endpoints() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -4140,7 +4145,7 @@ async fn test_multimodal_attachments_serialization_and_session_history() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
     let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -5803,7 +5808,7 @@ async fn test_config_secrets_are_redacted_and_preserved_on_repost() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -5839,7 +5844,7 @@ async fn test_stale_config_snapshot_returns_409_and_changes_nothing() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -5929,7 +5934,7 @@ async fn test_auth_token_required_when_configured() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -5970,7 +5975,7 @@ async fn test_dns_rebinding_host_header_is_rejected() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
 
     let resp = client
@@ -6064,7 +6069,7 @@ async fn test_security_status_endpoint() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
 
     let resp = client
@@ -6112,7 +6117,7 @@ async fn test_github_repo_watcher_automation_create_list_and_run() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -6460,7 +6465,7 @@ async fn test_onboarding_endpoints_and_completion() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -6517,7 +6522,7 @@ async fn test_filesystem_rename_and_delete() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -6578,7 +6583,7 @@ async fn test_ui_assets_are_served_without_browser_caching() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -6648,7 +6653,7 @@ async fn test_update_download_streams_progress_and_verifies_checksum() {
                 move || async move { body }
             }),
         );
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
 
     let mk_info = |sums_name: &str| UpdateInfo {
         current_version: "1.0.0".into(),
@@ -6738,7 +6743,7 @@ async fn test_update_request_retries_transient_github_failures() {
             }
         }),
     );
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
 
     let resp = get_with_retry(&format!("http://{addr}/flaky"), None)
         .await
@@ -6775,7 +6780,7 @@ async fn test_concurrent_session_create_ids_are_unique() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -6938,7 +6943,7 @@ async fn test_permission_prompt_survives_a_reload_via_session_history() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -7010,7 +7015,7 @@ async fn test_folder_picker_hides_harness_secrets() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
 
     let resp: Value = client
@@ -7120,7 +7125,7 @@ async fn test_update_status_endpoint_exposes_phase() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -7487,7 +7492,7 @@ async fn test_new_builtin_skills_are_served_by_the_live_api() {
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
     tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
     });
 
     let client = reqwest::Client::builder()
@@ -7856,7 +7861,7 @@ async fn test_workspace_explorer_never_serves_the_master_key() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -7931,7 +7936,7 @@ async fn test_link_preview_refuses_internal_and_non_http_targets() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -8034,7 +8039,7 @@ async fn test_raw_workspace_file_hardens_active_content_and_sandboxes_the_rest()
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -9821,7 +9826,7 @@ async fn test_workspace_file_raw_mode_serves_bytes_and_still_refuses_secrets() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -9908,7 +9913,7 @@ async fn test_link_pane_and_url_links_ship_with_the_ui() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state);
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -9959,7 +9964,7 @@ async fn test_dns_rebinding_prefix_lookalike_hosts_are_rejected() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
 
     // Real loopback names are accepted.
@@ -10053,7 +10058,7 @@ async fn test_config_post_cannot_widen_the_sandbox_or_the_update_repo() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -10115,7 +10120,7 @@ async fn test_auth_token_rotation_takes_effect_immediately() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
     let authed = |tok: &str| {
@@ -10216,7 +10221,7 @@ async fn test_query_token_is_only_accepted_on_the_event_stream() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
@@ -10273,7 +10278,7 @@ async fn test_updater_refuses_a_release_without_checksums() {
                 move || async move { body }
             }),
         );
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
 
     let mk_info = |sums: Option<ReleaseAsset>| UpdateInfo {
         current_version: "1.0.0".into(),
@@ -10484,7 +10489,7 @@ async fn test_a_stale_config_snapshot_cannot_widen_permissions_or_pin_updates() 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -10581,7 +10586,7 @@ async fn test_a_cross_origin_state_changing_request_is_rejected() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -10782,7 +10787,7 @@ async fn test_a_finished_session_closes_its_stream_and_replays_history() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
 
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/api/sessions/{id}/events"))
@@ -10830,7 +10835,7 @@ async fn test_the_permission_policy_is_settable_and_echoed_back() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -10918,7 +10923,7 @@ async fn test_the_update_pin_is_settable_through_its_own_endpoint() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -10993,7 +10998,7 @@ async fn test_the_filesystem_endpoints_are_confined_to_the_workspace() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -11060,7 +11065,7 @@ async fn test_a_same_site_state_change_is_still_refused() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -11127,7 +11132,7 @@ async fn test_a_config_snapshot_cannot_re_point_the_credential_endpoint() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -11190,7 +11195,7 @@ async fn test_the_folder_picker_does_not_leak_out_of_workspace_paths() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -11406,7 +11411,7 @@ async fn test_an_empty_session_request_creates_an_idle_conversation() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 

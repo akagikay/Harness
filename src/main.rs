@@ -363,9 +363,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         deepseek_harness_rs::updater::bind_with_retry(addr, std::time::Duration::from_secs(30))
             .await?;
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // `with_connect_info` is what lets the security middleware see the peer
+    // address, and the peer address is what decides the harness's outermost trust
+    // boundary: loopback is trusted admin, and anything else must hold a real
+    // account. Without it the middleware cannot tell the two apart.
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     // Reclaim storage + checkpoint WAL on clean shutdown (best-effort).
     if let Some(db) = db_for_shutdown {

@@ -248,12 +248,38 @@ fn resolve_slash_input(
 ) -> (String, Option<String>, Option<String>) {
     let trimmed_content = raw_content.trim();
     if let Some(cmd) = slash_command.map(str::trim).filter(|s| !s.is_empty()) {
-        let norm_cmd = cmd.trim_start_matches('/').to_ascii_lowercase();
+        let norm_cmd = crate::state::canonical_slash_command(cmd);
         let args = slash_args
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        return (trimmed_content.to_string(), Some(norm_cmd), args);
+        // The EXPLICIT path used to accept any non-empty command without checking
+        // it exists, so a name the UI advertised but the server never implemented
+        // produced a `[SYSTEM COMMAND DIRECTIVE /summarize] Execute the
+        // '/summarize' command directive.` - a directive that defines no task. The
+        // model then spent a call discovering that, and the user got a confident
+        // wrong answer.
+        //
+        // It is validated against the same two sources the typed path uses: a
+        // builtin, or an enabled workspace skill. An unknown name falls through to
+        // being an ordinary message, which keeps the user's TEXT and drops only the
+        // bogus directive.
+        let is_builtin = crate::state::is_known_builtin_slash_command(&norm_cmd);
+        let is_skill = !is_builtin
+            && conf.discover_skills_in(sandbox).into_iter().any(|s| {
+                if !s.enabled {
+                    return false;
+                }
+                let stem = FsPath::new(&s.path)
+                    .file_stem()
+                    .and_then(|st| st.to_str())
+                    .unwrap_or("");
+                s.name.eq_ignore_ascii_case(&norm_cmd) || stem.eq_ignore_ascii_case(&norm_cmd)
+            });
+        if is_builtin || is_skill {
+            return (trimmed_content.to_string(), Some(norm_cmd), args);
+        }
+        return (trimmed_content.to_string(), None, args);
     }
 
     if trimmed_content.starts_with('/') {

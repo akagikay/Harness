@@ -15,7 +15,7 @@
 
 use axum::{
     body::Body,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -51,6 +51,30 @@ pub struct HttpSecurity {
 /// to the snapshot token instead of disabling auth.
 pub type TokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Whether a request's peer address is the local machine.
+///
+/// This is the harness's outermost trust boundary, and it is decided from the
+/// TCP peer address that `ConnectInfo` carries - NOT from any header. Nothing a
+/// client sends (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`) is consulted,
+/// because those are freely forgeable: a request arriving over Tailscale could
+/// otherwise claim to be from `127.0.0.1` and collect admin.
+///
+/// `::ffff:127.0.0.1` is handled explicitly. A loopback IPv4 connection carried
+/// over a dual-stack socket arrives with that v4-mapped v6 form, and
+/// `Ipv6Addr::is_loopback()` answers FALSE for it - so without the unwrap a
+/// local browser would be treated as remote and locked out of its own install.
+pub fn peer_is_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            // `::ffff:127.0.0.1` and friends: the loopback IPv4 the connection
+            // was really made to.
+            Some(v4) => v4.is_loopback(),
+            None => v6.is_loopback(),
+        },
+    }
+}
+
 impl HttpSecurity {
     /// Build from an explicit token (config) falling back to `HARNESS_AUTH_TOKEN`.
     pub fn from_config(config_token: &str, bind_host: &str) -> Self {
@@ -71,6 +95,21 @@ impl HttpSecurity {
     pub fn with_live_token(mut self, source: TokenSource) -> Self {
         self.token_source = Some(source);
         self
+    }
+
+    //// True when the caller presented the configured legacy static bearer.
+    ///
+    /// The bearer no longer GRANTS anything: remotely it is refused (it is not an
+    /// account), and locally loopback is already admin. What it is still good for
+    /// is a precise denial. A remote caller who has spent their setup pointing at
+    /// `HARNESS_AUTH_TOKEN` deserves to be told "that is the legacy local token,
+    /// it is not an account" rather than "missing or invalid session" - the two
+    /// send them to entirely different fixes.
+    pub fn presented_static_bearer(&self, token: Option<&str>) -> bool {
+        let Some(expected) = self.effective_token().filter(|t| !t.trim().is_empty()) else {
+            return false;
+        };
+        token.is_some_and(|t| tokens_match(t, &expected))
     }
 
     /// The token in force right now (live when a source is installed).
@@ -116,8 +155,13 @@ impl HttpSecurity {
     /// resolved, `Anonymous` means it did not, `LocalTrusted` means there are no
     /// accounts at all), so the answer can be derived from it rather than
     /// recomputed.
-    pub fn resolve_principal_with(&self, token: Option<&str>, accounts_exist: bool) -> Principal {
-        resolve_principal_inner(self, self.db.as_deref(), token, accounts_exist)
+    pub fn resolve_principal_with(
+        &self,
+        token: Option<&str>,
+        accounts_exist: bool,
+        from_loopback: bool,
+    ) -> Principal {
+        resolve_principal_inner(self, self.db.as_deref(), token, accounts_exist, from_loopback)
     }
 }
 
@@ -579,96 +623,156 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
 
 /// Resolve who a request is, from the token it presented.
 ///
-/// The ordering matters and is the whole security argument:
+/// `from_loopback` is the peer's locality, and it is the FIRST discriminator -
+/// ahead of the account count, ahead of every token. See
+/// [`resolve_principal_inner`] for why that ordering is the whole rule.
 ///
-/// 1. **No accounts configured** - single-user local mode, unchanged
-///    (`LocalTrusted`). This is what every pre-account install is, so nothing
-///    here breaks an existing setup.
-/// 2. **Accounts exist and a token was presented** - a stored session token
-///    wins over the static token, because a session is the more specific claim
-///    and it carries a role.
-/// 3. **Accounts exist and the static token matched** - operator level. The
-///    legacy token keeps exactly the access it has today and gains none.
-/// 4. **Anything else** - `Anonymous`, which holds NO capability at all.
-///
-/// Step 4 is the one that must never be softened. "No credential", "a
-/// credential that expired", "a credential for a disabled account" and "a
-/// credential nobody has heard of" are all the same answer to a capability
-/// question, and none of them is a role.
+/// This entry point treats an unknown peer as remote, which is the conservative
+/// answer: a caller that did not tell us where the request came from gets the
+/// remote rules, not admin.
 pub fn resolve_principal(
     security: &HttpSecurity,
     db: Option<&crate::db::HarnessDb>,
     token: Option<&str>,
 ) -> Principal {
     let account_count = db.map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0);
-    resolve_principal_inner(security, db, token, account_count > 0)
+    resolve_principal_inner(security, db, token, account_count > 0, false)
 }
 
 /// The resolution itself, with the "are there accounts" answer supplied by the
 /// caller so it is not asked twice (see `HttpSecurity::resolve_principal_with`).
+///
+/// The ordering is the whole access rule, and it changed in wave 1:
+///
+/// 1. **A credential that resolves to a live session or API key** - that
+///    account, with its role and its key's scopes. Checked first, and it applies
+///    on BOTH loopback and remote, because a caller who has identified
+///    themselves has said who they are and their role is the honest answer.
+/// 2. **A credential that was PRESENTED but did not resolve** - `Anonymous`,
+///    everywhere, loopback included. This is what keeps revocation meaningful:
+///    a revoked or expired key that still works because the caller happened to
+///    be on localhost would make "revoke" a cosmetic verb.
+/// 3. **No credential at all, peer is loopback** - `LocalTrusted`, full admin.
+///    Same-machine access with nothing presented is the operator at their own
+///    machine, which is what every pre-account install has always been.
+/// 4. **No credential at all, peer is remote** - `Anonymous`.
+///
+/// Step 4 is the change, and it closes a hole that was reachable before this
+/// wave: on a non-loopback bind, a request from the internet with NO credential
+/// at all used to resolve to `LocalTrusted`, which meant full admin over the
+/// open internet on an install that had never been told it was exposed. The
+/// static bearer was also accepted remotely, so the legacy token - a value that
+/// lives in a config file, in `docker inspect` output and in shell history - was
+/// enough to administer the harness from any address that could reach the port.
+///
+/// **A consequence I should name rather than bury.** The obvious shape of
+/// "loopback is admin" is to return `LocalTrusted` before looking at any
+/// credential. That silently voids the account system on localhost: a VIEWER
+/// signing in over loopback would hold admin, a READ-ONLY API key would be able
+/// to mint a broader one, and "a viewer must not read the audit trail" would
+/// stop being true exactly where an operator is most likely to be working. So
+/// the credential is resolved FIRST, and locality only decides the fallback for
+/// a caller who presented nothing.
+///
+/// `Anonymous` still holds NO capability at all, and step 4 must never be
+/// softened back: "no credential", "a credential that expired", "a credential
+/// for a disabled account" and "a credential nobody has heard of" are all the
+/// same answer to a capability question, and none of them is a role.
 fn resolve_principal_inner(
     security: &HttpSecurity,
     db: Option<&crate::db::HarnessDb>,
     token: Option<&str>,
     accounts_exist: bool,
+    from_loopback: bool,
 ) -> Principal {
-    if !accounts_exist {
-        return Principal::LocalTrusted;
-    }
+    let presented = token.filter(|t| !t.trim().is_empty());
 
-    let Some(tok) = token.filter(|t| !t.trim().is_empty()) else {
+    if let Some(tok) = presented {
+        if accounts_exist {
+            if let Some(db) = db {
+                // A session first: it is the more specific claim and it carries a
+                // role. THEN a scoped API key, because a key presents on the same
+                // bearer header as a session and the session lookup is the common
+                // case.
+                if let Ok(Some(acct)) = db.find_account_by_session_token(tok) {
+                    if !acct.disabled {
+                        return Principal::Account {
+                            account_id: acct.id,
+                            username: acct.username,
+                            role: acct.role,
+                        };
+                    }
+                    // A disabled account's sessions were deleted with the
+                    // disable, so reaching here at all means a stale digest.
+                    return Principal::Anonymous;
+                }
+                if let Ok(Some((acct, scopes, key_name))) = db.find_account_by_api_key(tok) {
+                    if !acct.disabled {
+                        return Principal::ApiKey {
+                            account_id: acct.id,
+                            username: acct.username,
+                            role: acct.role,
+                            scopes,
+                            key_name,
+                        };
+                    }
+                    return Principal::Anonymous;
+                }
+            }
+        } else {
+            // No account system: the legacy static bearer is the whole story, and
+            // it is a LOCAL credential - the same rule step 4 applies to accounts
+            // applies to it, so it grants nothing remotely.
+            if from_loopback && security.auth_enabled() {
+                if let Some(expected) = security.effective_token() {
+                    if tokens_match(tok, &expected) {
+                        return Principal::StaticToken;
+                    }
+                }
+            }
+        }
+        // A credential was presented and nothing accepted it. Refused everywhere,
+        // loopback included - see step 2 in the doc comment.
         return Principal::Anonymous;
-    };
-
-    if let Some(db) = db {
-        if let Ok(Some(acct)) = db.find_account_by_session_token(tok) {
-            if !acct.disabled {
-                return Principal::Account {
-                    account_id: acct.id,
-                    username: acct.username,
-                    role: acct.role,
-                };
-            }
-            // A disabled account's sessions were deleted with the disable, so
-            // reaching here at all means a stale digest - treat it as unknown.
-            return Principal::Anonymous;
-        }
-        // THEN a scoped API key. The order matters: a key presents on the same
-        // bearer header as a session, and a key is the narrower, more specific
-        // claim, so it is resolved second only because the session lookup is the
-        // common case.
-        if let Ok(Some((acct, scopes, key_name))) = db.find_account_by_api_key(tok) {
-            if !acct.disabled {
-                return Principal::ApiKey {
-                    account_id: acct.id,
-                    username: acct.username,
-                    role: acct.role,
-                    scopes,
-                    key_name,
-                };
-            }
-            return Principal::Anonymous;
-        }
     }
 
-    if security.auth_enabled() {
-        if let Some(expected) = security.effective_token() {
-            if tokens_match(tok, &expected) {
-                return Principal::StaticToken;
-            }
-        }
+    // Nothing presented. Loopback is the operator's own machine.
+    if from_loopback {
+        Principal::LocalTrusted
+    } else {
+        Principal::Anonymous
     }
-
-    Principal::Anonymous
 }
+
 
 /// Middleware enforcing [`HttpSecurity`].
 pub async fn security_middleware(
     State(security): State<HttpSecurity>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    // The trust boundary, decided from the TCP peer and from nothing the client
+    // sent. See `peer_is_loopback` for why no forwarding header is consulted.
+    //
+    // The extractor is OPTIONAL because a router that was not built with
+    // `into_make_service_with_connect_info` carries no peer, and every in-process
+    // test router in this repo is exactly that. Refusing such a request outright
+    // would turn a missing extension into a 500 on the whole app.
+    //
+    // The fallback is not "loopback", it is a sound derivation:
+    //
+    //   * The peer is known - trust `peer_is_loopback`.
+    //   * The peer is unknown AND we are bound to loopback - the kernel only
+    //     accepted a loopback connection, so the caller IS local.
+    //   * The peer is unknown AND we are NOT bound to loopback - fail CLOSED, as
+    //     remote. An unwired router on a reachable interface must not hand out
+    //     admin because it forgot to carry an extension.
+    let from_loopback = match peer {
+        Some(ConnectInfo(addr)) => peer_is_loopback(addr.ip()),
+        None => security.require_loopback_host,
+    };
     let is_state_change = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
 
     // 1) Cross-origin state-changing requests are refused outright. The app is
@@ -721,44 +825,48 @@ pub async fn security_middleware(
     let presented = extract_token(&req);
     let required = route_capability(req.method(), &path);
     if path.starts_with("/api/") && !is_public_path(&path) && required.is_some() {
-        // An empty token is the ABSENCE of a token, not a token that happens to be
-        // empty. `effective_token` hands back `Some("")` when the config field
-        // and the environment variable are both unset, and treating that as
-        // "a credential is configured" would lock every token-less install out
-        // of its own API - which is exactly what the pre-account default is
-        // supposed to be.
-        let expected = security
-            .effective_token()
-            .filter(|t| !t.trim().is_empty());
         // ONE count, and the principal is resolved from it directly - the
         // identification step used to look the session up a second and third
         // time (see `resolve_principal_with`).
         let accounts_exist = security.account_count() > 0;
-        let principal = security.resolve_principal_with(presented.as_deref(), accounts_exist);
+        let principal =
+            security.resolve_principal_with(presented.as_deref(), accounts_exist, from_loopback);
 
         // 2a) Identification.
         //
         // `Anonymous` is the only "not authenticated" answer, and the principal
-        // is authoritative: `Account` means the session token resolved,
-        // `StaticToken` means the configured bearer did, and `LocalTrusted` means
-        // this install has no accounts at all (single-user mode). So the check is
-        // a single pattern match rather than a second opinion on the same tokens.
-        let authenticated = if accounts_exist {
-            !matches!(principal, Principal::Anonymous)
-        } else {
-            // Single-user local mode: no accounts, so the static token is the
-            // only thing there can be, and it is optional exactly as before.
-            match (expected.as_deref(), presented.as_deref()) {
-                (Some(e), Some(t)) => tokens_match(t, e),
-                (Some(_), None) => false,
-                (None, _) => true,
-            }
-        };
+        // is authoritative - so this is ONE pattern match rather than a second
+        // opinion on the same tokens. `resolve_principal_inner` puts a loopback
+        // caller with no credential at `LocalTrusted`, which is not `Anonymous`,
+        // and a remote caller at `Anonymous` unless a session or a scoped key
+        // resolved. That is the whole access rule, stated once.
+        //
+        // It used to be stated twice, and the second copy was wrong: with no
+        // accounts configured the middleware said "no token is configured, so
+        // anything goes", which on a non-loopback bind authenticated a remote
+        // caller with no credential while the principal beside it said
+        // `Anonymous`. There is now nothing for the two to disagree about.
+        let authenticated = !matches!(principal, Principal::Anonymous);
         if !authenticated {
+            // Only a REMOTE caller can get here: loopback always resolves to
+            // `LocalTrusted`. So the message is always about accounts, and the
+            // "no accounts at all" case is worth its own sentence - an operator
+            // who exposed the port needs to know that, not "invalid session".
             let msg = if accounts_exist {
-                "Missing or invalid session. Sign in to continue."
+                // The most common way to arrive here with a credential in hand is
+                // the legacy static bearer, and telling that caller to "sign in"
+                // sends them to the wrong fix.
+                if security.presented_static_bearer(presented.as_deref()) {
+                    "The static auth token is not an account. This request came from a \
+                     non-local address, which requires a signed-in account with a role - \
+                     create one and sign in, or reach this install from localhost."
+                } else {
+                    "Missing or invalid session. Sign in to continue."
+                }
             } else {
-                "Missing or invalid harness auth token."
+                "This installation is reachable from a non-local address and has no \
+                 accounts configured. Open it from localhost to create an account \
+                 before accessing it remotely."
             };
             let mut resp = crate::web::handlers::ApiError::from((StatusCode::UNAUTHORIZED, msg.to_string()))
                 .into_response();
@@ -1230,5 +1338,136 @@ mod tests {
         let sec = HttpSecurity::from_config("snapshot-token", "127.0.0.1")
             .with_live_token(Arc::new(|| None));
         assert_eq!(sec.effective_token().as_deref(), Some("snapshot-token"));
+    }
+
+    // =====================================================================
+    // Wave 1 - the loopback-admin / remote-must-have-an-account boundary
+    // =====================================================================
+
+    /// `::ffff:127.0.0.1` must read as loopback.
+    ///
+    /// A loopback IPv4 connection carried over a dual-stack socket arrives with
+    /// that v4-mapped v6 form, and `Ipv6Addr::is_loopback()` says FALSE for it.
+    /// Without the unwrap, the operator's own browser would be treated as remote
+    /// and - because remote now requires an account - locked out of its own
+    /// install. That is the worst possible failure mode for this change: a
+    /// correct-looking hardening that bricks the thing it was meant to protect.
+    #[test]
+    fn w1_a_mapped_loopback_address_is_still_loopback() {
+        for accepted in [
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            "127.0.0.2".parse::<std::net::IpAddr>().unwrap(),
+            "::1".parse::<std::net::IpAddr>().unwrap(),
+            "::ffff:127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            "::ffff:127.9.9.9".parse::<std::net::IpAddr>().unwrap(),
+        ] {
+            assert!(
+                peer_is_loopback(accepted),
+                "{accepted} is the local machine and must be trusted"
+            );
+        }
+        for rejected in [
+            "10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
+            "100.64.0.1".parse::<std::net::IpAddr>().unwrap(), // Tailscale range
+            "192.168.1.20".parse::<std::net::IpAddr>().unwrap(),
+            "8.8.8.8".parse::<std::net::IpAddr>().unwrap(),
+            "::ffff:10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
+            "2001:db8::1".parse::<std::net::IpAddr>().unwrap(),
+        ] {
+            assert!(
+                !peer_is_loopback(rejected),
+                "{rejected} is NOT the local machine and must not be trusted"
+            );
+        }
+    }
+
+    /// Loopback is admin, whatever the account system says.
+    ///
+    /// This is the rule the user asked for and it is deliberately ahead of the
+    /// account check: it is also what makes an install with no accounts usable
+    /// at all, and what lets an operator reach their own install to create the
+    /// first account.
+    #[test]
+    fn w1_loopback_is_admin_even_when_accounts_exist() {
+        let sec = HttpSecurity::from_config("tok", "127.0.0.1");
+        // No credential presented: the operator at their own machine.
+        assert!(
+            matches!(
+                resolve_principal_inner(&sec, None, None, true, true),
+                Principal::LocalTrusted
+            ),
+            "a loopback peer presenting NOTHING must be full admin"
+        );
+        // A credential that resolves is that account, NOT a downgrade to admin and
+        // NOT an upgrade: a viewer stays a viewer on loopback, which is what keeps
+        // the role model meaningful where the operator actually works.
+        //
+        // And a credential that FAILS to resolve is refused - loopback included.
+        // This is the half that makes "revoke" a real verb: a revoked key that
+        // still works because the caller is on localhost would be a cosmetic
+        // revocation. `None` for the db means nothing can resolve here, so a
+        // presented token is a presented-and-unresolved token.
+        assert!(
+            matches!(
+                resolve_principal_inner(&sec, None, Some("garbage"), true, true),
+                Principal::Anonymous
+            ),
+            "a PRESENTED-but-unresolved credential must be refused even on loopback"
+        );
+    }
+
+    /// A REMOTE peer on an install with no accounts must be denied.
+    ///
+    /// This is the hole this wave closes, and it was reachable before it: the old
+    /// ordering answered "are there accounts?" first and fell through to
+    /// `LocalTrusted` when there were none. On a non-loopback bind that handed
+    /// full admin to anyone who could reach the port - config with credentials,
+    /// tool execution, filesystem browse - with no credential whatsoever.
+    ///
+    /// It is pinned at the resolution layer AND at the middleware's own
+    /// "authenticated" decision, because those were two independent statements of
+    /// the same rule and only one of them was wrong. The other said
+    /// "no token is configured, so anything goes".
+    #[test]
+    fn w1_a_remote_peer_with_no_accounts_is_not_admin() {
+        let sec = HttpSecurity::from_config("", "0.0.0.0");
+        let p = resolve_principal_inner(&sec, None, None, false, false);
+        assert!(
+            matches!(p, Principal::Anonymous),
+            "a remote peer with no account system must get NO capability, got {p:?}"
+        );
+        assert!(
+            !p.can(RouteCapability::ManageSettings),
+            "and that must include the config surface, which holds credentials"
+        );
+
+        // A configured static bearer does not rescue a remote peer either: it is
+        // a legacy operator credential for the LOCAL install, and it used to be
+        // enough to administer the harness from any address that could reach it.
+        let armed = HttpSecurity::from_config("tok", "0.0.0.0");
+        let p2 = resolve_principal_inner(&armed, None, Some("tok"), false, false);
+        assert!(
+            matches!(p2, Principal::Anonymous),
+            "the static bearer must not grant REMOTE access, got {p2:?}"
+        );
+    }
+
+    /// A remote peer must hold a real account.
+    ///
+    /// The static bearer is explicitly NOT an account: it cannot be revoked per
+    /// user, it carries no role, and it lives in places that get copied around.
+    #[test]
+    fn w1_a_remote_static_bearer_is_not_an_account() {
+        let sec = HttpSecurity::from_config("tok", "0.0.0.0");
+        let p = resolve_principal_inner(&sec, None, Some("tok"), true, false);
+        assert!(
+            matches!(p, Principal::Anonymous),
+            "a remote request proving only the static bearer must be refused, got {p:?}"
+        );
+        // A remote request proving NOTHING is the same answer.
+        assert!(matches!(
+            resolve_principal_inner(&sec, None, None, true, false),
+            Principal::Anonymous
+        ));
     }
 }

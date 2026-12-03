@@ -118,13 +118,61 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
     }
 }
 
+/// The built-in slash commands that are KEPT.
+///
+/// The list used to be thirteen entries long, and most of them were not earning
+/// their place: `debug` and `diagnose` were the same command, `condense` and
+/// `compact` were the same command, `browser` and `search` are tools rather than
+/// workflows, and `search`/`test`/`review` were **shadowing workspace skills** -
+/// `discover_skills_in` prefers a `.harness/skills/test.md` over the builtin and
+/// the Skills UI renders it with a `/<name>` badge, so the UI advertised an
+/// invocation the server then refused to honour. Removing those names from the
+/// builtin list is what makes a workspace skill of the same name reachable.
+///
+/// Six keep their meaning distinct and are all exercised:
+/// - `/rsi`       - a self-improvement wave (the only one that loops, and bounded)
+/// - `/compact`   - shrink the live context without ending the task
+/// - `/review`    - a code review of the current diff
+/// - `/plan`      - produce a plan before acting
+/// - `/swarm`     - fan the work out to sub-agents
+/// - `/diagnose`  - find the root cause of a failure
+/// - `/continue`  - carry an interrupted task forward
+///
+/// `condense` and `debug` are kept as ALIASES below rather than deleted, so an
+/// operator's muscle memory does not silently break.
 pub fn is_known_builtin_slash_command(cmd: &str) -> bool {
     matches!(
-        cmd.trim().trim_start_matches('/').to_ascii_lowercase().as_str(),
-        "swarm" | "plan" | "compact" | "debug" | "diagnose" | "search" | "review" | "test" | "browser"
-            | "condense" | "rsi" | "continue"
+        canonical_slash_command(cmd).as_str(),
+        "rsi" | "compact" | "review" | "plan" | "swarm" | "diagnose" | "continue"
     )
 }
+
+/// Resolve a slash command to its canonical name, following the aliases that
+/// remain after the wave-1 trim.
+///
+/// Returns the input (lowercased, unprefixed) when it is neither a kept builtin
+/// nor a known alias, which is what lets the caller tell "unknown command" from
+/// "workspace skill" from "alias".
+pub fn canonical_slash_command(cmd: &str) -> String {
+    let c = cmd.trim().trim_start_matches('/').to_ascii_lowercase();
+    match c.as_str() {
+        // Aliases: same command, old name. Kept so nothing a user already typed
+        // stops working.
+        "condense" => "compact".to_string(),
+        "debug" => "diagnose".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// How many `/rsi` waves one turn may run before it must stop and report.
+///
+/// The directive used to say "keep going until the user says stop", which is an
+/// instruction to a model with no ceiling: `max_iterations` defaults to `0`,
+/// which DISABLES the only step bound the engine has. A single `/rsi` therefore
+/// ran model round-trip after round-trip - each one re-sending the full tool
+/// schema - until the model chose to answer. The number is stated to the model
+/// so it can plan its budget, and it is the same number the UI advertises.
+pub const RSI_MAX_WAVES: u32 = 10;
 
 pub fn build_slash_command_directive(
     conf: &HarnessConfig,
@@ -253,38 +301,79 @@ pub fn build_slash_command_directive(
                 args_suffix
             ),
         ),
-        "rsi" => {
-            let focus = if trimmed_args.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\nUser's focus for this wave (if it names a wave below, start there): {}",
-                    trimmed_args
-                )
+"rsi" => {
+            // Self-deciding, bounded, and required to report a NUMBER.
+            //
+            // Three changes, each answering something the old directive got wrong:
+            //
+            // 1. IT PICKS ITS OWN LENS. The user's input is optional and only
+            //    narrows the choice. `/rsi` alone used to send a generic directive
+            //    and let the model pick unguided - the most common invocation
+            //    and the least predictable. The model must now name its lens and
+            //    why it beats the others, so the choice is auditable.
+            //
+            // 2. IT IS BOUNDED. There was no ceiling before, and the engine's
+            //    own step bound is off by default (`max_iterations: 0`), so a
+            //    single `/rsi` could run unbounded round-trips, each re-sending
+            //    the full tool schema. The budget is a stated constant the model
+            //    must respect and the user can see.
+            //
+            // 3. IT MUST REPORT A METRIC. The old report was prose, so "faster"
+            //    and "fewer reads" were unfalsifiable. Every wave now ends with
+            //    a machine-readable block of numbers - what the RSI Report panel
+            //    in the sidebar renders, and what makes wave 12 comparable to
+            //    wave 3.
+            let wave_hint = trimmed_args
+                .split_whitespace()
+                .find_map(|t| t.parse::<u32>().ok())
+                .filter(|n| *n >= 1 && *n <= 100);
+            let wave_line = match wave_hint {
+                Some(n) => format!(
+                    "\nThe user pinned wave {n}. Run THAT wave number, not the next one."
+                ),
+                // A non-numeric argument is a focus, not a wave number. The old
+                // code embedded whatever the user typed into the focus sentence
+                // without parsing it, so `/rsi ; rm -rf /` was prose to the
+                // model. It still is - but it is now explicitly prose, and a
+                // wave number is only ever taken from a clean integer.
+                None if !trimmed_args.is_empty() => {
+                    format!("\nThe user's focus (prose, not a wave number): {}", trimmed_args)
+                }
+                None => String::new(),
             };
             (
                 "rsi".to_string(),
                 "Recursive Self-Improvement".to_string(),
                 format!(
-                    "[SYSTEM COMMAND DIRECTIVE /rsi] Recursive self-improvement wave for this project.\n\
-                     Scope: pick the ONE wave with the highest expected value right now, from these lenses -\n\
+                    "[SYSTEM COMMAND DIRECTIVE /rsi] Recursive self-improvement wave for this project.\n\n\
+                     DECIDE THE LENS YOURSELF. Choose the ONE wave with the highest expected value right now, from:\n\
                      \u{2022} UI / UX   \u{2022} red team & security   \u{2022} new features & capability gaps\n\
                      \u{2022} architecture   \u{2022} end-to-end QA   \u{2022} code quality\n\
                      \u{2022} speed & performance   \u{2022} resource usage (memory, CPU, disk)\n\
-                     A wave is a lens applied to the CURRENT tree with evidence, not a wish list.\n\n\
+                     \u{2022} database & I/O amplification   \u{2022} test coverage\n\
+                     A wave is a lens applied to the CURRENT tree with evidence, not a wish list. Name your lens and \
+                     why it beats the others, in one sentence.{wave_line}\n\n\
+                     WAVE BUDGET: you may run AT MOST {max_waves} waves in this turn. When you reach the budget, stop \
+                     and report - do not start another. If the project has no finding left worth a wave, stop early and \
+                     say so rather than inventing work.\n\n\
                      Procedure for one wave:\n\
                      1. SURVEY - read the real code and the live behaviour. Evidence beats intuition; cite files and lines.\n\
                      2. Pick the highest-value findings for THIS wave only. Two or three real fixes beat ten shallow ones.\n\
                      3. FIX - minimal correct changes to the root cause. Do not rewrite working code or widen scope.\n\
                      4. VERIFY - every fix live (a running server, the real UI, the real binary) before it counts, plus \
-                     `cargo test`. Never silence a check to make it pass.\n\
+                     `cargo test`. Never silence a check to make it pass. State the test counts.\n\
                      5. CLEAN UP - remove your scratch files, probe binaries, temp workspaces and stray processes; \
                      `git status` must be clean at the end of every wave except the files you deliberately changed.\n\
                      6. REPORT - what changed, what you verified live, what you could NOT verify, and the wave number you ran.\n\n\
-                     Loop: after reporting, run the NEXT wave yourself - a different lens each time, highest value first - \
-                     and keep going until the user says stop or the project has no remaining finding worth a wave. \
-                     Tag each report with its wave number so the chain is readable.{}",
-                    focus
+                     EVERY WAVE MUST END WITH THIS BLOCK, AND THE BLOCK MUST CONTAIN NUMBERS:\n\n\
+                     ```rsi-report\n\
+                     {{\"wave\":<number>,\"lens\":\"<one of the lenses above>\",\"metric\":{{\n\
+                       \"name\":\"<what you measured>\",\"before\":<number>,\"after\":<number>,\"unit\":\"<unit>\"\n                     }},\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
+                     ```\n\n\
+                     The metric field is the whole point. \"Faster\" is not a metric; \"read path 2523us -> 2265us over a \
+                     100-turn session\" is. If a change cannot be measured, say so in `metric.name` and report both numbers \
+                     as null - but never fabricate one. A wave with no number is not finished.",
+                    max_waves = RSI_MAX_WAVES
                 ),
             )
         }
@@ -3359,8 +3448,33 @@ mod auto_skill_router_tests {
         // recursive rather than one-shot.
         assert!(directive.contains("CLEAN UP"), "a wave must clean up after itself");
         assert!(directive.contains("git status"), "cleanup is defined by a clean tree");
-        assert!(directive.contains("NEXT wave"), "the loop must continue by itself");
-        assert!(directive.contains("wave number"), "each report must be numbered");
+        // A bounded loop, not an open one. The directive used to say "run the
+        // NEXT wave yourself and keep going until the user says stop", which with
+        // the engine's default `max_iterations: 0` meant NO ceiling at all. The
+        // budget is now stated to the model so it can plan, and stated to the test
+        // so a silent removal fails here.
+        assert!(
+            directive.contains("WAVE BUDGET"),
+            "the wave budget must be stated, or a turn can run unbounded"
+        );
+        assert!(
+            directive.contains(&format!("AT MOST {}", RSI_MAX_WAVES)),
+            "the budget must be a real number, not a vibe"
+        );
+        // Every wave must report a METRIC. The old report was prose, so "faster"
+        // and "fewer reads" were unfalsifiable.
+        assert!(
+            directive.contains("```rsi-report"),
+            "each wave must end with the machine-readable report block"
+        );
+        assert!(
+            directive.contains("\"before\"") && directive.contains("\"after\""),
+            "the report block must carry before/after numbers, not adjectives"
+        );
+        assert!(
+            directive.contains("wave number"),
+            "each report must be numbered"
+        );
     }
 
     /// A non-lens argument still produces a usable directive.
