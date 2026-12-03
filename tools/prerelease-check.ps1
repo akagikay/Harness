@@ -654,6 +654,128 @@ while ($true) {
     if ($wrong.code -eq 401 -and $r.code -eq 200) {
         Ok "a failed attempt does not consume the outstanding code"
     } else { Bad "wrong code burned a live one" "wrong=$($wrong.code) then real=$($r.code)" }
+
+    # ==================================================================
+    # J. REFERENCE TOKENS - a bounded invitation
+    #
+    # Also runs LAST-plus-one, because section I created the `owner` account and
+    # flipped the install out of single-user mode: from here on every request
+    # needs a credential, and the owner session from section I is the one used.
+    #
+    # The property under test is the anti-escalation cap being LIVE rather than
+    # dead. It was dead for a whole wave: the mint route sat at
+    # `manage_accounts`, which only an admin holds, so no operator ever reached
+    # `may_grant` and the only caller who did could grant anything. So the two
+    # assertions that matter here are that an OPERATOR who invites a VIEWER
+    # succeeds, and the SAME operator who invites an ADMIN is refused.
+    # ==================================================================
+    Section "J. reference tokens are bounded, and the cap is live"
+
+    # Authenticated requests. Section I created the `owner` account, which flipped
+    # the install out of single-user mode, so from here on everything needs a
+    # credential - and `Req` sends none, which is how this section first failed.
+    function ReqAuth($method, $path, $bodyObj, $token) {
+        $out = Join-Path $WorkDir 'respauth.json'
+        $args = @('-s','-o',$out,'-w','%{http_code}','-X',$method,
+                  '--connect-timeout','10','--max-time','30',
+                  "http://127.0.0.1:$Port$path")
+        if ($token) { $args += @('-H',"Authorization: Bearer $token") }
+        if ($bodyObj) {
+            $bf = Join-Path $WorkDir 'bodyauth.json'
+            [System.IO.File]::WriteAllText($bf, ($bodyObj | ConvertTo-Json -Depth 12 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+            $args += @('-H','Content-Type: application/json','--data',"@$bf")
+        }
+        $code = & curl.exe @args 2>$null
+        $raw = if (Test-Path $out) { [System.IO.File]::ReadAllText($out) } else { '' }
+        $parsed = $null
+        try { $parsed = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
+        return @{ code = [int]$code; raw = $raw; json = $parsed }
+    }
+
+    # An operator to invite as.
+    $opCreate = ReqAuth 'POST' '/api/accounts' @{ username = 'gate-operator'; password = 'operator-pass-1'; role = 'operator' } $tok
+    if ($opCreate.code -eq 200) { Ok "an operator account exists" } else { Bad "create operator" "code $($opCreate.code) $($opCreate.raw)" }
+    $opLogin = Req 'POST' '/api/auth/login' @{ username = 'gate-operator'; password = 'operator-pass-1' }
+    $opTok = "$($opLogin.json.token)"
+    if ($opTok.Length -gt 0) { Ok "the operator can sign in" } else { Bad "operator sign-in" "code $($opLogin.code) $($opLogin.raw)" }
+
+    # 1. An OPERATOR inviting a VIEWER succeeds. If this is refused, the cap is
+    #    dead again and the whole feature is theatre.
+    $opMint = ReqAuth 'POST' '/api/auth/reference-tokens' @{ name = 'gate reviewer'; grants_role = 'viewer'; server_scope = @('s1'); uses_total = 1 } $opTok
+    if ($opMint.code -eq 200 -and $opMint.json.invitation.grants_role -eq 'viewer') {
+        Ok "an operator may invite a viewer - the cap is alive"
+    } else { Bad "operator invites viewer" "code $($opMint.code) $($opMint.raw)" }
+    $invite = "$($opMint.json.token)"
+
+    # 2. The SAME operator inviting an ADMIN is refused, naming the cap.
+    $opAdmin = ReqAuth 'POST' '/api/auth/reference-tokens' @{ name = 'gate escalation'; grants_role = 'admin'; server_scope = @('s1'); uses_total = 1 } $opTok
+    if ($opAdmin.code -eq 403 -and "$($opAdmin.json.error)" -like '*cannot issue an invitation granting that role*') {
+        Ok "the same operator may not invite an admin, and says which cap"
+    } else { Bad "operator invites admin" "code $($opAdmin.code) $($opAdmin.raw)" }
+
+    # 3. The invitation carries the scope it was minted with.
+    #    The NARROWING rule itself (a scoped issuer asking for wider) is not
+    #    assertable here: `POST /api/accounts` takes no server_scope, so every
+    #    account the gate can create reaches every server, and an unscoped issuer
+    #    may legitimately invite covering anything. Creating a genuinely scoped
+    #    issuer needs `create_scoped_account`, which has no HTTP route. That rule
+    #    is therefore covered in the unit tests and deliberately not here.
+    $opScoped = ReqAuth 'POST' '/api/auth/reference-tokens' @{ name = 'gate scoped'; grants_role = 'viewer'; server_scope = @('s1'); uses_total = 1 } $opTok
+    $opWide = ReqAuth 'POST' '/api/auth/reference-tokens' @{ name = 'gate wide'; grants_role = 'viewer'; server_scope = @('s1','s2'); uses_total = 1 } $opTok
+    # Joined, not `-eq @('s1')`: comparing a JSON array to a PowerShell array with
+    # -eq does element-wise comparison and returns an ARRAY, which is not the
+    # boolean this branch needs - that was the first failure here, with the API
+    # itself behaving correctly.
+    # Parenthesise the ARRAY, then join. `"$($array)"` stringifies first (space-joined
+    # by $OFS), so joining AFTER the interpolation joins a single string and the
+    # separator never lands - which is the second way this assertion failed.
+    $scopedBack = ($opScoped.json.invitation.server_scope) -join ','
+    $wideBack = ($opWide.json.invitation.server_scope) -join ','
+    if ($scopedBack -eq 's1' -and $wideBack -eq 's1,s2') {
+        Ok "an invitation carries exactly the scope it was minted with"
+    } else { Bad "invitation scope round-trip" "scoped='$scopedBack' wide='$wideBack'" }
+
+    # 4. Redeem it: an account carrying the invited role and scope.
+    $redeem = Req 'POST' '/api/auth/reference' @{ token = $invite }
+    if ($redeem.code -eq 200 -and $redeem.json.account.role -eq 'viewer') {
+        Ok "the invitation redeems into a viewer account"
+    } else { Bad "redeem invitation" "code $($redeem.code) $($redeem.raw)" }
+
+    # 5. Redeemed AGAIN: refused, with the one opaque message.
+    $again = Req 'POST' '/api/auth/reference' @{ token = $invite }
+    if ($again.code -eq 401 -and "$($again.json.error)" -eq 'That invitation is not usable.') {
+        Ok "a spent invitation is refused with the one message"
+    } else { Bad "spend limit" "code $($again.code) $($again.raw)" }
+
+    # 6. A token that never existed gets the SAME message - no oracle.
+    $nope = Req 'POST' '/api/auth/reference' @{ token = 'AAAA-BBBB-CCCC-DDDD' }
+    if ($nope.code -eq 401 -and "$($nope.json.error)" -eq "$($again.json.error)") {
+        Ok "an unknown invitation is indistinguishable from a spent one"
+    } else { Bad "opaque refusal" "code $($nope.code) $($nope.raw)" }
+
+    # 7. The list carries no digest anywhere in the raw body.
+    $out3 = Join-Path $WorkDir 'invitations.json'
+    $null = & curl.exe -s -o $out3 -H "Authorization: Bearer $tok" "http://127.0.0.1:$Port/api/auth/reference-tokens"
+    $body = [System.IO.File]::ReadAllText($out3)
+    if ($body -notmatch 'token_digest') { Ok "the invitation list leaks no digest" } else { Bad "digest leak" "token_digest appears in the response" }
+
+    # 8. Revoking kills a live invitation. An EMPTY scope here is legal because
+    #    the issuer is the owner, who reaches every server.
+    $live = ReqAuth 'POST' '/api/auth/reference-tokens' @{ name = 'gate revocable'; grants_role = 'viewer'; server_scope = @(); uses_total = 3 } $tok
+    $liveTok = "$($live.json.token)"
+    $liveId = "$($live.json.invitation.id)"
+    $rev = ReqAuth 'POST' "/api/auth/reference-tokens/$liveId/revoke" @{} $tok
+    if ($rev.code -eq 200) { Ok "an invitation can be revoked" } else { Bad "revoke" "code $($rev.code) $($rev.raw)" }
+    $afterRevoke = Req 'POST' '/api/auth/reference' @{ token = $liveTok }
+    if ($afterRevoke.code -eq 401) { Ok "a revoked invitation is dead" } else { Bad "revoked still works" "code $($afterRevoke.code) $($afterRevoke.raw)" }
+
+    # 9. A scoped API KEY may not mint a standing invitation - the privilege
+    #    confusion where the middleware saw a read-only key and the handler saw
+    #    an anonymous viewer.
+    $keyMint = ReqAuth 'POST' '/api/auth/keys' @{ name = 'gate-key'; capabilities = @('view'); expires_in_secs = 3600 } $opTok
+    $key = "$($keyMint.json.key)"
+    $viaKey = ReqAuth 'POST' '/api/auth/reference-tokens' @{ name = 'via key'; grants_role = 'viewer'; server_scope = @('s1'); uses_total = 1 } $key
+    if ($viaKey.code -eq 403) { Ok "a scoped API key cannot mint a standing invitation" } else { Bad "key minting" "code $($viaKey.code) $($viaKey.raw)" }
 }
 finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
