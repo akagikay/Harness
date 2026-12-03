@@ -721,14 +721,33 @@ fn resolve_principal_inner(
             }
         } else {
             // No account system: the legacy static bearer is the whole story, and
-            // it is a LOCAL credential - the same rule step 4 applies to accounts
-            // applies to it, so it grants nothing remotely.
-            if from_loopback && security.auth_enabled() {
+            // it is a LOCAL credential - it grants nothing remotely (step 4
+            // applies to it exactly as it applies to accounts).
+            //
+            // Locally it resolves to `LocalTrusted`, NOT `StaticToken`. A caller
+            // who proves the token was previously handed Operator - everything
+            // except `ManageSettings` - where presenting NOTHING AT ALL got them
+            // admin. A credential that costs you privileges is one nobody should
+            // present. So a CORRECT bearer from loopback stays admin, exactly as
+            // a credential-less loopback caller is.
+            //
+            // The check still has to exist, and this is why a WONG bearer is
+            // refused rather than waved through: rule 2 - a presented credential
+            // that does not resolve is refused everywhere, loopback included - is
+            // what makes rotating the token mean anything. Loosening it here would
+            // let a rotated-away token keep working on the operator's own
+            // machine, which is where it matters most.
+            if from_loopback {
+                if !security.auth_enabled() {
+                    return Principal::LocalTrusted;
+                }
                 if let Some(expected) = security.effective_token() {
                     if tokens_match(tok, &expected) {
-                        return Principal::StaticToken;
+                        return Principal::LocalTrusted;
                     }
                 }
+                // A bearer is configured and this one did not match it.
+                return Principal::Anonymous;
             }
         }
         // A credential was presented and nothing accepted it. Refused everywhere,

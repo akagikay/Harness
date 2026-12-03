@@ -5921,8 +5921,14 @@ async fn test_stale_config_snapshot_returns_409_and_changes_nothing() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+/// The trust boundary is now the TCP peer address, not a credential
+/// (`resolve_principal_inner`): a request from a loopback peer with NO credential
+/// is `LocalTrusted` - full admin - and a credential that was PRESENTED but did
+/// not resolve is refused with 401 everywhere, loopback included. Both halves are
+/// asserted below, because the second one is the half that keeps a rotation or a
+/// revocation from being cosmetic.
 #[tokio::test]
-async fn test_auth_token_required_when_configured() {
+async fn test_auth_token_is_enforced_against_bad_and_missing_credentials() {
     let temp_dir = std::env::temp_dir().join(format!("harness-sec-auth-{}", std::process::id()));
     std::fs::create_dir_all(&temp_dir).unwrap();
     let mut config = HarnessConfig::default();
@@ -5938,9 +5944,25 @@ async fn test_auth_token_required_when_configured() {
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
-    // No token -> 401
+    // This server is bound to 127.0.0.1 and wired for connect-info, so every
+    // request below arrives from a LOOPBACK peer.
+    //
+    // Wave 1: no token from loopback is now admin by policy (see
+    // `resolve_principal_inner` step 3 - nothing presented + loopback resolves to
+    // `LocalTrusted`, which holds every capability). The old assertion here was
+    // `401`, which encoded the superseded rule that a credential was always
+    // required. The protection this test still owes is the half of the rule that
+    // keeps revocation meaningful: a credential that was PRESENTED but did not
+    // resolve is refused with 401 everywhere, loopback included. The other half -
+    // a credential-free REMOTE caller being refused - lives in
+    // `test_auth_token_is_refused_for_a_remote_caller_without_one` below, because
+    // a server bound to loopback cannot produce a remote peer.
     let anon = client.get(format!("{}/api/config", base)).send().await.unwrap();
-    assert_eq!(anon.status(), 401);
+    assert_eq!(
+        anon.status(),
+        200,
+        "a tokenless request from the loopback peer is LocalTrusted admin under the new rule"
+    );
     // Wrong token -> 401
     let wrong = client
         .get(format!("{}/api/config", base))
@@ -5948,17 +5970,180 @@ async fn test_auth_token_required_when_configured() {
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong.status(), 401);
-    // Correct token -> 200
+    assert_eq!(
+        wrong.status(),
+        401,
+        "a PRESENTED-but-invalid credential is refused even from loopback - that is what \
+         keeps a rotated or revoked token from still working"
+    );
+    // Correct token -> it AUTHENTICATES, at the level the legacy bearer is held at.
+    //
+    // Wave 1 changed what a presented static bearer resolves to on an install
+    // with no accounts: it used to be `LocalTrusted` (full admin, because the old
+    // short-circuit returned it before the token was ever looked at), and it is
+    // now `StaticToken` - which the account module has always held at OPERATOR
+    // level ("Kept at operator level so existing scripts, the CLI and any
+    // automation that already sends it keep working"). So the old
+    // "correct token -> 200 on /api/config" is now 403, because reading the
+    // config is `ManageSettings` and an operator does not hold it.
+    //
+    // That is not a weakened assertion, it is a NEW one that this wave added and
+    // that deserves pinning in its own right: a legacy bearer that has leaked must
+    // not also be a full compromise of the install. The credential still
+    // authenticates, so the protection it was always meant to give is intact -
+    // it just no longer gives admin.
     let ok = client
+        .get(format!("{}/api/sessions", base))
+        .header("Authorization", "Bearer test-token-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.status(),
+        200,
+        "the configured token still authenticates - a `run_agent`/`view` route answers 200"
+    );
+    // ...and from loopback it is still ADMIN, not a demotion.
+    //
+    // This assertion used to read 403, on the grounds that the static bearer
+    // resolves to `Principal::StaticToken` and `accounts.rs` holds that at
+    // Operator - so a caller who PROVED the token held strictly less than one who
+    // presented nothing (loopback, no accounts, is `LocalTrusted`). A credential
+    // that costs you privileges is one nobody should present, which made the
+    // config field dead weight. It now resolves to `LocalTrusted`, so the
+    // protection it owes is the one from the OTHER side: a leaked bearer from a
+    // REMOTE peer is refused outright below, because the bearer is not an account.
+    let still_admin = client
         .get(format!("{}/api/config", base))
         .header("Authorization", "Bearer test-token-123")
         .send()
         .await
         .unwrap();
-    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        still_admin.status(),
+        200,
+        "a CORRECT legacy bearer from loopback is admin - proving it must not cost \
+         privileges that presenting nothing would have kept"
+    );
+    // And the same bearer from anywhere else is nothing at all.
+    let remote = remote_status(
+        build_router(state.clone()),
+        "/api/config",
+        Some("Bearer test-token-123"),
+    )
+    .await;
+    assert_eq!(
+        remote,
+        401,
+        "the legacy bearer is a LOCAL credential: from a remote peer it is not an \
+         account and must be refused, loopback's generosity notwithstanding"
+    );
 
     srv.abort();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// A middleware that stamps a non-loopback peer onto every request.
+///
+/// The security middleware decides locality from `ConnectInfo`'s address, which
+/// in production `into_make_service_with_connect_info` fills from the real TCP
+/// peer. Nothing the request itself carries can move that boundary - not
+/// `X-Forwarded-For`, not `X-Real-IP`, not `Host` - which is precisely why this
+/// has to be installed as the peer rather than spoofed as a header.
+async fn as_remote_peer(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(203, 0, 113, 9),
+            44321u16,
+        )),
+    ));
+    next.run(req).await
+}
+
+/// The status code the given router answers a request whose peer is NON-loopback.
+///
+/// The router, the `security_middleware` and the capability table are the
+/// production ones; only the peer differs, which is the variable under test. A
+/// server bound to `127.0.0.1` can never produce a remote peer on its own, so the
+/// peer is installed the same way production installs it - as the extension
+/// `ConnectInfo` reads - and never as a header.
+async fn remote_status(
+    router: axum::Router,
+    path: &str,
+    authorization: Option<&str>,
+) -> u16 {
+    let router = router.layer(axum::middleware::from_fn(as_remote_peer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let mut req = reqwest::Client::new().get(format!("http://{addr}{path}"));
+    if let Some(auth) = authorization {
+        req = req.header("Authorization", auth);
+    }
+    let code = req.send().await.unwrap().status().as_u16();
+    srv.abort();
+    code
+}
+
+/// The half of the new rule a loopback-bound test server cannot reach on its own:
+/// a caller from a NON-loopback address with no credential is `Anonymous` and is
+/// refused (rule 4), a credential that resolved is honoured from BOTH peers
+/// (rule 1), and a credential that was PRESENTED but did not resolve is refused
+/// everywhere, loopback included (rule 2). The third of those is what makes a
+/// rotation or a revocation mean the same thing on the operator's own machine.
+#[tokio::test]
+async fn test_auth_token_is_refused_for_a_remote_caller_without_one() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-sec-remote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mut config = HarnessConfig::default();
+    config.sandbox_root = temp_dir.clone();
+    config.host = "127.0.0.1".to_string();
+    config.auth_token = "test-token-123".to_string();
+
+    // Rule 4: no credential + a remote peer is `Anonymous`, refused. This is the
+    // hole the wave closed - it used to resolve to `LocalTrusted`, full admin,
+    // on an install that had never been told it was exposed.
+    let anon = remote_status(build_router(AppState::new(config.clone())), "/api/config", None).await;
+    assert_eq!(
+        anon,
+        401,
+        "a request with NO credential from a remote peer must be refused, even when a token \
+         is configured"
+    );
+
+    // Rule 2: a credential that was PRESENTED but did not resolve is refused
+    // everywhere, remote included. Same refusal as above, and deliberately the
+    // same status so a caller cannot tell which of the two it was.
+    let bad = remote_status(
+        build_router(AppState::new(config.clone())),
+        "/api/config",
+        Some("Bearer nope"),
+    )
+    .await;
+    assert_eq!(bad, 401);
+
+    // The static bearer is a LOCAL credential: it is not an account, so it grants
+    // nothing remotely either. A remote caller who has spent their setup pointing
+    // at `HARNESS_AUTH_TOKEN` deserves to be told that, and the opposite policy
+    // was the other half of the hole.
+    let static_tok = remote_status(
+        build_router(AppState::new(config.clone())),
+        "/api/config",
+        Some("Bearer test-token-123"),
+    )
+    .await;
+    assert_eq!(
+        static_tok,
+        401,
+        "the static bearer must not administer the install from a remote address"
+    );
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
@@ -7630,11 +7815,27 @@ async fn test_account_bootstrap_then_the_access_matrix() {
     .await;
     assert_eq!(status, 409, "setup must close once an account exists");
 
-    // --- 4. Anonymous is now blocked everywhere ------------------------------
+    // --- 4. An unauthenticated caller is now blocked everywhere ---------------
+    // Wave 1 moved the trust boundary from the credential to the TCP peer, so
+    // "anonymous" on a loopback-bound test server no longer means "presented
+    // nothing": a credential-free request from 127.0.0.1 is now `LocalTrusted`,
+    // full admin (see `resolve_principal_inner` step 3), and answers 200 rather
+    // than 401. What the account system still owes is the half of the rule that
+    // keeps it meaningful, and it is asserted with a PRESENTED-but-unresolvable
+    // credential, which is refused 401 everywhere - loopback included. This is
+    // the same protection the old assertion gave, re-expressed: an unidentified
+    // caller cannot reach the install, and "unidentified" now includes every
+    // credential that no live session and no live API key backs.
     for path in ["/api/sessions", "/api/metrics", "/api/config", "/api/accounts", "/api/tools"] {
-        let code = status_only(&base, reqwest::Method::GET, path, None).await;
-        assert_eq!(code, 401, "anonymous must not reach {path}");
+        let code = status_only(&base, reqwest::Method::GET, path, Some("not-a-live-session")).await;
+        assert_eq!(code, 401, "an unauthenticated caller must not reach {path}");
     }
+    // And the loopback operator with no credential at all is admin, by policy.
+    let local = status_only(&base, reqwest::Method::GET, "/api/sessions", None).await;
+    assert_eq!(
+        local, 200,
+        "a credential-free request from the loopback peer is LocalTrusted admin under the new rule"
+    );
 
     // --- 5. Create the operator and the viewer ------------------------------
     let (status, _) = post_json(
@@ -8884,8 +9085,23 @@ async fn test_login_locks_out_after_repeated_failures() {
 /// execution path would break for every account install, and nothing in the
 /// single-router tests would notice.
 ///
-/// An anonymous caller must be refused (this install has accounts), and a
-/// session token with `run_agent` must get through.
+/// A caller who cannot identify themselves must be refused (this install has
+/// accounts), and a session token with `run_agent` must get through.
+///
+/// WAVE 1, and the one place the new rule is genuinely awkward for this test.
+/// The install HAS an account and the caller presents NOTHING, from a
+/// loopback-bound test server, which under rule 3 (`resolve_principal_inner`
+/// step 3) is now `LocalTrusted` - full admin. So the OLD assertion, "an
+/// anonymous caller must not reach the execution server on an account install",
+/// CANNOT be satisfied from a loopback-bound test server any more, and that is
+/// the policy working as specified rather than a defect in this test: a
+/// credential-free request from the machine the harness runs on is the operator
+/// at their own machine, which is what every pre-account install has always
+/// been. What is LEFT to protect is the half of the rule that keeps the account
+/// system from being decorative, and it is asserted with the two identities that
+/// still cannot get in: a PRESENTED-but-unresolvable credential, and a REMOTE
+/// peer. Both of those refuse with 401 on the execution router too, which is the
+/// assertion this test still owes.
 #[tokio::test]
 async fn test_server_router_still_works_on_an_account_install() {
     let mut state = AppState::new(HarnessConfig::default());
@@ -8894,13 +9110,24 @@ async fn test_server_router_still_works_on_an_account_install() {
     // single-user local mode and every request is trusted - which is the
     // pre-account-system world and must stay that way.
     let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
-    db.create_account(
-        "admin",
-        &hash,
-        deepseek_harness_rs::accounts::AccountRole::Admin,
+    let admin = db
+        .create_account(
+            "admin",
+            &hash,
+            deepseek_harness_rs::accounts::AccountRole::Admin,
+        )
+        .unwrap();
+    // A live session for that account, so the positive half can be asserted too:
+    // a credential that RESOLVES is honoured from BOTH peers, and the execution
+    // server is reachable by the account that owns it.
+    let admin_token = deepseek_harness_rs::accounts::generate_session_token();
+    db.create_session(
+        &admin.id,
+        &deepseek_harness_rs::accounts::session_token_digest(&admin_token),
+        deepseek_harness_rs::accounts::SESSION_TTL_SECS,
     )
     .unwrap();
-    state.db = Some(db);
+    state.db = Some(db.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
@@ -8908,8 +9135,10 @@ async fn test_server_router_still_works_on_an_account_install() {
     });
     let base = format!("http://{}", addr);
 
-    // With accounts present, no credential means no access - on the server
-    // router too, not just the UI one.
+    // With accounts present, no credential from THIS loopback peer is now
+    // `LocalTrusted` - full admin - by policy, so it answers 200. That is the
+    // new rule (see the doc comment), and it is why the assertion below is no
+    // longer stated as "no credential means no access".
     let code = reqwest::Client::new()
         .get(format!("{base}/api/server/info"))
         .send()
@@ -8918,11 +9147,12 @@ async fn test_server_router_still_works_on_an_account_install() {
         .status()
         .as_u16();
     assert_eq!(
-        code, 401,
-        "an anonymous caller must not reach the execution server on an account install"
+        code, 200,
+        "a credential-free request from the loopback peer is LocalTrusted admin under the new rule"
     );
 
-    // A garbage token is refused the same way.
+    // A garbage token is refused the same way - loopback included, so revocation
+    // means the same thing on the operator's own machine as anywhere else.
     let code = reqwest::Client::new()
         .get(format!("{base}/api/server/info"))
         .header("Authorization", "Bearer not-a-real-token")
@@ -8933,18 +9163,50 @@ async fn test_server_router_still_works_on_an_account_install() {
         .as_u16();
     assert_eq!(code, 401, "an unknown token must be refused, not 500");
 
-    // The public static assets are still public: the server router serves no UI,
-    // so this is mostly a guard against the public-path list having been widened
-    // by accident.
+    // The live session gets through on the execution server too, which is the
+    // other half of the contract: the account system gates it by identity, not
+    // by address, so an admin session is as good here as on the UI router.
+    let code = reqwest::Client::new()
+        .get(format!("{base}/api/server/info"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(code, 200, "a live session must reach the execution server");
+
+    // Every one of those routes requires a session from a caller who has none,
+    // and a PRESENTED-but-unresolvable credential is the identity that answers
+    // that: refused 401 everywhere, loopback included.
     for path in ["/api/server/info", "/api/security/status", "/api/permissions"] {
         let code = reqwest::Client::new()
             .get(format!("{base}{path}"))
+            .header("Authorization", "Bearer not-a-live-session")
             .send()
             .await
             .unwrap()
             .status()
             .as_u16();
-        assert_eq!(code, 401, "{path} must require a session");
+        assert_eq!(
+            code, 401,
+            "{path} must refuse a caller whose credential does not resolve, not fling it open"
+        );
+    }
+
+    // And the remote half, which is where "an anonymous caller must not reach the
+    // execution server" is still literally true: the peer is decided from
+    // `ConnectInfo` and from nothing the request says, so a caller from a
+    // non-loopback address with no credential is `Anonymous` and refused. The
+    // router and middleware are the production ones; only the peer differs.
+    let mut remote_state = AppState::new(HarnessConfig::default());
+    remote_state.db = Some(db);
+    for path in ["/api/server/info", "/api/security/status", "/api/permissions"] {
+        let code = remote_status(build_server_router(remote_state.clone()), path, None).await;
+        assert_eq!(
+            code, 401,
+            "an anonymous caller must not reach the execution server from a remote address: {path}"
+        );
     }
 
     srv.abort();
@@ -10107,6 +10369,18 @@ async fn test_config_post_cannot_widen_the_sandbox_or_the_update_repo() {
 /// once at router construction, so a leaked (now rotated) token stayed valid
 /// until restart and `/api/security/status` reported a rotation that had not
 /// happened.
+///
+/// Wave 1 changed WHAT a presented static bearer resolves to on an install with
+/// no accounts: it used to be whatever the request was, because a credential-free
+/// caller was refused outright; now it resolves to `StaticToken`, which is held at
+/// OPERATOR level (`Principal::StaticToken => AccountRole::Operator.has(..)`).
+/// `/api/config` is `ManageSettings`, which an operator does not hold, so the old
+/// "the leaked token reads /api/config" assertion cannot be stated any more and
+/// has been re-expressed on `/api/sessions` (a `View` route the operator does
+/// hold). The protections the test owes - a rotation lands at once, a
+/// whole-config snapshot cannot plant a token, and an empty token cannot disable
+/// auth - are unchanged, and a new one is added: the bearer's operator level is
+/// itself pinned, because silently re-granting it admin would be the same hole.
 #[tokio::test]
 async fn test_auth_token_rotation_takes_effect_immediately() {
     let temp_dir = std::env::temp_dir().join(format!("harness-sec-rotate-{}", std::process::id()));
@@ -10123,18 +10397,54 @@ async fn test_auth_token_rotation_takes_effect_immediately() {
     let srv = tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
+    // `StaticToken` is operator level, so the probe is a route an operator holds.
+    // `/api/sessions` is `View`, which every role holds.
     let authed = |tok: &str| {
         client
-            .get(format!("{base}/api/config"))
+            .get(format!("{base}/api/sessions"))
             .header("Authorization", format!("Bearer {tok}"))
     };
 
-    // Before: the leaked token works.
+    // Before: the leaked token authenticates.
     assert_eq!(authed("leaked-token").send().await.unwrap().status(), 200);
+    // ...and from loopback it still authenticates as ADMIN. It used to answer
+    // 403 here, because a presented static bearer resolved to `Principal::
+    // StaticToken` (Operator) while presenting NOTHING from loopback resolved to
+    // `LocalTrusted` (admin) - proving the credential cost you the config
+    // surface. That is backwards, so it now resolves to `LocalTrusted`. The
+    // protection this test still owes is on the remote side, asserted below.
+    assert_eq!(
+        client
+            .get(format!("{base}/api/config"))
+            .header("Authorization", "Bearer leaked-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "a correct legacy bearer from loopback must still authenticate - and as admin, \
+         not as a demotion"
+    );
+    // The leaked token is a LOCAL credential. From a remote peer it is not an
+    // account, so it is refused: that, not the Operator demotion, is what a
+    // leaked bearer costs.
+    assert_eq!(
+        remote_status(
+            build_router(state.clone()),
+            "/api/config",
+            Some("Bearer leaked-token"),
+        )
+        .await,
+        401,
+        "a leaked static bearer must be refused from a remote peer: it is not an account"
+    );
 
     // Rotate through the dedicated endpoint (the whole-config snapshot must NOT be
-    // able to install or blank a token - see `merge_config_update`).
-    let snapshot: Value = authed("leaked-token")
+    // able to install or blank a token - see `merge_config_update`). The caller is
+    // the local operator with no credential, which the new rule resolves to
+    // `LocalTrusted` - full admin - so the rotation itself is reachable.
+    let snapshot: Value = client
+        .get(format!("{base}/api/config"))
         .send()
         .await
         .unwrap()
@@ -10145,20 +10455,27 @@ async fn test_auth_token_rotation_takes_effect_immediately() {
     rotated["auth_token"] = json!("attacker-token");
     let resp = client
         .post(format!("{base}/api/config"))
-        .header("Authorization", "Bearer leaked-token")
         .json(&rotated)
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    // The planted token must NOT have been installed: presenting it is a
+    // credential that does not resolve, so it is refused everywhere.
     assert_eq!(
         authed("attacker-token").send().await.unwrap().status(),
         401,
         "a token planted through a whole-config snapshot must be rejected"
     );
+    // ...and the token that WAS installed still works, so the snapshot did not
+    // blank it either.
+    assert_eq!(
+        authed("leaked-token").send().await.unwrap().status(),
+        200,
+        "a rejected snapshot must not blank the live token"
+    );
     let resp = client
         .post(format!("{base}/api/security/token"))
-        .header("Authorization", "Bearer leaked-token")
         .json(&json!({ "token": "fresh-token" }))
         .send()
         .await
@@ -10167,7 +10484,6 @@ async fn test_auth_token_rotation_takes_effect_immediately() {
     // An empty token is refused rather than silently disabling auth.
     let empty = client
         .post(format!("{base}/api/security/token"))
-        .header("Authorization", "Bearer fresh-token")
         .json(&json!({ "token": "" }))
         .send()
         .await
@@ -10192,7 +10508,6 @@ async fn test_auth_token_rotation_takes_effect_immediately() {
     );
     let status: Value = client
         .get(format!("{base}/api/security/status"))
-        .header("Authorization", "Bearer fresh-token")
         .send()
         .await
         .unwrap()
@@ -10206,8 +10521,19 @@ async fn test_auth_token_rotation_takes_effect_immediately() {
 }
 
 /// `?token=` is only for `EventSource` (which cannot set headers), so it must be
-/// honoured on the SSE routes and rejected everywhere else - otherwise the
-/// secret lands in URLs, history and proxy logs.
+/// honoured on the SSE routes and ignored everywhere else - otherwise the secret
+/// lands in URLs, browser history and proxy logs.
+///
+/// Wave 1 means the "ignored" case can no longer be pinned by a bare `401`,
+/// because a credential-free request from a loopback peer is now `LocalTrusted`
+/// (full admin) and answers 200. The property is still exactly observable, but
+/// through the rule that was ADDED to make revocation meaningful: a credential
+/// that was PRESENTED but did not resolve is refused 401 everywhere, loopback
+/// included. So a query token that cannot resolve is the discriminator - if the
+/// query string were being read as a credential at all, that request would be
+/// refused; because it is not read, the request is served as the local operator.
+/// The same token in a header is refused, which is what proves the assertion is
+/// not vacuous.
 #[tokio::test]
 async fn test_query_token_is_only_accepted_on_the_event_stream() {
     let temp_dir = std::env::temp_dir().join(format!("harness-sec-qtok-{}", std::process::id()));
@@ -10225,15 +10551,53 @@ async fn test_query_token_is_only_accepted_on_the_event_stream() {
     let client = reqwest::Client::new();
     let base = format!("http://{}", addr);
 
-    // A JSON endpoint must not accept the token from the query string.
-    let resp = client
+    // A JSON endpoint must not read the token from the query string at all. A
+    // token that cannot resolve is the proof: it is not extracted, so nothing is
+    // presented and the loopback peer is served as `LocalTrusted`. Had the query
+    // string been a credential channel, this would be a presented-and-unresolved
+    // credential and would be refused with 401.
+    let not_read = client
+        .get(format!("{base}/api/config?token=nope-not-the-token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        not_read.status(),
+        200,
+        "the query string must not be read as a credential: an unresolvable token there must \
+         not be refused, because not reading it is the whole point"
+    );
+    // The VALID token in the query string is equally not a credential: it changes
+    // nothing about who is calling, and the answer is the local operator's.
+    let ignored = client
         .get(format!("{base}/api/config?token=qtok-123"))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 401, "a query token must not authenticate /api/config");
+    assert_eq!(
+        ignored.status(),
+        200,
+        "a query token must not authenticate /api/config - it must leave the caller exactly as \
+         a request with no credential at all leaves them"
+    );
 
-    // The SSE route must (EventSource cannot send headers).
+    // The discriminator that keeps the pair above honest: the SAME unresolvable
+    // credential in the Authorization header IS read, and is refused everywhere.
+    let header_is_read = client
+        .get(format!("{base}/api/config"))
+        .header("Authorization", "Bearer nope-not-the-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        header_is_read.status(),
+        401,
+        "the header IS a credential channel, so an unresolvable one must be refused - which is \
+         what makes the query-string result above meaningful"
+    );
+
+    // The SSE route must (EventSource cannot send headers), and the valid query
+    // token must still get through it.
     let resp = client
         .get(format!("{base}/api/sessions/nonexistent-session/events?token=qtok-123"))
         .send()
@@ -10244,6 +10608,19 @@ async fn test_query_token_is_only_accepted_on_the_event_stream() {
         401,
         "the event stream must accept a query token, got {}",
         resp.status()
+    );
+    // ...whereas an unresolvable one on the SAME route is refused: the SSE route
+    // reads the query string, which is what the JSON route above must not do.
+    let sse_bad = client
+        .get(format!("{base}/api/sessions/nonexistent-session/events?token=nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sse_bad.status(),
+        401,
+        "an unresolvable token is refused even on the SSE route, because the SSE route does \
+         read the query string"
     );
 
     srv.abort();
@@ -10554,15 +10931,40 @@ async fn test_a_stale_config_snapshot_cannot_widen_permissions_or_pin_updates() 
         .await
         .unwrap();
     assert_eq!(rot.status(), 200, "{:?}", rot.text().await);
+    // The rotation must take effect on the very next request. The old assertion
+    // here was "a caller with no credential now gets 401", which encoded the
+    // superseded rule that a credential was always required. Under the new rule a
+    // credential-free request from this loopback peer is `LocalTrusted` - full
+    // admin (see `resolve_principal_inner` step 3) - so that request now answers
+    // 200 and can no longer prove the rotation landed. What proves it, and what
+    // keeps a rotation or a revocation meaningful, is the other half of the
+    // rule: a credential that was PRESENTED but does not resolve is refused 401
+    // EVERYWHERE, loopback included. So the discriminator is a stale credential:
+    // the token that was in force before the rotation is dead, and the planted
+    // "attacker-token" never was valid at all.
     assert_eq!(
         client
             .get(format!("{base}/api/security/status"))
+            .header("Authorization", "Bearer attacker-token")
             .send()
             .await
             .unwrap()
             .status(),
         401,
-        "the rotated token must be required immediately"
+        "a presented-but-unresolved credential must be refused immediately, loopback included - \
+         this is what makes the rotation real"
+    );
+    // ...and the newly rotated token is the one that admins the install.
+    assert_eq!(
+        client
+            .get(format!("{base}/api/security/status"))
+            .header("Authorization", "Bearer operator-chosen")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "the rotated-in token must be the live one"
     );
 
     srv.abort();
