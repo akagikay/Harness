@@ -3374,3 +3374,68 @@ dialog, so it is not trapped behind anything.
 
 **GitHub confirms v1.5.3 is Latest** via `/releases/latest`, and all 19 releases
 are intact.
+---
+
+## RSI round 6 - the read path, and a stale-blob bug the read exposed
+
+Round 5 stopped the write amplification. This round measured what was left, and
+the answer was nothing on the write side: a 60-turn session costs **361 row
+changes against a floor of 2,070** - below it, because append-only means each turn
+writes exactly what it adds. Writes are finished.
+
+So the last amplification was on the READ side, and it was the one nobody had
+measured: `load_messages_and_checkpoints` cost **2,523 µs** to load a 100-turn
+session while `load_events`, with the identical row-per-item shape beside it,
+cost 755 µs. The gap was not the rows. It was five queries where one would do.
+
+Two `SELECT COUNT(*)` calls existed purely to decide which source to read - count
+the rows, then branch, then read the rows anyway. The count walked the same index
+the read was about to walk. The load is now: read the rows, and fall back to the
+legacy blob only if they came back empty. Five queries became three, and each row
+is parsed from the borrowed column text rather than from a `String` copied out of
+it first.
+
+**A caveat I owe, because I nearly reported the wrong number twice.** Separate-run
+timing here is bimodal - the same work measured 900 µs and 2,300 µs on alternating
+runs - so my first before/after pair suggested a 2× win that was mostly machine
+noise. The fair measurement is both shapes timed back to back in one process, and
+**that says about 10%.** I have not written a benchmark claiming 2×, and I removed
+the timing assertion I had drafted, because a test that fails on a loaded machine
+is worse than no test. The correctness test is the load-bearing one; the timing
+was never going to be.
+
+### The bug the read exposed
+
+Pinning the fallback branch surfaced something older than this round. The comment
+on the write path said the blob columns are "kept and set to `[]`" - and they were
+not. The `ON CONFLICT` clause touched only the turn id, so a legacy blob survived
+beside the rows **forever**. Because the load falls back to the blob when the rows
+come back empty, **emptying a session resurrected every message a previous build
+had left in it.** Undo to zero, reload, and the deleted conversation was back.
+
+Nothing in the new code caused it, and it would have behaved identically under the
+old branch - but the round-6 test is what found it, which is the argument for
+writing the test before believing the refactor. Both write paths now reset the
+blob columns to `[]` on every upsert, so "the rows are the source of truth" is true
+rather than merely intended.
+
+### What the critic found
+
+I had a subagent review the diff against the reachable states, the migration, the
+error paths, the rusqlite borrow rules, and the schema. It reported no correctness
+defect, confirmed the borrows are sound in the pinned rusqlite 0.32.1, and named
+the highest-value gap: the post-migration state - rows present *and* a stale blob
+- is the permanent state, and the only thing keeping that stale blob out of the
+answer is the row-wins rule now applied one query earlier. That is exactly the
+test I had not written, and it is now in the suite. It also caught that the
+`|| blob == "[]"` guard brings the messages path to parity with a guard the
+checkpoints path already had, and that the fallback path pays four queries rather
+than three - the intended trade, and only on legacy reads.
+
+One thing I should flag about my own process: I spent four failed attempts
+splicing these tests in with PowerShell before using the `edit` tool, and one of
+those attempts silently duplicated the tests. Duplicated tests would still have
+passed. The thing that caught it was the count.
+
+318 unit + 142 integration green. Verified live: sessions created, history read,
+deleted over HTTP with a 200, and the deleted session gone from the list.

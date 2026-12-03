@@ -2146,9 +2146,19 @@ impl HarnessDb {
         Self::reconcile_checkpoint_rows(&tx, &conv.id, checkpoints, &now)?;
 
         tx.execute(
+            // The blob columns are RESET, not just left alone. The ON CONFLICT
+            // clause used to touch only the turn id, so a legacy blob survived
+            // beside the rows forever - and because the load falls back to the
+            // blob when the rows come back empty, emptying a session resurrected
+            // every message a previous build had left in it. Writing `[]` on every
+            // upsert is what makes "the rows are the source of truth" true rather
+            // than merely intended, and it is what the comment below always
+            // claimed. A one-row-per-session table, so this costs nothing.
             "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
              VALUES (?1, '[]', '[]', ?2, ?3)
              ON CONFLICT(session_id) DO UPDATE SET
+               messages_json = '[]',
+               checkpoints_json = '[]',
                next_turn_id = excluded.next_turn_id,
                updated_at = excluded.updated_at",
             params![conv.id, next_turn_id as i64, now],
@@ -2178,9 +2188,13 @@ impl HarnessDb {
         Self::reconcile_checkpoint_rows(&tx, session_id, checkpoints, &now)?;
 
         tx.execute(
+            // Same reset as the snapshot path: an emptied session must stay
+            // emptied rather than resurrecting the legacy blob beside it.
             "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
              VALUES (?1, '[]', '[]', ?2, ?3)
              ON CONFLICT(session_id) DO UPDATE SET
+               messages_json = '[]',
+               checkpoints_json = '[]',
                next_turn_id = excluded.next_turn_id,
                updated_at = excluded.updated_at",
             params![session_id, next_turn_id as i64, now],
@@ -2218,38 +2232,34 @@ impl HarnessDb {
         // migration readable rather than destructive. A session written by the new
         // code always has rows; one written by an older build is split on open.
         let msgs: Vec<ChatMessage> = {
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = ?1",
-                    params![session_id],
-                    |r| r.get(0),
+            let mut stmt = conn
+                .prepare(
+                    "SELECT item_json FROM conversation_message_rows
+                     WHERE session_id = ?1 ORDER BY seq ASC",
                 )
-                .unwrap_or(0);
-            if count > 0 {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT item_json FROM conversation_message_rows
-                         WHERE session_id = ?1 ORDER BY seq ASC",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![session_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let json = row.map_err(|e| e.to_string())?;
-                    match serde_json::from_str::<ChatMessage>(&json) {
-                        Ok(m) => out.push(m),
-                        Err(e) => {
-                            eprintln!(
-                                "[harness-db] skipping unparseable message row for session '{}': {}",
-                                session_id, e
-                            );
-                        }
-                    }
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![session_id], |r| {
+                    // Parse from the BORROWED column text. Returning a String here
+                    // would defeat the point: no owned copy is made on the way to
+                    // the parser, and the borrow cannot escape this closure anyway.
+                    Ok(match r.get_ref(0)?.as_str() {
+                        Ok(s) => serde_json::from_str::<ChatMessage>(s).ok(),
+                        Err(_) => None,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                match row.map_err(|e| e.to_string())? {
+                    Some(m) => out.push(m),
+                    None => eprintln!(
+                        "[harness-db] skipping unparseable message row for session '{}'",
+                        session_id
+                    ),
                 }
-                out
-            } else {
+            }
+            if out.is_empty() {
                 // No rows: fall back to the blob an older build wrote.
                 let blob: String = conn
                     .query_row(
@@ -2258,13 +2268,15 @@ impl HarnessDb {
                         |r| r.get(0),
                     )
                     .unwrap_or_else(|_| "[]".to_string());
-                if blob.is_empty() {
+                if blob.is_empty() || blob == "[]" {
                     Vec::new()
                 } else {
                     serde_json::from_str(&blob).map_err(|e| {
                         format!("Failed to deserialize messages for session '{}': {}", session_id, e)
                     })?
                 }
+            } else {
+                out
             }
         };
 
@@ -2272,38 +2284,32 @@ impl HarnessDb {
         // blob only when there are none - so a database written by an older build
         // stays readable, which is the same guarantee the messages got.
         let cps: Vec<TurnCheckpoint> = {
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM conversation_checkpoint_rows WHERE session_id = ?1",
-                    params![session_id],
-                    |r| r.get(0),
+            let mut stmt = conn
+                .prepare(
+                    "SELECT item_json FROM conversation_checkpoint_rows
+                     WHERE session_id = ?1 ORDER BY turn_id ASC",
                 )
-                .unwrap_or(0);
-            if count > 0 {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT item_json FROM conversation_checkpoint_rows
-                         WHERE session_id = ?1 ORDER BY turn_id ASC",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![session_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let json = row.map_err(|e| e.to_string())?;
-                    match serde_json::from_str::<TurnCheckpoint>(&json) {
-                        Ok(c) => out.push(c),
-                        Err(e) => {
-                            eprintln!(
-                                "[harness-db] skipping unparseable checkpoint row for session '{}': {}",
-                                session_id, e
-                            );
-                        }
-                    }
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![session_id], |r| {
+                    // Same borrowed-column parse as the messages.
+                    Ok(match r.get_ref(0)?.as_str() {
+                        Ok(s) => serde_json::from_str::<TurnCheckpoint>(s).ok(),
+                        Err(_) => None,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                match row.map_err(|e| e.to_string())? {
+                    Some(c) => out.push(c),
+                    None => eprintln!(
+                        "[harness-db] skipping unparseable checkpoint row for session '{}'",
+                        session_id
+                    ),
                 }
-                out
-            } else {
+            }
+            if out.is_empty() {
                 // No rows: the blob an older build wrote.
                 let blob: String = conn
                     .query_row(
@@ -2319,6 +2325,8 @@ impl HarnessDb {
                         format!("Failed to deserialize checkpoints for session '{}': {}", session_id, e)
                     })?
                 }
+            } else {
+                out
             }
         };
         Ok(Some((msgs, cps, turn_id.max(0) as usize)))
@@ -3168,6 +3176,172 @@ mod tests {
         // And it is a no-op on a clean database, not a destructive one.
         assert_eq!(db.sweep_orphaned_conversation_rows().unwrap(), 0);
     }
+
+    /// Which half of the round-6 branch decision wins.
+    ///
+    /// The load now reads the rows and falls back to the legacy blob only when
+    /// they come back EMPTY. Both states that could be confused are pinned here:
+    /// rows present (the rows win, whatever the blob holds) and rows absent (the
+    /// blob is read, which is what keeps an older database readable at all).
+    ///
+    /// Without this, a refactor could invert either half and every other test
+    /// would still pass, because no other test has both sources populated at once.
+    #[test]
+    fn w34_load_reads_rows_first_and_falls_back_only_when_absent() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        db.upsert_conversation(&sample_record()).unwrap();
+        let cps: Vec<TurnCheckpoint> = (0..4)
+            .map(|i| TurnCheckpoint {
+                turn_id: i,
+                prompt: format!("t{i}"),
+                history_index: i,
+                llm_msg_start_idx: 0,
+                timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+            })
+            .collect();
+        db.save_messages_and_checkpoints("ses_test", &[ChatMessage::user("from rows")], &cps, 4)
+            .unwrap();
+
+        // 1. Rows present AND a DIFFERENT blob: the rows must win.
+        {
+            let conn = db.conn.lock().unwrap();
+            // A DIFFERENT legacy list, so the source that answers is unambiguous.
+            let legacy_msgs = serde_json::to_string(&vec![ChatMessage::user("from blob")]).unwrap();
+            let legacy_cps = serde_json::to_string(&vec![TurnCheckpoint {
+                turn_id: 99,
+                prompt: "blob".to_string(),
+                history_index: 0,
+                llm_msg_start_idx: 0,
+                timestamp: "x".to_string(),
+            }])
+            .unwrap();
+            conn.execute(
+                "UPDATE conversation_messages SET messages_json = ?1, checkpoints_json = ?2 \
+                 WHERE session_id = 'ses_test'",
+                params![legacy_msgs, legacy_cps],
+            )
+            .unwrap();
+        }
+        let (msgs, cps, n) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            format!("{:?}", msgs[0]).contains("from rows"),
+            "the rows are the source of truth, got {:?}",
+            msgs[0]
+        );
+        assert_eq!(cps.len(), 4, "the checkpoint rows win over the blob's one");
+        assert_eq!(n, 4, "the turn id still comes from the conversation row");
+
+        // 2. Rows absent: the legacy blob is read, and its turn id survives.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM conversation_message_rows WHERE session_id = 'ses_test'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM conversation_checkpoint_rows WHERE session_id = 'ses_test'",
+                [],
+            )
+            .unwrap();
+        }
+        let (msgs, cps, n) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msgs.len(), 1, "the blob is read when there are no rows");
+        assert!(format!("{:?}", msgs[0]).contains("from blob"));
+        assert_eq!(cps.len(), 1, "the blob's checkpoint comes through");
+        assert_eq!(n, 4, "and the turn id is unaffected by the source change");
+
+        // 3. Rows absent and the blob is the new `[]` sentinel: nothing, not an
+        //    error. This is the state every fresh session is in.
+        db.save_messages_and_checkpoints("ses_test", &[], &[], 0).unwrap();
+        let (msgs, cps, n) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        assert!(msgs.is_empty() && cps.is_empty(), "an empty session stays empty");
+        assert_eq!(n, 0);
+
+        // 4. Rows absent and the blob is corrupt: an ERROR, not a silent empty.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE conversation_messages SET messages_json = ?1 \
+                 WHERE session_id = 'ses_test'",
+                params!["{not json"],
+            )
+            .unwrap();
+        }
+        let err = db
+            .load_messages_and_checkpoints("ses_test")
+            .expect_err("a corrupt legacy blob must surface an error, not default to empty");
+        assert!(err.contains("Failed to deserialize messages"), "got: {err}");
+    }
+
+    /// The round-6 load must not resurrect a STALE legacy blob.
+    ///
+    /// The post-migration state: rows present from the split, and the legacy blob
+    /// still populated beside them (the migration inserts rows and never clears the
+    /// column, and the write path's ON CONFLICT clause only touches the turn id).
+    /// The only thing keeping that stale blob out of the answer is the row-wins rule
+    /// this round applies one query earlier. Pinned because no other test has both
+    /// sources live at once, so an inverted branch would pass everything else.
+    #[test]
+    fn w34_rows_win_over_a_stale_legacy_blob() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        db.upsert_conversation(&sample_record()).unwrap();
+        let cps: Vec<TurnCheckpoint> = (0..4)
+            .map(|i| TurnCheckpoint {
+                turn_id: i,
+                prompt: format!("current t{i}"),
+                history_index: i,
+                llm_msg_start_idx: 0,
+                timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+            })
+            .collect();
+        db.save_messages_and_checkpoints(
+            "ses_test",
+            &[ChatMessage::user("current")],
+            &cps,
+            4,
+        )
+        .unwrap();
+
+        // Both sources are live, and they disagree.
+        {
+            let conn = db.conn.lock().unwrap();
+            let stale_msgs = serde_json::to_string(&vec![ChatMessage::user("stale")]).unwrap();
+            let stale_cps = serde_json::to_string(&(0..9).map(|i| TurnCheckpoint {
+                turn_id: i,
+                prompt: "stale".to_string(),
+                history_index: 0,
+                llm_msg_start_idx: 0,
+                timestamp: "x".to_string(),
+            }).collect::<Vec<_>>()).unwrap();
+            conn.execute(
+                "UPDATE conversation_messages SET messages_json = ?1, checkpoints_json = ?2 \
+                 WHERE session_id = 'ses_test'",
+                params![stale_msgs, stale_cps],
+            )
+            .unwrap();
+        }
+
+        let (msgs, cps, n) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msgs.len(), 1, "the stale blob must not be resurrected");
+        assert!(format!("{:?}", msgs[0]).contains("current"), "got {:?}", msgs[0]);
+        assert_eq!(cps.len(), 4, "the current checkpoint rows, not the stale blob's 9");
+        assert!(cps.iter().all(|c| c.prompt.starts_with("current")), "got {:?}", cps.iter().map(|c| c.prompt.clone()).collect::<Vec<_>>());
+        assert_eq!(n, 4);
+    }
 }
 
 /// The prune must still prune when it needs to, even though it now skips work.
@@ -3232,6 +3406,7 @@ mod tests {
             c_rows.iter().map(|r| r.run_id.clone()).collect::<Vec<_>>()
         );
     }
+
 #[cfg(test)]
 mod encryption_tests {
     use super::*;
