@@ -31,7 +31,12 @@
 #>
 param(
     [Parameter(Mandatory=$true)][string]$Bin,
-    [int]$Port = 8399,
+    # 8711, not the 8399 this used to default to. 8390-8425 and 8500-8502 are
+    # bands this machine has leftover system processes listening on, and a gate
+    # that binds a port something stale already answers for verifies the WRONG
+    # server and reports a pass. `Find-FreePort` probes only the stub; the harness
+    # port was assumed, so assume a private one instead.
+    [int]$Port = 8711,
     [string]$WorkDir,
     [switch]$SkipPartB
 )
@@ -554,6 +559,101 @@ while ($true) {
         else { Bad "mcp env too narrow" "no PATH/USERPROFILE in the child: $($keys.Substring(0,[Math]::Min(200,$keys.Length)))" }
     } else { Bad "mcp probe" "no child env file written" }
     Remove-Item Env:\PRERELEASE_SECRET
+
+    # ==================================================================
+    # I. THE OWNER DOOR - generated locally, one-time use, redeemed locally
+    #
+    # THIS SECTION MUST STAY LAST. Redeeming a code creates the `owner`
+    # account, which flips the install from single-user local mode into
+    # account mode: every request that previously resolved to
+    # `LocalTrusted` now resolves to `Anonymous` without a credential.
+    # Sections A-H depend on the install being in local mode, so running
+    # this before them would starve them all of `LocalTrusted` and fail
+    # assertions that have nothing to do with the owner code.
+    #
+    # The properties under test are the ones the operator asked for:
+    #   1. NOTHING exists until an operator generates a code ON THE MACHINE.
+    #      A fresh install has no owner credential at rest at all.
+    #   2. A code is SINGLE-USE. A second redemption of the same digits is
+    #      refused, so a leaked code buys one session rather than unlimited.
+    #   3. A failed attempt does NOT consume a live code.
+    # ==================================================================
+    Section "I. the owner door is generated locally and is single-use"
+
+    # 1. A fresh install holds NO owner credential. Not "one is minted at
+    #    boot" - there is nothing at rest.
+    $r = Req 'GET' '/api/auth/owner-code'
+    if ($r.code -eq 200 -and $r.json.exists -eq $false -and $null -eq $r.json.code) {
+        Ok "a fresh install has no owner code at rest"
+    } else { Bad "fresh install must hold no code" "code $($r.code), body: $($r.raw)" }
+
+    $r = Req 'GET' '/api/auth/setup'
+    if ($r.json.owner_code -eq $false) {
+        Ok "the setup probe does not advertise a code that does not exist"
+    } else { Bad "setup probe" "owner_code should be false, body: $($r.raw)" }
+
+    # 2. With no code in existence, a redemption attempt is one opaque
+    #    refusal. The message must not distinguish "no code exists" from
+    #    "wrong digits", or the endpoint is an oracle.
+    $r = Req 'POST' '/api/auth/owner' @{ code = '123456789012345678901234' }
+    if ($r.code -eq 401 -and "$($r.json.error)".Length -gt 0) {
+        Ok "redeeming when no code exists -> 401 with one message"
+    } else { Bad "redemption with no code" "code $($r.code), body: $($r.raw)" }
+
+    # 3. The operator generates one, locally. The response carries the
+    #    plaintext exactly once; it is never stored.
+    $g = Req 'POST' '/api/auth/owner-code/generate' @{}
+    $gen = "$($g.json.code)"
+    if ($g.code -eq 200 -and $gen.Length -eq 24 -and $gen -match '^\d{24}$') {
+        Ok "generating locally issues 24 decimal digits, shown once"
+    } else { Bad "generate" "code $($g.code), body: $($g.raw)" }
+
+    # 4. The local display channel can now show the outstanding code.
+    $r = Req 'GET' '/api/auth/owner-code'
+    if ($r.code -eq 200 -and $r.json.exists -eq $true -and "$($r.json.code)" -eq $gen) {
+        Ok "the local display channel shows the one outstanding code"
+    } else { Bad "display" "code $($r.code), body: $($r.raw)" }
+
+    # 5. Redeem it: a real session for the owner account.
+    $r = Req 'POST' '/api/auth/owner' @{ code = $gen }
+    $tok = "$($r.json.token)"
+    if ($r.code -eq 200 -and $tok.Length -gt 0 -and $r.json.account.username -eq 'owner') {
+        Ok "the code redeems into an owner session"
+    } else { Bad "redeem" "code $($r.code), body: $($r.raw)" }
+
+    if ($tok) {
+        $out2 = Join-Path $WorkDir 'me.json'
+        $mecode = [int]"$(& curl.exe -s -o $out2 -w '%{http_code}' -H "Authorization: Bearer $tok" "http://127.0.0.1:$Port/api/auth/me")"
+        $mejson = $null
+        try { $mejson = [System.IO.File]::ReadAllText($out2) | ConvertFrom-Json } catch {}
+        if ($mecode -eq 200 -and $mejson.username -eq 'owner' -and $mejson.role -eq 'admin') {
+            Ok "that session authenticates as owner/admin"
+        } else { Bad "owner session auth" "code $mecode, body: $(([System.IO.File]::ReadAllText($out2)))" }
+    }
+
+    # 6. THE ONE-TIME-USE ASSERTION. The same digits, presented again, must
+    #    be refused. This is what separates a bootstrap credential from a
+    #    standing one, and it is the assertion that catches the
+    #    verify-then-delete being split back into two steps.
+    $r = Req 'POST' '/api/auth/owner' @{ code = $gen }
+    if ($r.code -eq 401) {
+        Ok "the same code is refused a second time - single use"
+    } else { Bad "single use" "a redeemed code was accepted again (code $($r.code), $($r.raw))" }
+
+    # 7. And the display channel stops advertising a dead code.
+    $r = Req 'GET' '/api/auth/owner-code'
+    if ($r.code -eq 200 -and $r.json.exists -eq $false) {
+        Ok "no outstanding code remains after a redemption"
+    } else { Bad "display after redeem" "code $($r.code), body: $($r.raw)" }
+
+    # 8. A wrong code must not burn a live one.
+    $g2 = Req 'POST' '/api/auth/owner-code/generate' @{}
+    $gen2 = "$($g2.json.code)"
+    $wrong = Req 'POST' '/api/auth/owner' @{ code = '999999999999999999999999' }
+    $r = Req 'POST' '/api/auth/owner' @{ code = $gen2 }
+    if ($wrong.code -eq 401 -and $r.code -eq 200) {
+        Ok "a failed attempt does not consume the outstanding code"
+    } else { Bad "wrong code burned a live one" "wrong=$($wrong.code) then real=$($r.code)" }
 }
 finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
