@@ -287,12 +287,31 @@ fn push_unique(
 /// It is intentionally lossy and symmetric, which is all the router needs.
 /// Compound words containing `-` or `_` are left whole: `read_file` must stay a
 /// tool name, not become `read_file`.
+///
+/// The two rules that keep a letter instead of throwing it away carry the
+/// weight:
+/// - `-es` keeps its `e` unless the stem already ends in a doubled sibilant
+///   (`notes` -> `note`, `cases` -> `case`, `matches` -> `match`,
+///   `classes` -> `class`). Stripping both letters turned `notes` into `not`,
+///   which the stopword list then deleted outright, so the word vanished from
+///   the message instead of routing anything.
+/// - `-ed` rebuilds the silent `e` of the `-ate`/`-ize`/`-ise`/`-ute` families
+///   (`isolated` -> `isolate`), because `isolat` can never match an `isolate`
+///   trigger. Every other past tense still just loses the suffix, so
+///   `rendered` -> `render` and `needed` -> `need` are unchanged.
+///
+/// A suffix is removed once, not repeatedly: `trim_end_matches` used to eat
+/// `needed` down to `ne` and `exceeded` down to `exce`.
 pub fn stem(word: &str) -> String {
     let w = word.to_ascii_lowercase();
     if w.contains('-') || w.contains('_') {
         return w;
     }
-    let strip = |suffix: &str| w.trim_end_matches(suffix).to_string();
+    let strip = |suffix: &str| {
+        w.strip_suffix(suffix)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| w.to_string())
+    };
     if w.len() > 4 && w.ends_with("ies") {
         return format!("{}y", &w[..w.len() - 3]);
     }
@@ -300,10 +319,28 @@ pub fn stem(word: &str) -> String {
         return strip("ing");
     }
     if w.len() > 4 && w.ends_with("ed") {
-        return strip("ed");
+        let silent_e = ["ated", "ized", "ised", "uted"]
+            .iter()
+            .any(|family| w.len() > family.len() && w.ends_with(family));
+        let base = strip("ed");
+        return if silent_e { format!("{base}e") } else { base };
     }
     if w.len() > 4 && w.ends_with("es") {
-        return strip("es");
+        let base = &w[..w.len() - 2];
+        // A doubled sibilant (or an `x`/`z`) really does lose the `e`
+        // ("matches" -> "match", "classes" -> "class", "boxes" -> "box"); a
+        // bare trailing `s` does not, because then the `e` belongs to the stem
+        // ("cases" -> "case", "houses" -> "house").
+        let sibilant = base.ends_with("ss")
+            || base.ends_with("sh")
+            || base.ends_with("ch")
+            || base.ends_with('x')
+            || base.ends_with('z');
+        return if sibilant {
+            base.to_string()
+        } else {
+            format!("{base}e")
+        };
     }
     if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
         return strip("s");
@@ -363,8 +400,9 @@ fn dedupe(items: Vec<String>) -> Vec<String> {
 /// True when a message stem matches a keyword, exactly or by prefix.
 ///
 /// Prefix matching is one-directional and single-word only: `refactor` matches
-/// `refactoring`, but the phrase `refactor plan` never matches just `refactor`,
-/// and `skill-authoring` never matches just `skill` (that is a name *part* hit).
+/// `refactoring`, but the phrase `refactor plan` never matches just `refactor`
+/// (a phrase trigger is graded by [`phrase_match`]), and `skill-authoring` never
+/// matches just `skill` (that is a name *part* hit).
 ///
 /// Prefixes are only trusted at 5+ characters. A 4-letter abbreviation such as
 /// `diff` (a `reviewer` trigger) is a *word*, not a stem family: letting it
@@ -381,21 +419,83 @@ fn keyword_matches(keyword: &str, stems: &[String]) -> bool {
         .any(|s| *s == key || (key.len() >= PREFIX_MATCH_MIN_LEN && s.starts_with(&key)))
 }
 
-/// Expand keywords into individually matchable terms: the whole entry plus each
-/// whitespace-separated word, so a phrase trigger like `multi-agent review` also
-/// matches a message that only says `review`.
-fn expand_keywords<I: IntoIterator<Item = String>>(items: I) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for item in items {
-        let lower = item.to_ascii_lowercase();
-        out.push(lower.clone());
-        for word in lower.split_whitespace() {
-            if word.len() >= MIN_KEYWORD_LEN {
-                out.push(word.to_string());
-            }
-        }
+/// True when two stems are members of the same word family, in either
+/// direction: `review`/`reviewer` and `create`/`created` are one word, while
+/// `diff`/`different` is not.
+///
+/// Used where the *longer* side is the one being named - a one-word skill name
+/// is named by the word the user typed for it (see [`score_skill`]). Trigger
+/// matching stays one-directional, because there the shorter keyword is the
+/// authored signal and the longer message stem is the guess.
+fn same_word_family(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
     }
+    if a.len() < PREFIX_MATCH_MIN_LEN || b.len() < PREFIX_MATCH_MIN_LEN {
+        return false;
+    }
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Expand keywords into individually matchable terms.
+///
+/// A multi-word entry stays whole: [`phrase_match`] grades it as a phrase, so
+/// `multi-agent review` is evidence when the message carries its words and is
+/// worth nothing when it carries only `review`. Splitting a phrase into bare
+/// words used to make each word a full-strength trigger of its own, which is how
+/// `isolate the change` scored on a message that merely mentioned a
+/// `changelog`, and how `rows returned` scored twice on "returns the rows".
+/// Single-word entries (the common case: name parts, bare verbs) are unchanged.
+fn expand_keywords<I: IntoIterator<Item = String>>(items: I) -> Vec<String> {
+    let out: Vec<String> = items.into_iter().map(|i| i.to_ascii_lowercase()).collect();
     dedupe(out)
+}
+
+/// How much of a phrase trigger the message carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhraseMatch {
+    /// No attestable word is present.
+    None,
+    /// Some, but not all, attestable words are present: hint-strength evidence.
+    Partial,
+    /// Every attestable word is present: one trigger hit.
+    Full,
+}
+
+/// Grade a phrase trigger against the message stems.
+///
+/// A word the router can never attest - shorter than [`MIN_KEYWORD_LEN`], or a
+/// stopword - is not evidence either way, so "show me" cannot prove `me`. A
+/// phrase left with a single attestable word is a phrase in name only and never
+/// reaches [`PhraseMatch::Full`]: `link to` is worth a hint on the word `link`,
+/// never a trigger hit.
+fn phrase_match(phrase: &str, stems: &[String]) -> PhraseMatch {
+    let mut words: Vec<String> = Vec::new();
+    for word in phrase.split_whitespace() {
+        let stemmed = stem(word);
+        if stemmed.len() < MIN_KEYWORD_LEN || STOPWORDS.contains(&stemmed.as_str()) {
+            continue;
+        }
+        words.push(stemmed);
+    }
+    if words.is_empty() {
+        return PhraseMatch::None;
+    }
+    let present = words.iter().filter(|w| keyword_matches(w, stems)).count();
+    if words.len() == 1 {
+        return if present > 0 {
+            PhraseMatch::Partial
+        } else {
+            PhraseMatch::None
+        };
+    }
+    if present == 0 {
+        PhraseMatch::None
+    } else if present == words.len() {
+        PhraseMatch::Full
+    } else {
+        PhraseMatch::Partial
+    }
 }
 
 /// Score every skill against a message and return the ones worth injecting,
@@ -457,9 +557,22 @@ fn score_skill(features: &MessageFeatures, skill: &RoutableSkill) -> Option<Skil
     // (the name and an explicit trigger often coincide) must not score twice.
     let mut seen_triggers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut trigger_hits = 0usize;
+    // A fragment of a phrase trigger is only a hint, so it shares the hint
+    // budget with the description/body keywords.
+    let mut hint_hits = 0usize;
     for keyword in &skill.triggers {
         let stemmed = stem(keyword);
         if STOPWORDS.contains(&stemmed.as_str()) || !seen_triggers.insert(stemmed.clone()) {
+            continue;
+        }
+        if keyword.contains(char::is_whitespace) {
+            // A phrase trigger is graded as a phrase, never as its bare words.
+            match phrase_match(keyword, &features.stems) {
+                PhraseMatch::Full => trigger_hits += 1,
+                PhraseMatch::Partial => hint_hits += 1,
+                PhraseMatch::None => continue,
+            }
+            matched.push(keyword.clone());
             continue;
         }
         if keyword_matches(keyword, &features.stems) {
@@ -469,22 +582,33 @@ fn score_skill(features: &MessageFeatures, skill: &RoutableSkill) -> Option<Skil
     }
 
     // Name matching: the full name (every part present) is worth more than a lone
-    // part, so `skill` alone does not fully fire `skill-authoring`.
+    // part, so `skill` alone does not fully fire `skill-authoring`. A one-word
+    // name is also *named* by any stem-family relative of it, so the word the
+    // user actually typed for the skill counts: `review` names `reviewer`.
+    // Without that, a compound name that merely contains a subject word outscored
+    // the skill that word belongs to - `swarm-review` beat `reviewer` on every
+    // message that said "review", and injected the fan-out skill for it.
     let parts: Vec<&str> = skill.name.split(|c| c == '-' || c == '_').collect();
+    let single_word_named = parts.len() == 1
+        && features
+            .stems
+            .iter()
+            .any(|s| same_word_family(&stem(&skill.name), s));
     let whole_name = keyword_matches(&skill.name, &features.stems)
         || (parts.len() > 1
             && parts
                 .iter()
-                .all(|p| keyword_matches(p, &features.stems)));
+                .all(|p| keyword_matches(p, &features.stems)))
+        || single_word_named;
     let part_hit = parts
         .iter()
-        .any(|p| keyword_matches(p, &features.stems));
+        .any(|p| keyword_matches(p, &features.stems))
+        || single_word_named;
     if whole_name || part_hit {
         matched.push(skill.name.clone());
     }
 
     let mut seen_hints: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut hint_hits = 0usize;
     for keyword in &skill.hints {
         let stemmed = stem(keyword);
         if STOPWORDS.contains(&stemmed.as_str()) || !seen_hints.insert(stemmed) {
@@ -821,5 +945,225 @@ mod tests {
         );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].name, "release-notes");
+    }
+
+    // ------------------------------------------------------------------------
+    // sr_<n>_* - one test per routing defect fixed in this file. Each one fails
+    // against the code it documents and passes after the fix.
+    // ------------------------------------------------------------------------
+
+    /// Every shipped skill, routed the way the harness routes it.
+    fn builtin_router() -> Vec<RoutableSkill> {
+        crate::builtin_skills::BUILTIN_SKILLS
+            .iter()
+            .map(RoutableSkill::from_builtin)
+            .collect()
+    }
+
+    fn route_names(msg: &str, skills: &[RoutableSkill]) -> Vec<String> {
+        route_skills(msg, skills, RouterSettings::default())
+            .into_iter()
+            .map(|m| m.name)
+            .collect()
+    }
+
+    #[test]
+    fn sr_1_a_phrase_fragment_is_only_a_hint_not_a_trigger() {
+        let skills = builtin_router();
+        // `isolate the change` used to expand into the bare word `change`, which
+        // prefix-matched `changelog`: a changelog question routed to the
+        // benchmarking skill.
+        assert!(
+            !route_names("explain the notes in the changelog", &skills)
+                .contains(&"benchmark-loop".to_string()),
+            "a changelog question must not reach the benchmark-loop skill"
+        );
+        // The phrase still fires when the message carries its words.
+        assert!(route_names("isolate the change and measure again", &skills)
+            .contains(&"benchmark-loop".to_string()));
+    }
+
+    #[test]
+    fn sr_2_a_phrase_word_is_not_a_standalone_trigger() {
+        let skills = builtin_router();
+        // `link to` supplied the bare word `link`, so "link the two modules"
+        // routed to the visual-delivery skill - which delivers images and GitHub
+        // links, not code.
+        assert!(!route_names("link the two modules in the import chain", &skills)
+            .contains(&"visual-delivery".to_string()));
+        // `where is` supplied `where`; a question about a coffee cup is not a
+        // request to hand anything over.
+        assert!(!route_names("where is my coffee", &skills)
+            .contains(&"visual-delivery".to_string()));
+    }
+
+    #[test]
+    fn sr_3_a_phrase_counts_once_not_once_per_word() {
+        let skills = builtin_router();
+        // `rows returned` expanded to `rows` + `returned`, and "returns the rows"
+        // stems to both of them, so one phrase scored two trigger hits and a
+        // database-tuning skill displaced the code skill it should have deferred
+        // to - the same shape as the round-18 `rows read` regression.
+        assert!(
+            route_names("write a helper that reads the config and returns the rows", &skills)
+                .is_empty(),
+            "one phrase is one signal, never two"
+        );
+    }
+
+    #[test]
+    fn sr_4_review_names_the_reviewer_skill() {
+        let skills = builtin_router();
+        // `swarm-review` owns the *part* `review`, so a message that only says
+        // "review" scored the fan-out skill above the reviewer skill and injected
+        // `/swarm-review` for a plain review request. A one-word name is named by
+        // the word the user typed for it, so `review` names `reviewer`.
+        assert_eq!(route_names("please review", &skills), vec!["reviewer".to_string()]);
+        assert_eq!(
+            route_names("review the changes", &skills),
+            vec!["reviewer".to_string()]
+        );
+        // A message that really does want the fan-out still gets it.
+        assert!(route_names("get a second opinion from parallel reviewers on this risky change", &skills)
+            .contains(&"swarm-review".to_string()));
+    }
+
+    #[test]
+    fn sr_5_a_compound_name_is_never_named_by_one_part() {
+        let skills = builtin_router();
+        // The family rule must stay narrow: `browser-ui-audit` is not named by
+        // "browse", so a repo-walk request earns no name bonus at all. The
+        // `browsing` trigger still fires - that is a prefix hit, not a name hit.
+        let msg = "browse the repo for the handler";
+        let features = analyze_message(msg);
+        let browser = skills
+            .iter()
+            .find(|s| s.name == "browser-ui-audit")
+            .expect("skill present");
+        let matched = score_skill(&features, browser)
+            .expect("the browsing trigger still fires on its own");
+        assert_eq!(
+            matched.score, TRIGGER_HIT_WEIGHT,
+            "one part of a compound name must not earn the name bonus: {:?}",
+            matched.matched_terms
+        );
+    }
+
+    #[test]
+    fn sr_6_plural_stem_keeps_the_silent_e() {
+        for (word, want) in [
+            ("notes", "note"),
+            ("cases", "case"),
+            ("files", "file"),
+            ("sources", "source"),
+            ("issues", "issue"),
+            ("services", "service"),
+            ("houses", "house"),
+        ] {
+            assert_eq!(stem(word), want, "{word} must stem to {want}");
+        }
+        // A doubled sibilant really does lose the `e`.
+        for (word, want) in [
+            ("matches", "match"),
+            ("classes", "class"),
+            ("boxes", "box"),
+            ("watches", "watch"),
+        ] {
+            assert_eq!(stem(word), want, "{word} must stem to {want}");
+        }
+        // The word a plural adjective hides is gone: "notes" used to stem to
+        // "not", which the stopword list deleted outright.
+        let features = analyze_message("draft the release notes for the new version");
+        assert!(
+            features.stems.contains(&"note".to_string()),
+            "{:?}",
+            features.stems
+        );
+    }
+
+    #[test]
+    fn sr_7_past_tense_stem_keeps_the_silent_e() {
+        for (word, want) in [
+            ("isolated", "isolate"),
+            ("created", "create"),
+            ("updated", "update"),
+            ("optimized", "optimize"),
+            ("executed", "execute"),
+            ("migrated", "migrate"),
+        ] {
+            assert_eq!(stem(word), want, "{word} must stem to {want}");
+        }
+        // Families with no silent `e` are untouched.
+        for (word, want) in [("rendered", "render"), ("adjusted", "adjust")] {
+            assert_eq!(stem(word), want, "{word} must stem to {want}");
+        }
+        // Recall win: the `isolate the change` phrase now matches "isolated".
+        let skills = builtin_router();
+        assert!(route_names("we isolated the change and measured again", &skills)
+            .contains(&"benchmark-loop".to_string()));
+    }
+
+    #[test]
+    fn sr_8_a_suffix_is_removed_once_not_repeatedly() {
+        // `trim_end_matches` used to eat the suffix twice: `needed` -> `ne`,
+        // `exceeded` -> `exce`, `succeeded` -> `succe`.
+        assert_eq!(stem("needed"), "need");
+        assert_eq!(stem("exceeded"), "exceed");
+        assert_eq!(stem("succeeded"), "succeed");
+    }
+
+    #[test]
+    fn sr_9_the_word_notes_survives_the_stopword_filter() {
+        let def = SkillDefinition {
+            name: "release-notes".to_string(),
+            description: "Draft release notes from the changelog and tags".to_string(),
+            content: "release notes changelog tags version".to_string(),
+            path: ".harness/skills/release-notes.md".to_string(),
+            enabled: true,
+        };
+        let workspace = RoutableSkill::from_definition(&def);
+        let matches = route_skills(
+            "Draft the release notes for the new version",
+            std::slice::from_ref(&workspace),
+            RouterSettings::default(),
+        );
+        assert_eq!(matches.len(), 1);
+        assert!(
+            matches[0].matched_terms.iter().any(|t| t == "notes"),
+            "the name part `notes` must be reported as evidence: {:?}",
+            matches[0].matched_terms
+        );
+    }
+
+    #[test]
+    fn sr_10_phrase_matches_are_reported_like_any_other_term() {
+        let skills = builtin_router();
+        let by_name = |msg: &str, name: &str| -> SkillMatch {
+            route_skills(msg, &skills, RouterSettings::default())
+                .into_iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{name} must route for {msg:?}"))
+        };
+        // A full phrase match reports the phrase, not the bare words.
+        let swarm = by_name(
+            "get a second opinion from parallel reviewers on this change",
+            "swarm-review",
+        );
+        assert!(
+            swarm.matched_terms.iter().any(|t| t == "second opinion" || t == "parallel review"),
+            "{:?}",
+            swarm.matched_terms
+        );
+        // A fragment reports the phrase too, at hint weight: nothing is hidden.
+        let delivery = by_name("show me the graph of last week's latency", "visual-delivery");
+        assert!(
+            delivery.matched_terms.iter().any(|t| t == "show me"),
+            "{:?}",
+            delivery.matched_terms
+        );
+        assert!(
+            delivery.score < swarm.score,
+            "a phrase fragment must score below a full phrase match"
+        );
     }
 }

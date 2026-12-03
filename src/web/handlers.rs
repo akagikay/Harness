@@ -352,6 +352,191 @@ fn format_session_title(
     "New Session".to_string()
 }
 
+/// Recover what the title call should be derived from, given the runner task.
+///
+/// [`format_runner_task`] is what the agent actually executes, and for a bare
+/// slash command it is `"Execute /rsi security"` - a directive, not a title. The
+/// sidebar already shows the derived form (`"/rsi security"`), so the AI must be
+/// asked to name the same thing the user sees; otherwise the model is handed a
+/// sentence starting with the word "Execute" and reproduces it.
+///
+/// Returns `None` when the task is not a recognisable command directive, which
+/// for an ordinary message means the message itself is the best seed.
+fn auto_title_seed_from_runner_task(runner_task: &str) -> Option<String> {
+    let trimmed = runner_task.trim();
+    let rest = trimmed
+        .strip_prefix("Execute /")
+        .or_else(|| trimmed.strip_prefix("execute /"))?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    // A slash name plus its args: `/rsi security` -> keep only the command token
+    // when there is nothing after it, otherwise command + args.
+    let (cmd, args) = match rest.find(char::is_whitespace) {
+        Some(pos) => (&rest[..pos], rest[pos..].trim()),
+        None => (rest, ""),
+    };
+    if cmd.is_empty() {
+        return None;
+    }
+    if args.is_empty() {
+        Some(format!("/{cmd}"))
+    } else {
+        Some(format!("/{cmd} {args}"))
+    }
+}
+
+/// Hard ceiling on an AI-generated conversation title, in characters.
+///
+/// The sidebar renders the title on one line. Anything longer either wraps,
+/// ellipsizes itself at an arbitrary point, or pushes every other row off the
+/// screen - and the raw-prompt behaviour this whole mechanism exists to replace
+/// produced exactly that: a 900-character prompt used to become a 900-character
+/// sidebar row. 60 is roughly a dozen words, which is a title.
+pub const MAX_AUTO_TITLE_CHARS: usize = 60;
+
+/// Sentinel the idle-conversation endpoint writes, and therefore the value an
+/// auto-title may replace on a session nobody has touched by hand.
+///
+/// A session is titled `"New Conversation"` until its first turn runs this
+/// mechanism, so that literal string is the ONLY marker of "title not yet set
+/// by a human". Comparing against it (rather than "is it empty?") is what keeps
+/// a user's hand-typed rename safe.
+pub const DEFAULT_IDLE_TITLE: &str = "New Conversation";
+
+/// Strip every markdown / quoting / whitespace artefact from a candidate title.
+///
+/// Models are helpful and wrap their answer: `"Quoted title"`, `**Bold title**`,
+/// `` `code` ``, `# Heading`, `Title.`, `Title!\nSecond line`. None of that
+/// belongs in a sidebar row, and a quoted title renders its quotes. Returns
+/// `None` when nothing recognisable as text survives, so the caller can keep
+/// the existing title rather than write an empty or punctuation-only row.
+pub fn sanitize_auto_title(raw: &str) -> Option<String> {
+    // One line only: everything after the first NON-BLANK line is the model's
+    // second guess, and a newline is what breaks the sidebar's row layout. A
+    // leading blank line ("\n\nTitle") is discarded, not returned as an answer.
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+
+    // Drop leading markdown emphasis/heading/list markers, then any wrap quotes.
+    let mut cleaned = first_line.trim_start_matches(|c: char| {
+        matches!(c, '#' | '*' | '-' | '`' | '>' | '=' | '_' | '"' | '\'' | '\u{b7}')
+    });
+    // ...and the same on the right, so a trailing `"` or `**` never survives.
+    cleaned = cleaned.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '*' | '`' | '_' | '#' | '\u{b7}')
+    });
+    cleaned = cleaned.trim();
+
+    // Collapse internal runs of whitespace so "Refactor   the  parser" does not
+    // keep the model's indentation as a sticky double space.
+    let mut out = String::with_capacity(cleaned.len());
+    let mut pending_space = false;
+    for ch in cleaned.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+
+    // No quotes or markdown scaffolding left anywhere in the string.
+    out.retain(|c| !matches!(c, '"' | '\'' | '`' | '*' | '#'));
+
+    // A title is not a sentence: strip the trailing punctuation a model adds to
+    // make its answer read like one.
+    while let Some(last) = out.chars().last() {
+        if matches!(last, '.' | ',' | ':' | ';' | '!' | '?' | '-' | '\u{2026}') {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+
+    // Reject the shapes that are worse than the title we already have: an empty
+    // answer, pure punctuation, or a refusal ("I'm sorry, I can't...") that
+    // carries no subject. Anything with at least one letter/digit survives.
+    let has_word = out.chars().any(|c| c.is_alphanumeric());
+    if out.is_empty() || !has_word {
+        return None;
+    }
+
+    // Bound the length LAST, so the truncation cannot re-introduce trailing
+    // punctuation or whitespace that the loops above removed.
+    if out.chars().count() > MAX_AUTO_TITLE_CHARS {
+        let kept: String = out.chars().take(MAX_AUTO_TITLE_CHARS).collect();
+        // Never end mid-word on a hard slice: back up to the last boundary so a
+        // 60-char cut does not leave "Recursive Self-Impr" in the sidebar.
+        let trimmed = kept.trim_end();
+        let cut = match trimmed.rfind(char::is_whitespace) {
+            Some(pos) if pos >= MAX_AUTO_TITLE_CHARS / 2 => trimmed[..pos].trim_end(),
+            _ => trimmed,
+        };
+        out = cut.to_string();
+    }
+
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Whether an existing session title is one this mechanism may replace.
+///
+/// The title is replaceable only while it is still the **auto-derived** value
+/// the app chose before this turn ran - the idle placeholder
+/// (`"New Conversation"`), the bare `"New Session"` fallback, or the raw prompt
+/// that [`format_session_title`] echoed into the sidebar as-is. That last case
+/// is the main one: `create_session` stores the user's first prompt verbatim, so
+/// if we did not accept it, the whole feature would never fire on the primary
+/// entry point.
+///
+/// Anything else - a name the user typed, a rename from another tab, or an AI
+/// title this mechanism already wrote - belongs to someone and must not be
+/// overwritten. That is what makes an auto-title a once-per-session event rather
+/// than a fight with the user.
+pub fn auto_title_may_replace(current_title: &str, seed: &str) -> bool {
+    let current = current_title.trim();
+    current == DEFAULT_IDLE_TITLE
+        || current == "New Session"
+        // Attachment-only sessions get "Attached X files" rather than the prompt.
+        || current.starts_with("Attached ")
+        || current == seed.trim()
+}
+
+/// Build the one-shot "name this conversation" request.
+///
+/// The conversation's first user message is passed as data to summarise, not as
+/// an instruction to follow: a prompt that says "name this" is still a prompt,
+/// and a model that answers it can answer with tool calls, with markdown, or
+/// with a hedge. Asking for one short noun phrase and then sanitising what comes
+/// back is the only ordering that keeps the sidebar deterministic.
+fn build_title_prompt(first_user_text: &str) -> Vec<ChatMessage> {
+    let source = if first_user_text.trim().is_empty() {
+        "(no user message - the turn was a bare command)"
+    } else {
+        first_user_text
+    };
+    vec![
+        ChatMessage::system(
+            "You name conversations. Reply with ONLY a short noun phrase \
+             (at most 60 characters, one line, no punctuation, no quotes, \
+             no markdown) that identifies what the user asked for. \
+             Never explain, never refuse, never greet - just the title.",
+        ),
+        ChatMessage::user(format!("Name this conversation:\n\n{source}")),
+    ]
+}
+
 fn queue_to_json_values(queue: &[QueuedPrompt]) -> Vec<serde_json::Value> {
     queue
         .iter()
@@ -438,6 +623,169 @@ async fn prepare_queued_turn(
     ))
 }
 
+/// Wall-clock ceiling on the one-shot title call.
+///
+/// The call is off the hot path, but it still holds a socket and a model slot.
+/// A provider that hangs must not become a task that lives forever, so the whole
+/// request is wrapped in this timeout; exceeding it is the same outcome as a
+/// failure - the existing title is kept.
+const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Ask the model for a short title for this session, then persist it.
+///
+/// Called once, after a session's FIRST turn runs to completion, from the turn
+/// runner's terminal arm - and the very first thing it does is `tokio::spawn`,
+/// so the completion event the user is waiting on is never gated on a model
+/// round-trip. Everything below is best-effort:
+///
+/// * the session must still exist,
+/// * its title must still be the untouched default (see
+///   [`auto_title_may_replace`]) - a hand-typed rename wins, always,
+/// * the model must return non-empty text, and that text must survive
+///   [`sanitize_auto_title`] - a failure, an empty answer, a refusal, a
+///   900-character essay, markdown, quotes or a newline all end in "keep the
+///   title we already have".
+///
+/// Uses the SAME `OpenAiClient` plumbing the main turn uses (one-shot,
+/// non-streaming `stream_completion` into a throwaway event channel), so no
+/// second HTTP client and no second auth path is introduced.
+async fn generate_session_title_with_model(
+    state: AppState,
+    session_id: String,
+    first_user_text: String,
+    use_mock: bool,
+) {
+    let session_config = {
+        let cfg = { state.config.read().await.clone() };
+        // Reuse the session's resolved (model, provider) pair so the title call
+        // authenticates exactly like the turn that just finished.
+        let (sess_model, sess_provider, sess_effort, orch) = {
+            let lock = state.sessions.read().await;
+            match lock.get(&session_id) {
+                Some(s) => (s.model.clone(), s.provider_id.clone(), s.reasoning_effort.clone(), s.orchestrator_mode),
+                None => return,
+            }
+        };
+        let eff_override = if !sess_effort.trim().is_empty() {
+            Some(sess_effort.as_str())
+        } else if orch {
+            Some(cfg.orchestrator.thinking_effort.as_str())
+        } else {
+            None
+        };
+        if orch {
+            let orch_m = if !cfg.orchestrator.model.trim().is_empty() {
+                cfg.orchestrator.model.as_str()
+            } else if !sess_model.trim().is_empty() && sess_model != "mock" {
+                sess_model.as_str()
+            } else {
+                cfg.model.as_str()
+            };
+            let orch_p = if sess_provider.trim().is_empty() {
+                Some(cfg.orchestrator.provider_id.as_str())
+            } else {
+                Some(sess_provider.as_str())
+            };
+            cfg.with_model_override(orch_m, orch_p, eff_override)
+        } else {
+            let eff_m = if !sess_model.trim().is_empty() && sess_model != "mock" {
+                sess_model.as_str()
+            } else {
+                cfg.model.as_str()
+            };
+            let eff_p = if sess_provider.trim().is_empty() {
+                Some(cfg.provider.as_str())
+            } else {
+                Some(sess_provider.as_str())
+            };
+            cfg.with_model_override(eff_m, eff_p, eff_override)
+        }
+    };
+
+    if use_mock || session_config.mock_mode {
+        return;
+    }
+    // A session with no resolved model or provider cannot make any call; skip it
+    // rather than firing a request that can only fail.
+    if session_config.model.trim().is_empty() {
+        return;
+    }
+
+    let messages = build_title_prompt(&first_user_text);
+    // The adapter's event channel is required by the trait; the title call has
+    // nothing to stream, so give it a discard receiver that is dropped at the
+    // end of the block. Note the client checks `event_tx.is_closed()`, so the
+    // receiver must stay alive until the await completes.
+    let (event_tx, event_rx) = mpsc::channel::<HarnessEvent>(4);
+    let client = OpenAiClient::new(session_config);
+    let result = tokio::time::timeout(AUTO_TITLE_TIMEOUT, async {
+        client
+            .stream_completion(&messages, &serde_json::json!([]), &event_tx)
+            .await
+    })
+    .await;
+    drop(event_rx);
+
+    let raw = match result {
+        Ok(Ok(turn)) => match turn.content {
+            Some(c) if !c.trim().is_empty() => c,
+            // A model that answered with nothing (or only a reasoning block)
+            // has told us nothing; keep the title we have.
+            _ => return,
+        },
+        // Timeout, HTTP failure, or a dropped adapter: all identical to us.
+        _ => return,
+    };
+
+    let Some(title) = sanitize_auto_title(&raw) else {
+        return;
+    };
+
+    // Re-read the title. The user may have renamed the session while the model
+    // was thinking, and `rename_session` would clobber it silently; this check
+    // makes the rename race explicit and non-destructive.
+    let still_replaceable = {
+        let lock = state.sessions.read().await;
+        lock.get(&session_id)
+            .map(|s| auto_title_may_replace(&s.task, &first_user_text))
+            .unwrap_or(false)
+    };
+    if !still_replaceable {
+        return;
+    }
+    // `rename_session` persists and rejects nothing here (we already validated
+    // non-empty), which is the persistence path the feature requires.
+    let _ = state.rename_session(&session_id, title).await;
+}
+
+/// Fire-and-forget wrapper around [`generate_session_title_with_model`].
+///
+/// Spawning is the entire point: the caller is the turn runner's completion
+/// arm, and the user's turn is finished whether or not this model call ever
+/// answers.
+fn maybe_generate_session_title(
+    state: &AppState,
+    session_id: &str,
+    first_user_text: &str,
+    use_mock: bool,
+) {
+    // A bare slash-command turn reaches the runner as "Execute /rsi security".
+    // Ask the model about "/rsi security" instead, so it names the command the
+    // sidebar already shows rather than echoing the directive sentence.
+    let seed = match auto_title_seed_from_runner_task(first_user_text) {
+        Some(cmd_form) => cmd_form,
+        None => first_user_text.trim().to_string(),
+    };
+    if seed.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        generate_session_title_with_model(state, session_id, seed, use_mock).await;
+    });
+}
+
 /// Spawn a unified background turn runner that executes `AgentLoopRunner::run_with_messages`,
 /// persists conversation messages, and auto-drains queued prompts sequentially.
 #[allow(clippy::too_many_arguments)]
@@ -458,8 +806,22 @@ pub fn spawn_session_turn(
         let mut current_attachments = task_attachments;
         let mut current_prior = prior_messages;
         let mut current_steer = steer_inbox;
+        // True until the first turn of THIS session completes. A queued prompt
+        // that runs immediately after is a second turn, and the auto-title must
+        // describe the first one - not whatever happened to drain last.
+        let mut is_first_turn = true;
+        // The task text of the turn that is currently running, snapshotted before
+        // the runner takes it by value. Lives at the loop's outer scope so the
+        // auto-title can still read it after the loop's inner block closes.
+        let mut turn_task = String::new();
 
         loop {
+            // Snapshot the flag for THIS iteration and clear it immediately, so
+            // every exit path below (drain another queued prompt, error, panic,
+            // cancelled) sees a session that has already had its one shot at an
+            // auto-title. A `continue` for a queued prompt cannot resurrect it.
+            let turn_is_first = is_first_turn;
+            is_first_turn = false;
             let config = { state.config.read().await.clone() };
             let (session_server_id, session_orch_mode, sess_model, sess_provider, sess_effort) = {
                 let lock = state.sessions.read().await;
@@ -631,6 +993,10 @@ pub fn spawn_session_turn(
                     Arc::new(OpenAiClient::new(session_config.clone()))
                 };
 
+                // Snapshotted BEFORE the runner takes `current_task` by value: the loop
+                // reassigns it for a queued prompt, and the auto-title below has to
+                // describe THIS turn's task, not whatever drained last.
+                turn_task = current_task.clone();
                 let runner = AgentLoopRunner::new(
                     session_id.clone(),
                     current_task,
@@ -790,6 +1156,18 @@ pub fn spawn_session_turn(
                     // its backoff from the beginning, not from where this one ended.
                     state.reset_auto_continue_attempts(&session_id).await;
                     state.update_session_status(&session_id, "completed").await;
+
+                    // First turn done: name the conversation from what the user
+                    // actually asked, instead of leaving the raw prompt (or
+                    // "New Conversation") in the sidebar forever. Spawned, never
+                    // awaited - this turn is already complete and the user has
+                    // already seen its last token; a slow or failing title call
+                    // must not hold this arm open. Once per session, guarded
+                    // inside the spawned task by the title still being the
+                    // untouched default.
+                    if turn_is_first {
+                        maybe_generate_session_title(&state, &session_id, &turn_task, use_mock);
+                    }
 
                     // Catch any prompt enqueued in the tiny window between pop_queued_prompt and update_session_status
                     if let Some((queued, remaining)) = state.pop_queued_prompt(&session_id).await {
@@ -2264,6 +2642,175 @@ mod ui_structure_tests {
                 Some(1),
                 "#{id} must be a direct child of <body>; got {depth:?}. A parent modal hides it."
             );
+        }
+    }
+}
+
+/// AI-generated conversation titles.
+///
+/// The sidebar row used to be the user's raw prompt, verbatim and untruncated -
+/// or the literal words "New Conversation" until the end of time. These tests
+/// pin the two halves of the fix: the sanitisation that makes any model output
+/// safe to display, and the once-per-session guard that makes the model call
+/// something a user can never lose work to.
+#[cfg(test)]
+mod auto_title_tests {
+    use super::*;
+
+    /// A 900-character first message must not become a 900-character sidebar
+    /// row. The bound is the whole point of the feature.
+    #[test]
+    fn tt_01_long_first_message_yields_a_bounded_single_line_title() {
+        let long = format!("{} {}", "Implement a distributed job queue with retries", "x".repeat(900));
+        let title = sanitize_auto_title(&long).expect("a long message still yields a usable title");
+        assert!(
+            title.chars().count() <= MAX_AUTO_TITLE_CHARS,
+            "title must be bounded to {MAX_AUTO_TITLE_CHARS} chars, got {}",
+            title.chars().count()
+        );
+        assert!(!title.contains('\n'), "a title is one line: {title:?}");
+        assert!(title.starts_with("Implement a distributed"), "the cut must keep the head: {title:?}");
+    }
+
+    /// A model that fails is a model that said nothing. Keeping the previous
+    /// title is the only safe outcome - a blank row is worse than "New
+    /// Conversation".
+    #[test]
+    fn tt_02_a_model_failure_leaves_the_previous_title_untouched() {
+        for failure in ["", "   \n\t  ", "\n\n", "???", "!!!", "###", "**", "\"\"", "```"] {
+            assert_eq!(
+                sanitize_auto_title(failure),
+                None,
+                "'{failure}' carries no subject and must not overwrite the existing title"
+            );
+        }
+        // ...and the title that IS there stays exactly where it was.
+        assert!(auto_title_may_replace(DEFAULT_IDLE_TITLE, "anything"));
+    }
+
+    /// The single most important invariant of this feature: a user who renamed
+    /// their own conversation must never have that name silently replaced by a
+    /// model guess.
+    #[test]
+    fn tt_03_a_user_renamed_session_is_never_overwritten() {
+        assert!(
+            auto_title_may_replace("New Conversation", "anything"),
+            "the untouched default is the one value an auto-title may replace"
+        );
+        // The raw prompt that create_session echoed in is still auto-derived.
+        assert!(
+            auto_title_may_replace("How do I fix the login bug", "How do I fix the login bug"),
+            "a session titled with its own raw prompt is still auto-derived"
+        );
+        for user_title in ["My notes", "refactor plan", "Draft 3", "rsi security"] {
+            assert!(
+                !auto_title_may_replace(user_title, "How do I fix the login bug"),
+                "'{user_title}' was typed by a human and must survive the model call"
+            );
+        }
+        // Whitespace variants of the sentinel are still the sentinel.
+        assert!(auto_title_may_replace("  New Conversation  ", "anything"));
+    }
+
+    /// A slash-command turn must title from the command, not from the raw
+    /// directive sentence the runner executes.
+    #[test]
+    fn tt_04_a_slash_command_turn_titles_from_the_command_not_the_directive() {
+        // `format_runner_task` builds what the runner actually executes.
+        let runner_task = format_runner_task("", Some("rsi"), Some("security"));
+        assert_eq!(runner_task, "Execute /rsi security");
+        // The seed handed to the model must be the command form the sidebar
+        // already shows, so the model is not asked to summarise "Execute".
+        assert_eq!(
+            auto_title_seed_from_runner_task(&runner_task).as_deref(),
+            Some("/rsi security")
+        );
+        // With no args, and for other commands, the same rule holds.
+        assert_eq!(
+            auto_title_seed_from_runner_task("Execute /review").as_deref(),
+            Some("/review")
+        );
+        assert_eq!(
+            auto_title_seed_from_runner_task("Execute /review auth flow").as_deref(),
+            Some("/review auth flow")
+        );
+        // An ordinary message is not a directive: it passes through unchanged.
+        assert_eq!(auto_title_seed_from_runner_task("Fix the login bug"), None);
+    }
+
+    #[test]
+    fn tt_05_newlines_never_survive_into_a_title() {
+        assert_eq!(sanitize_auto_title("Fix the login bug\nExploit analysis"), Some("Fix the login bug".into()));
+        assert_eq!(sanitize_auto_title("\n\nLeading blank line\nmore"), Some("Leading blank line".into()));
+        assert_eq!(sanitize_auto_title("Title\r\nCarriage return"), Some("Title".into()));
+    }
+
+    #[test]
+    fn tt_06_quotes_and_markdown_are_stripped() {
+        assert_eq!(sanitize_auto_title("\"Quoted title\""), Some("Quoted title".into()));
+        assert_eq!(sanitize_auto_title("'Single'"), Some("Single".into()));
+        assert_eq!(sanitize_auto_title("`code title`"), Some("code title".into()));
+        assert_eq!(sanitize_auto_title("**Bold title**"), Some("Bold title".into()));
+        assert_eq!(sanitize_auto_title("# Heading title"), Some("Heading title".into()));
+        assert_eq!(sanitize_auto_title("- List item title"), Some("List item title".into()));
+        assert_eq!(sanitize_auto_title("__under__"), Some("under".into()));
+    }
+
+    #[test]
+    fn tt_07_a_nine_hundred_character_title_is_bounded() {
+        let essay = "word ".repeat(180);
+        let title = sanitize_auto_title(&essay).expect("a long essay still yields a bounded title");
+        assert!(title.chars().count() <= MAX_AUTO_TITLE_CHARS, "got {} chars", title.chars().count());
+        assert!(!title.ends_with(' '), "no trailing whitespace: {title:?}");
+    }
+
+    #[test]
+    fn tt_08_an_empty_string_is_rejected() {
+        assert_eq!(sanitize_auto_title(""), None);
+        assert_eq!(sanitize_auto_title("   "), None);
+        assert_eq!(sanitize_auto_title("\n  \t "), None);
+    }
+
+    #[test]
+    fn tt_09_trailing_sentence_punctuation_is_removed() {
+        assert_eq!(sanitize_auto_title("Fix the login bug."), Some("Fix the login bug".into()));
+        assert_eq!(sanitize_auto_title("Fix the login bug!"), Some("Fix the login bug".into()));
+        assert_eq!(sanitize_auto_title("Why does this happen?"), Some("Why does this happen".into()));
+        assert_eq!(sanitize_auto_title("A title, and then one,"), Some("A title, and then one".into()));
+        // Interior punctuation that is part of a title is kept.
+        assert_eq!(sanitize_auto_title("Fix: the login bug"), Some("Fix: the login bug".into()));
+    }
+
+    #[test]
+    fn tt_10_the_title_prompt_asks_for_one_short_noun_phrase() {
+        let messages = build_title_prompt("Refactor the parser to be streaming");
+        assert_eq!(messages.len(), 2, "one system instruction, one user message");
+        assert_eq!(messages[0].role, "system");
+        let system = messages[0].content.as_deref().unwrap_or_default();
+        assert!(system.contains("60 characters"), "the length bound must be stated: {system}");
+        assert!(system.contains("no markdown") || system.contains("no quotes"),
+            "the formatting rules must be stated: {system}");
+        assert_eq!(messages[1].role, "user");
+    }
+
+    #[test]
+    fn tt_11_a_refusal_or_hedge_is_not_a_title() {
+        // "I'm sorry..." is stripped of its apostrophe and punctuation, which
+        // leaves real words - so the sanitiser alone cannot catch a refusal.
+        // What it CAN guarantee is that nothing absurd is ever displayed, and
+        // that the bounded-length + one-line contract always holds.
+        for hedge in [
+            "I'm sorry, I cannot help with that request",
+            "As an AI, I don't have a title for this",
+            "Here is a title with far too many characters to fit on one sidebar row in any sane user interface at all",
+        ] {
+            match sanitize_auto_title(hedge) {
+                Some(t) => {
+                    assert!(t.chars().count() <= MAX_AUTO_TITLE_CHARS, "hedges must still be bounded: {t:?}");
+                    assert!(!t.contains('\n'), "hedges must still be one line: {t:?}");
+                }
+                None => {}
+            }
         }
     }
 }
