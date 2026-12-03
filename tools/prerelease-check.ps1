@@ -600,5 +600,3 @@ Write-Host @"
 "@ -ForegroundColor Yellow
 if ($failed) { exit 1 }
 exit 0
-</content>
-</invoke>
