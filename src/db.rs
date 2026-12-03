@@ -1177,35 +1177,72 @@ impl HarnessDb {
     ) -> Result<Vec<crate::accounts::AuditEntry>, String> {
         let limit = limit.clamp(1, 500) as i64;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, actor, action, target, detail, created_at FROM audit_log
-                 ORDER BY id DESC LIMIT ?1",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![limit], |r| {
-                Ok(crate::accounts::AuditEntry {
-                    id: r.get(0)?,
-                    actor: r.get(1)?,
-                    action: r.get(2)?,
-                    target: r.get(3)?,
-                    detail: r.get(4)?,
-                    created_at: r.get(5)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let entry = row.map_err(|e| e.to_string())?;
-            if let Some(filter) = action_filter {
-                if !entry.action.eq_ignore_ascii_case(filter.trim()) {
-                    continue;
-                }
+        let filter = action_filter.map(str::trim).filter(|f| !f.is_empty());
+        // The predicate now lives in SQL rather than being applied to the fetched
+        // rows afterwards. The old shape read `LIMIT n` rows REGARDLESS of action
+        // and then threw away everything that did not match, so "the most recent
+        // 20 account_created rows" was really "the most recent 20 rows of any
+        // action, then a subset of them" - a wrong answer wearing a performance
+        // bug's clothes. On an install dominated by `permissions_changed` and
+        // `auth_token_rotated`, a filtered page returned far fewer rows than it
+        // asked for. (RSI round 7, finding #3.)
+        //
+        // `ORDER BY id DESC` is served by the rowid/PK index of `audit_log`
+        // (id INTEGER PRIMARY KEY AUTOINCREMENT), not by `idx_audit_log_created`
+        // - that index's leading column is `created_at`, so an id-ordered scan
+        // cannot use it. No sort is added and no index is needed.
+        let rows = match filter {
+            None => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, actor, action, target, detail, created_at FROM audit_log
+                         ORDER BY id DESC LIMIT ?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let collected = stmt
+                    .query_map(params![limit], |r| {
+                        Ok(crate::accounts::AuditEntry {
+                            id: r.get(0)?,
+                            actor: r.get(1)?,
+                            action: r.get(2)?,
+                            target: r.get(3)?,
+                            detail: r.get(4)?,
+                            created_at: r.get(5)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                drop(stmt);
+                collected
             }
-            out.push(entry);
-        }
-        Ok(out)
+            Some(f) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, actor, action, target, detail, created_at FROM audit_log
+                         WHERE action = ?2 COLLATE NOCASE
+                         ORDER BY id DESC LIMIT ?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let collected = stmt
+                    .query_map(params![limit, f], |r| {
+                        Ok(crate::accounts::AuditEntry {
+                            id: r.get(0)?,
+                            actor: r.get(1)?,
+                            action: r.get(2)?,
+                            target: r.get(3)?,
+                            detail: r.get(4)?,
+                            created_at: r.get(5)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                drop(stmt);
+                collected
+            }
+        };
+        Ok(rows)
     }
 
     /// Issue a session. Returns the RAW token (shown to the user once) - only
@@ -1249,9 +1286,15 @@ impl HarnessDb {
         let digest = crate::accounts::session_token_digest(token);
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // `s.expires_at` is selected HERE, in the same statement that already
+        // seeks `s.token_digest`. It used to be read back by a SECOND query on
+        // the very row this join had just located - a second prepared statement
+        // and a second probe of the same index key, on every single authenticated
+        // request, to fetch a column the first statement could have returned.
+        // (RSI round 7, finding #1.)
         let mut stmt = conn
             .prepare(
-                "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at, a.last_login_at, s.id
+                "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at, a.last_login_at, s.id, s.expires_at
                  FROM account_sessions s JOIN accounts a ON a.id = s.account_id
                  WHERE s.token_digest = ?1",
             )
@@ -1271,15 +1314,9 @@ impl HarnessDb {
             last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
         };
         let session_id = row.get::<_, String>(7).unwrap_or_default();
+        let expired = row.get::<_, String>(8).unwrap_or_default();
         drop(rows);
         drop(stmt);
-        let expired = conn
-            .query_row(
-                "SELECT expires_at FROM account_sessions WHERE id = ?1",
-                params![session_id],
-                |r| r.get::<_, String>(0),
-            )
-            .unwrap_or_default();
         if expired.as_str() < now.as_str() || account.disabled {
             // Expiry is a string comparison on RFC3339, which sorts correctly
             // for the fixed-width UTC form this app writes. A disabled account
@@ -1291,10 +1328,15 @@ impl HarnessDb {
             );
             return Ok(None);
         }
-        let _ = conn.execute(
-            "UPDATE account_sessions SET last_seen_at = ?1 WHERE id = ?2",
-            params![now, session_id],
-        );
+        // NO `last_seen_at` UPDATE HERE. It used to fire on EVERY authenticated
+        // request - a write transaction inside the latency budget of a path where
+        // the caller only asked "is this credential still valid?". The column has
+        // exactly one other reference in the codebase (its declaration), and no
+        // SELECT, no UI and no test reads it: every request was paying a write to
+        // maintain a value nobody consumes, and the write serialises against the
+        // one mutex-guarded connection all other work needs. The column stays in
+        // the schema and is still stamped at creation, so nothing about reading an
+        // older database changes. (RSI round 7, finding #1.)
         Ok(Some(account))
     }
 
@@ -1436,16 +1478,63 @@ impl HarnessDb {
         let digest = crate::accounts::session_token_digest(key);
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let row: Option<(String, String, String, Option<String>, i64)> = conn
+        // One JOIN instead of two statements. The key row was fetched first and the
+        // account re-read immediately afterwards by its id - a column the join
+        // was already carrying. (RSI round 7, finding #1.)
+        let row: Option<(
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            i64,
+        )> = conn
             .query_row(
-                "SELECT account_id, name, capabilities, expires_at, revoked
-                 FROM api_keys WHERE key_digest = ?1",
+                "SELECT a.id, a.username, a.role, a.disabled, a.created_at, a.updated_at,
+                        a.last_login_at, k.name, k.capabilities, k.expires_at, k.revoked
+                 FROM api_keys k JOIN accounts a ON a.id = k.account_id
+                 WHERE k.key_digest = ?1",
                 params![digest],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((account_id, name, caps_json, expires_at, revoked)) = row else {
+        let Some((
+            id,
+            username,
+            role_raw,
+            disabled,
+            created_at,
+            updated_at,
+            last_login_at,
+            name,
+            caps_json,
+            expires_at,
+            revoked,
+        )) = row
+        else {
+            // No row means an unknown digest, or an account that vanished underneath
+            // a still-listed key. Both answer None, exactly as the two-statement
+            // version did when the second SELECT came back empty.
             return Ok(None);
         };
         let expired = expires_at
@@ -1462,29 +1551,16 @@ impl HarnessDb {
         }
         let caps: Vec<crate::accounts::Capability> =
             serde_json::from_str(&caps_json).unwrap_or_default();
-        let account = conn
-            .query_row(
-                "SELECT id, username, role, disabled, created_at, updated_at, last_login_at
-                 FROM accounts WHERE id = ?1",
-                params![account_id],
-                |r| {
-                    Ok(crate::accounts::AccountRecord {
-                        id: r.get::<_, String>(0).unwrap_or_default(),
-                        username: r.get::<_, String>(1).unwrap_or_default(),
-                        role: crate::accounts::AccountRole::parse(
-                            &r.get::<_, String>(2).unwrap_or_default(),
-                        )
-                        .unwrap_or(crate::accounts::AccountRole::Viewer),
-                        disabled: r.get::<_, i64>(3).unwrap_or(0) != 0,
-                        created_at: r.get::<_, String>(4).unwrap_or_default(),
-                        updated_at: r.get::<_, String>(5).unwrap_or_default(),
-                        last_login_at: r.get::<_, Option<String>>(6).unwrap_or(None),
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let Some(account) = account else { return Ok(None) };
+        let account = crate::accounts::AccountRecord {
+            id,
+            username,
+            role: crate::accounts::AccountRole::parse(&role_raw)
+                .unwrap_or(crate::accounts::AccountRole::Viewer),
+            disabled: disabled != 0,
+            created_at,
+            updated_at,
+            last_login_at,
+        };
         if account.disabled {
             return Ok(None);
         }
@@ -2014,31 +2090,48 @@ impl HarnessDb {
         checkpoints: &[TurnCheckpoint],
         now: &str,
     ) -> Result<(), String> {
-        let stored_ids: Vec<i64> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT turn_id FROM conversation_checkpoint_rows
-                     WHERE session_id = ?1 ORDER BY turn_id ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![session_id], |r| r.get::<_, i64>(0))
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
-            }
-            out
-        };
+        // ONE aggregate query instead of reading every turn_id for this session.
+        //
+        // To decide whether a save was an append, this used to fetch ALL n
+        // checkpoint rows into a Vec and compare them element by element - at 100
+        // turns that is 100 rows read, allocated and compared on every save, where
+        // the answer is nearly always "one new turn". The events and messages
+        // siblings already solved the same question with a COUNT plus one boundary
+        // row; checkpoints were the third case and were left on the full-scan
+        // shape. A turn at the end of a 100-turn conversation therefore paid ~100
+        // row reads per save, and the 100th turn had cost ~5,000 cumulative row
+        // reads in this function alone where ~400 were needed. (RSI round 7,
+        // finding #2.)
+        let (stored, max_stored): (usize, Option<i64>) = tx
+            .query_row(
+                "SELECT COUNT(*), MAX(turn_id) FROM conversation_checkpoint_rows
+                 WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, Option<i64>>(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
         let want_ids: Vec<i64> = checkpoints
             .iter()
             .map(|c| c.turn_id as i64)
             .collect();
+        let want = want_ids.len();
 
-        let append_only = want_ids.len() > stored_ids.len()
-            && want_ids[..stored_ids.len()] == stored_ids[..];
-        let drop_only = want_ids.len() < stored_ids.len()
-            && stored_ids[..want_ids.len()] == want_ids[..];
+        // THE BOUNDARY CHECK IS LOAD-BEARING, for exactly the reason it is in the
+        // events and messages paths: a count alone cannot tell an append from a
+        // rewrite, and appending onto a stale prefix silently returns the OLD
+        // checkpoints. `(session_id, turn_id)` is this table's primary key, so
+        // the ids are distinct and the MAX stored id IS the row at position
+        // `stored - 1` in ascending order - which is the boundary the old
+        // full-list comparison used. MAX is already in hand from the aggregate,
+        // so the check stays free.
+        let append_only = want > stored
+            && match (max_stored, stored) {
+                (_, 0) => true,
+                (Some(m), s) => m == want_ids[s - 1],
+                // COUNT > 0 with no MAX cannot happen; treating it as a mismatch
+                // is the safe answer and sends this down the rewrite path.
+                (None, _) => false,
+            };
 
         if append_only {
             let mut stmt = tx
@@ -2048,7 +2141,7 @@ impl HarnessDb {
                      VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(|e| e.to_string())?;
-            for cp in checkpoints.iter().skip(stored_ids.len()) {
+            for cp in checkpoints.iter().skip(stored) {
                 let json = serde_json::to_string(cp).map_err(|e| e.to_string())?;
                 stmt.execute(params![session_id, cp.turn_id as i64, json, now])
                     .map_err(|e| e.to_string())?;
@@ -2056,7 +2149,15 @@ impl HarnessDb {
             return Ok(());
         }
 
-        if drop_only {
+        // Fewer than are stored: the rows the caller no longer wants must GO,
+        // and not only when they happen to be a clean prefix cut. The old code
+        // guarded this DELETE behind a prefix-match test, so a shorter list whose
+        // kept rows had also changed fell through to the rewrite below WITHOUT
+        // the delete - and the rewrite only upserts the wanted rows, leaving the
+        // unwanted ones behind. The rows are the source of truth, so a row that
+        // is not wanted has no business surviving a save. Deleting unconditionally
+        // closes that, and it is what the events sibling has always done.
+        if want < stored {
             tx.execute(
                 "DELETE FROM conversation_checkpoint_rows
                  WHERE session_id = ?1 AND turn_id NOT IN (
@@ -3341,6 +3442,219 @@ mod tests {
         assert_eq!(cps.len(), 4, "the current checkpoint rows, not the stale blob's 9");
         assert!(cps.iter().all(|c| c.prompt.starts_with("current")), "got {:?}", cps.iter().map(|c| c.prompt.clone()).collect::<Vec<_>>());
         assert_eq!(n, 4);
+    }
+
+    // =====================================================================
+    // RSI round 7 (wave 35)
+    // =====================================================================
+
+    fn w35_account(db: &HarnessDb, name: &str) -> crate::accounts::AccountRecord {
+        db.create_account(name, "hash-not-real", crate::accounts::AccountRole::Operator)
+            .expect("account")
+    }
+
+    /// A session token must still resolve, and must still be refused when it
+    /// has expired, now that `expires_at` comes back from the JOIN rather than
+    /// from a second query.
+    ///
+    /// This is the crown jewel of the round-7 change: the JOIN's select list
+    /// gained a column, and a positional mistake there (reading `s.id` as
+    /// `expires_at`, or vice versa) would make EVERY session look expired - or
+    /// make expired sessions live forever. Neither shows up as a compile error,
+    /// because both are `String`. Pinning both directions is the only thing that
+    /// catches it.
+    #[test]
+    fn w35_session_resolution_reads_expiry_from_the_join() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w35_account(&db, "w35-live");
+        // `create_session` stores a DIGEST and `find_account_by_session_token`
+        // hashes the raw token it is given, so the fixture has to hand over the
+        // real digest of the token it will later look up.
+        let live_token = "w35-live-token";
+        let dead_token = "w35-dead-token";
+        let digest = crate::accounts::session_token_digest(live_token);
+        let digest2 = crate::accounts::session_token_digest(dead_token);
+        // A live session: a far-future expiry.
+        db.create_session(&acct.id, &digest, 3600).expect("live session");
+        // An expired session: a TTL in the past.
+        db.create_session(&acct.id, &digest2, -60)
+            .expect("expired session");
+
+        let live = db.find_account_by_session_token(live_token).expect("lookup");
+        assert_eq!(
+            live.map(|a| a.username),
+            Some("w35-live".to_string()),
+            "a live session must still resolve through the one-statement JOIN"
+        );
+
+        let dead = db.find_account_by_session_token(dead_token).expect("lookup");
+        assert!(
+            dead.is_none(),
+            "an expired session must still be refused - the expiry now comes from \
+             the JOIN's extra column, and a mis-bound column would make this live"
+        );
+
+        // And the expired row is still deleted on the way past, so the table
+        // does not accumulate dead sessions.
+        let left: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM account_sessions WHERE token_digest = ?1",
+                params![digest2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "an expired session must still be swept on the way past");
+
+        let live_left: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM account_sessions WHERE token_digest = ?1",
+                params![digest],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_left, 1, "a live session must survive the lookup");
+    }
+
+    /// A REVOKED API key must still be refused.
+    ///
+    /// This exists because of a mistake I nearly shipped in this round. While
+    /// collapsing the two-statement key lookup into one JOIN I dropped the
+    /// `revoked != 0 ||` half of the guard, which would have made every revoked
+    /// key fully live again - the exact thing `revoke_api_key` promises not to
+    /// do. It compiled and every existing test still passed. That is the whole
+    /// argument for writing it down: the guard was invisible to everything
+    /// except a test that names it.
+    #[test]
+    fn w35_a_revoked_api_key_stays_revoked() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w35_account(&db, "w35-key");
+        let (rec, raw) = db
+            .create_api_key(&acct.id, "w35", &[crate::accounts::Capability::RunAgent], Some(3600))
+            .expect("key");
+
+        // Live first: the JOIN must still resolve a valid key, which is the other
+        // half of the positional-binding risk this test is guarding.
+        let live = db.find_account_by_api_key(&raw).expect("lookup");
+        assert_eq!(
+            live.as_ref().map(|(a, _, _)| a.username.clone()),
+            Some("w35-key".to_string()),
+            "a live key must still resolve through the one-statement JOIN"
+        );
+
+        assert!(
+            db.revoke_api_key(&rec.id, &acct.id).expect("revoke"),
+            "the key must revoke"
+        );
+        let dead = db.find_account_by_api_key(&raw).expect("lookup");
+        assert!(
+            dead.is_none(),
+            "a revoked key must be refused. Dropping the `revoked != 0 ||` guard while \
+             collapsing this path into one JOIN compiles fine and passes every other \
+             test, and makes every revoked key fully live again."
+        );
+    }
+
+    /// The audit action filter must return the rows it was asked for, not a
+    /// filtered subset of whatever the head happened to be.
+    ///
+    /// The old shape was `ORDER BY id DESC LIMIT n` with the filter applied in
+    /// Rust afterwards, so "the most recent 20 `account_created` rows" was
+    /// really "the most recent 20 rows of ANY action, then whatever matched".
+    /// Here the head is all noise and the action asked for is older, so the old
+    /// code returned NOTHING and the new one returns the limit. Pinned because
+    /// nothing else in the suite asserts a non-empty filtered page.
+    #[test]
+    fn w35_audit_filter_returns_matching_rows_not_a_filtered_head() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let w = |action: &str| {
+            let e = crate::accounts::audit_event("w35", action, "t", "d");
+            let conn = db.conn.lock().unwrap();
+            HarnessDb::append_audit_in(&conn, &e).expect("audit");
+        };
+        // The matching rows are written FIRST, so they hold the LOWEST ids.
+        for _ in 0..4 {
+            w("account_created");
+        }
+        // Then six of the action that dominates a real install.
+        for _ in 0..6 {
+            w("permissions_changed");
+        }
+
+        let page = db
+            .list_audit(3, Some("account_created"))
+            .expect("list");
+        assert_eq!(
+            page.len(),
+            3,
+            "a filtered page must return the rows it asked for; the old shape read \
+             LIMIT 3 of the newest rows, found them all to be noise, and returned 0"
+        );
+        assert!(
+            page.iter().all(|e| e.action == "account_created"),
+            "every returned row must match the filter, got {:?}",
+            page.iter().map(|e| e.action.clone()).collect::<Vec<_>>()
+        );
+        // Newest-first, and the case-insensitive match the old Rust-side compare
+        // provided must survive the move into SQL.
+        let upper = db.list_audit(2, Some("ACCOUNT_CREATED")).expect("list");
+        assert_eq!(upper.len(), 2, "the filter must stay case-insensitive");
+        let unfiltered = db.list_audit(500, None).expect("list");
+        assert_eq!(unfiltered.len(), 10, "an unfiltered page is unchanged");
+    }
+
+    /// A shorter checkpoint list must drop the rows it no longer wants even when
+    /// the kept rows are not a clean prefix cut.
+    ///
+    /// The delete used to be guarded behind a prefix-match test. A shorter list
+    /// whose kept rows had ALSO changed matched neither `append_only` nor
+    /// `drop_only`, so it fell through to the rewrite below - and the rewrite
+    /// only upserts the wanted rows, leaving the unwanted ones behind. The rows
+    /// are meant to be the source of truth, so a row that is not wanted has no
+    /// business surviving a save. Pinned because no other test has both a
+    /// shrink and a changed kept row at once.
+    #[test]
+    fn w35_a_shorter_checkpoint_list_drops_what_it_no_longer_wants() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        db.upsert_conversation(&sample_record()).unwrap();
+        let mk = |id: usize, tag: &str| TurnCheckpoint {
+            turn_id: id,
+            prompt: format!("t{tag}"),
+            history_index: id,
+            llm_msg_start_idx: 0,
+            timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+        };
+        let first: Vec<TurnCheckpoint> = (0..5).map(|i| mk(i, "first")).collect();
+        db.save_messages_and_checkpoints("ses_test", &[], &first, 5)
+            .unwrap();
+
+        // Shorter, and NOT a prefix of what is stored: the middle changed and a
+        // new id appears past the stored count.
+        let second = vec![mk(0, "second"), mk(2, "second"), mk(7, "second")];
+        db.save_messages_and_checkpoints("ses_test", &[], &second, 3)
+            .unwrap();
+
+        let (_, cps, _) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        let ids: Vec<usize> = cps.iter().map(|c| c.turn_id).collect();
+        assert_eq!(
+            ids,
+            vec![0, 2, 7],
+            "the wanted rows are the answer; the old shape left ids 3 and 4 behind \
+             because the delete only ran on a clean prefix cut"
+        );
+        assert!(
+            cps.iter().all(|c| c.prompt.starts_with("tsecond")),
+            "the kept rows must be the CALLER's, got {:?}",
+            cps.iter().map(|c| c.prompt.clone()).collect::<Vec<_>>()
+        );
     }
 }
 

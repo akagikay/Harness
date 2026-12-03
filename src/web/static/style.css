@@ -3979,6 +3979,33 @@ a.md-url-link:hover {
     color: var(--text-muted);
 }
 
+/* Account sign-in state. A disabled account is a STATUS, not a word in the
+   description line: it needs to be readable at a glance in the accounts table,
+   and it must not rely on colour alone - the badge is always spelled out. */
+.account-status-badge {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    vertical-align: middle;
+    border: 1px solid transparent;
+}
+
+.account-status-badge.is-active {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.38);
+}
+
+.account-status-badge.is-disabled {
+    background: rgba(239, 68, 68, 0.16);
+    color: #f87171;
+    border-color: rgba(239, 68, 68, 0.4);
+}
+
 .verbosity-segmented,
 .send-mode-segmented {
     flex-shrink: 0;
@@ -5674,6 +5701,30 @@ select.form-input {
     font-family: var(--font-mono);
     font-size: 0.84rem;
     color: var(--text-primary);
+}
+
+/* A metrics poll that failed leaves the last good numbers on screen (blanking
+   them would read as "the server reports nothing" when the truth is "the poll
+   failed"). The strip therefore has to say in WORDS that they are old: dimmed
+   values plus a labelled flag, so the state never depends on colour alone. */
+.runtime-telemetry-strip.is-stale .runtime-stat-chip {
+    border-color: rgba(245, 158, 11, 0.4);
+}
+
+.runtime-telemetry-strip.is-stale .runtime-stat-chip strong {
+    color: var(--text-dim);
+}
+
+.runtime-telemetry-strip.is-stale::after {
+    content: "not current - showing the last successful reading";
+    grid-column: 1 / -1;
+    align-self: start;
+    font-size: 0.7rem;
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: 8px;
+    padding: 5px 10px;
 }
 
 .badge-auto-ctx {

@@ -518,9 +518,10 @@ const DEFAULT_TINYFISH_KEY = ""; // no bundled key
 // Auth token support (optional). When the server sets HARNESS_AUTH_TOKEN the
 // UI prompts once and attaches it to every API call.
 // ==========================================================================
-function harnessAuthToken() {
-    return localStorage.getItem('harness_auth_token') || '';
-}
+// `harnessAuthToken` is defined exactly once, in the Accounts section below: the
+// declaration that used to sit here returned the static token only, and since
+// function declarations hoist it silently lost to the later one - which also
+// honours a login session. Keeping both was a trap for anyone editing this one.
 let __harnessTokenPromptActive = false;
 function promptForHarnessToken() {
     // De-duplicate: several API calls fire at boot, so without this the user
@@ -870,6 +871,68 @@ function canDo(cap) {
     return caps.includes(cap);
 }
 
+/// The running login-lockout countdown, or null when none is running.
+let loginLockoutTimer = null;
+
+/// Read the wait the SERVER actually reported, in seconds, or 0 when it did not
+/// say. `Retry-After` is the standard header for this and is honoured if a
+/// response ever carries one; today the answer lives in the server's own
+/// sentence, and this reads it rather than inventing a duration.
+///
+/// What the server returns (src/web/handlers.rs, `login_throttle` + `auth_login`):
+/// HTTP 429 with the body `{"error": "Too many failed attempts. Try again in N
+/// seconds."}` - and NO `Retry-After` header, so the message is the only source.
+/// The lockout itself is 15 minutes from the last failure, after 10 failures
+/// inside a 15-minute window.
+function loginLockoutSeconds(res, serverMessage) {
+    const header = res.headers && res.headers.get ? res.headers.get('Retry-After') : '';
+    const fromHeader = parseInt(String(header || '').trim(), 10);
+    if (Number.isFinite(fromHeader) && fromHeader > 0) return fromHeader;
+    // The only number in "Too many failed attempts. Try again in 900 seconds."
+    const m = /(\d{1,6})\s*(?:seconds?|secs?|s\b)/i.exec(String(serverMessage || ''));
+    return m ? parseInt(m[1], 10) : 0;
+}
+
+/// Show the lockout as a countdown that ticks down to zero.
+///
+/// The refusal used to be printed as a static sentence - "try again in 900
+/// seconds" - which left the user counting in their head with no way to know when
+/// the gate reopens. The status line is a live `role="status"` region, so each
+/// tick is announced without stealing focus from the form.
+function showLoginLockoutCountdown(seconds, serverMessage) {
+    if (loginLockoutTimer) { clearInterval(loginLockoutTimer); loginLockoutTimer = null; }
+    const label = String(serverMessage || '').trim() || 'Too many failed attempts.';
+    // A number larger than a day is a parse artefact, not a real lockout.
+    const total = Number(seconds) > 0 ? Math.min(Math.ceil(Number(seconds)), 86400) : 0;
+    if (total === 0) {
+        // No usable number: say plainly that the wait is fixed in time rather
+        // than inventing a duration the server never gave.
+        setAuthGateMessage(`${label} The lockout is time-based - wait a few minutes and try again.`, 'error');
+        return;
+    }
+    let remaining = total;
+    const paint = () => {
+        if (remaining <= 0) {
+            clearInterval(loginLockoutTimer);
+            loginLockoutTimer = null;
+            setAuthGateMessage('You can try signing in again now.');
+            return;
+        }
+        setAuthGateMessage(`${label} You can try again in ${formatCountdown(remaining)}.`, 'error');
+        remaining -= 1;
+    };
+    paint();
+    loginLockoutTimer = setInterval(paint, 1000);
+}
+
+/// "14m 05s" past a minute, "42s" under it: the shape a person can read at a
+/// glance in a one-line status region.
+function formatCountdown(totalSeconds) {
+    const s = Math.max(0, Math.floor(totalSeconds));
+    const m = Math.floor(s / 60);
+    return m >= 1 ? `${m}m ${String(s % 60).padStart(2, '0')}s` : `${s}s`;
+}
+
 /// Wire the login form and the account administration list.
 function bindAccountUi() {
     const form = document.getElementById('auth-form');
@@ -879,6 +942,10 @@ function bindAccountUi() {
             e.preventDefault();
             const user = document.getElementById('auth-username');
             const pass = document.getElementById('auth-password');
+            // A new attempt supersedes any countdown still ticking from an
+            // earlier refusal, or it would keep writing over this attempt's own
+            // status line.
+            if (loginLockoutTimer) { clearInterval(loginLockoutTimer); loginLockoutTimer = null; }
             setAuthGateMessage('Signing in…');
             try {
                 const res = await fetch('/api/auth/login', {
@@ -888,6 +955,13 @@ function bindAccountUi() {
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) {
+                    if (res.status === 429) {
+                        // The throttle's lockout is a fixed wait, and "try again"
+                        // with no duration is the least useful thing the UI could
+                        // say: count down to the moment the gate reopens.
+                        showLoginLockoutCountdown(loginLockoutSeconds(res, data.error), data.error);
+                        return;
+                    }
                     setAuthGateMessage(data.error || 'Sign-in failed.', 'error');
                     return;
                 }
@@ -1019,6 +1093,19 @@ function bindAccountUi() {
     }
 }
 
+/// The account's sign-in state as a BADGE, not a word in a description line.
+///
+/// "disabled" used to be one more word in the role line, at the same size and
+/// colour as everything around it - so the one fact that decides whether an
+/// account can log in at all was the least visible thing on the card. It now
+/// carries its own chip with a border and a colour, and it is still spelled out
+/// in words, so the state never depends on colour alone.
+function accountStatusBadgeHtml(a) {
+    return a.disabled
+        ? '<span class="account-status-badge is-disabled" title="This account cannot sign in until it is enabled.">Disabled</span>'
+        : '<span class="account-status-badge is-active" title="This account can sign in.">Active</span>';
+}
+
 /// Render the account table. Role changes, disables and deletions each name
 /// the endpoint they hit, so a failure is attributable rather than generic.
 async function loadAccountsList() {
@@ -1047,7 +1134,7 @@ async function loadAccountsList() {
         <div class="settings-pref-card" data-account-id="${a.id}">
             <div class="settings-pref-meta">
                 <span class="settings-pref-title">${a.username}</span>
-                <span class="settings-pref-desc">${a.role} &middot; ${a.disabled ? 'disabled' : 'active'}${a.last_login_at ? ' &middot; last sign-in ' + new Date(a.last_login_at).toLocaleString() : ''}</span>
+                <span class="settings-pref-desc">${a.role} &middot; ${accountStatusBadgeHtml(a)}${a.last_login_at ? ' &middot; last sign-in ' + new Date(a.last_login_at).toLocaleString() : ''}</span>
             </div>
             <div class="settings-pref-actions">
                 <select class="form-input" data-role-select>
@@ -3495,10 +3582,25 @@ function autoResizeTextarea() {
 // ==========================================================================
 // Telemetry & Active Task / Swarm Pill
 // ==========================================================================
+/// When `/api/metrics` last answered. `null` before the first good poll.
+///
+/// A failed poll leaves the previous values on screen rather than blanking them
+/// (a blank would read as "the server reports nothing" when the truth is "the
+/// poll failed"), so without this timestamp the CPU/RSS on the Settings strip
+/// could be arbitrarily old with nothing to say so.
+let metricsLastGoodAt = null;
+
 async function fetchMetrics() {
     try {
         const res = await fetch('/api/metrics');
-        if (!res.ok) return;
+        if (!res.ok) {
+            // NOT a silent no-op: the numbers stay on screen, so the strip has to
+            // admit they are the last good ones instead of looking current. A
+            // failing poll and an unchanged one used to be indistinguishable,
+            // because both simply returned.
+            setMetricsStale(true);
+            return;
+        }
         const d = await res.json();
         const cpuStr = typeof d.process_cpu_pct === 'number' ? `${d.process_cpu_pct.toFixed(1)}% CPU` : '--';
         const rssStr = typeof d.process_rss_mb === 'number' ? `${d.process_rss_mb.toFixed(1)} MB` : '--';
@@ -3517,7 +3619,31 @@ async function fetchMetrics() {
             activeSubagentsCount = d.active_subagents;
             updateTaskRunningIndicator();
         }
-    } catch (_) {}
+        metricsLastGoodAt = Date.now();
+        setMetricsStale(false);
+    } catch (_) {
+        // A thrown poll is the same failure as a non-OK one: the numbers on
+        // screen are no longer current, and must not look as though they are.
+        setMetricsStale(true);
+    }
+}
+
+/// Flag the Settings runtime-telemetry strip as no longer current.
+///
+/// The values shown are the last GOOD reading and are deliberately kept; what
+/// the user needs is that they are old, so the strip dims them and carries a
+/// worded flag, and the tooltip says when the last good reading was taken.
+function setMetricsStale(stale) {
+    const strip = document.querySelector('.runtime-telemetry-strip');
+    if (!strip) return;
+    strip.classList.toggle('is-stale', stale);
+    if (stale) {
+        strip.title = metricsLastGoodAt
+            ? `Runtime metrics are not current. Last successful reading: ${new Date(metricsLastGoodAt).toLocaleTimeString()}.`
+            : 'Runtime metrics are not current - no successful poll yet.';
+    } else {
+        strip.title = '';
+    }
 }
 
 function setSendMode(mode, persist = false) {
@@ -9194,6 +9320,11 @@ function clearPendingPermission(permId) {
 function clearAllPendingPermissions() {
     __pendingPerms.clear();
     syncPermissionBadge();
+    // The badge is machine-wide truth, not a per-view list: zeroing the local set
+    // alone would report "nothing awaiting approval" for up to 15s while another
+    // session's prompt was still blocking its agent - the poller would re-seed it
+    // one tick later, which is one tick too late. Ask the server now.
+    refreshPermissionBadge();
 }
 function syncPermissionBadge() {
     const n = __pendingPerms.size;
