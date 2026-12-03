@@ -3846,3 +3846,50 @@ all targets.
 
 **This wave is not shippable as a usable feature** - the click-through and the readable listing are
 both unproven, and the wgpu surface is not built. It is a correct, compiling start.
+
+---
+
+## Release gate, part two - the reference-token section, and four gate bugs found by running it
+
+v1.5.4 ships reference tokens, and the release gate asserted nothing about them.
+A release could have gone out with the whole feature broken and every existing
+check still green. Section J now covers it, and the assertion that matters is that
+the anti-escalation cap is LIVE.
+
+That cap was dead for an entire wave. The mint route sat at `manage_accounts`,
+which only an admin holds, so no operator ever reached `may_grant` and the only
+caller who did could grant anything. So Section J builds an operator and asserts
+both halves in one place: that operator inviting a VIEWER succeeds - a refusal
+there means the cap is dead again and the feature is theatre - and the SAME
+operator inviting an ADMIN is refused naming the cap.
+
+Also covered: the invitation's scope round-trips; a redemption yields an account
+carrying the invited role; a spent invitation is refused with the one opaque
+message and an unknown one is INDISTINGUISHABLE from it; the invitation list leaks
+no digest into the raw response; a revoked invitation is dead; and a scoped API
+key cannot mint a standing invitation, which is the privilege confusion where the
+middleware saw a read-only key and the handler saw an anonymous viewer.
+
+### Running it was worth it - it failed four times, every time on the GATE
+
+1. `Req` sends no credential, and section I had flipped the install out of
+   single-user mode, so every authenticated call answered "Sign in to issue an
+   invitation." An authenticated request helper was added.
+2. The scope-widening assertion was unprovable through the API:
+   `POST /api/accounts` takes no server_scope, so every account the gate can
+   create reaches EVERY server and an unscoped issuer may legitimately invite
+   covering anything. The API was right and the test was wrong. The narrowing rule
+   needs a genuinely scoped issuer, which `create_scoped_account` provides and no
+   HTTP route does - so it stays in the unit tests, and the gate asserts the
+   round-trip it CAN prove, with a comment saying so rather than leaving a silent
+   gap.
+3. `$array -eq @('s1')` compares element-wise and returns an array, not a boolean.
+4. `"$($array)" -join ','` stringifies FIRST - space-joined by `$OFS` - so the join
+   had nothing left to separate. The array must be parenthesised.
+
+That last pair is the same lesson as the mojibake: the tool that looks like it is
+doing the thing is not doing the thing, and the only defence is running it. Two of
+these four failures were my own PowerShell, on a script whose whole job is
+checking somebody else's work.
+
+Verified: 90 passed, 0 failed, exit 0, against a built binary.
