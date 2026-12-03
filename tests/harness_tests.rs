@@ -13420,3 +13420,308 @@ async fn test_owner_code_redeems_an_owner_session() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// Reference tokens, end to end: a bounded invitation, NOT the owner code.
+///
+/// The router is built with `into_make_service_with_connect_info`, because the
+/// peer address is what distinguishes the local channel from a remote one - and
+/// this feature is deliberately reachable from wherever the install is
+/// reachable, which is the whole difference from the owner code.
+#[tokio::test]
+async fn test_reference_tokens_are_bounded_and_use_limited() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let dir = std::env::temp_dir().join(format!("harness-ref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .unwrap();
+    });
+    let base = format!("http://{}", addr);
+
+    // --- 1. An admin, and the invitations it may issue -----------------------
+    let (status, created) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{created:?}");
+    let admin_token = created["token"].as_str().unwrap().to_string();
+
+    let (status, minted) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&admin_token),
+        json!({"name": "two seats", "grants_role": "viewer", "server_scope": ["s1"], "uses_total": 2}),
+    )
+    .await;
+    assert_eq!(status, 200, "an admin may invite a viewer: {minted:?}");
+    // The plaintext is shown ONCE, here.
+    let invite = minted["token"].as_str().expect("a plaintext").to_string();
+    assert_eq!(invite.len(), 35, "4 groups of 8 separated by 3 dashes");
+    assert_eq!(minted["invitation"]["grants_role"], "viewer");
+    assert_eq!(minted["invitation"]["uses_left"], 2);
+    assert_eq!(minted["invitation"]["uses_total"], 2);
+    assert_eq!(minted["invitation"]["server_scope"], json!(["s1"]));
+    // The mint response itself never echoes the stored digest.
+    let mint_body = serde_json::to_string(&minted).unwrap();
+    assert!(!mint_body.contains("token_digest"), "the mint response must not carry the digest");
+
+    // A second mint for the SAME role from the same admin session succeeds.
+    let (status, _) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&admin_token),
+        json!({"name": "another", "grants_role": "viewer", "server_scope": ["s1"], "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(status, 200, "minting an invitation is repeatable");
+
+    // An admin inviting at its OWN level is not an escalation: an invitation
+    // granting exactly the authority its minter already holds cannot widen
+    // anything, which is what `AccountRole::may_grant` spells out. The direction
+    // that WOULD be an escalation - an operator minting an admin invitation - is
+    // pinned by `role_escalation_is_blocked_in_the_right_direction` and, at the
+    // handler layer, by `an_operator_may_not_mint_an_admin_invitation`.
+    let (status, _) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&admin_token),
+        json!({"name": "peer admin", "grants_role": "admin", "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(status, 200, "an admin may invite at its own level");
+
+    // --- 2. THE SCOPE CAP, end to end --------------------------------------
+    // A SCOPED admin may invite inside its own reach and no further. This is the
+    // cap that stops a narrow invitation from covering servers its own issuer
+    // could not use.
+    let shash = deepseek_harness_rs::accounts::hash_password("scoped-pass-1234").unwrap();
+    db.create_scoped_account(
+        "scoped-admin",
+        &shash,
+        deepseek_harness_rs::accounts::AccountRole::Admin,
+        vec!["s1".to_string()],
+    )
+    .unwrap();
+    let (_, sc) = post_json(
+        &base,
+        "/api/auth/login",
+        None,
+        json!({"username": "scoped-admin", "password": "scoped-pass-1234"}),
+    )
+    .await;
+    let scoped_token = sc["token"].as_str().expect("a scoped admin session").to_string();
+
+    let (status, _) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&scoped_token),
+        json!({"name": "inside", "grants_role": "viewer", "server_scope": ["s1"], "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(status, 200, "an invitation may cover what its issuer can reach");
+
+    let (status, body) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&scoped_token),
+        json!({"name": "too broad", "grants_role": "viewer", "server_scope": ["s1", "s2"], "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "an invitation may not cover a server its own issuer cannot reach: {body:?}"
+    );
+    assert_eq!(
+        body["error"],
+        "An invitation cannot cover servers the issuer cannot reach."
+    );
+
+    // --- 3. Nobody below an administrator may issue one ---------------------
+    // Issuing an invitation is account administration, so an operator and a
+    // viewer are both refused before any mint happens.
+    let ohash = deepseek_harness_rs::accounts::hash_password("operator-pass-1").unwrap();
+    db.create_scoped_account(
+        "scoped-op",
+        &ohash,
+        deepseek_harness_rs::accounts::AccountRole::Operator,
+        vec!["s1".to_string()],
+    )
+    .unwrap();
+    let (_, op) = post_json(
+        &base,
+        "/api/auth/login",
+        None,
+        json!({"username": "scoped-op", "password": "operator-pass-1"}),
+    )
+    .await;
+    let op_token = op["token"].as_str().expect("an operator session").to_string();
+
+    // An OPERATOR can reach the mint route, and that is the whole reason the
+    // anti-escalation cap is live rather than dead code: while this route sat at
+    // `ManageAccounts`, only an Admin could get here, and an admin may grant any
+    // role, so `may_grant` never had a caller it could refuse. So the operator
+    // inviting a VIEWER succeeds...
+    let (code, ok) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&op_token),
+        json!({"name": "seat for a reviewer", "grants_role": "viewer",
+               "server_scope": ["s1"], "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(code, 200, "an operator may invite a viewer: {ok:?}");
+    assert_eq!(ok["invitation"]["grants_role"], "viewer");
+    assert_eq!(ok["invitation"]["server_scope"], serde_json::json!(["s1"]));
+
+    // ...and the SAME operator inviting an ADMIN is refused, naming the cap
+    // rather than a generic permission error.
+    let (code, denied) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&op_token),
+        json!({"name": "escalation attempt", "grants_role": "admin",
+               "server_scope": ["s1"], "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(code, 403, "an operator must not invite an admin: {denied:?}");
+    assert_eq!(
+        denied["error"],
+        "You cannot issue an invitation granting that role.",
+        "the refusal must name the CAP, not a generic permission error"
+    );
+
+    // And the scope narrows too: a two-server request from a one-server issuer.
+    let (code, wide) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        Some(&op_token),
+        json!({"name": "too wide", "grants_role": "viewer",
+               "server_scope": ["s1", "s2"], "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(code, 403, "an invitation may not out-reach its issuer: {wide:?}");
+
+    let vhash = deepseek_harness_rs::accounts::hash_password("viewer-pass-1234").unwrap();
+    db.create_scoped_account(
+        "scoped-viewer",
+        &vhash,
+        deepseek_harness_rs::accounts::AccountRole::Viewer,
+        Vec::new(),
+    )
+    .unwrap();
+    let (_, vw) = post_json(
+        &base,
+        "/api/auth/login",
+        None,
+        json!({"username": "scoped-viewer", "password": "viewer-pass-1234"}),
+    )
+    .await;
+    let viewer_token = vw["token"].as_str().unwrap().to_string();
+    let code = status_only(
+        &base,
+        reqwest::Method::GET,
+        "/api/auth/reference-tokens",
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, 403, "issuing invitations is account administration");
+    let code = status_only(
+        &base,
+        reqwest::Method::POST,
+        "/api/auth/reference-tokens/ref-whatever/revoke",
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, 403, "revoking an invitation is account administration too");
+
+    // --- 3. Redeem, twice, from loopback ------------------------------------
+    let (status, redeemed) = post_json(&base, "/api/auth/reference", None, json!({"token": invite})).await;
+    assert_eq!(status, 200, "the invitation must redeem: {redeemed:?}");
+    assert_eq!(redeemed["account"]["role"], "viewer");
+    assert_eq!(redeemed["grants_role"], "viewer");
+    assert_eq!(redeemed["invitation"], "two seats");
+    // The redemption signs the new account in with the standard session cookie.
+    assert!(redeemed["token"].as_str().is_some(), "a session token is issued");
+
+    let (status, again) = post_json(&base, "/api/auth/reference", None, json!({"token": invite})).await;
+    assert_eq!(status, 200, "the second use is spent: {again:?}");
+    assert_eq!(again["account"]["role"], "viewer");
+
+    // --- 4. The third use is refused, with the ONE opaque message -----------
+    let (status, dead) = post_json(&base, "/api/auth/reference", None, json!({"token": invite})).await;
+    assert_eq!(status, 401, "a spent invitation must be refused: {dead:?}");
+    assert_eq!(dead["error"], "That invitation is not usable.");
+    // A token that was never minted answers with the SAME words, so the door is
+    // not an oracle for which invitations are real.
+    let (status, never) = post_json(
+        &base,
+        "/api/auth/reference",
+        None,
+        json!({"token": "AAAAAAAA-BBBBBBBB-CCCCCCCC-DDDDDDDD"}),
+    )
+    .await;
+    assert_eq!(status, 401, "{never:?}");
+    assert_eq!(never["error"], "That invitation is not usable.");
+
+    // --- 5. Revoke, and the list tells the truth ----------------------------
+    let (_, list) = get_json(&base, "/api/auth/reference-tokens", Some(&admin_token)).await;
+    let row = list["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "two seats")
+        .expect("the minted token");
+    assert_eq!(row["uses_left"], 0, "both uses are spent");
+    assert_eq!(row["uses_total"], 2);
+    assert_eq!(row["revoked"], Value::Bool(false), "a spent token is not a revoked one");
+    assert_eq!(row["grants_role"], "viewer");
+    assert_eq!(row["server_scope"], json!(["s1"]));
+    let invite_id = row["id"].as_str().unwrap().to_string();
+
+    let (status, _) = post_json(
+        &base,
+        &format!("/api/auth/reference-tokens/{invite_id}/revoke"),
+        Some(&admin_token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, list) = get_json(&base, "/api/auth/reference-tokens", Some(&admin_token)).await;
+    let row = list["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "two seats")
+        .expect("the minted token");
+    assert_eq!(row["revoked"], Value::Bool(true), "revoking must show up in the list");
+
+    // --- 6. NO digest anywhere in the response body -------------------------
+    let raw = reqwest::Client::new()
+        .get(format!("{base}/api/auth/reference-tokens"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), 200);
+    let body = raw.text().await.unwrap();
+    assert!(
+        !body.contains("token_digest"),
+        "the digest column must never be serialised: {body}"
+    );
+    assert!(!body.contains("digest"), "no digest of any kind in the response: {body}");
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

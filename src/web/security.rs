@@ -444,6 +444,11 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // one thing that makes handing out 24 digits worth guessing at 10
         // attempts per 15 minutes rather than unbounded.
         "/api/auth/owner" => return None,
+        // The invitation door. It is the credential itself, exactly like the
+        // owner door and the login form, so it is public - and it is throttled
+        // under a FIXED key (see `reference_throttle`), which is what keeps a
+        // 35-character space from being guessable at an unbounded rate.
+        "/api/auth/reference" => return None,
         // Not gated here because the capability table has no notion of a peer
         // address: the handler enforces loopback itself, and fails closed.
         "/api/auth/owner-code" => return None,
@@ -470,6 +475,20 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // was the whole point of the feature.
         "/api/auth/password" => Some(View),
         "/api/auth/keys" => Some(View),
+        // Minting, reading and revoking invitations.
+        //
+        // Gating the MINT at ManageAccounts was a real bug, caught before it
+        // shipped: only an Admin holds that capability, and an admin may grant
+        // any role - so the anti-escalation cap in `AccountRole::may_grant`
+        // could never fire for anybody below admin. The whole point of an
+        // invitation is that an OPERATOR MAY INVITE A VIEWER, which requires
+        // the mint door to be reachable by a caller the cap can actually bound.
+        // So minting sits at `View` - any authenticated principal - and
+        // `may_grant` is the gate. READING and REVOKING stay admin-only: those
+        // are views over every standing delegation on the install.
+        "/api/auth/reference-tokens" => {
+            return Some(if read { ManageAccounts } else { View });
+        }
         // Issuing a new owner code is exactly as privileged as administrating
         // accounts: it mints a credential that issues admin sessions, and it
         // kills the only standing local proof of ownership.
@@ -631,6 +650,13 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     // revoke another's key by guessing an id.
     if path.starts_with("/api/auth/keys/") {
         return Some(View);
+    }
+    // Revoking an invitation is account administration, not key management: the
+    // row being revoked is a standing delegation of somebody's authority, and
+    // `/api/auth/keys/:id/revoke` stays at `View` because a key is its OWNER's
+    // to withdraw.
+    if path.starts_with("/api/auth/reference-tokens/") {
+        return Some(ManageAccounts);
     }
 
     // Unrecognised `/api/*`: reads need a login at least, writes need full
@@ -1062,6 +1088,39 @@ mod capability_tests {
     /// A viewer who cannot sign out is a real defect: they are stuck signed in
     /// on a shared machine, and the catch-all write rule below would demand
     /// `manage_settings` for a POST if these were not named explicitly.
+    /// Invitations: the door is public, administering them is admin-only.
+    ///
+    /// A reference token is a bounded delegation of an account's authority, so
+    /// the routes that ISSUE one are the same class of authority as the routes
+    /// that create accounts. The door that SPENDS one is the credential itself
+    /// and is therefore public, exactly like login.
+    #[test]
+    fn reference_tokens_are_public_to_spend_and_admin_only_to_issue() {
+        assert_eq!(
+            post("/api/auth/reference"),
+            None,
+            "redeeming an invitation is the credential itself, so it must be public"
+        );
+        assert_eq!(
+            get("/api/auth/reference-tokens"),
+            Some(Capability::ManageAccounts),
+            "listing invitations is account administration"
+        );
+        assert_eq!(
+            post("/api/auth/reference-tokens"),
+            Some(Capability::View),
+            "MINTING needs a login but not admin: `may_grant` is the gate, and it only bites if a non-admin can reach the door"
+        );
+        assert_eq!(
+            post("/api/auth/reference-tokens/ref-abc123/revoke"),
+            Some(Capability::ManageAccounts),
+            "revoking one is account administration"
+        );
+        // And an operator or viewer holds none of it.
+        assert!(!AccountRole::Operator.has(Capability::ManageAccounts));
+        assert!(!AccountRole::Viewer.has(Capability::ManageAccounts));
+    }
+
     #[test]
     fn me_and_logout_need_only_a_session_not_a_role() {
         assert_eq!(get("/api/auth/me"), Some(Capability::View));

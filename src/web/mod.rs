@@ -84,6 +84,13 @@ pub fn build_router(state: AppState) -> Router {
         // was minted with, capped to the account that minted it.
         .route("/api/auth/keys", get(handlers::list_api_keys).post(handlers::create_api_key))
         .route("/api/auth/keys/:id/revoke", post(handlers::revoke_api_key))
+        // Scoped invitations: a bounded grant minted by an account that already
+        // holds the authority it hands out, spendable from anywhere the install
+        // is reachable, with an explicit use limit. NOT the owner code, which is
+        // standing local ownership, loopback-only and single-use.
+        .route("/api/auth/reference-tokens", get(handlers::list_reference_tokens).post(handlers::mint_reference_token))
+        .route("/api/auth/reference-tokens/:id/revoke", post(handlers::revoke_reference_token))
+        .route("/api/auth/reference", post(handlers::redeem_reference_token))
         .route("/api/accounts", get(handlers::list_accounts).post(handlers::create_account))
         .route(
             "/api/accounts/:id",

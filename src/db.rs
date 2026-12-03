@@ -8,6 +8,125 @@ use crate::engine::context::ChatMessage;
 use crate::engine::events::HarnessEvent;
 use crate::state::TurnCheckpoint;
 
+/// A scoped invitation. `to_public` is what the API returns; the digest never
+/// leaves this type.
+#[derive(Debug, Clone)]
+pub struct ReferenceTokenRecord {
+    pub id: String,
+    pub name: String,
+    pub token_digest: String,
+    /// The role a redemption may grant - never more than the minter's own.
+    pub grants_role: crate::accounts::AccountRole,
+    /// Empty = every server; see [`crate::accounts::AccountRecord::server_scope`].
+    pub server_scope: Vec<String>,
+    pub uses_left: i64,
+    pub uses_total: i64,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub revoked: bool,
+}
+
+impl ReferenceTokenRecord {
+    /// The API-shaped view. The digest is deliberately absent.
+    pub fn to_public(&self) -> ReferenceTokenPublic {
+        ReferenceTokenPublic {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            grants_role: self.grants_role,
+            server_scope: self.server_scope.clone(),
+            uses_left: self.uses_left,
+            uses_total: self.uses_total,
+            created_at: self.created_at.clone(),
+            expires_at: self.expires_at.clone(),
+            revoked: self.revoked,
+        }
+    }
+
+    /// One predicate, shared with [`crate::accounts::Principal::may_use_server`],
+    /// so an invitation can never authorise a server the account it creates could
+    /// not use.
+    pub fn may_use_server(&self, server_id: &str) -> bool {
+        crate::accounts::scope_allows(&self.server_scope, server_id)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReferenceTokenPublic {
+    pub id: String,
+    pub name: String,
+    pub grants_role: crate::accounts::AccountRole,
+    pub server_scope: Vec<String>,
+    pub uses_left: i64,
+    pub uses_total: i64,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub revoked: bool,
+}
+
+/// What a redemption produced: the account it created, already carrying the
+/// invitation's role and server scope.
+#[derive(Debug, Clone)]
+pub struct RedeemedReference {
+    pub account: crate::accounts::AccountRecord,
+    pub token_name: String,
+    pub grants_role: crate::accounts::AccountRole,
+}
+
+/// Why a reference token was refused. NOT returned to the caller as-is: every
+/// dead kind answers with the same opaque message, because distinguishing
+/// 'used up' from 'revoked' from 'never existed' tells an attacker which tokens
+/// are real.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceRefused {
+    NotFound,
+    UsedUp,
+    Revoked,
+    Expired,
+}
+
+impl ReferenceRefused {
+    pub fn message(&self) -> &'static str {
+        match self {
+            // One sentence for all four, on purpose.
+            ReferenceRefused::NotFound
+            | ReferenceRefused::UsedUp
+            | ReferenceRefused::Revoked
+            | ReferenceRefused::Expired => "That invitation is not usable.",
+        }
+    }
+}
+
+/// A reference token's plaintext: 4 groups of 8 from an alphabet with no
+/// visually ambiguous characters.
+///
+/// `i`, `l`, `o`, `0` and `1` are excluded because this value is read off a
+/// screen and typed into a form, and an `l`/`1` misread costs a support round-trip
+/// on a single-use credential. Same entropy, same length, no ambiguity.
+pub fn generate_reference_token() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let mut out = String::with_capacity(35);
+    for group in 0..4 {
+        if group > 0 {
+            out.push('-');
+        }
+        for _ in 0..8 {
+            out.push(ALPHABET[rng.gen_range(0..ALPHABET.len())] as char);
+        }
+    }
+    out
+}
+
+/// Uppercase and drop separators, so the token compares ident however it was
+/// pasted - the same reasoning as [`normalize_owner_code`].
+pub fn normalize_reference_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
 /// How many decimal digits an owner code is.
 ///
 /// A constant rather than a literal at each site so the generator, the
@@ -561,6 +680,28 @@ impl HarnessDb {
                 code_digest TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 rotated_at TEXT
+            );
+
+            -- Scoped invitations. `token_digest` is UNIQUE so two mints cannot
+            -- collide, and it is a DIGEST: the plaintext is shown once in the mint
+            -- response and never stored.
+            --
+            -- A reference token is a bounded grant: a role it may not exceed, a set
+            -- of servers, and a finite number of uses. It is NOT the owner code -
+            -- see the comment on `ReferenceTokenRecord` for why sharing a secret
+            -- would make the narrow scope unenforceable.
+            CREATE TABLE IF NOT EXISTS reference_tokens (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                token_digest TEXT NOT NULL UNIQUE,
+                grants_role TEXT NOT NULL DEFAULT 'viewer',
+                -- Empty = every server; see `accounts.server_scope`.
+                server_scope TEXT NOT NULL DEFAULT '[]',
+                uses_left INTEGER NOT NULL DEFAULT 1,
+                uses_total INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0
             );
             ",
         )
@@ -1617,6 +1758,194 @@ impl HarnessDb {
             guard.clear();
         }
         true
+    }
+
+    /// Mint a scoped invitation. Returns the record AND the plaintext; the plaintext
+    /// is shown once here and never stored.
+    pub fn mint_reference_token(
+        &self,
+        name: &str,
+        grants_role: crate::accounts::AccountRole,
+        server_scope: Vec<String>,
+        uses_total: i64,
+        expires_at: Option<String>,
+    ) -> Result<(ReferenceTokenRecord, String), String> {
+        let token = generate_reference_token();
+        let id = format!("ref-{}", crate::accounts::uuidish());
+        let now = crate::accounts::now_iso();
+        let uses = uses_total.max(1);
+        let rec = ReferenceTokenRecord {
+            id: id.clone(),
+            name: name.trim().to_string(),
+            // The digest of the NORMALISED plaintext, which is what a redemption
+            // looks up. Storing the digest of the raw string would make every
+            // token unredeemable the moment it was pasted without its dashes.
+            token_digest: token_digest_of(&normalize_reference_token(&token)),
+            grants_role,
+            server_scope,
+            uses_left: uses,
+            uses_total: uses,
+            created_at: now.clone(),
+            expires_at,
+            revoked: false,
+        };
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO reference_tokens
+             (id, name, token_digest, grants_role, server_scope, uses_left, uses_total,
+              created_at, expires_at, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, 0)",
+            params![
+                rec.id,
+                rec.name,
+                rec.token_digest,
+                rec.grants_role.as_str(),
+                serde_json::to_string(&rec.server_scope).unwrap_or_else(|_| "[]".into()),
+                rec.uses_left,
+                rec.created_at,
+                rec.expires_at,
+            ],
+        )
+        .map_err(|e| format!("Failed to mint a reference token: {e}"))?;
+        Ok((rec, token))
+    }
+
+    /// Every invitation, newest first. Never returns digests.
+    pub fn list_reference_tokens(&self) -> Result<Vec<ReferenceTokenRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, token_digest, grants_role, server_scope, uses_left,
+                        uses_total, created_at, expires_at, revoked
+                 FROM reference_tokens ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let scope: Option<String> = row.get(4).unwrap_or(None);
+                Ok(ReferenceTokenRecord {
+                    id: row.get::<_, String>(0).unwrap_or_default(),
+                    name: row.get::<_, String>(1).unwrap_or_default(),
+                    token_digest: row.get::<_, String>(2).unwrap_or_default(),
+                    grants_role: crate::accounts::AccountRole::parse(
+                        &row.get::<_, String>(3).unwrap_or_default(),
+                    )
+                    .unwrap_or(crate::accounts::AccountRole::Viewer),
+                    server_scope: scope
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
+                    uses_left: row.get::<_, i64>(5).unwrap_or(0),
+                    uses_total: row.get::<_, i64>(6).unwrap_or(0),
+                    created_at: row.get::<_, String>(7).unwrap_or_default(),
+                    expires_at: row.get::<_, Option<String>>(8).unwrap_or(None),
+                    revoked: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Revoke one invitation. Returns whether a row went away.
+    pub fn revoke_reference_token(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE reference_tokens SET revoked = 1 WHERE id = ?1 AND revoked = 0",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Redeem an invitation: spend one use and create the account it grants.
+    ///
+    /// ONE lock hold, exactly like `redeem_owner_code`, and for the same reason:
+    /// checking `uses_left` and then decrementing in two steps lets two concurrent
+    /// redemptions both see a use left before either spends it, which is a
+    /// double-spend of a single-use invitation.
+    ///
+    /// Every dead kind returns the same `ReferenceRefused` shape to the caller, so
+    /// the handler can answer with one message and not become an oracle for which
+    /// tokens exist.
+    pub fn redeem_reference_token(
+        &self,
+        raw: &str,
+    ) -> Result<RedeemedReference, ReferenceRefused> {
+        let token = normalize_reference_token(raw);
+        if token.len() < 16 {
+            return Err(ReferenceRefused::NotFound);
+        }
+        let digest = token_digest_of(&token);
+        let now = crate::accounts::now_iso();
+        // A poisoned lock is not the caller's business and must not read as a
+        // different answer from 'no such token': the same opaque refusal.
+        let conn = self.conn.lock().map_err(|_| ReferenceRefused::NotFound)?;
+        let row: Option<(String, String, String, String, i64, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT id, name, grants_role, server_scope, uses_left, expires_at, revoked
+                 FROM reference_tokens WHERE token_digest = ?1",
+                params![digest],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| ReferenceRefused::NotFound)?;
+        let Some((id, name, role_raw, scope_json, uses_left, expires_at, revoked)) = row else {
+            return Err(ReferenceRefused::NotFound);
+        };
+        if revoked != 0 {
+            return Err(ReferenceRefused::Revoked);
+        }
+        // Lazy expiry, so a row that expired while the server was down is dead.
+        if let Some(exp) = expires_at.as_deref() {
+            if exp < now.as_str() {
+                let _ = conn.execute("UPDATE reference_tokens SET revoked = 1 WHERE id = ?1", params![id]);
+                return Err(ReferenceRefused::Expired);
+            }
+        }
+        if uses_left <= 0 {
+            return Err(ReferenceRefused::UsedUp);
+        }
+        // Spend it under the SAME lock hold that read it.
+        let spent = conn
+            .execute(
+                "UPDATE reference_tokens SET uses_left = uses_left - 1 WHERE id = ?1 AND uses_left > 0",
+                params![id],
+            )
+            .map_err(|_| ReferenceRefused::NotFound)?;
+        if spent == 0 {
+            return Err(ReferenceRefused::UsedUp);
+        }
+        let role = crate::accounts::AccountRole::parse(&role_raw)
+            .unwrap_or(crate::accounts::AccountRole::Viewer);
+        let scope: Vec<String> = serde_json::from_str(&scope_json).unwrap_or_default();
+        // The account it creates carries the invitation's role and scope, and is
+        // found by username on later redemptions so the row is stable.
+        let username = format!("ref-{}", crate::accounts::uuidish());
+        let secret = crate::accounts::generate_session_token();
+        let hash = crate::accounts::hash_password(&secret).map_err(|_| ReferenceRefused::NotFound)?;
+        drop(conn);
+        let account = self
+            .create_scoped_account(&username, &hash, role, scope)
+            .map_err(|_| ReferenceRefused::NotFound)?;
+        Ok(RedeemedReference {
+            account,
+            token_name: name,
+            grants_role: role,
+        })
     }
 
     /// Drop a session (logout). Returns whether a row went away.
@@ -2721,6 +3050,206 @@ impl HarnessDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // Reference tokens: a bounded invitation, NOT the owner code
+    // -----------------------------------------------------------------------
+
+    /// The token grants exactly what it was minted with - the role AND the server
+    /// scope - and the account it creates reaches nothing outside that scope.
+    #[test]
+    fn w38_a_reference_token_grants_only_what_it_is_minted_with() {
+        use crate::accounts::{AccountRole, Principal};
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+
+        let (rec, plaintext) = db
+            .mint_reference_token("for a friend", AccountRole::Viewer, vec!["s1".to_string()], 1, None)
+            .expect("mint");
+        assert_eq!(rec.grants_role, AccountRole::Viewer);
+        assert_eq!(rec.uses_left, 1);
+        assert_eq!(rec.uses_total, 1);
+        // The plaintext is never stored: what is stored is its digest.
+        assert_ne!(rec.token_digest, plaintext);
+
+        let redeemed = db.redeem_reference_token(&plaintext).expect("redeem");
+        assert_eq!(redeemed.grants_role, AccountRole::Viewer);
+        assert_eq!(redeemed.account.role, AccountRole::Viewer);
+        assert_eq!(redeemed.account.server_scope, vec!["s1".to_string()]);
+        // The account the invitation created reaches s1 and nothing else.
+        let p = Principal::Account {
+            account_id: redeemed.account.id.clone(),
+            username: redeemed.account.username.clone(),
+            role: redeemed.account.role,
+            server_scope: redeemed.account.server_scope.clone(),
+        };
+        assert!(p.may_use_server("s1"));
+        assert!(
+            !p.may_use_server("s2"),
+            "a scoped invitation must not reach a server outside its scope"
+        );
+    }
+
+    /// Two uses are two uses; the third redemption is UsedUp.
+    #[test]
+    fn w38_a_reference_token_is_use_limited() {
+        use crate::accounts::AccountRole;
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let (_rec, plaintext) = db
+            .mint_reference_token("two seats", AccountRole::Viewer, vec![], 2, None)
+            .expect("mint");
+
+        assert!(db.redeem_reference_token(&plaintext).is_ok(), "first use");
+        assert!(db.redeem_reference_token(&plaintext).is_ok(), "second use");
+        let third = db.redeem_reference_token(&plaintext);
+        assert_eq!(third.err(), Some(ReferenceRefused::UsedUp));
+    }
+
+    /// A wrong plaintext must not spend a use, so a spray of guesses cannot
+    /// exhaust a real invitation.
+    #[test]
+    fn w38_a_wrong_reference_token_does_not_spend_a_use() {
+        use crate::accounts::AccountRole;
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let (rec, plaintext) = db
+            .mint_reference_token("one seat", AccountRole::Viewer, vec![], 1, None)
+            .expect("mint");
+
+        // A wrong plaintext of the SAME shape: the first character rotated to another
+        // member of the generator's alphabet, so it can never accidentally BE
+        // the real token (a `replace` that matches nothing would be a no-op, and
+        // a no-op guess would spend the very use this test protects).
+        const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+        let mut wrong_chars: Vec<char> = plaintext.chars().collect();
+        let first = wrong_chars[0];
+        let swap = ALPHABET
+            .iter()
+            .map(|b| *b as char)
+            .find(|c| *c != first)
+            .expect("the alphabet has another member");
+        wrong_chars[0] = swap;
+        let wrong: String = wrong_chars.into_iter().collect();
+        assert_ne!(wrong, plaintext, "the guess must differ from the real token");
+
+        for guess in ["", "nonsense", "AAAAAAAAAAAAAAAA", wrong.as_str()] {
+            assert_eq!(
+                db.redeem_reference_token(guess).err(),
+                Some(ReferenceRefused::NotFound),
+                "a wrong plaintext must be refused as NotFound"
+            );
+        }
+        let rows = db.list_reference_tokens().expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uses_left, 1, "a failed redemption must not spend a use");
+        assert_eq!(rows[0].id, rec.id);
+        assert!(
+            db.redeem_reference_token(&plaintext).is_ok(),
+            "the real token still works"
+        );
+    }
+
+    /// A revoked invitation is dead, and the reason is Revoked - not UsedUp, not
+    /// the indistinguishable refusal the caller sees.
+    #[test]
+    fn w38_a_revoked_reference_token_is_dead() {
+        use crate::accounts::AccountRole;
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        // A 2-use token: revoking it must read as Revoked rather than UsedUp.
+        let (rec, plaintext) = db
+            .mint_reference_token("revoked early", AccountRole::Viewer, vec![], 2, None)
+            .expect("mint");
+        assert!(db.revoke_reference_token(&rec.id).expect("revoke"));
+        assert_eq!(
+            db.redeem_reference_token(&plaintext).err(),
+            Some(ReferenceRefused::Revoked)
+        );
+        // Revoking twice is a no-op, not an error.
+        assert!(!db.revoke_reference_token(&rec.id).expect("revoke again"));
+        // And the single-use path: one redemption, then revoked. The row is revoked
+        // now, so `Revoked` is the honest reason - and it does not matter to the
+        // caller, because the handler answers with the same opaque sentence.
+        let (rec2, plaintext2) = db
+            .mint_reference_token("single", AccountRole::Viewer, vec![], 1, None)
+            .expect("mint single");
+        assert!(db.redeem_reference_token(&plaintext2).is_ok());
+        let spent = db
+            .list_reference_tokens()
+            .expect("list")
+            .into_iter()
+            .find(|r| r.id == rec2.id)
+            .expect("the row");
+        assert_eq!(spent.uses_left, 0, "the single use was spent before the revoke");
+        assert!(db.revoke_reference_token(&rec2.id).expect("revoke single"));
+        assert_eq!(
+            db.redeem_reference_token(&plaintext2).err(),
+            Some(ReferenceRefused::Revoked)
+        );
+    }
+
+    /// Expiry is lazy: a token minted already expired is refused, and the row is
+    /// marked dead so the admin list says so too.
+    #[test]
+    fn w38_an_expired_reference_token_is_dead() {
+        use crate::accounts::AccountRole;
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let (rec, plaintext) = db
+            .mint_reference_token(
+                "already stale",
+                AccountRole::Viewer,
+                vec![],
+                3,
+                Some("2000-01-01T00:00:00+00:00".to_string()),
+            )
+            .expect("mint");
+        assert_eq!(
+            db.redeem_reference_token(&plaintext).err(),
+            Some(ReferenceRefused::Expired)
+        );
+        let rows = db.list_reference_tokens().expect("list");
+        let row = rows.iter().find(|r| r.id == rec.id).expect("the row");
+        assert!(row.revoked, "an expired token is marked dead, not left live");
+        assert_eq!(row.uses_left, 3, "an expired token spends nothing");
+    }
+
+    /// A token pasted lowercased, without its dashes and with stray spaces still
+    /// redeems - the same reasoning as `normalize_owner_code`.
+    #[test]
+    fn w38_reference_tokens_normalise_on_redemption() {
+        use crate::accounts::AccountRole;
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let (_rec, plaintext) = db
+            .mint_reference_token("pasted badly", AccountRole::Viewer, vec![], 1, None)
+            .expect("mint");
+        // Lowercase, dashes replaced by spaces, padded at both ends.
+        let pasted = format!("  {}  ", plaintext.to_lowercase().replace('-', " "));
+        assert_eq!(pasted.trim().len(), plaintext.len(), "same length, no dashes");
+        assert!(pasted.contains(' '), "the separator became spaces");
+        assert!(db.redeem_reference_token(&pasted).is_ok(), "normalisation must accept it");
+    }
+
+    /// Every mint gets its own plaintext, so two invitations cannot collide.
+    #[test]
+    fn w38_two_reference_tokens_do_not_collide() {
+        use crate::accounts::AccountRole;
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let mut seen: Vec<String> = Vec::new();
+        for i in 0..8 {
+            let (rec, plaintext) = db
+                .mint_reference_token(&format!("invite-{i}"), AccountRole::Viewer, vec![], 1, None)
+                .expect("mint");
+            assert_eq!(plaintext.len(), 35, "4 groups of 8 separated by 3 dashes");
+            assert!(plaintext.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+            assert!(
+                !plaintext.chars().any(|c| matches!(c, 'i' | 'l' | 'o' | '0' | '1')),
+                "the alphabet excludes the visually ambiguous characters"
+            );
+            assert!(rec.token_digest.chars().all(|c| c.is_ascii_hexdigit()));
+            seen.push(plaintext);
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 8, "every mint must produce its own plaintext");
+        assert_eq!(db.list_reference_tokens().expect("list").len(), 8);
+    }
 
     fn automation_log(run_id: &str, automation_id: &str, started_at: &str) -> AutomationLog {
         AutomationLog {

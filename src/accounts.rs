@@ -156,6 +156,35 @@ impl AccountRole {
         }
     }
 
+    /// May a caller holding `self` grant `other`?
+    ///
+    /// EXPLICIT, and never the derived `Ord`. `AccountRole` derives `Ord`, which
+    /// sorts by DECLARATION order - Admin, Operator, Viewer - so under that
+    /// ordering `Admin < Operator` is TRUE. A rule written as `other <= *self`
+    /// therefore lets an Operator mint a token granting Admin, which is precisely
+    /// the escalation this method exists to stop, expressed in code that reads
+    /// correctly. Spell the privilege order out and let the compiler check it.
+    pub fn may_grant(&self, other: AccountRole) -> bool {
+        use AccountRole::*;
+        matches!(
+            (*self, other),
+            // A viewer may invite another viewer and nothing more.
+            (Viewer, Viewer)
+            // An operator may hold its own level or invite down.
+            | (Operator, Operator | Viewer)
+            // An admin may invite at any level.
+            | (Admin, _)
+        )
+    }
+
+    /// True when holding `self` is at least as privileged as `other`.
+    ///
+    /// The readable form of `may_grant` for logs and messages. Same explicit
+    /// ordering for the same reason.
+    pub fn at_least(&self, other: AccountRole) -> bool {
+        self.may_grant(other)
+    }
+
     /// The capabilities this role holds.
     ///
     /// **The union rule**: every role gets `View`. That is not an oversight -
@@ -203,6 +232,23 @@ pub fn scope_allows(scope: &[String], server_id: &str) -> bool {
         return false;
     }
     scope.is_empty() || scope.iter().any(|s| s.trim() == wanted)
+}
+
+/// True when every id in `inner` is permitted by `outer`.
+///
+/// An EMPTY `outer` is every server, so it contains anything. An empty `inner` is
+/// a token that reaches every server, which is only valid when `outer` is also
+/// empty - otherwise a token minted by an account scoped to two servers would
+/// silently reach all of them.
+pub fn scope_within(outer: &[String], inner: &[String]) -> bool {
+    // An EMPTY `inner` is a token that reaches EVERY server, so it is only valid
+    // under an empty `outer`. Without this arm `all` over an empty iterator
+    // answers `true`, which would let a two-server account silently mint an
+    // invitation covering all of them.
+    if inner.is_empty() {
+        return outer.is_empty();
+    }
+    inner.iter().all(|s| scope_allows(outer, s))
 }
 
 #[derive(Debug, Clone)]
@@ -722,6 +768,80 @@ mod tests {
         // A route that forgets its capability must not silently become admin.
         assert_eq!(AccountRole::default(), AccountRole::Viewer);
         assert!(!AccountRole::default().has(Capability::ManageSettings));
+    }
+
+    #[test]
+    fn role_escalation_is_blocked_in_the_right_direction() {
+        // THE regression test for an inverted comparison. `AccountRole` derives
+        // `Ord`, which sorts by declaration order, so `Admin < Operator` is TRUE
+        // under that ordering and `granted <= minter` written against it would
+        // let an Operator mint an Admin token. These assertions pin the actual
+        // privilege rule instead.
+        assert!(AccountRole::Admin.may_grant(AccountRole::Admin));
+        assert!(AccountRole::Admin.may_grant(AccountRole::Operator));
+        assert!(AccountRole::Admin.may_grant(AccountRole::Viewer));
+        assert!(AccountRole::Operator.may_grant(AccountRole::Operator));
+        assert!(AccountRole::Operator.may_grant(AccountRole::Viewer));
+        // The three that must be FALSE, and the reason this method exists.
+        assert!(
+            !AccountRole::Operator.may_grant(AccountRole::Admin),
+            "an operator must not be able to mint a token granting admin"
+        );
+        assert!(
+            !AccountRole::Viewer.may_grant(AccountRole::Operator),
+            "a viewer must not be able to mint a token granting operator"
+        );
+        assert!(
+            !AccountRole::Viewer.may_grant(AccountRole::Admin),
+            "a viewer must not be able to mint a token granting admin"
+        );
+        // And it is NOT the derived ordering - say so in a way that fails loudly
+        // if anybody ever reorders the variants: the derived `Ord` puts Admin
+        // BEFORE Operator, which is the reverse of privilege. Pinning that fact
+        // here means a reordering (or a derived `<=` creeping into the rule
+        // above) breaks this test instead of the security boundary.
+        assert!(
+            AccountRole::Admin <= AccountRole::Operator,
+            "the derived Ord sorts by declaration order, not privilege; do not use it"
+        );
+    }
+
+    #[test]
+    fn at_least_reads_the_same_privilege_order_as_may_grant() {
+        for holder in [AccountRole::Admin, AccountRole::Operator, AccountRole::Viewer] {
+            for granted in [AccountRole::Admin, AccountRole::Operator, AccountRole::Viewer] {
+                assert_eq!(
+                    holder.at_least(granted),
+                    holder.may_grant(granted),
+                    "{} at_least {} must agree with may_grant",
+                    holder.as_str(),
+                    granted.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scope_within_narrows_but_never_widens() {
+        let all: Vec<String> = vec![];
+        let two = vec!["s1".to_string(), "s2".to_string()];
+
+        // An empty outer is every server, so it contains anything.
+        assert!(scope_within(&all, &[]));
+        assert!(scope_within(&all, &two));
+        assert!(scope_within(&all, &["nope".to_string()]));
+
+        // An empty INNER is a token that reaches every server, which is only
+        // valid under an empty outer - otherwise a two-server account could mint
+        // an invitation covering all of them.
+        assert!(!scope_within(&two, &[]));
+        assert!(scope_within(&two, &["s1".to_string()]));
+        assert!(scope_within(&two, &two));
+        assert!(!scope_within(&two, &["s1".to_string(), "s3".to_string()]));
+
+        // Whitespace around a stored id still matches, the same as `scope_allows`.
+        assert!(scope_within(&two, &[" s1 ".to_string()]));
+        assert!(!scope_within(&two, &["  ".to_string()]));
     }
 
     #[test]

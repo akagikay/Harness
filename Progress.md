@@ -3672,3 +3672,99 @@ non-ASCII characters against a HEAD baseline where every changed file's code-poi
 identical.
 
 Reference tokens are still not built. They are the next wave and they need this foundation.
+---
+
+## Wave 4 - reference tokens, and two bugs I found by verifying them live
+
+A **bounded invitation**: a role it may not exceed, a set of servers, a finite number of uses.
+Minted by an account that already holds the authority it hands out. Not the owner code, and they
+cannot share a secret for a structural reason: a token's whole point is being NARROWER than the
+authority it was minted under, which is impossible if the invitation and the ownership proof are
+the same value.
+
+### The trap that has now caught this project three times
+
+`AccountRole` derives `PartialOrd, Ord`. Derived `Ord` sorts by **DECLARATION order** - the enum is
+written `Admin, Operator, Viewer` - so under that ordering **`Admin < Operator` is TRUE**. Any rule
+phrased as `granted <= minter` therefore lets an **Operator mint a token granting Admin**, which is
+the escalation, written in code that reads perfectly.
+
+So `may_grant` spells the privilege order out with `matches!`, and a regression test asserts the
+three directions that must be FALSE plus `!(Admin <= Operator)` - so if anybody ever reorders the
+variants, the test fails loudly rather than silently inverting the security rule.
+
+### BUG ONE: the anti-escalation cap was dead code
+
+The implementation was correct and the cap was spelled correctly, and **it could never fire.**
+
+The mint route was gated at `ManageAccounts`. `Operator` does not hold that capability - only
+`Admin` has `Capability::all()`. So the middleware refused every Operator and Viewer at the mint
+door, and the only caller who ever reached `may_grant` was an Admin, who may grant anything. The
+feature's entire premise ("an operator may invite a viewer") was unenforced, and no test could
+see it because the handler-level test called the handler directly.
+
+An earlier agent noticed the middleware interaction and "fixed" it by reordering the caps before
+the capability gate so the error message would name the cap. That made the message better and
+changed nothing: the Operator was still refused at the gate. It then wrote a test asserting the
+Operator is refused a viewer invitation - encoding the bug as the specification.
+
+The fix is that minting sits at `View`, so any authenticated principal reaches the door and
+`may_grant` is the actual gate. Reading and revoking stay admin-only, because those are views over
+every standing delegation on the install. The test now asserts both halves in one place: an
+Operator inviting a Viewer gets it, and the SAME Operator inviting an Admin is refused.
+
+Verified live: operator invites viewer -> 200 with the granted scope visible; the same operator
+invites admin -> 403 `You cannot issue an invitation granting that role.`; a one-server issuer
+asking for two servers -> 403.
+
+### BUG TWO: an API key could mint a standing invitation
+
+Found by the live check, not by reading. An API key minted an invitation and got a **200**.
+
+`current_principal` resolves a SESSION ONLY and collapses everything else to `Anonymous`. With the
+route now at `View`, a read-only key passes the middleware - a key's principal satisfies `View`
+when its scope holds `view` - and then reaches the handler AS `Anonymous`, which `minter_authority`
+maps to `Viewer`. So viewer-invites-a-viewer sailed through both caps, and the `is_api_key()` guard
+never saw an `ApiKey` variant to refuse. The middleware believed it was talking to an operator's
+read-only key while the handler believed it was talking to nobody. That is privilege confusion,
+and it was introduced by my own fix to bug one - moving the route to `View` is what made the key
+reachable in the first place.
+
+The handler now resolves the credential the same way the middleware does (`resolve_any_credential`,
+which handles sessions AND keys), refuses anything that does not resolve, and refuses a key
+outright rather than bounding it: a key is already a bounded delegation of one account's authority,
+and letting it issue a second, different delegation turns a revocable leaf into a branch.
+`minter_authority`'s `Anonymous` arm keeps the closed-door default - an unrecognised caller maps to
+the LOWEST privilege, never the highest, so a future caller that forgets to refuse still cannot mint
+more than a viewer.
+
+Verified live: a view-only key minting an invitation -> `403 A scoped API key cannot issue an
+invitation.` (it was 200 before), the same key still reads its own data -> 200, and the operator's
+paths all still work.
+
+### The rest, and what it protects
+
+- **One lock hold.** Redemption reads and decrements inside a single `self.conn.lock()`, and the
+  decrement is `WHERE uses_left > 0`, so a double-spend of a single-use invitation cannot slip
+  between a check and a write.
+- **One opaque refusal** for used-up, revoked, expired and not-found. Distinguishing them tells an
+  attacker which tokens are real.
+- **`scope_within` guards the empty inner scope.** An empty inner means EVERY server, so an unscoped
+  invitation under a scoped issuer is the widening this refuses - `all` over an empty iterator
+  answers `true`, which would have let a two-server account mint an invitation covering all of them.
+- **Digests never leave.** `ReferenceTokenPublic` has no digest field, and the integration test
+  asserts on the raw response text.
+- **Digest of the NORMALISED token.** Mint hashed the raw string while redemption hashed the
+  normalised form, so every redemption returned `NotFound`. Caught and fixed by the implementing
+  agent.
+
+### Verified live
+
+Operator invites a viewer (200, granted scope visible in the response); the same operator invites an
+admin (403, names the cap); a one-server issuer asking for two (403); a view-only API key minting
+(403); the key still reads its own data (200); a redeemed invitation yields a `viewer` account
+scoped to `s1`; the same invitation redeemed again (401, one opaque message); a token that never
+existed (401, the same message).
+
+379 unit + 145 integration green. The owner door is still API-only in the UI - the tray and wgpu
+surface are the next wave, and that is the wave that decides whether this ships usable.

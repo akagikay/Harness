@@ -2314,6 +2314,222 @@ mod sensitive_entry_tests {
 }
 
 #[cfg(test)]
+mod reference_token_tests {
+    use super::*;
+
+    /// Build a state carrying a real account database, so `current_principal`
+    /// resolves a genuine session rather than `LocalTrusted`.
+    fn state_with_db() -> (AppState, crate::db::HarnessDb) {
+        let db = crate::db::HarnessDb::open_in_memory().expect("open in-memory db");
+        let mut cfg = crate::config::HarnessConfig::default();
+        cfg.sandbox_root = std::env::temp_dir().join(format!("harness-ref-{}", std::process::id()));
+        let dir = cfg.sandbox_root.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a sandbox for the state");
+        let mut state = AppState::new(cfg);
+        state.db = Some(db.clone());
+        (state, db)
+    }
+
+    /// Sign an account in and return its bearer header.
+    fn bearer_for(db: &crate::db::HarnessDb, username: &str, hash: &str, role: crate::accounts::AccountRole, scope: Vec<String>) -> axum::http::HeaderMap {
+        let account = db
+            .create_scoped_account(username, hash, role, scope)
+            .expect("create the account");
+        let token = crate::accounts::generate_session_token();
+        let digest = crate::accounts::session_token_digest(&token);
+        db.create_session(&account.id, &digest, crate::accounts::SESSION_TTL_SECS)
+            .expect("a session");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).expect("a header"),
+        );
+        headers
+    }
+
+    fn mint_request(role: &str, scope: Vec<String>) -> Json<MintReferenceTokenRequest> {
+        Json(MintReferenceTokenRequest {
+            name: "probe".to_string(),
+            grants_role: role.to_string(),
+            server_scope: scope,
+            uses_total: 1,
+            expires_at: None,
+        })
+    }
+
+    /// THE regression test at the handler layer.
+    ///
+    /// `route_capability` already refuses an operator at the door, so this reaches
+    /// the rule itself and proves the DIRECTION: an operator asking for an admin
+    /// invitation is refused with the anti-escalation message, not with a
+    /// generic one. `AccountRole` derives `Ord`, which sorts by DECLARATION
+    /// order, so `granted <= minter` written against it would say yes here.
+    #[tokio::test]
+    async fn an_operator_may_not_mint_an_admin_invitation() {
+        let (state, db) = state_with_db();
+        let hash = crate::accounts::hash_password("operator-pass-1").expect("hash");
+        let headers = bearer_for(
+            &db,
+            "operator",
+            &hash,
+            crate::accounts::AccountRole::Operator,
+            vec!["s1".to_string()],
+        );
+
+        let err = mint_reference_token(State(state.clone()), headers.clone(), mint_request("admin", vec![]))
+            .await
+            .expect_err("an operator must not mint an admin invitation");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            err.message,
+            "You cannot issue an invitation granting that role.",
+            "the refusal must name the CAP, not a generic permission error"
+        );
+
+        // The SAME operator asking for a VIEWER invitation - which `may_grant` permits
+        // - now GETS IT. This is the assertion that proves the cap is live rather
+        // than dead code: while the mint route was gated at `ManageAccounts`, only
+        // an admin could reach this handler, and an admin may grant anything, so
+        // `may_grant` never had a caller it could refuse. An operator who CAN mint
+        // a viewer invitation and CANNOT mint an admin one is the whole feature,
+        // and both halves are asserted in this one test.
+        let ok = mint_reference_token(State(state.clone()), headers, mint_request("viewer", vec!["s1".to_string()]))
+            .await
+            .expect("an operator may invite a viewer - that is the entire point");
+        assert_eq!(ok.0["invitation"]["grants_role"], "viewer");
+        assert_eq!(ok.0["invitation"]["server_scope"], serde_json::json!(["s1"]));
+
+        // A scoped ADMIN passes both caps and the gate, and gets its token.
+        let admin_hash = crate::accounts::hash_password("admin-pass-12345").expect("hash");
+        let admin_headers = bearer_for(
+            &db,
+            "admin",
+            &admin_hash,
+            crate::accounts::AccountRole::Admin,
+            Vec::new(),
+        );
+        let ok = mint_reference_token(State(state), admin_headers, mint_request("viewer", vec!["s1".to_string()]))
+            .await
+            .expect("an admin may invite a viewer");
+        assert_eq!(ok.0["invitation"]["grants_role"], "viewer");
+        assert_eq!(ok.0["invitation"]["server_scope"], serde_json::json!(["s1"]));
+    }
+
+    /// The scope cap, at the handler layer: an invitation may not cover a server
+    /// its own issuer cannot reach, and an EMPTY requested scope under a scoped
+    /// issuer is every server - which is exactly the widening this refuses.
+    #[tokio::test]
+    async fn an_invitation_cannot_cover_servers_its_issuer_cannot_reach() {
+        let (state, db) = state_with_db();
+        let hash = crate::accounts::hash_password("scoped-pass-1234").expect("hash");
+        let headers = bearer_for(
+            &db,
+            "scoped-admin",
+            &hash,
+            crate::accounts::AccountRole::Admin,
+            vec!["s1".to_string()],
+        );
+
+        let err = mint_reference_token(
+            State(state.clone()),
+            headers.clone(),
+            mint_request("viewer", vec!["s1".to_string(), "s2".to_string()]),
+        )
+        .await
+        .expect_err("an invitation may not reach past its issuer");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            err.message,
+            "An invitation cannot cover servers the issuer cannot reach."
+        );
+
+        // An EMPTY scope under a SCOPED issuer would mean every server, so it is
+        // refused too - otherwise a two-server account could mint an invitation
+        // covering all of them.
+        let err = mint_reference_token(State(state.clone()), headers.clone(), mint_request("viewer", vec![]))
+            .await
+            .expect_err("an unscoped invitation under a scoped issuer is every server");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            err.message,
+            "An invitation cannot cover servers the issuer cannot reach."
+        );
+
+        // An UNSCOPED admin may still mint an unscoped invitation.
+        let admin_hash = crate::accounts::hash_password("admin-pass-12345").expect("hash");
+        let admin_headers = bearer_for(
+            &db,
+            "admin",
+            &admin_hash,
+            crate::accounts::AccountRole::Admin,
+            Vec::new(),
+        );
+        let ok = mint_reference_token(State(state), admin_headers, mint_request("viewer", vec![]))
+            .await
+            .expect("an unscoped admin may invite everywhere");
+        assert_eq!(ok.0["invitation"]["server_scope"], serde_json::json!([]));
+    }
+
+    /// A redemption that succeeds must mint a session, and every refusal must
+    /// answer with the ONE opaque message - not a hint about which tokens exist.
+    #[tokio::test]
+    async fn a_redemption_answers_with_one_opaque_message() {
+        let (state, db) = state_with_db();
+        // No admin session is built here, and that is deliberate rather than
+        // tidy-up: the invitation is minted straight through the db, and what is
+        // under test is the REDEMPTION door, which the redeemer's authority has
+        // no bearing on. An admin credential in this test would imply the
+        // redemption path checks one, and it does not.
+        let (rec, plaintext) = db
+            .mint_reference_token("one seat", crate::accounts::AccountRole::Viewer, vec![], 1, None)
+            .expect("mint");
+
+        // A successful redemption signs the new account in.
+        let resp = redeem_reference_token(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(RedeemReferenceTokenRequest { token: plaintext.clone() }),
+        )
+        .await
+        .expect("the invitation must redeem");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let set_cookie = resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            set_cookie.starts_with("harness_session="),
+            "the redemption must mint the standard session cookie: {set_cookie}"
+        );
+
+        // Used up, and the caller cannot tell that from a token that never was.
+        for body in [
+            redeem_reference_token(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(RedeemReferenceTokenRequest { token: plaintext }),
+            )
+            .await
+            .expect_err("a spent invitation must be refused"),
+            redeem_reference_token(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(RedeemReferenceTokenRequest { token: "AAAAAAAA-BBBBBBBB-CCCCCCCC-DDDDDDDD".to_string() }),
+            )
+            .await
+            .expect_err("a token that never existed must be refused"),
+        ] {
+            assert_eq!(body.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body.message, "That invitation is not usable.");
+        }
+        let _ = rec.id.as_str();
+    }
+}
+
+#[cfg(test)]
 mod ui_structure_tests {
     use super::{APP_JS, INDEX_HTML, STYLE_CSS};
 
@@ -7984,6 +8200,416 @@ pub async fn auth_owner_generate(
     Ok(Json(serde_json::json!({ "code": code })))
 }
 
+/// The key the reference-token door is throttled under.
+///
+/// FIXED, for the same reason `OWNER_THROTTLE_KEY` is: a per-token or per-peer key
+/// is an attacker-chosen key. An attacker spraying distinct tokens rotates the
+/// value and gets a fresh budget each time, so the throttle measures nothing -
+/// which is the one thing a guess-heavy door must never be able to do.
+const REFERENCE_THROTTLE_KEY: &str = "__reference__";
+
+/// The reference door's throttle, in its own state module.
+///
+/// The same SHAPE as `login_throttle` and `owner_throttle` and deliberately not
+/// the same STATE: a flood against the invitation door must not be able to burn
+/// the budget of the account login path or of the owner code, and vice versa.
+/// Three credentials, three budgets.
+mod reference_throttle {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub const MAX_FAILURES: u32 = 10;
+    pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+    pub const LOCKOUT: Duration = Duration::from_secs(15 * 60);
+    const MAX_ENTRIES: usize = 4096;
+
+    #[derive(Default)]
+    struct State {
+        entries: HashMap<String, (u32, Instant, Instant)>,
+    }
+
+    static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
+
+    fn state() -> &'static Mutex<State> {
+        STATE.get_or_init(|| Mutex::new(State::default()))
+    }
+
+    pub fn check(key: &str) -> u64 {
+        let k = key.to_string();
+        let Ok(guard) = state().lock() else { return 0 };
+        let Some((fails, _first, last)) = guard.entries.get(&k) else {
+            return 0;
+        };
+        if *fails < MAX_FAILURES || last.elapsed() > LOCKOUT {
+            return 0;
+        }
+        (LOCKOUT - last.elapsed()).as_secs()
+    }
+
+    pub fn record_failure(key: &str) -> bool {
+        let k = key.to_string();
+        let Ok(mut guard) = state().lock() else { return false };
+        let now = Instant::now();
+        let entry = guard.entries.entry(k).or_insert((0, now, now));
+        if now.duration_since(entry.1) > WINDOW {
+            *entry = (1, now, now);
+            return false;
+        }
+        entry.0 += 1;
+        entry.2 = now;
+        if entry.0 >= MAX_FAILURES {
+            return true;
+        }
+        if guard.entries.len() > MAX_ENTRIES {
+            if let Some(oldest) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, last))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+        }
+        false
+    }
+
+    pub fn record_success(key: &str) {
+        let k = key.to_string();
+        let Ok(mut guard) = state().lock() else { return };
+        guard.entries.remove(&k);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The mechanism, on a DISTINCT key so the real
+        /// `REFERENCE_THROTTLE_KEY` budget is not burned for the other tests in
+        /// this process - the same isolation the owner throttle's test uses.
+        #[test]
+        fn a_distinct_key_counts_failures_into_a_lockout() {
+            let key = "reference-throttle-test-key";
+            record_success(key);
+            for _ in 0..(MAX_FAILURES - 1) {
+                record_failure(key);
+            }
+            assert_eq!(check(key), 0, "below the threshold a redemption must still be allowed");
+            record_failure(key);
+            assert!(check(key) > 0, "reaching the threshold must lock the door");
+            record_success(key);
+            assert_eq!(check(key), 0, "a successful redemption clears the counter");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MintReferenceTokenRequest {
+    #[serde(default)]
+    pub name: String,
+    /// `viewer`, `operator` or `admin` - parsed, never trusted.
+    #[serde(default)]
+    pub grants_role: String,
+    /// Empty = every server, exactly like `accounts.server_scope`.
+    #[serde(default)]
+    pub server_scope: Vec<String>,
+    /// A finite number of uses. Zero or negative reads as one.
+    #[serde(default)]
+    pub uses_total: i64,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RedeemReferenceTokenRequest {
+    pub token: String,
+}
+
+/// The role a principal may hand out, and the servers it may cover.
+///
+/// A minted invitation is narrower than the account that minted it, or the whole
+/// feature is theatre: an operator who could invite an admin has simply found a
+/// second way to become one.
+fn minter_authority(p: &crate::accounts::Principal) -> (crate::accounts::AccountRole, Vec<String>) {
+    match p {
+        crate::accounts::Principal::Account { role, server_scope, .. }
+        | crate::accounts::Principal::ApiKey { role, server_scope, .. } => (*role, server_scope.clone()),
+        // The legacy bearer is pinned to Operator and single-user local mode is
+        // the operator at their own machine, so the honest ceilings are those.
+        crate::accounts::Principal::StaticToken => (crate::accounts::AccountRole::Operator, Vec::new()),
+        crate::accounts::Principal::LocalTrusted => (crate::accounts::AccountRole::Admin, Vec::new()),
+        // Unreachable from the mint handler, which now refuses anything that does not
+        // resolve. Kept as the closed-door default: an unrecognised caller maps
+        // to the LOWEST privilege, never the highest, so a future caller that
+        // forgets to refuse it still cannot mint more than a viewer.
+        crate::accounts::Principal::Anonymous => (crate::accounts::AccountRole::Viewer, Vec::new()),
+    }
+}
+
+/// `POST /api/auth/reference-tokens` - mint a scoped invitation.
+///
+/// The cap is the whole point, and it is explicit rather than derived: the
+/// granted role must be one the minter may grant (`AccountRole::may_grant`), and
+/// the token's server scope must be WITHIN the minter's own. A token scoped
+/// broader than the account that minted it is an invitation the minter itself
+/// could not use, which is how a narrow invitation ends up granting more than
+/// its issuer.
+pub async fn mint_reference_token(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<MintReferenceTokenRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Who is asking - resolved through BOTH credential shapes, not just sessions.
+    //
+    // This used `current_principal`, which resolves a SESSION ONLY and collapses
+    // anything else to `Anonymous`. With the mint route now at `View`, an API key
+    // passes the middleware (a key's principal satisfies `View` when its scope
+    // holds `view`) and then reaches this handler AS `Anonymous` - which
+    // `minter_authority` maps to `Viewer`, so a viewer-invites-a-viewer mint sails
+    // through both caps and the key guard never sees an `ApiKey` variant at all.
+    // That is privilege confusion: the middleware believes it is talking to an
+    // operator's read-only key while the handler believes it is talking to
+    // nobody. Resolve the credential the same way the middleware did, and refuse
+    // outright anything that does not resolve.
+    //
+    // No accounts at all is single-user local mode, where the caller at the
+    // machine is the operator: that keeps its `LocalTrusted` ceiling.
+    let principal = if account_count(&state) == 0 {
+        crate::accounts::Principal::LocalTrusted
+    } else {
+        match resolve_any_credential(&state, &headers) {
+            Some(p) => p,
+            None => {
+                return Err(ApiError::from((StatusCode::UNAUTHORIZED,
+                    "Sign in to issue an invitation.".to_string())))
+            }
+        }
+    };
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string(),
+        )));
+    };
+    let requested_role = crate::accounts::AccountRole::parse(&request.grants_role)
+        .unwrap_or(crate::accounts::AccountRole::Viewer);
+    let (minter_role, minter_scope) = minter_authority(&principal);
+
+    // CAP ONE: the role. Never the derived `Ord` - see `AccountRole::may_grant`.
+    if !minter_role.may_grant(requested_role) {
+        return Err(ApiError::from((StatusCode::FORBIDDEN,
+            "You cannot issue an invitation granting that role.".to_string())));
+    }
+    // CAP TWO: the servers. A blank id in the request is refused by
+    // `scope_allows` rather than silently matching everything.
+    let requested_scope: Vec<String> = request
+        .server_scope
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if request.server_scope.len() != requested_scope.len()
+        || !crate::accounts::scope_within(&minter_scope, &requested_scope)
+    {
+        return Err(ApiError::from((StatusCode::FORBIDDEN,
+            "An invitation cannot cover servers the issuer cannot reach.".to_string())));
+    }
+
+    // A scoped API KEY may not mint a standing invitation.
+    //
+    // This gate used to be `ManageAccounts`, which made the whole feature admin-
+    // only and left `may_grant` as dead code: only an Admin holds that
+    // capability, and an admin may grant any role, so the cap could never fire
+    // for anyone it was written to bound. The route is now at `View` so an
+    // operator can reach it, and `may_grant` is the actual gate - see the
+    // comment on the route in `route_capability`.
+    //
+    // A key is refused outright rather than bounded, and deliberately: a key is
+    // ALREADY a bounded delegation of one account's authority, and letting it
+    // issue a second, different delegation turns a revocable leaf into a branch.
+    // Revoking the key would not withdraw an invitation it had already handed
+    // out.
+    if principal.is_api_key() {
+        return Err(ApiError::from((StatusCode::FORBIDDEN,
+            "A scoped API key cannot issue an invitation.".to_string())));
+    }
+
+    let (rec, plaintext) = db
+        .mint_reference_token(
+            &request.name,
+            requested_role,
+            requested_scope,
+            request.uses_total,
+            request.expires_at,
+        )
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "reference_token_minted",
+        &rec.id,
+        &format!(
+            "{} invited as {} for {} use(s)",
+            principal.label(),
+            requested_role.as_str(),
+            rec.uses_total
+        ),
+    );
+    Ok(Json(serde_json::json!({
+        // Shown ONCE, here. It is stored only as a digest.
+        "token": plaintext,
+        "invitation": rec.to_public(),
+    })))
+}
+
+/// `GET /api/auth/reference-tokens` - every invitation, digests never included.
+pub async fn list_reference_tokens(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = current_principal(&state, &headers);
+    if !principal.can(crate::accounts::Capability::ManageAccounts) {
+        return Err(ApiError::from((
+            StatusCode::FORBIDDEN,
+            "Your access level does not allow this action (manage_accounts required).".to_string(),
+        )));
+    }
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string(),
+        )));
+    };
+    let tokens = db
+        .list_reference_tokens()
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    // `to_public` is the only shape that leaves here: the digest column is read
+    // by the database layer and deliberately dropped before the response.
+    let public: Vec<crate::db::ReferenceTokenPublic> =
+        tokens.iter().map(|t| t.to_public()).collect();
+    Ok(Json(serde_json::json!({ "tokens": public })))
+}
+
+/// `POST /api/auth/reference-tokens/:id/revoke`.
+pub async fn revoke_reference_token(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = current_principal(&state, &headers);
+    if !principal.can(crate::accounts::Capability::ManageAccounts) {
+        return Err(ApiError::from((
+            StatusCode::FORBIDDEN,
+            "Your access level does not allow this action (manage_accounts required).".to_string(),
+        )));
+    }
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string(),
+        )));
+    };
+    let revoked = db
+        .revoke_reference_token(&id)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "reference_token_revoked",
+        &id,
+        if revoked { "revoked" } else { "already dead" },
+    );
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
+
+/// `POST /api/auth/reference` - redeem an invitation.
+///
+/// Throttled GLOBALLY on a fixed key, not on a caller-chosen one: an attacker
+/// spraying distinct tokens would otherwise get a fresh budget per token, so the
+/// throttle would measure nothing. The plaintext is the caller's own business,
+/// so this is NOT gated on the peer address - unlike the owner code, which is
+/// minted on the machine and only ever shown over loopback.
+///
+/// Every refusal answers with the same opaque message and the same status: telling
+/// 'used up' from 'revoked' from 'never existed' tells an attacker which tokens
+/// are real.
+pub async fn redeem_reference_token(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<RedeemReferenceTokenRequest>,
+) -> Result<Response, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No account database on this installation.".to_string(),
+        )));
+    };
+    let wait = reference_throttle::check(REFERENCE_THROTTLE_KEY);
+    if wait > 0 {
+        return Err(ApiError::from((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed attempts. Try again in {} seconds.", wait),
+        )));
+    }
+    let _ = db.prune_expired_sessions();
+
+    let redeemed = match db.redeem_reference_token(&payload.token) {
+        Ok(r) => {
+            reference_throttle::record_success(REFERENCE_THROTTLE_KEY);
+            r
+        }
+        // One message for all four dead kinds, on purpose.
+        Err(reason) => {
+            reference_throttle::record_failure(REFERENCE_THROTTLE_KEY);
+            return Err(ApiError::from((
+                StatusCode::UNAUTHORIZED,
+                reason.message().to_string(),
+            )));
+        }
+    };
+
+    // The session is minted exactly the way `auth_setup` and `auth_owner` mint
+    // one: a fresh raw token, its digest stored, the standard TTL, and the same
+    // cookie so the next page load is already signed in.
+    let token = crate::accounts::generate_session_token();
+    let digest = crate::accounts::session_token_digest(&token);
+    db.create_session(&redeemed.account.id, &digest, crate::accounts::SESSION_TTL_SECS)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let _ = db.touch_account_login(&redeemed.account.id);
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "reference_token_redeemed",
+        &redeemed.account.username,
+        &format!(
+            "invitation {} granted {}",
+            redeemed.token_name,
+            redeemed.grants_role.as_str()
+        ),
+    );
+
+    let body = serde_json::json!({
+        "token": token,
+        "account": account_json(&redeemed.account),
+        "expires_in_secs": crate::accounts::SESSION_TTL_SECS,
+        // Which invitation was spent - the caller knew its name already, and the
+        // digest is never part of any response.
+        "invitation": redeemed.token_name,
+        "grants_role": redeemed.grants_role.as_str(),
+    });
+
+    let mut resp = Json(body).into_response();
+    let cookie = format!(
+        "harness_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        token,
+        crate::accounts::SESSION_TTL_SECS
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(resp)
+}
+
 /// `POST /api/auth/login` - exchange a username and password for a session token.
 ///
 /// The token is returned once and never stored in the clear anywhere, so a
@@ -8935,6 +9561,10 @@ fn account_json(a: &crate::accounts::AccountRecord) -> serde_json::Value {
         "username": a.username,
         "role": a.role.as_str(),
         "disabled": a.disabled,
+        // Which servers this account may reach. Empty = every server. A client
+        // has to be able to read this: a redemption response that does not show
+        // the scope it granted is an account whose reach the caller cannot see.
+        "server_scope": a.server_scope,
         "created_at": a.created_at,
         "updated_at": a.updated_at,
         "last_login_at": a.last_login_at,
