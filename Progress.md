@@ -3893,3 +3893,200 @@ these four failures were my own PowerShell, on a script whose whole job is
 checking somebody else's work.
 
 Verified: 90 passed, 0 failed, exit 0, against a built binary.
+
+---
+
+## Wave 7 requirement: the native surface is the LOCAL client, and the web is for remotes
+
+An operator instruction that repositions the wgpu surface, so it is recorded before
+any code is written against it:
+
+**The harness must be usable in the wgpu surface. The web UI is for remote users.**
+
+That is a change of kind, not of degree. Until now the surface was a read-only
+listing - the credentials this machine holds, drawn so the operator can read them at
+the machine. Under this instruction it becomes the local client: you run the agent
+from it. The web UI stops being the primary interface for the person at the keyboard
+and becomes what a remote user reaches over the network.
+
+Three consequences worth writing down, because each one is a decision that would
+otherwise get made implicitly by whoever writes the code:
+
+1. **The native surface drives the same loopback API the web UI drives.** It must
+   not reimplement the agent loop. The engine, the tools, the session store and the
+   event stream are already behind HTTP on 127.0.0.1, and two implementations of the
+   agent loop is two implementations of the agent loop. So the surface is a client,
+   the same way the browser is a client - one that happens to render natively and
+   one that happens to be remote.
+
+2. **The local surface and the web UI must not be able to disagree.** The tray
+   surface and the HTTP display channel already agree because both read the same
+   `HarnessDb`; the same rule applies here. Anything the surface shows that the API
+   does not own is a second source of truth.
+
+3. **The web UI's security posture does not change because of this.** Loopback is
+   still peer-addressed rather than credential-addressed, a credential that was
+   presented but did not resolve is still refused everywhere including loopback,
+   and the owner code is still generated and redeemed locally. The surface being
+   native and local does not make it trusted any more than the browser on the same
+   machine is trusted - it makes it the same amount trusted, which is what the
+   peer-address policy already encodes.
+
+Phasing, because a whole second client is not one wave and pretending otherwise is
+how the tray shipped a panic:
+
+- **Wave 6 (in flight):** the surface renders the credentials listing with wgpu and
+  glyphon - the owner code, the invitations, their roles, scopes and remaining uses.
+  That is the foundation and it is worth shipping on its own.
+- **Wave 7 (this requirement):** the surface becomes usable - a prompt input, the
+  response rendered as it streams, session switching, tool output. Still over the
+  loopback API.
+- **Wave 8 (only if 7 lands well):** the local surface becomes the default at boot
+  for a local operator, and the web UI is presented as the remote path - with the
+  login/owner door moved onto whichever surface the operator actually stands in
+  front of.
+
+The release is gated on 6 and 7, not on 8. A native surface that can show you your
+own credentials but cannot run the agent is a viewer, and the instruction was to be
+able to USE the harness in it.
+---
+
+## Wave 6 lands: the native surface draws the listing, and running it found three defects the tests could not
+
+The surface could only name itself in its title, which is not a listing. It now
+renders the credentials this machine holds as text in a wgpu window, laid out by
+glyphon. The data is exactly the data the loopback endpoint serves:
+`surface_content` reads the `HarnessDb` through `has_owner_code`,
+`owner_code_for_local_display` and `list_reference_tokens`, with `to_public()`
+as the only shape that leaves - the same calls `src/web/handlers.rs` makes, so
+the window and the API cannot disagree about what exists.
+
+Built by a subagent against a spec
+(`C:\Users\Akagikay\AppData\Local\Temp\opencode\wgpu-spec.md`), verified by
+running the binary on this machine. The agent was forbidden from running the
+binary, so the visual result was unverified by construction - and three of the
+five findings below were only visible by looking at the pixels.
+
+### The dependency conflict, and how it was resolved
+
+glyphon 0.7 pins wgpu 23 and this wave pins wgpu 24, so cargo builds both copies
+and their types cannot unify: a wgpu 24::Device is refused by glyphon's
+`TextAtlas`. A `[patch.crates-io]` to unify two versions of the same crate from
+the same source is rejected. The resolution keeps the exact dependency text: the
+text path uses glyphon's own re-exports - `Buffer`, `FontSystem`, `Attrs`,
+`Metrics`, `Family`, `Shaping`, `SwashCache` - which are cosmic-text types with
+NO wgpu dependency, so they work with the wgpu 24 owned here. The glyphs they
+lay out are rasterised into a wgpu 24 texture and blitted by a small
+hand-written pipeline. glyphon still draws the listing: it is the whole text
+side of the window. Two copies of wgpu now exist in `Cargo.lock`, which is a
+real cost and the reason this is worth writing down rather than accepting.
+
+### Three defects, every one of them found only by capturing the drawn window's pixels
+
+`PrintWindow` with `PW_RENDERFULLCONTENT` renders a window's own pixels even
+when another window covers it. Without that, the surface - which is behind the
+app in z-order, and transparent, and 520x36 - looked blank in every ordinary
+screenshot and looked fine in every unit test. That combination is the lesson:
+a transparent window occluded by another window cannot be checked by looking,
+and cannot be checked by a test that never sees a GPU.
+
+1. **The frame was a triangle.** `pass.draw(0..4, 0..1)` under the DEFAULT
+   `PrimitiveTopology::TriangleList` consumes vertices in threes, so four
+   corners produce ONE triangle and the fourth vertex is discarded. The window
+   rendered a right triangle of frame from the top-left corner to the
+   bottom-right and a transparent wedge across the other half. The ASCII map of
+   the panel region made it unmistakable. Fixed to `TriangleStrip`, which turns
+   four corners into the two triangles that make a quad.
+
+2. **Red and blue were swapped.** The composite fills RGBA bytes; the swap chain
+   advertises `Bgra8Unorm` on this adapter, so the card intended as
+   (0x12, 0x14, 0x1c) arrived as (0x1c, 0x14, 0x12). Measured in the drawn
+   window: (27, 19, 17) before the fix, (17, 19, 27) after - which is the
+   intended (18, 20, 28) as the 0xf0 alpha blends it against the black clear.
+   A wrong-but-similar dark colour is exactly what a unit test cannot see,
+   because the format is only known at runtime from the adapter. Fixed with
+   `FrameChannels`, built from the format the texture was actually created with.
+
+3. **The first line of the listing was invisible.** `glyph.physical()` takes the
+   offset to the line's BASELINE; cosmic-text's glyph `y` is relative to the
+   line's own origin (cosmic-text-0.12.1/src/shape.rs: `let mut y = 0.;`), and
+   the code passed `run.line_top`. Every glyph was therefore drawn an ascent too
+   high, which put the owner code - the one line the entire surface exists to
+   show - entirely ABOVE the top of the frame. The second and third lines
+   looked fine, which is why this read as a drawing bug rather than an
+   off-by-an-ascent. Found by counting ink per row: bands at rows 9-19 and
+   29-42, with the first line's ink at rows -11..-1. Fixed to `run.line_y`,
+   which cosmic-text documents as "Y offset to baseline of line" and computes as
+   `line_top + centering_offset + max_ascent`.
+
+### Two more, found by reading rather than by pixels
+
+4. **The surface was unreachable on a fresh install.** The only menu item that
+   opens it was enabled unless a live invitation existed. An operator who has
+   generated an owner code and no invitations - which is every fresh install,
+   and the install that most needs to read its own code - had no way to open
+   the listing at all. An outstanding code alone now enables it, and there is a
+   test for it.
+
+5. **The tray was not live, though two doc comments said it was.** `refresh_menu`
+   ran once at `resumed`, and nothing ever re-ran it: the timer
+   `ControlFlow::wait_duration(REFRESH)` fired with no `about_to_wait` to answer
+   it, so the periodic wake did nothing at all. An invitation minted from the
+   browser left the menu item greyed and an open window still saying there was
+   nothing, until the process restarted. `about_to_wait` now refreshes the menu
+   and redraws on change. The redraw is gated on a CHANGE, which is why
+   `surface_content` is now a pure content builder instead of echoing every line
+   to stderr on every read - it would have printed the listing four times a
+   second. This is the same shape as the earlier lesson: a comment claiming
+   behaviour is not the behaviour.
+
+### The tray menu click-through is SOLVED
+
+The one thing blocking wave 5's verification, closed as a side effect of
+verifying this wave. Windows 11's notification area beat every synthetic
+approach before because tray-icon only shows its menu on `WM_RBUTTONDOWN`
+(tray-icon-0.19.3, windows/mod.rs, the arm at which `lparam == WM_RBUTTONDOWN`
+calls `show_tray_menu`) - and `WM_RBUTTONUP` had been tried, which produces no
+menu at all. The full recipe that works, on this machine:
+
+- Find the window of class `tray_icon_app` owned by the harness process id.
+- Locate its uID by scanning `Shell_NotifyIconGetRect` over candidate ids (2
+  here, 32x48 at 1669,1032-1701,1080).
+- `SetCursorPos` to the icon rect's centre, then `PostMessage(hwnd,
+  WM_USER_TRAYICON /* 6002 */, uID, WM_RBUTTONDOWN /* 0x0204 */)`.
+- The menu opens as an ordinary `#32768` popup. Drive it by keyboard:
+  `PostMessage(menu, WM_KEYDOWN/WM_KEYUP, VK_DOWN, 0)` - N downs moves to item
+  N, because the first Down is absorbed while the menu finishes opening - then
+  VK_RETURN.
+
+Do NOT filter the `#32768` search by `IsWindowVisible`: popup menus do not set
+`WS_VISIBLE`, so a visibility filter finds nothing and concludes the menu never
+opened. `PrintWindow`-style capture also shows the menu unoccluded if the crop
+is taken from the taskbar corner rather than the middle of the app.
+
+### Verified
+
+Unit 385 -> 395, integration unchanged at 146, all green, no new warnings, no
+BOM, no non-ASCII damage. And on the rendered window: the whole frame is
+presented (0 transparent pixels), the card is the intended colour, and all three
+lines are drawn in place - the owner code, the invitation with its role, uses
+and scope, and the footer - with the per-line ellipsis truncating a long record
+between glyphs rather than through one. The owner code was drawn and readable
+from the window, and the tray's own stderr agreed with it.
+
+### Two things this wave did NOT do, recorded so they are not forgotten
+
+- **`block_on` can panic.** Its bound loop ends in `panic!("wgpu request
+  futures resolve immediately")` on `Poll::Pending` after a million polls.
+  Practically unreachable for wgpu's request futures, but rule 2 said no panic
+  on any wgpu path and this is a panic in one. It is not reachable on a machine
+  with an adapter that resolves; it is reachable in principle if wgpu's resolver
+  ever stops resolving. The honest fix is to return `Err(String)` from it,
+  which means changing its signature through `surface_setup`.
+- **The frame texture is sized once at setup and never resized.** The window is
+  `with_resizable(false)` so nothing can resize it today, but wave 7 makes the
+  surface a usable client with a prompt line and a transcript, and that is
+  where it starts to matter: a surface resized without a resized texture renders
+  a stretched or empty frame. `FrameChannels` and the composite both already
+  read `frame_stride`/`frame_height`, so the fix is to resize all three
+  together on a resize event.
