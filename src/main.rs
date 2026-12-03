@@ -41,6 +41,12 @@ fn is_valid_repo_slug(slug: &str) -> bool {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = HarnessConfig::default();
     let mut mode = std::env::var("HARNESS_MODE").unwrap_or_else(|_| "standalone".to_string());
+    // The tray flag. Opt-in: the default is OFF, because the server and client
+    // halves must never open a tray and an existing install must see no change.
+    let mut tray = deepseek_harness_rs::tray::tray_requested(
+        &std::env::args().collect::<Vec<String>>(),
+        std::env::var("HARNESS_TRAY").ok().as_deref(),
+    );
 
     let args: Vec<String> = std::env::args().collect();
     // The update repository is read verbatim from the environment and persisted,
@@ -146,6 +152,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--db" if i + 1 < args.len() => {
                 config.db_path = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
+            }
+            "--tray" => {
+                // The tray is opt-in and never on for the headless halves: the
+                // server and client binaries do not even have this arm, so a
+                // stray `--tray` passed to them is simply not a flag they know.
+                tray = true;
             }
             "--update-pin" if i + 1 < args.len() => {
                 // `--update-pin --update` used to swallow the next flag and then
@@ -363,6 +375,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         deepseek_harness_rs::updater::bind_with_retry(addr, std::time::Duration::from_secs(30))
             .await?;
+
+    // The tray runs on its own thread: `#[tokio::main]` owns this one for the life
+    // of the process, and a windowing event loop wants to own the thread it runs
+    // on. It is a detached, non-joined thread - it lives as long as the process.
+    if tray {
+        // Only the standalone binary reaches this line. `harness-server` and
+        // `harness-client` have their own binaries with no such call site, so the
+        // headless halves cannot open a tray however they are launched.
+        let base_url = format!("http://127.0.0.1:{}", config.port);
+        let tray_db = db_for_shutdown.clone().map(std::sync::Arc::new).unwrap_or_else(|| {
+            // Server-only mode has no local database, and a tray that could not
+            // read one would be useless: refuse loudly instead of half-opening.
+            std::sync::Arc::new(HarnessDb::open_in_memory().expect("an in-memory tray db"))
+        });
+        std::thread::spawn(move || {
+            deepseek_harness_rs::tray::run_tray(base_url, tray_db);
+        });
+    }
+
     // `with_connect_info` is what lets the security middleware see the peer
     // address, and the peer address is what decides the harness's outermost trust
     // boundary: loopback is trusted admin, and anything else must hold a real

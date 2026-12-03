@@ -7,6 +7,7 @@ pub mod plugins;
 pub mod remote;
 pub mod skill_router;
 pub mod state;
+pub mod tray;
 pub mod web;
 
 pub mod automation;

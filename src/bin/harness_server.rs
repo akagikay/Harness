@@ -33,6 +33,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--tray" => {
+                // Refused, not silently swallowed: this binary runs headless on
+                // another machine, so it never opens a tray. The refusal is a log
+                // line, because refusing outright would be a new failure mode.
+                eprintln!(
+                    "{}",
+                    deepseek_harness_rs::tray::headless_tray_refusal(
+                        &args,
+                        std::env::var("HARNESS_TRAY").ok().as_deref()
+                    )
+                    .unwrap_or_else(|| "This binary runs headless and never opens a tray.".to_string())
+                );
+            }
             "--host" if i + 1 < args.len() => {
                 config.host = args[i + 1].clone();
                 i += 1;

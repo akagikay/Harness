@@ -3768,3 +3768,81 @@ existed (401, the same message).
 
 379 unit + 145 integration green. The owner door is still API-only in the UI - the tray and wgpu
 surface are the next wave, and that is the wave that decides whether this ships usable.
+---
+
+## Wave 5 - the tray, and a bug only running the binary could find
+
+The tray is the local display channel the design always intended. The owner code is generated on
+this machine and shown over a loopback-only endpoint, so the operator needs a surface at the machine
+that can show it without a terminal.
+
+### The bug: the tray panicked at boot, on a thread nobody was watching
+
+The implementing agent did the work and then left the event loop built with the plain builder,
+explaining in its report that this was a deviation: `with_any_thread` is not on winit 0.30's public
+builder, it lives on `EventLoopBuilderExtWindows`, and getting at it needed a Windows-gated import.
+
+Its reasoning was "the tray thread is not the main thread - which is what we want". **That is
+precisely the condition that panics.** Running the binary:
+
+```
+thread '<unnamed>' panicked at winit-0.30.13/src/platform_impl/windows/event_loop.rs:190:13:
+Initializing the event loop outside of the main thread is a significant cross-platform compatibility
+hazard. If you absolutely need to create an EventLoop on a different thread, you can use the
+`EventLoopBuilderExtWindows::any_thread` function.
+```
+
+A panic on a detached, non-joined thread is the worst failure shape the harness can produce: the
+panic text goes to stderr, the thread dies, and **the server carries on apparently fine with no
+tray at all.** Nothing upstream notices. The agent's own unit tests passed, because they never open
+an event loop - which is exactly what I told it to do, and exactly why there was a hole.
+
+The fix is three lines: `EventLoop::builder()` for the typed builder, `builder.with_any_thread(true)`
+under `#[cfg(windows)]`, then `builder.build()`. The misleading comment above it - "the builder is
+told so explicitly rather than being allowed to panic" - was false and is now true.
+
+Verified after the fix: the process owns a `tray_icon_app` window and a visible
+`Winit Thread Event Target`, stderr is empty, and the server answers normally. Before the fix there
+were no windows at all.
+
+### What is verified, and what is not
+
+**Verified live, from the built binary on this machine's console session:**
+
+- `Shell_NotifyIconGetRect` finds a tray icon registered for our process - uID 2, a 32x48 button at
+  x=1669..1701, y=1032..1080, inside the 1920x1080 notification area. The shell really does hold our
+  icon.
+- The tray thread runs without panicking, the server is unaffected, and killing it cleans up.
+
+**NOT verified, and I want that stated plainly: the menu's click-through.** I could not drive
+Windows 11's notification area synthetically. Right-clicking at the icon's own rect opened the
+Windows *desktop* menu instead of ours; the hidden-icons flyout would not open; and sending
+`WM_RBUTTONUP` directly to the tray window produced no menu (the message window's rect is
+(52,52)-(1492,805), so the client-relative coordinates I computed were wrong anyway). So the tray
+icon exists and the menu is built and its labels are unit-tested, but **no human or automated click
+has yet confirmed the five items appear or that "Generate owner code" works.** That is a gap in
+this wave, not a proof.
+
+### The two gaps the implementing agent flagged itself
+
+1. **The readable listing is not a real Windows toast.** No notification crate was added and none
+   was in the spec's dep list, so `notify` is an `eprintln!`. The native surface is a real winit
+   window (520x360, undecorated, transparent, title set to the count) but with no drawing
+   dependency its **title is the only readable line** - the per-invitation detail is logged, not
+   drawn. So the tray's value at the machine currently rests on the log tail plus a window title.
+2. **Opt-in is wired and the refusal is logged, not proven.** The server and client halves have no
+   tray launch code; the predicate driving that is unit-tested, but I did not run them with `--tray`.
+
+### The shape, for what it is worth
+
+`tray-icon` 0.19 + `winit` 0.30 + `image` with png and no default features. New `src/tray.rs`,
+opt-in via `--tray` / `HARNESS_TRAY=1`, default OFF, never on for the headless halves. The icon is
+32x32 RGBA generated in memory - no asset file. The menu is the five named items with a separator
+before the last. The clipboard goes through `clip` guarded so a failure is never fatal. Quit calls
+`std::process::exit(0)` because exiting only the winit loop would leave the tokio runtime alive.
+
+385 unit + 146 integration green, no new warnings, diff carries zero non-ASCII characters. Builds
+all targets.
+
+**This wave is not shippable as a usable feature** - the click-through and the readable listing are
+both unproven, and the wgpu surface is not built. It is a correct, compiling start.

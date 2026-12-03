@@ -39,6 +39,15 @@ rand = "0.8"
 # recommendation for password storage; pure Rust, no new native toolchain.
 argon2 = "0.5"
 
+# The system tray and the native surface it opens (wave 5). The tray is the LOCAL
+# display channel for the owner code and the live invitations: the code is
+# generated on this machine and shown over a loopback-only endpoint, so the
+# operator needs a way to see it without a terminal. Opt-in per binary - the
+# server and client halves never open one.
+tray-icon = "0.19"
+winit = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

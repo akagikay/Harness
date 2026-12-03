@@ -13725,3 +13725,47 @@ async fn test_reference_tokens_are_bounded_and_use_limited() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// The tray is opt-in, and the standalone binary's config path never enables it.
+///
+/// The tray is the LOCAL display channel for the owner code, so it lives on the
+/// one binary that is meant to sit at the machine with a console session. This
+/// asserts the flag parse and nothing else: opening a window inside `cargo test`
+/// would hang the suite, so no tray, no winit loop and no icon are created here.
+#[test]
+fn test_the_tray_is_off_by_default_for_the_standalone_config_path() {
+    use deepseek_harness_rs::tray::tray_requested;
+
+    // A standalone configuration, exactly as the binary parses it.
+    let standalone: Vec<String> = vec![
+        "harness".to_string(),
+        "--mode".to_string(),
+        "standalone".to_string(),
+        "--port".to_string(),
+        "8080".to_string(),
+    ];
+    assert!(
+        !tray_requested(&standalone, None),
+        "an existing install with no tray flag must see no behaviour change"
+    );
+    // Without the env fallback either.
+    assert!(
+        !tray_requested(&standalone, Some("0")),
+        "HARNESS_TRAY=0 is still off"
+    );
+
+    // `--tray` turns it on for the standalone binary...
+    let with_flag: Vec<String> = vec!["harness".to_string(), "--tray".to_string()];
+    assert!(tray_requested(&with_flag, None), "--tray enables the tray");
+
+    // ...and `HARNESS_TRAY=1` is the documented env fallback.
+    assert!(tray_requested(&standalone, Some("1")));
+
+    // Every other flag is inert, including the one a mis-read would have
+    // confused with this feature.
+    let sandbox: Vec<String> = vec!["harness".to_string(), "--sandbox".to_string()];
+    assert!(
+        !tray_requested(&sandbox, None),
+        "an unrelated flag must not open a tray"
+    );
+}
