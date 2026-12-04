@@ -4238,3 +4238,43 @@ refused request says so rather than spinning.
   record of it still stands.
 - **Still no clipboard paste** into the prompt line (no Ctrl+A/Ctrl+V), and the window
   opens at 520x360 - a conversation-sized default with the operator able to resize.
+
+---
+
+## v1.5.4 published, with the native surface as the local client
+
+Six waves shipped, each verified live rather than only in tests: the owner code as a
+locally generated single-use bootstrap credential, reference tokens as a bounded
+invitation with a live anti-escalation cap, per-account server scope, the tray, the wgpu
+surface that draws the credentials listing, and the surface as the local client the
+operator runs the harness in. The web UI is left as the remote path, which is what the
+instruction was.
+
+### The gate, in the order it has to run
+
+1. `cargo test`: 428 unit + 146 integration green.
+2. Part B of `tools/prerelease-check.ps1` against the RELEASE binary, on port 8711:
+   **90 passed, 0 failed, exit 0**, across all eleven sections including the owner door
+   (I) and the reference-token cap proven live (J).
+3. Part A in a real browser on the release binary: zero console errors, `loadConfig`,
+   `renderContextBudget` and `initCombobox` all functions, `currentConfig` an object, and
+   the shell actually rendered - projects, conversations, the context budget
+   `0 / ~128.0k`, the prompt, the skill chips and "No model configured - add a provider
+   in Settings to start."
+4. `tools/release.ps1 -Version 1.5.4`, which version-gated all three binaries to 1.5.4
+   and self-verified the LF-only, hash-first SHA256SUMS.
+5. The published assets re-checked against GitHub's own digests: all three binaries match,
+   and every line of the PUBLISHED SHA256SUMS agrees with GitHub's digest for that asset -
+   which is the path the auto-updater actually walks.
+
+`v1.5.4` is Latest; the previous Latest was v1.5.3.
+
+### One thing the release build exposed that the dev build did not
+
+`cargo build --release` warns `unused dependency image` (Cargo.toml:49). `tray-icon`'s
+`Icon::from_rgba` takes the bytes, and the tray's own icon is drawn by hand into a
+`Vec<u8>`, so nothing needs the `image` crate to build an icon; the dependency is left
+over from wave 5's first shape. It is a warning, not an error, and removing a dependency
+after a release is cut is its own risk, so it is recorded here rather than folded into
+the release commit: the next change that touches `Cargo.toml` should drop it and confirm
+the build is still clean.
