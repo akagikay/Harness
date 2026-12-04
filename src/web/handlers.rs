@@ -869,6 +869,14 @@ pub fn spawn_session_turn(
             // auto-title. A `continue` for a queued prompt cannot resurrect it.
             let turn_is_first = is_first_turn;
             is_first_turn = false;
+            // THE DEFINITIONS, mirrored before the turn reads them. A subagent
+            // definition's model/provider/effort/`read_only` come from the
+            // config row, but its standing instructions come from the session's
+            // swarm board - so the board has to carry them by the time
+            // `invoke_subagent` runs. Mirroring here (once per turn, including
+            // for a queued prompt that drains later) is what makes a definition
+            // survive a restart: see `AppState::sync_subagent_definitions_into_board`.
+            state.sync_subagent_definitions_into_board(&session_id).await;
             let config = { state.config.read().await.clone() };
             let (session_server_id, session_orch_mode, sess_model, sess_provider, sess_effort) = {
                 let lock = state.sessions.read().await;
@@ -3289,6 +3297,466 @@ pub async fn activate_provider(
     } else {
         Err(ApiError::from((StatusCode::NOT_FOUND, "Provider not found".to_string())))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Install-wide providers: added in ONE call, with a FRESH key (wave 8F)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS IS NOT `POST /api/config`
+//
+// `GET /api/config` answers a stored key as the literal redaction marker
+// `__harness_redacted__`, and `POST /api/config` IGNORES an incoming top-level
+// `api_base` on purpose (see `merge_config_update`). A read-modify-write of
+// that shape therefore stores the REDACTED STRING as the credential, which
+// cost an hour of live verification and ended in a confusing 401 on every
+// later turn. It is the single most expensive trap in this repo.
+//
+// So the provider surface follows the shape the three `/api/accounts/:id/
+// provider` routes already proved: `GET` answers NO key field at all - not a
+// redacted one - and `POST` requires a fresh key and refuses the marker BY
+// NAME with a 400. There is nothing to send back, so there is nothing to
+// spring.
+//
+// THE STORE IS `HarnessConfig.custom_providers`, NOT A NEW TABLE, and that is
+// a decision rather than a default. `resolve_provider_credentials` reads that
+// list and nothing else, so a row written here is selectable by its id on the
+// next turn with no loader, no second store and no reconciliation step to
+// forget. `HarnessDb::save_config` splits every credential out through
+// `SecretsBlob::extract_secrets` and encrypts the blob with the master key
+// into `app_secrets`, so the key is encrypted at rest by the same machinery
+// the account providers use - the raw database file holds ciphertext and an
+// EMPTY `api_key` field in `config_json`, never the credential.
+
+/// `POST /api/providers` - the body. The key is REQUIRED and ALWAYS fresh.
+#[derive(Deserialize)]
+pub struct AddProviderRequest {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub api_base: String,
+    pub api_key: String,
+    pub default_model: String,
+    /// Defaults to true. A disabled row is stored but never selected.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// The key-free JSON view of a provider. One field, written by hand, and the
+/// field that must never appear in it is the key.
+fn provider_json(p: &CustomProvider) -> serde_json::Value {
+    let s = p.summary();
+    serde_json::json!({
+        "id": s.id,
+        "name": s.name,
+        "api_base": s.api_base,
+        "default_model": s.default_model,
+        "is_active": s.is_active,
+        "enabled": s.enabled,
+        "usable": s.usable,
+    })
+}
+
+/// `GET /api/providers` - the install-wide provider list, with NO key field.
+///
+/// Not a secrets read, so it is not gated at `ReadSecrets`: what it answers is
+/// ids, names, bases, models and booleans. A caller who wants the credential
+/// cannot get it here, which is the whole point.
+pub async fn list_providers(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let conf = state.config.read().await;
+    let providers: Vec<serde_json::Value> =
+        conf.custom_providers.iter().map(provider_json).collect();
+    Json(serde_json::json!({
+        "providers": providers,
+        // `has_provider` mirrors the account route's shape: the question a
+        // client actually asks, answered without a key to round-trip.
+        "active": conf.provider.trim(),
+    }))
+}
+
+/// `GET /api/providers/:id` - one provider, still with NO key field.
+pub async fn get_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let conf = state.config.read().await;
+    let found = conf
+        .custom_providers
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+        .ok_or_else(|| {
+            ApiError::from((
+                StatusCode::NOT_FOUND,
+                format!("No such provider '{}'.", id.trim()),
+            ))
+        })?;
+    Ok(Json(provider_json(found)))
+}
+
+/// `POST /api/providers` - add an install-wide provider in ONE call.
+///
+/// The key is ALWAYS required and ALWAYS fresh. `GET` never returns one to
+/// send back, so a caller who wants to change only the model re-sends the key
+/// - or uses `POST /api/providers/active`, which changes the model without
+/// touching the credential at all.
+///
+/// ADDITIVE ONLY. A row whose id is already stored is refused with a 409
+/// rather than overwritten, because overwriting is the exfiltration shape:
+/// re-pointing an EXISTING provider's base at an attacker's endpoint would
+/// ship the stored bearer to them on the next turn, which is exactly the hole
+/// `merge_config_update` closes for the whole-config snapshot.
+pub async fn add_provider(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<AddProviderRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let id = payload.id.trim().to_string();
+    let base = payload.api_base.trim().to_string();
+    let model = payload.default_model.trim().to_string();
+    let name = if payload.name.trim().is_empty() {
+        id.clone()
+    } else {
+        payload.name.trim().to_string()
+    };
+
+    // Validation runs BEFORE anything is written, and the marker refusal names
+    // the marker: the caller learns what they did instead of meeting a 401
+    // three turns later.
+    crate::config::validate_provider_input(&id, &base, &payload.api_key, &model)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+    {
+        let mut conf = state.config.write().await;
+        if conf
+            .custom_providers
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case(&id))
+        {
+            return Err(ApiError::from((
+                StatusCode::CONFLICT,
+                format!(
+                    "A provider with id '{}' already exists. Adding is additive: \
+                     this route never re-points or overwrites a stored provider, \
+                     so a stored credential cannot be replaced by a request that \
+                     never presented one. Delete it first if it is wrong.",
+                    id
+                ),
+            )));
+        }
+        conf.custom_providers.push(CustomProvider {
+            id: id.clone(),
+            name: name.clone(),
+            api_base: base.clone(),
+            api_key: payload.api_key.trim().to_string(),
+            default_model: model.clone(),
+            // Never active on arrival: adding a provider is not the same act as
+            // choosing it, and the choice stays an explicit `POST
+            // /api/providers/active`.
+            is_active: false,
+            enabled: payload.enabled.unwrap_or(true),
+        });
+    }
+    state.bump_config_revision().await;
+    state.persist_config().await;
+
+    // Naming the provider, never the key: the audit trail records that a
+    // credential was stored, not what it was.
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "provider_added",
+        &id,
+        &format!("api_base={}, model={}", base, model),
+    );
+
+    let stored = state
+        .config
+        .read()
+        .await
+        .custom_providers
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(&id))
+        .cloned();
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "status": "added",
+            "provider": stored.as_ref().map(provider_json).unwrap_or(serde_json::Value::Null),
+        })),
+    ))
+}
+
+/// `DELETE /api/providers/:id` - remove it.
+///
+/// If the removed row was the install-wide selection, the selection is cleared
+/// with it: leaving `config.provider` pointing at a provider that no longer
+/// exists would resolve to nothing on the next turn, and clearing it restores
+/// the fallback the same way a deleted account provider does.
+pub async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let wanted = id.trim().to_string();
+    let removed = {
+        let mut conf = state.config.write().await;
+        let before = conf.custom_providers.len();
+        conf.custom_providers.retain(|p| !p.id.eq_ignore_ascii_case(&wanted));
+        let removed = conf.custom_providers.len() != before;
+        if removed && conf.provider.eq_ignore_ascii_case(&wanted) {
+            conf.provider.clear();
+            conf.api_base.clear();
+            conf.api_key.clear();
+            for p in conf.custom_providers.iter_mut() {
+                p.is_active = false;
+            }
+        }
+        removed
+    };
+    if !removed {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("No such provider '{}'.", wanted),
+        )));
+    }
+    state.bump_config_revision().await;
+    state.persist_config().await;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "provider_deleted",
+        &wanted,
+        "",
+    );
+    Ok(Json(serde_json::json!({ "status": "deleted", "id": wanted })))
+}
+
+// ---------------------------------------------------------------------------
+// Subagent definitions (wave 8F)
+// ---------------------------------------------------------------------------
+//
+// THE STORE IS `HarnessConfig.orchestrator.subagent_profiles`, and that is a
+// decision, not a default. Two stores were on the table: the config, or a new
+// database table. The config wins on one property that decides it - the spawn
+// path (`resolve_subagent_profile`, and the "Configured Subagent Types" block
+// of the orchestrator prompt) reads EXACTLY that list and nothing else. A
+// definition written there is spawnable by name the moment it is stored, with
+// no loader and no second store to reconcile; a definition in a table would
+// need something to copy it into the config before anything could use it, and
+// a definition that is spawnable only after that copy runs is a definition
+// that is silently unspawnable whenever the copy is skipped.
+//
+// The cost - a whole-config write for a list - is the cost every settings
+// change already pays, and definitions are a handful of rows.
+//
+// WHAT A DEFINITION MAY AND MAY NOT CARRY, and why:
+//
+// * `read_only` narrows the child's toolset. It is the ONLY toolset control
+//   there is, on purpose: there is deliberately no `tools` field, because a
+//   definition that could name a tool would be a privilege escalation written
+//   as configuration, and the file it lands in is writable by anything that
+//   can reach this API. A child's effective toolset is the intersection of
+//   the spawning session's toolset and this flag - never wider than the
+//   session that spawned it.
+// * `system_prompt` is delivered through the session's swarm board, not
+//   stored for its own sake (see `AppState::sync_subagent_definitions_into_board`).
+
+/// `POST /api/subagents` - define (or replace) a subagent definition.
+#[derive(Deserialize)]
+pub struct SaveSubagentRequest {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub thinking_effort: String,
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub system_prompt: String,
+}
+
+/// `GET /api/subagents` - the definitions, as they are stored.
+pub async fn list_subagents(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let conf = state.config.read().await;
+    let definitions: Vec<serde_json::Value> = conf
+        .orchestrator
+        .subagent_profiles
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "provider_id": p.provider_id,
+                "model": p.model,
+                "thinking_effort": p.thinking_effort,
+                "server_id": p.server_id,
+                "read_only": p.read_only,
+                "system_prompt": p.system_prompt,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "subagents": definitions,
+        "mode": conf.orchestrator.subagent_mode,
+    }))
+}
+
+/// `POST /api/subagents` - define one, persisted.
+pub async fn save_subagent(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<SaveSubagentRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = payload.id.trim().to_string();
+    let name = payload.name.trim().to_string();
+    crate::config::validate_subagent_definition_input(&id, &name)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+    let effort = {
+        let e = payload.thinking_effort.trim().to_ascii_lowercase();
+        if e.is_empty() {
+            "medium".to_string()
+        } else if crate::config::REASONING_LEVELS.contains(&e.as_str()) {
+            e
+        } else {
+            return Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "thinking_effort must be one of {:?}, got '{}'.",
+                    crate::config::REASONING_LEVELS, e
+                ),
+            )));
+        }
+    };
+
+    let stored = {
+        let mut conf = state.config.write().await;
+        let profiles = &mut conf.orchestrator.subagent_profiles;
+        match profiles.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&id)) {
+            Some(p) => {
+                p.name = name.clone();
+                p.description = payload.description.trim().to_string();
+                p.provider_id = payload.provider_id.trim().to_string();
+                p.model = payload.model.trim().to_string();
+                p.thinking_effort = effort.clone();
+                p.server_id = payload.server_id.trim().to_string();
+                p.read_only = payload.read_only.unwrap_or(p.read_only);
+                p.system_prompt = payload.system_prompt.trim().to_string();
+            }
+            None => profiles.push(crate::config::SubagentProfileConfig {
+                id: id.clone(),
+                name: name.clone(),
+                description: payload.description.trim().to_string(),
+                provider_id: payload.provider_id.trim().to_string(),
+                model: payload.model.trim().to_string(),
+                thinking_effort: effort.clone(),
+                server_id: payload.server_id.trim().to_string(),
+                read_only: payload.read_only.unwrap_or(false),
+                system_prompt: payload.system_prompt.trim().to_string(),
+            }),
+        }
+        // A definition is only spawnable while the orchestrator is in MULTI
+        // mode: `resolve_subagent_profile` returns `None` in single mode, so a
+        // profile written there would be stored and never used. Rather than
+        // store a definition that cannot fire, the mode is set and the
+        // response says so.
+        let mut mode_changed = false;
+        if !conf
+            .orchestrator
+            .subagent_mode
+            .eq_ignore_ascii_case("multi")
+        {
+            conf.orchestrator.subagent_mode = "multi".to_string();
+            mode_changed = true;
+        }
+        let stored = conf
+            .orchestrator
+            .subagent_profiles
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&id))
+            .cloned();
+        (stored, mode_changed)
+    };
+
+    state.bump_config_revision().await;
+    state.persist_config().await;
+    // Live for a turn that is already running, not only for the next one.
+    state.sync_subagent_definitions_everywhere().await;
+
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "subagent_defined",
+        &id,
+        &format!(
+            "model={}, provider={}, read_only={}",
+            stored.0.as_ref().map(|p| p.model.as_str()).unwrap_or(""),
+            stored.0.as_ref().map(|p| p.provider_id.as_str()).unwrap_or(""),
+            stored.0.as_ref().map(|p| p.read_only).unwrap_or(false),
+        ),
+    );
+
+    let p = stored.0.as_ref();
+    Ok(Json(serde_json::json!({
+        "status": "saved",
+        "subagent": {
+            "id": p.map(|p| p.id.clone()).unwrap_or_default(),
+            "name": p.map(|p| p.name.clone()).unwrap_or_default(),
+            "description": p.map(|p| p.description.clone()).unwrap_or_default(),
+            "provider_id": p.map(|p| p.provider_id.clone()).unwrap_or_default(),
+            "model": p.map(|p| p.model.clone()).unwrap_or_default(),
+            "thinking_effort": p.map(|p| p.thinking_effort.clone()).unwrap_or_default(),
+            "server_id": p.map(|p| p.server_id.clone()).unwrap_or_default(),
+            "read_only": p.map(|p| p.read_only).unwrap_or(false),
+            "system_prompt": p.map(|p| p.system_prompt.clone()).unwrap_or_default(),
+        },
+        // Disclosed rather than buried: the mode is what makes the definition
+        // spawnable, and a caller deserves to know it moved.
+        "subagent_mode": "multi",
+        "subagent_mode_changed": stored.1,
+    })))
+}
+
+/// `DELETE /api/subagents/:id` - forget a definition.
+pub async fn delete_subagent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let wanted = id.trim().to_string();
+    let removed = {
+        let mut conf = state.config.write().await;
+        let before = conf.orchestrator.subagent_profiles.len();
+        conf.orchestrator
+            .subagent_profiles
+            .retain(|p| !p.id.eq_ignore_ascii_case(&wanted));
+        conf.orchestrator.subagent_profiles.len() != before
+    };
+    if !removed {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("No such subagent definition '{}'.", wanted),
+        )));
+    }
+    state.bump_config_revision().await;
+    state.persist_config().await;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "subagent_deleted",
+        &wanted,
+        "",
+    );
+    Ok(Json(serde_json::json!({ "status": "deleted", "id": wanted })))
 }
 
 #[derive(Serialize)]

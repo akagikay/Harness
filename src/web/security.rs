@@ -547,6 +547,18 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/update/status" => Some(View),
         "/api/update/apply" => Some(ManageSettings),
         "/api/providers/active" => Some(ManageSettings),
+        // The install-wide provider surface (wave 8F).
+        //
+        // READING is `View`, not `ReadSecrets`: `GET /api/providers` answers no
+        // key field at all - not a redacted one - so what it returns is ids,
+        // names, bases, models and booleans. Gating a key-free listing at a
+        // secrets capability would be a lie about what the route does.
+        //
+        // WRITING is `ManageSettings`, the same capability as
+        // `POST /api/providers/active` and `POST /api/config`, because adding a
+        // provider is the same class of act as choosing one: it decides where
+        // the user's data goes next. An Operator or a Viewer may not do it.
+        "/api/providers" => Some(if read { View } else { ManageSettings }),
         "/api/models/remote" => Some(ManageSettings),
         "/api/automations" if !read => Some(ManageAutomations),
         // `/api/automation/logs` (singular) is deliberately NOT here: it is a
@@ -642,6 +654,30 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     }
     if path.starts_with("/api/accounts/") {
         return Some(ManageAccounts);
+    }
+    // `GET|DELETE /api/providers/:id`. The `active` route is matched by an EXACT
+    // arm above and never reaches here; everything else under this prefix is a
+    // single provider row, and reading one is a key-free listing while writing
+    // one is settings authority.
+    if path.starts_with("/api/providers/") {
+        return Some(if read { View } else { ManageSettings });
+    }
+    // Subagent DEFINITIONS (wave 8F). `ManageTools`, not `View`: defining a
+    // subagent is creating a standing configuration that an agent will run
+    // under, which is the same class of act as registering a custom tool -
+    // and a Viewer may not create tools, so a Viewer may not create the
+    // standing agent configuration either.
+    //
+    // NOTE what is NOT here and cannot be: there is no `tools` field on a
+    // definition. A definition narrows a child's toolset with `read_only`; it
+    // can never widen one beyond the toolset of the session that spawns it.
+    // That intersection is the bound, and it is why this route can sit at
+    // `ManageTools` rather than at an admin capability.
+    if path == "/api/subagents" {
+        return Some(if read { View } else { ManageTools });
+    }
+    if path.starts_with("/api/subagents/") {
+        return Some(ManageTools);
     }
     // Managing your OWN API keys is not account administration: every role does
     // it. Gating revoke at `ManageAccounts` would make a scoped key revocable
@@ -1251,6 +1287,95 @@ mod capability_tests {
         for path in ["/", "/static/app.js", "/static/style.css", "/favicon.ico"] {
             assert_eq!(get(path), None, "{path} is not an API route");
         }
+    }
+
+    /// Every route wave 8F added is NAMED here (wave 8F, Part 4).
+    ///
+    /// Deny-by-default means an unnamed route resolves to `View` on a read and
+    /// `ManageSettings` on a write - so an unnamed route is not *open*, but it
+    /// is also not *decided*, and "decided by whatever the fallback happens to
+    /// say" is the failure mode this table exists to prevent. These assertions
+    /// are the decision, written down.
+    #[test]
+    fn every_wave_8f_route_names_its_capability() {
+        // Reading a provider is a key-FREE listing, so it is not a secrets read.
+        assert_eq!(get("/api/providers"), Some(Capability::View));
+        assert_eq!(get("/api/providers/nvidia"), Some(Capability::View));
+        // Writing one decides where the user's data goes next, so it is the
+        // same capability as choosing one.
+        assert_eq!(post("/api/providers"), Some(Capability::ManageSettings));
+        assert_eq!(
+            route_capability(&axum::http::Method::DELETE, "/api/providers/nvidia"),
+            Some(Capability::ManageSettings)
+        );
+        // Unchanged by this wave, and asserted so a refactor cannot move it.
+        assert_eq!(post("/api/providers/active"), Some(Capability::ManageSettings));
+
+        // Subagent definitions are a standing agent configuration, so they sit
+        // with tool creation rather than with running an agent.
+        assert_eq!(get("/api/subagents"), Some(Capability::View));
+        assert_eq!(post("/api/subagents"), Some(Capability::ManageTools));
+        assert_eq!(
+            route_capability(&axum::http::Method::DELETE, "/api/subagents/research"),
+            Some(Capability::ManageTools)
+        );
+        // The live-subagent routes under a session are UNCHANGED: they belong to
+        // the session, not to the install.
+        assert_eq!(
+            post("/api/sessions/s1/subagents/sub_1/stop"),
+            Some(Capability::RunAgent)
+        );
+    }
+
+    /// The wave 8F capability answer, as a test (Part 4).
+    ///
+    /// THE QUESTION: may the agent's own model loop be the caller of these
+    /// routes? THE ANSWER THIS TEST PINS: a caller must hold an ADMIN-level
+    /// capability, and the two roles that run agents - Operator and Viewer -
+    /// do not, so the loop cannot reach them through any account credential.
+    /// What it CAN do is drive a generic tool at the loopback API, and that
+    /// request presents no credential and resolves to `LocalTrusted`; that is
+    /// the pre-existing trust rule, it applies to `POST /api/config` today,
+    /// and this wave neither widens nor narrows it. The harness's own
+    /// `web_fetch` tool refuses loopback, link-local and private addresses by
+    /// default, so the HTTP tool the model is given cannot reach this API.
+    ///
+    /// If this test ever fails, one of those three statements has become false.
+    #[test]
+    fn the_model_loop_cannot_reach_the_wave_8f_routes_through_an_account() {
+        // An Operator runs agents but may not administer the install.
+        assert!(
+            !AccountRole::Operator.has(Capability::ManageSettings),
+            "an operator must not be able to add a provider"
+        );
+        assert!(
+            !AccountRole::Viewer.has(Capability::ManageTools),
+            "a viewer must not be able to define a subagent"
+        );
+        assert_eq!(AccountRole::Viewer.capabilities().len(), 1);
+        // An admin may, and that is the whole of the grant.
+        assert!(AccountRole::Admin.has(Capability::ManageSettings));
+        assert!(AccountRole::Admin.has(Capability::ManageTools));
+        // A scoped key holds EXACTLY its scopes, so a key minted without
+        // `manage_settings` cannot add a provider even on an admin account.
+        let scoped = Principal::ApiKey {
+            account_id: "a1".to_string(),
+            username: "op".to_string(),
+            role: AccountRole::Admin,
+            scopes: vec![Capability::View, Capability::RunAgent],
+            key_name: "k".to_string(),
+            server_scope: vec![],
+        };
+        assert!(
+            !scoped.can(Capability::ManageSettings),
+            "a key holds exactly its scopes, and `manage_settings` is not one of them"
+        );
+        assert!(
+            !scoped.can(Capability::ManageTools),
+            "a key holds exactly its scopes, and `manage_tools` is not one of them"
+        );
+        // And a credential-less REMOTE caller holds nothing at all.
+        assert!(!Principal::Anonymous.can(Capability::ManageSettings));
     }
 
     /// Resolving an unknown credential must produce NO capabilities, not the

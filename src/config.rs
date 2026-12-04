@@ -416,6 +416,128 @@ pub fn validate_account_provider_input(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// An install-wide provider, as the API is allowed to describe it (wave 8F)
+// ---------------------------------------------------------------------------
+
+/// The API-shaped view of an install-wide `CustomProvider`. **No key field at
+/// all** - the same rule, and the same reason, as [`AccountProviderSummary`].
+///
+/// `GET /api/config` answers a stored key as the literal redaction marker
+/// [`crate::secret_redaction::SECRET_REDACTED`], and a client that reads, edits
+/// and posts that shape back stores the MARKER as the credential. A redacted
+/// value is a value: to a client that round-trips it, it is indistinguishable
+/// from a real one. So this view carries no key field, redacted or otherwise,
+/// and [`validate_provider_input`] therefore requires a fresh key on every
+/// write - there is nothing to send back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSummary {
+    pub id: String,
+    pub name: String,
+    pub api_base: String,
+    pub default_model: String,
+    pub is_active: bool,
+    pub enabled: bool,
+    /// True when this row can actually serve a turn (see
+    /// [`CustomProvider::is_usable`]). False means the turn falls back rather
+    /// than being sent to an endpoint that can only answer 401.
+    pub usable: bool,
+}
+
+impl CustomProvider {
+    /// The key-free view an API may answer with.
+    pub fn summary(&self) -> ProviderSummary {
+        ProviderSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            api_base: self.api_base.clone(),
+            default_model: self.default_model.clone(),
+            is_active: self.is_active,
+            enabled: self.enabled,
+            usable: self.is_usable(),
+        }
+    }
+
+    /// True when this row can actually be used for a turn.
+    ///
+    /// The install-wide twin of [`AccountProvider::is_usable`], and it answers
+    /// the same question for the same reason: a row with a base and no key
+    /// cannot authenticate anything, so treating it as "the provider" would
+    /// route the turn to an endpoint that can only 401. Falling through to the
+    /// next candidate is the only outcome that keeps the turn working, which is
+    /// what [`HarnessConfig::resolve_provider_credentials`] does with it.
+    ///
+    /// A LOCAL endpoint is exempt from the key rule, exactly as
+    /// [`SecretsBlob::extract_secrets`] is: Ollama and vLLM accept any
+    /// placeholder and have no credential to protect.
+    pub fn is_usable(&self) -> bool {
+        !self.api_base.trim().is_empty()
+            && (!self.api_key.trim().is_empty() || is_local_provider_endpoint(&self.api_base))
+    }
+}
+
+/// Validate an install-wide provider before it is stored.
+///
+/// The credential MUST be fresh and MUST NOT be the redaction marker, which is
+/// refused BY NAME so the caller learns what they did instead of discovering a
+/// 401 three turns later. The length floor is the same one
+/// [`validate_account_provider_input`] applies, for the same reason: a
+/// trivially short key is almost always a paste accident, and the only symptom
+/// of storing one is a confusing 401 on every later turn.
+///
+/// A LOCAL endpoint is exempt from the length rule, and a local endpoint with
+/// an empty key is accepted outright - there is no credential to protect.
+pub fn validate_provider_input(
+    id: &str,
+    api_base: &str,
+    api_key: &str,
+    default_model: &str,
+) -> Result<(), String> {
+    let id = id.trim();
+    let base = api_base.trim();
+    let key = api_key.trim();
+    let model = default_model.trim();
+    if id.is_empty() {
+        return Err("id is required for a provider.".to_string());
+    }
+    if base.is_empty() {
+        return Err("api_base is required for a provider.".to_string());
+    }
+    if model.is_empty() {
+        return Err("default_model is required for a provider.".to_string());
+    }
+    if is_redaction_marker(key) {
+        return Err(format!(
+            "api_key was the redaction marker {}, which is not a credential. \
+             Send the real key. There is no way to read a stored key back: \
+             GET /api/providers answers no key field at all.",
+            crate::secret_redaction::SECRET_REDACTED
+        ));
+    }
+    // A local endpoint has no credential to protect (Ollama/vLLM accept any
+    // placeholder), so an empty key is legitimate there and a short one is not
+    // a mistake worth refusing.
+    if key.is_empty() && !is_local_provider_endpoint(base) {
+        return Err(
+            "api_key is required for a non-local provider: a base with no key can \
+             only answer 401, and the turn would fall back to the install-wide \
+             provider instead of using this one."
+                .to_string(),
+        );
+    }
+    if !key.is_empty()
+        && key.chars().count() < MIN_ACCOUNT_PROVIDER_KEY_LEN
+        && !is_local_provider_endpoint(base)
+    {
+        return Err(format!(
+            "api_key is too short to be a credential ({} characters; {} is the minimum).",
+            key.chars().count(),
+            MIN_ACCOUNT_PROVIDER_KEY_LEN
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerNodeConfig {
     pub id: String,
@@ -462,6 +584,16 @@ pub struct SubagentProfileConfig {
     pub thinking_effort: String,
     pub server_id: String,
     pub read_only: bool,
+    /// The standing instructions this subagent type carries. Empty for the
+    /// shipped profiles, which are described by `description` alone.
+    ///
+    /// This is applied to the SPAWN, not stored for its own sake: a definition
+    /// is materialised into the session's swarm board as a `(member specialist)`
+    /// tag whose `specialty` is this text, and `invoke_subagent` prepends
+    /// `Specialty Instructions: ...` from that tag to the child's prompt. See
+    /// `AppState::sync_subagent_definitions_into_board`.
+    #[serde(default)]
+    pub system_prompt: String,
 }
 
 impl Default for SubagentProfileConfig {
@@ -475,8 +607,41 @@ impl Default for SubagentProfileConfig {
             thinking_effort: "medium".to_string(),
             server_id: "local".to_string(),
             read_only: false,
+            system_prompt: String::new(),
         }
     }
+}
+
+/// Validate a subagent definition before it is stored.
+///
+/// The id is the name a spawn uses (`invoke_subagent{specialist:"<id>"}` and
+/// the role match), so it must be present and must not collide with a reserved
+/// id. There is deliberately NO `tools` field: a definition may narrow a
+/// subagent's toolset with `read_only`, and it may never widen one beyond the
+/// toolset of the session that spawns it. A definition that could grant a tool
+/// would be a privilege escalation by configuration file, and the file is
+/// writable by anything that can reach the API.
+pub fn validate_subagent_definition_input(id: &str, name: &str) -> Result<(), String> {
+    let id = id.trim();
+    let name = name.trim();
+    if id.is_empty() {
+        return Err("id (the name a spawn uses) is required for a subagent definition.".to_string());
+    }
+    if id.chars().count() > 64 {
+        return Err("id is too long (64 characters is the maximum).".to_string());
+    }
+    if id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':' || c == '.')) {
+        return Err(
+            "id may contain only letters, digits, '-', '_' and '.'. It is matched \
+             case-insensitively against `specialist` and `role` at spawn time, so \
+             anything else makes two definitions indistinguishable."
+                .to_string(),
+        );
+    }
+    if name.is_empty() {
+        return Err("name is required for a subagent definition.".to_string());
+    }
+    Ok(())
 }
 
 pub fn default_subagent_mode() -> String {
@@ -494,6 +659,7 @@ pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
             thinking_effort: "medium".to_string(),
             server_id: "local".to_string(),
             read_only: true,
+            system_prompt: String::new(),
         },
         SubagentProfileConfig {
             id: "coding".to_string(),
@@ -504,6 +670,7 @@ pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
             thinking_effort: "high".to_string(),
             server_id: "local".to_string(),
             read_only: false,
+            system_prompt: String::new(),
         },
         SubagentProfileConfig {
             id: "reviewer".to_string(),
@@ -514,6 +681,7 @@ pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
             thinking_effort: "high".to_string(),
             server_id: "local".to_string(),
             read_only: true,
+            system_prompt: String::new(),
         },
     ]
 }
@@ -1450,9 +1618,18 @@ impl HarnessConfig {
         let hint = self.effective_provider_hint(provider_hint);
 
         // 1. A hint that names an install-wide provider.
+        //
+        // `is_usable` is NOT redundant here even though step 3 repeats it: this
+        // arm is the one that answers an explicit request, and without it a row
+        // with a base and no key would be returned for a hint that named it -
+        // the turn would then be sent to an endpoint that can only answer 401,
+        // with the working provider two steps further down. Skipping the
+        // unusable row and continuing to steps 2-4 is the fallback the spec
+        // asks for: an unusable row falls back, it does not error the turn.
         if let Some(hint) = hint {
             if let Some(p) = self.custom_providers.iter().find(|p| {
                 p.enabled
+                    && p.is_usable()
                     && (p.id.eq_ignore_ascii_case(hint) || p.name.eq_ignore_ascii_case(hint))
             }) {
                 return (p.id.clone(), p.api_base.clone(), p.api_key.clone());

@@ -1418,15 +1418,116 @@ if !saved_conf.onboarded {
     }
 
     /// Get or lazily create a `SwarmBoard` for `session_id`.
+    ///
+    /// A board that is created HERE is mirrored with the persisted subagent
+    /// definitions before it is handed back, so a board that did not exist
+    /// when the definition was saved still carries them. The mirror runs after
+    /// the map lock is released: the helper takes board locks of its own, and
+    /// holding this one across them is how a lock order gets invented.
     pub async fn get_or_create_swarm(&self, session_id: &str) -> SwarmBoard {
         if let Some(board) = self.get_session_swarm(session_id).await {
             return board;
         }
-        let mut boards = self.swarm_boards.write().await;
-        boards
-            .entry(session_id.to_string())
-            .or_insert_with(SwarmBoard::new)
-            .clone()
+        let (board, created) = {
+            let mut boards = self.swarm_boards.write().await;
+            let created = !boards.contains_key(session_id);
+            let board = boards
+                .entry(session_id.to_string())
+                .or_insert_with(SwarmBoard::new)
+                .clone();
+            (board, created)
+        };
+        if created {
+            self.mirror_subagent_definitions(&board).await;
+        }
+        board
+    }
+
+    /// Copy the persisted subagent definitions that carry standing
+    /// instructions into one board. Returns how many were mirrored.
+    ///
+    /// The two halves of [`Self::sync_subagent_definitions_into_board`], split
+    /// so that board CREATION can mirror without routing back through the
+    /// public method - which would recurse.
+    async fn mirror_subagent_definitions(&self, board: &SwarmBoard) -> usize {
+        let definitions = {
+            let conf = match self.config.try_read() {
+                Ok(c) => c,
+                // A writer holds the lock. Skipping ONE mirror is harmless:
+                // the next turn re-reads, and a stale board is a missing
+                // prefix, never a wrong one.
+                Err(_) => return 0,
+            };
+            conf.orchestrator
+                .subagent_profiles
+                .iter()
+                .filter(|p| !p.system_prompt.trim().is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut synced = 0usize;
+        for def in definitions {
+            board
+                .create_or_update_specialist(
+                    def.id.clone(),
+                    def.name.clone(),
+                    def.system_prompt.clone(),
+                    def.read_only,
+                )
+                .await;
+            synced += 1;
+        }
+        synced
+    }
+
+    /// Materialise the persisted subagent DEFINITIONS into a session's swarm
+    /// board, and return how many were mirrored.
+    ///
+    /// WHY THIS EXISTS, because it is the one non-obvious join in the feature.
+    /// A definition lives in `HarnessConfig.orchestrator.subagent_profiles`,
+    /// and that is the store the spawn path reads for its MODEL, PROVIDER,
+    /// effort, server and `read_only` (`resolve_subagent_profile` in
+    /// `swarm_tools`). It does NOT read them for the standing instructions:
+    /// `invoke_subagent` builds a child's prompt from the `(member specialist)`
+    /// tag of the same id on the SESSION'S swarm board - `sw.get_specialist(&sp)`
+    /// - and that board is per-session and lives in memory only.
+    ///
+    /// So the definition is mirrored into the board here. That is what makes a
+    /// `system_prompt` survive a restart: the config row is the system of
+    /// record, the board is the delivery mechanism, and mirroring once per turn
+    /// means a definition written by ANY session (or before a restart) is live
+    /// for the next turn of this one.
+    ///
+    /// Only definitions that actually carry instructions are mirrored. A
+    /// definition with an empty `system_prompt` has nothing to deliver, and
+    /// writing an empty tag would clobber one an operator or the model set up
+    /// through `swarm_board{create_specialist}`.
+    pub async fn sync_subagent_definitions_into_board(&self, session_id: &str) -> usize {
+        let board = self.get_or_create_swarm(session_id).await;
+        self.mirror_subagent_definitions(&board).await
+    }
+
+    /// Mirror the persisted subagent definitions into EVERY live swarm board.
+    ///
+    /// Called by the definition routes so a change is live for a turn that is
+    /// already running, not only for the next one to start.
+    pub async fn sync_subagent_definitions_everywhere(&self) {
+        let mut ids: Vec<String> = Vec::new();
+        {
+            let boards = self.swarm_boards.read().await;
+            ids.extend(boards.keys().cloned());
+        }
+        {
+            let sessions = self.sessions.read().await;
+            for id in sessions.keys() {
+                if !ids.iter().any(|existing| existing == id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        for id in ids {
+            self.sync_subagent_definitions_into_board(&id).await;
+        }
     }
 
     /// Cancel the session loop and all active subagents belonging to `session_id`.

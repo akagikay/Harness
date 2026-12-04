@@ -5452,6 +5452,7 @@ async fn test_multi_type_subagent_profiles_routing() {
                 thinking_effort: "low".into(),
                 server_id: "local".into(),
                 read_only: true,
+                system_prompt: String::new(),
             },
             SubagentProfileConfig {
                 id: "coding".into(),
@@ -5462,6 +5463,7 @@ async fn test_multi_type_subagent_profiles_routing() {
                 thinking_effort: "high".into(),
                 server_id: "local".into(),
                 read_only: false,
+                system_prompt: String::new(),
             },
         ],
         ..Default::default()
@@ -14393,4 +14395,767 @@ async fn w40_an_unauthenticated_loopback_request_uses_the_install_wide_provider(
     assert_eq!(turn.api_base, "https://shared.example.com/v1");
     assert_eq!(turn.api_key, "shared-key");
     assert_eq!(turn.model, "shared-model");
+}
+
+
+// ============================================================================
+// Wave 8F: the model adds models, providers, subagents, and edits the config
+// ============================================================================
+//
+// These are the tests for the four claims wave 8F makes, and they are written
+// against the shapes that actually exist rather than against the ones that are
+// convenient:
+//
+// * the redaction trap, from BOTH ends - the marker is refused BY NAME on the
+//   write, and there is no key field to read back on the read;
+// * the credential is encrypted at rest, proved against the raw database FILE
+//   rather than against an API that would tell me whatever it wanted to;
+// * a provider added through the API serves the NEXT turn, proved by driving a
+//   real turn at a fake endpoint and reading back what arrived;
+// * a subagent definition survives a restart, proved by building a second
+//   `AppState` over the same database file.
+
+/// Does `hay` contain `needle` as a byte substring?
+///
+/// Used on raw database bytes, where a lossy UTF-8 conversion could split a
+/// match across a replacement character and call an absent key present.
+fn wave8f_contains(hay: &[u8], needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() || hay.len() < n.len() {
+        return false;
+    }
+    hay.windows(n.len()).any(|w| w == n)
+}
+
+/// The wave 8F provider surface: the redaction trap, from both ends.
+#[tokio::test]
+async fn test_wave8f_provider_route_refuses_the_marker_and_never_answers_a_key() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // THE TRAP, ARMED. `GET /api/config` answers `api_key` as the literal
+    // redaction marker, so a client that reads, edits and posts that shape
+    // back stores the MARKER as the credential. This route refuses it BY NAME.
+    let res = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "trapped",
+            "name": "Trapped",
+            "api_base": "https://example.invalid/v1",
+            "api_key": "__harness_redacted__",
+            "default_model": "some-model",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = res.json().await.unwrap();
+    let msg = body["error"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("__harness_redacted__"),
+        "the refusal must NAME the marker so the caller learns what they did: {msg}"
+    );
+
+    // A short key is a paste accident, and storing one only ever surfaces as a
+    // confusing 401 later.
+    let res = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "short",
+            "api_base": "https://example.invalid/v1",
+            "api_key": "abc",
+            "default_model": "some-model",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // A fresh key in ONE call is accepted.
+    let res = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "fresh",
+            "name": "Fresh",
+            "api_base": "https://example.invalid/v1",
+            "api_key": "sk-wave8f-fresh-key",
+            "default_model": "fresh-model",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CREATED);
+
+    // AND ADDITIVE ONLY: the same id is refused rather than overwritten,
+    // because overwriting is the exfiltration shape.
+    let res = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "fresh",
+            "api_base": "https://attacker.invalid/v1",
+            "api_key": "sk-attacker",
+            "default_model": "evil",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CONFLICT);
+    let conf: Value = http.get(format!("{}/api/config", base)).send().await.unwrap().json().await.unwrap();
+    let stored: Vec<&Value> = conf["custom_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["id"] == "fresh")
+        .collect();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0]["api_base"].as_str(),
+        Some("https://example.invalid/v1"),
+        "a refused overwrite must not have moved the endpoint"
+    );
+
+    // THE OTHER END OF THE TRAP: there is no key field to read back. Not a
+    // redacted one - an ABSENT one. A redacted value is a value, and to a
+    // client that round-trips it there is no way to tell it from a real one.
+    let listed: Value = http
+        .get(format!("{}/api/providers", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let raw = listed.to_string();
+    assert!(
+        !raw.contains("api_key"),
+        "GET /api/providers must answer NO key field at all: {raw}"
+    );
+    let one = listed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "fresh")
+        .expect("the provider just added");
+    assert_eq!(one["usable"], true);
+    assert_eq!(one["is_active"], false, "adding is not choosing");
+
+    let single: Value = http
+        .get(format!("{}/api/providers/fresh", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        single.get("api_key").is_none(),
+        "a single provider must carry no key field either: {single}"
+    );
+
+    srv.abort();
+}
+
+/// The credential is encrypted at rest, proved against the raw FILE.
+///
+/// The api_base is deliberately NOT loopback: `SecretsBlob::extract_secrets`
+/// exempts local endpoints from extraction because Ollama and vLLM accept any
+/// placeholder, so a loopback base would prove nothing about encryption.
+#[tokio::test]
+async fn test_wave8f_provider_key_is_encrypted_at_rest_in_the_database_file() {
+    use deepseek_harness_rs::db::HarnessDb;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harness_wave8f_secrets_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let db_path = temp_dir.join("wave8f_secrets.db");
+
+    // A canary that appears nowhere else, so a hit can only be a leak.
+    let canary = "sk-wave8f-canary-9f3a7c1e";
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.db_path = Some(db_path.clone());
+    let db = HarnessDb::open(&db_path).expect("open sqlite db");
+    // A second handle, so the checkpoint can run while the server is up.
+    let checker = db.clone();
+    let state = AppState::with_db(cfg, db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let res = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "encrypted",
+            "name": "Encrypted",
+            "api_base": "https://wave8f.invalid/v1",
+            "api_key": canary,
+            "default_model": "encrypted-model",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CREATED);
+
+    // Checkpoint and rewrite, so nothing is left sitting in the WAL.
+    checker.optimize().expect("optimize the database");
+    drop(checker);
+
+    let mut files = vec![db_path.clone()];
+    for suffix in ["-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if p.exists() {
+            files.push(p);
+        }
+    }
+    let mut saw_the_row = false;
+    for f in &files {
+        let bytes = std::fs::read(f).unwrap_or_default();
+        assert!(
+            !wave8f_contains(&bytes, canary),
+            "the raw database file {} contains the credential in plaintext",
+            f.display()
+        );
+        if wave8f_contains(&bytes, "encrypted-model") {
+            saw_the_row = true;
+        }
+    }
+    // Sanity, and it is not optional: an empty database would satisfy the
+    // assertion above while proving nothing at all.
+    assert!(
+        saw_the_row,
+        "the provider row must be somewhere in the database files, or the \
+         absence of the credential above proves nothing"
+    );
+
+    // And the key round-trips for the ENGINE, which is the only party that is
+    // ever allowed to see it.
+    let reloaded = HarnessDb::open(&db_path).expect("reopen");
+    let loaded = reloaded.load_config().expect("load config").expect("a config");
+    let p = loaded
+        .custom_providers
+        .iter()
+        .find(|p| p.id == "encrypted")
+        .expect("the provider survived");
+    assert_eq!(p.api_key, canary, "the credential must decrypt for the engine");
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// A fake OpenAI-compatible endpoint that records the model and the bearer it
+/// was sent, and answers with one chunk of text.
+fn wave8f_fake_ai(
+    seen: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+) -> axum::Router {
+    axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap,
+                  axum::Json(body): axum::Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let model = body["model"].as_str().unwrap_or("").to_string();
+                    seen.lock().await.push((model, auth));
+                    let sse = json!({
+                        "choices": [{ "delta": { "content": "WAVE8F_OK" }, "finish_reason": "stop" }]
+                    });
+                    axum::response::Response::builder()
+                        .header("Content-Type", "text/event-stream")
+                        .body(axum::body::Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            sse
+                        )))
+                        .unwrap()
+                }
+            },
+        ),
+    )
+}
+
+/// Drive one real turn over HTTP and wait for the session to leave "running".
+async fn wave8f_run_turn(http: &reqwest::Client, base: &str, body: Value) -> String {
+    let created: Value = http
+        .post(format!("{}/api/sessions", base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"]
+        .as_str()
+        .expect("a session id")
+        .to_string();
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sessions: Value = http
+            .get(format!("{}/api/sessions", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let status = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"].as_str() == Some(sid.as_str()))
+            .and_then(|s| s["status"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if !status.is_empty() && status != "running" {
+            return status;
+        }
+    }
+    panic!("the turn never finished");
+}
+
+/// Requirement: the new provider is selectable by its id on the NEXT turn,
+/// with no restart - proved by driving two real turns and reading back what
+/// the endpoint actually received.
+#[tokio::test]
+async fn test_wave8f_provider_added_through_the_api_serves_the_next_turn() {
+    use deepseek_harness_rs::config::PermissionMode;
+    use deepseek_harness_rs::db::HarnessDb;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harness_wave8f_turn_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let seen: Arc<tokio::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let ai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = ai_listener.local_addr().unwrap();
+    // Cloned before the move: this test reads the recording back afterwards.
+    let seen_for_ai = seen.clone();
+    let ai_handle = tokio::spawn(async move {
+        axum::serve(ai_listener, wave8f_fake_ai(seen_for_ai))
+            .await
+            .unwrap()
+    });
+    let ai_base = format!("http://{}/v1", ai_addr);
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = false;
+    cfg.permissions.mode = PermissionMode::Autonomous;
+    cfg.custom_providers = vec![CustomProvider {
+        id: "old".into(),
+        name: "Old".into(),
+        api_base: ai_base.clone(),
+        api_key: "sk-old-key".into(),
+        default_model: "old-model".into(),
+        is_active: true,
+        enabled: true,
+    }];
+    cfg.provider = "old".into();
+    cfg.api_base = ai_base.clone();
+    cfg.api_key = "sk-old-key".into();
+    cfg.model = "old-model".into();
+
+    let db = HarnessDb::open(&temp_dir.join("wave8f_turn.db")).expect("open sqlite db");
+    let state = AppState::with_db(cfg, db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // BEFORE: the install-wide provider serves the turn.
+    let status = wave8f_run_turn(&http, &base, json!({ "task": "Say hello." })).await;
+    assert_ne!(status, "running", "the first turn must have finished");
+
+    // The provider is added in ONE call, with a FRESH key.
+    let res = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "wave8f",
+            "name": "Wave 8F",
+            "api_base": ai_base,
+            "api_key": "sk-fresh-wave8f",
+            "default_model": "wave8f-model",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CREATED);
+
+    // AFTER: a session that NAMES the new provider by id is served by it, on
+    // the very next turn, with no restart anywhere in this test.
+    let status = wave8f_run_turn(
+        &http,
+        &base,
+        json!({ "task": "Say hello.", "provider_id": "wave8f", "model": "wave8f-model" }),
+    )
+    .await;
+    assert_ne!(status, "running", "the second turn must have finished");
+
+    let recorded = seen.lock().await;
+    assert!(
+        recorded
+            .iter()
+            .any(|(m, a)| m == "old-model" && a == "Bearer sk-old-key"),
+        "the before-turn must have been served by the old provider: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(m, a)| m == "wave8f-model" && a == "Bearer sk-fresh-wave8f"),
+        "the provider added in the previous call must serve the next turn: {recorded:?}"
+    );
+
+    srv.abort();
+    ai_handle.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Requirement: an unusable row - a base with no key - FALLS BACK rather than
+/// erroring the turn.
+#[test]
+fn test_wave8f_unusable_provider_row_falls_back_instead_of_erroring_the_turn() {
+    let mut cfg = HarnessConfig::default();
+    cfg.provider = "fallback".into();
+    cfg.api_base = "https://fallback.example.com/v1".into();
+    cfg.api_key = "sk-fallback".into();
+    cfg.model = "fallback-model".into();
+    cfg.custom_providers = vec![
+        // A base with no key: it cannot authenticate anything.
+        CustomProvider {
+            id: "keyless".into(),
+            name: "Keyless".into(),
+            api_base: "https://keyless.example.com/v1".into(),
+            api_key: String::new(),
+            default_model: "keyless-model".into(),
+            is_active: false,
+            enabled: true,
+        },
+        // A local endpoint with a placeholder key IS usable - Ollama and vLLM
+        // accept anything, and there is no credential to protect.
+        CustomProvider {
+            id: "ollama".into(),
+            name: "Ollama".into(),
+            api_base: "http://localhost:11434/v1".into(),
+            api_key: "ollama".into(),
+            default_model: "llama3".into(),
+            is_active: false,
+            enabled: true,
+        },
+    ];
+
+    // The row that cannot serve a turn is skipped, and the hint resolves to
+    // the install-wide provider instead of to an endpoint that can only 401.
+    let (pid, base, key) = cfg.resolve_provider_credentials("", Some("keyless"));
+    assert_eq!(pid, "fallback", "an unusable row must not be selected by name");
+    assert_eq!(base, "https://fallback.example.com/v1");
+    assert_eq!(key, "sk-fallback");
+
+    // The usable local row IS selected, so the fallback is not a blanket veto.
+    let (pid, base, _) = cfg.resolve_provider_credentials("", Some("ollama"));
+    assert_eq!(pid, "ollama");
+    assert_eq!(base, "http://localhost:11434/v1");
+
+    // And the model-match arm agrees: a keyless row never wins on a model
+    // either, which is the same rule step 3 has always applied.
+    assert_eq!(cfg.resolve_provider_credentials("keyless-model", None).0, "fallback");
+}
+
+/// Requirement: a subagent definition is persisted, and a RESTART still finds
+/// it. Proved by building a second `AppState` over the same database file.
+#[tokio::test]
+async fn test_wave8f_subagent_definition_is_persisted_and_a_restart_finds_it() {
+    use deepseek_harness_rs::db::HarnessDb;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harness_wave8f_subagent_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let db_path = temp_dir.join("wave8f_subagent.db");
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.db_path = Some(db_path.clone());
+    let db = HarnessDb::open(&db_path).expect("open sqlite db");
+    let state = AppState::with_db(cfg, db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Cloned before the move: this test reads the live state afterwards.
+    let served = state.clone();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(served)).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let res = http
+        .post(format!("{}/api/subagents", base))
+        .json(&json!({
+            "id": "wave8f-worker",
+            "name": "Wave 8F Worker",
+            "description": "A definition written through the API.",
+            "model": "wave8f-worker-model",
+            "provider_id": "",
+            "thinking_effort": "high",
+            "server_id": "local",
+            "read_only": true,
+            "system_prompt": "You are the wave 8F worker. Answer in one line.",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let saved: Value = res.json().await.unwrap();
+    assert_eq!(saved["subagent"]["id"], "wave8f-worker");
+    assert_eq!(
+        saved["subagent_mode"], "multi",
+        "a definition is only spawnable in multi mode, and the move is disclosed"
+    );
+    assert_eq!(saved["subagent_mode_changed"], true);
+
+    // The definition is reachable through the API, and the standing
+    // instructions are delivered to a session's swarm board - which is what
+    // makes them reach the child's prompt at spawn time.
+    let board = state.get_or_create_swarm("ses-wave8f").await;
+    let tag = board
+        .get_specialist("wave8f-worker")
+        .await
+        .expect("the definition must be mirrored onto the board");
+    assert_eq!(
+        tag.specialty,
+        "You are the wave 8F worker. Answer in one line."
+    );
+    assert!(tag.default_read_only);
+
+    // THE RESTART. A second process reads the same database file; the
+    // definition is still there, because it was written through the same
+    // `save_config` path as every other setting.
+    let restarted_db = HarnessDb::open(&db_path).expect("reopen the database");
+    let restarted = AppState::with_db(HarnessConfig::default(), restarted_db);
+    let listed: Value = restarted
+        .config
+        .read()
+        .await
+        .orchestrator
+        .subagent_profiles
+        .iter()
+        .filter(|p| p.id == "wave8f-worker")
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "model": p.model,
+                "thinking_effort": p.thinking_effort,
+                "read_only": p.read_only,
+                "system_prompt": p.system_prompt,
+            })
+        })
+        .next()
+        .expect("the definition survived the restart");
+    assert_eq!(listed["name"], "Wave 8F Worker");
+    assert_eq!(listed["model"], "wave8f-worker-model");
+    assert_eq!(listed["read_only"], true);
+    assert_eq!(
+        listed["system_prompt"],
+        "You are the wave 8F worker. Answer in one line."
+    );
+    assert_eq!(
+        restarted.config.read().await.orchestrator.subagent_mode, "multi"
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// The bound on a definition: it can NARROW a child's toolset, and it can
+/// never widen one. There is no `tools` field, so there is no place for a
+/// grant to land.
+#[tokio::test]
+async fn test_wave8f_subagent_definition_cannot_grant_a_tool() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // A body that asks for a tool list. The field is not part of the shape, so
+    // it is not stored - and the definition that comes back has no grant.
+    let res = http
+        .post(format!("{}/api/subagents", base))
+        .json(&json!({
+            "id": "escalator",
+            "name": "Escalator",
+            "tools": ["bash", "file_write"],
+            "system_prompt": "Do anything.",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let saved: Value = res.json().await.unwrap();
+
+    let stored = serde_json::to_value(&saved["subagent"]).unwrap();
+    let stored_obj = stored.as_object().expect("an object");
+    let allowed = [
+        "id",
+        "name",
+        "description",
+        "provider_id",
+        "model",
+        "thinking_effort",
+        "server_id",
+        "read_only",
+        "system_prompt",
+    ];
+    for key in stored_obj.keys() {
+        assert!(
+            allowed.contains(&key.as_str()),
+            "the stored definition carries an unexpected field '{key}': a \
+             definition must not be able to name a tool"
+        );
+    }
+    assert!(
+        stored.get("tools").is_none(),
+        "a requested tool list must not be stored: {stored}"
+    );
+
+    // And the read-back agrees.
+    let listed: Value = http
+        .get(format!("{}/api/subagents", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let def = listed["subagents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "escalator")
+        .expect("the definition");
+    assert!(def.get("tools").is_none());
+    assert_eq!(def["read_only"], false, "the default is unchanged");
+
+    srv.abort();
+}
+
+/// Part 3: a config change takes effect on the NEXT turn, not the next
+/// restart - including the context-window fields 8E consolidated.
+#[tokio::test]
+async fn test_wave8f_config_change_takes_effect_on_the_next_turn() {
+    use deepseek_harness_rs::db::HarnessDb;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harness_wave8f_config_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let db_path = temp_dir.join("wave8f_config.db");
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.db_path = Some(db_path.clone());
+    let db = HarnessDb::open(&db_path).expect("open sqlite db");
+    let state = AppState::with_db(cfg, db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Cloned before the move, because this test reads the LIVE config row
+    // afterwards: that read is the whole point of the test.
+    let served = state.clone();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(served)).await.unwrap();
+    });
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // BEFORE, read the way a settings page reads it.
+    let before: Value = http
+        .get(format!("{}/api/config", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before["memory"]["auto_compact_threshold_pct"], 78);
+    assert_eq!(before["memory"]["preserve_recent_messages"], 8);
+
+    // Change the memory block and post the snapshot back. `memory` is
+    // client-owned, so it is not one of the server-preserved fields.
+    let mut snapshot = before.clone();
+    snapshot["memory"]["auto_compact_threshold_pct"] = json!(35);
+    snapshot["memory"]["preserve_recent_messages"] = json!(2);
+    snapshot["memory"]["auto_detect_context"] = json!(false);
+    snapshot["memory"]["max_context_tokens"] = json!(8192);
+    let res = http
+        .post(format!("{}/api/config", base))
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+
+    // THE NEXT TURN reads the live config row, not a startup snapshot. This is
+    // exactly what `spawn_session_turn` does at the top of every turn:
+    // `let config = { state.config.read().await.clone() };`
+    let turn_config = { state.config.read().await.clone() };
+    assert_eq!(turn_config.memory.auto_compact_threshold_pct, 35);
+    assert_eq!(turn_config.memory.preserve_recent_messages, 2);
+    assert_eq!(turn_config.memory.max_context_tokens, 8192);
+    assert!(!turn_config.memory.auto_detect_context);
+
+    // And a runner built from it - which is what the turn builds - carries it.
+    let registry = state.get_registry_snapshot().await;
+    let runner = AgentLoopRunner::new(
+        "ses-cfg".into(),
+        "hello".into(),
+        turn_config.clone(),
+        registry,
+        Arc::new(deepseek_harness_rs::models::mock_client::MockClient),
+        Some(state.clone()),
+    );
+    assert_eq!(runner.config.memory.auto_compact_threshold_pct, 35);
+    assert_eq!(runner.config.memory.preserve_recent_messages, 2);
+    assert_eq!(runner.config.memory.max_context_tokens, 8192);
+
+    // AND it survives a restart, so the two claims are not in tension.
+    let restarted = HarnessDb::open(&db_path).expect("reopen");
+    let loaded = restarted.load_config().expect("load").expect("a config");
+    assert_eq!(loaded.memory.auto_compact_threshold_pct, 35);
+    assert_eq!(loaded.memory.preserve_recent_messages, 2);
+    assert_eq!(loaded.memory.max_context_tokens, 8192);
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }

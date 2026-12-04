@@ -201,6 +201,37 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mcp/:id/test", post(handlers::test_mcp_server_endpoint))
         .route("/api/search/test", post(handlers::test_search))
         .route("/api/providers/active", post(handlers::activate_provider))
+        // The install-wide provider surface the model needs (wave 8F).
+        //
+        // `GET` answers NO KEY FIELD AT ALL - not a redacted one - and `POST`
+        // requires a fresh key and refuses the redaction marker BY NAME with a
+        // 400. That is the shape the three `/api/accounts/:id/provider` routes
+        // already proved, and it is the only shape that cannot spring the
+        // read-modify-write trap: a redacted value is a value, and to a client
+        // that round-trips it there is no way to tell it from a real one.
+        //
+        // `/api/providers/active` stays where it is and keeps its own arm in
+        // `route_capability`: activating a provider is a different act from
+        // adding one, and the choice of which provider serves a turn stays an
+        // explicit, separately-gated operation.
+        .route(
+            "/api/providers",
+            get(handlers::list_providers).post(handlers::add_provider),
+        )
+        .route(
+            "/api/providers/:id",
+            get(handlers::get_provider).delete(handlers::delete_provider),
+        )
+        // Subagent DEFINITIONS (wave 8F) - not the live subagents of a session,
+        // which live under `/api/sessions/:id/subagents/...`. Persisted in
+        // `HarnessConfig.orchestrator.subagent_profiles`, which is the store
+        // the spawn path already reads, so a definition is spawnable by name
+        // on the next turn.
+        .route(
+            "/api/subagents",
+            get(handlers::list_subagents).post(handlers::save_subagent),
+        )
+        .route("/api/subagents/:id", delete(handlers::delete_subagent))
         .route("/api/projects", get(handlers::list_projects).post(handlers::save_project))
         .route("/api/projects/:id/active", post(handlers::set_active_project))
         .route("/api/projects/:id/defaults", patch(handlers::update_project_defaults))
