@@ -4278,3 +4278,77 @@ over from wave 5's first shape. It is a warning, not an error, and removing a de
 after a release is cut is its own risk, so it is recorded here rather than folded into
 the release commit: the next change that touches `Cargo.toml` should drop it and confirm
 the build is still clean.
+
+---
+
+## Wave 8A lands: a per-account provider, with the install-wide one as the fallback
+
+The instruction was that each account sets up their own provider, or there is a
+pre-configured one, all managed in the wgpu. The "pre-configured provider"
+already existed - the install-wide `custom_providers` in `HarnessConfig`. This
+wave builds the other half.
+
+A turn made by an account that HAS a provider of its own runs on it. A turn made
+by an account that has NOT falls back to the install-wide one. There is no third
+case. `LocalTrusted`, `Anonymous` and `StaticToken` resolve to no account, so the
+single-user path is unchanged - which is the property that matters most here,
+because it is the one every existing install depends on.
+
+### The part that was wrong for a while, and how it was caught
+
+The account is carried to the resolver on a `#[serde(skip)]` field of the config
+clone. The first version attached it AFTER `with_model_override` had already run,
+so `provider`/`api_base`/`api_key` came back install-wide and only the *field*
+was set. It compiled, and a test written against the field passed. A test written
+against `turn.api_base` caught it. That is the same shape as the earlier lesson
+about "did the test count actually move": the assertion has to be about the value
+the caller consumes, not about the plumbing that was supposed to produce it.
+
+An explicit provider hint - automation, project, orchestrator - still outranks the
+account's own default. A credential that overrode an explicit setting would be the
+wrong way round: the account's provider is the DEFAULT when nothing more specific
+was asked for.
+
+### The redaction trap, closed by shape rather than by policy
+
+`GET /api/config` answers `api_key` as the literal `__harness_redacted__` and
+`api_base` as empty, and `POST /api/config` then ignores an incoming top-level
+`api_base` on purpose. A read-modify-write therefore stores the REDACTED STRING
+as the credential - which is exactly what happened during the last release's live
+verification, and cost an hour of chasing a 401 that was not a 401.
+
+The new routes do not have that shape: `GET /api/accounts/:id/provider` answers
+`has_provider`, `api_base`, `model` and timestamps with **no key field at all**,
+so there is no value for a round trip to store. `POST` requires a fresh key and
+refuses the marker by name. The reasoning worth keeping: a redacted value is a
+value, because it is indistinguishable from a real one to a client that
+round-trips it.
+
+### The live check, which is the only reason to believe any of it
+
+Three accounts, logged in over real HTTP, each with a different provider:
+
+| account | own provider | its turn went to | outcome |
+|---|---|---|---|
+| alice | `http://127.0.0.1:1/v1`, model `alice-model` | `http://127.0.0.1:1/v1/chat/completions` | connection error, naming her own base |
+| bob | real base, model `bob-model` | real base with his model | 404 for `bob-model`, i.e. a real request |
+| carol | none | install-wide provider | **completed** |
+
+Each session recorded its own account's model - `alice-model`, `bob-model`, and
+the install-wide id for carol - which is the routing proven from the outside.
+Then `DELETE` on alice's row, and her next turn used the install-wide model and
+succeeded: the fallback is live, not just stored. The raw database file holds
+neither account's key in plaintext, and a POST carrying the redaction marker is
+refused with a 400.
+
+### Two things recorded rather than hidden
+
+- The credential lives un-zeroized on the in-memory config clone for as long as
+  that clone lives. The at-rest encryption the spec required is done; this is a
+  smaller gap, in the same family as a heap dump or a panic backtrace.
+- An unusable own-provider row - a base with no key - falls back rather than
+  erroring the turn. Chosen on purpose, asserted by name, and reversible in one
+  place if it turns out to be the wrong call.
+- The account id used to key the row is a STORED id, not a username: the row is
+  keyed by `accounts.id`, which is the FK that makes `ON DELETE CASCADE` work, and
+  a username is not stable across a rename.
