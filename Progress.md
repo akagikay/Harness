@@ -4352,3 +4352,119 @@ refused with a 400.
 - The account id used to key the row is a STORED id, not a username: the row is
   keyed by `accounts.id`, which is the FK that makes `ON DELETE CASCADE` work, and
   a username is not stable across a rename.
+
+---
+
+## Wave 8C + 8D: the console becomes an interactive UI, and it can be driven
+
+The operator rejected the command-line console. The instruction that replaced
+it: "Preferably make the admin console an interaticve UI instead of a console
+type of interface, make it in more detail", and then, after a live screenshot
+showed the defect below, "Theres new subagent type named qwen4... There are
+bugs in the current release related to ctx, etc.. find bugs fix repair and
+improve peformance... ability for the model to also add models / provider /
+subagents/ modify harness config and it refresh live".
+
+### What the console is now
+
+A widget surface. A tab bar over the four areas, a clickable list with a
+scrollbar, the selected row's fields beside it, a row of per-area action buttons
+(New account, Set provider, Remove, Invite, Add server, Use, Check health,
+Refresh - disabled rather than absent with no selection), and modal dialogs with
+real text fields: New account (username, role, password), Set provider (base,
+model, key), Invite, Edit server, Confirm-remove, and Set install-wide.
+
+Every click has a keystroke that does the same thing, and both end in one
+`activate` function. Tab and Shift+Tab walk the focus, Left/Right change area,
+Up/Down change row, Enter runs the focused button or advances a dialog's field,
+Escape closes a dialog, and typing goes into the focused field and nowhere else.
+A UI that needs a mouse is not finished, so the keyboard path is not a
+nice-to-have.
+
+### The defect the operator's screenshot showed
+
+The list column was a solid teal slab covering the whole 240x310 column, with
+two rows of dark text at the top of it. The live window and the harness's
+captures agreed on the measurement, and they agreed on the wrong thing:
+
+    selected fill with the FIRST row selected = 76661 pixels,
+    box left 0 top 30 right 239 bottom 339   (the whole column)
+
+The mechanism was in the compositor, not the UI logic. `Painter::paint` built
+ONE shaping group per column whose rect was the column's rect, and the fill loop
+decided whether to fill by looking at that group's FIRST line - so a fill was
+all-or-nothing over the entire column:
+
+- first row selected -> the whole column is teal, 76,661 pixels;
+- any other row selected -> 5,330 pixels, which is only the active tab box,
+  because the first line was `Plain`. **The selected row has no highlight at
+  all.** The silent half is the worse one: a highlight that is simply missing.
+
+Each row is now its own group with its own rect, and it stops at the scrollbar
+rather than running under it. Live measurement after the fix: 3,369 pixels in a
+box 226x20 = exactly one row, one list row carrying it, 226 px wide.
+
+And the second half, which the first was hiding: the tab bar's active box was
+drawn as `LineKind::Selected`, so the tab bar and the selected row shared a
+colour and no measurement could tell them apart. The active tab now has its own
+kind and its own fill, which is what lets a capture say "the selected fill is
+one row".
+
+### A promise the code did not keep
+
+The status line's composition says, in a comment, that the keyboard hint is
+never the part that gets truncated. At a 240-wide window the budget is 24
+characters and the hint was 25, so it truncated to `tab to move, enter to
+r...` - the one line that tells a keyboard-only operator what the keys are. The
+hint is now 21 characters, and its length is a constraint asserted by a test,
+so stretching it fails the build instead of quietly truncating the promise.
+
+### The built-in harness, and why it is not trusted alone
+
+`harness --ui-harness <dir>` drives the console through the window's own
+functions - `resolve_click`, `TrayApp::handle_key`, `activate` - and writes per
+step a real PNG, a 110-column ASCII dump, and a transcript of every frame line
+as `column | kind | text`. It is possible at all because the compositor's
+rasterisation half was lifted out of the GPU path into a `Painter` that owns
+nothing a GPU owns: a `FontSystem`, a `SwashCache` and some `Buffer`s, which are
+cosmic-text CPU objects. The pixels the window shows and the pixels a capture
+holds now come out of the same code.
+
+Ten steps, self-checking, exit non-zero on any failure: open on the right frame,
+every area lists, clicking a row selects it, clicking a button opens its dialog,
+typing into a field, a secret field never shows its key, Escape closes the
+dialog, every focusable reachable by keyboard, a narrow window still tiles, and
+the selected-row fill is one row tall. All ten pass.
+
+**And here is the finding worth keeping.** After the extraction the harness was
+green on every step while the real window had, by my measurement, no fills at
+all. I nearly recorded a regression. It was not one: the painter writes alpha
+`0xf0`, so the compositor darkens every fill before it reaches a capture, and
+measuring the unblended RGB finds nothing. The fills were all there - the
+selected row at 92,189,169, the active tab at 40,49,61, the buttons at
+56,64,76 - and my measurement was the thing that was wrong.
+
+The lesson is not "the harness was wrong". It is that a harness which measures
+different pixels than the compositor does is a harness that can be green beside
+a broken window. The next thing this needs is for the harness to composite the
+alpha the same way the compositor does, so a capture and a measurement are one
+number.
+
+### Also landed: `current_principal` is not a second opinion
+
+`src/web/handlers.rs` re-resolved the caller from the request headers alone
+while the security middleware had already resolved the same caller once, from
+the peer address as well as the credential. The two disagreed for one caller: a
+loopback client presenting nothing. The middleware says `LocalTrusted`, which
+holds every capability; the header-only path says `Anonymous`, which holds none.
+So the console's whole Invitations area was dead behind a 403 that named a
+credential the caller does not have and cannot get, and the mint was a 401
+telling the operator at their own machine to go and sign in. The web UI never
+saw it, because it always carries a session cookie.
+
+`audit_actor` deliberately still resolves from headers, and its doc comment says
+why: one of its twelve callers is on a PUBLIC route where no middleware
+principal exists. The gap that leaves is named rather than hidden.
+
+Counts: 442 unit (+9) and 153 integration (+1), all green, no new warnings from
+any file touched. Committed as `854ee5f` and `4ff79ff`, both pushed.
