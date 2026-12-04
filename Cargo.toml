@@ -39,19 +39,19 @@ rand = "0.8"
 # recommendation for password storage; pure Rust, no new native toolchain.
 argon2 = "0.5"
 
-# The system tray and the native surface it opens (wave 5). The tray is the LOCAL
-# display channel for the owner code and the live invitations: the code is
-# generated on this machine and shown over a loopback-only endpoint, so the
-# operator needs a way to see it without a terminal. Opt-in per binary - the
-# server and client halves never open one.
+# The system tray (wave 5). The tray is the LOCAL display channel for the owner
+# code: the code is generated on this machine and shown over a loopback-only
+# endpoint, so the operator needs a way to reach it without a terminal. Opt-in
+# per binary - the server and client halves never open one.
+#
+# There was a native WINDOW here too, drawn with wgpu and laid out with glyphon,
+# which drew the credentials listing and then grew into the local client. It was
+# removed: what it rendered was visibly broken in ways no test could see, and the
+# web UI is the operator's surface. So the deps are gone and the tray is an icon,
+# a menu, a clipboard and a browser launch - nothing here needs a GPU or a text
+# rasteriser, and the icon is built as bytes rather than with an image crate.
 tray-icon = "0.19"
 winit = "0.30"
-image = { version = "0.25", default-features = false, features = ["png"] }
-# The native surface's text. wgpu draws it; glyphon lays out the glyphs. Without a
-# text renderer a window can only name itself in its title, which is what the
-# tray surface did until this wave - a listing nobody can read is not a listing.
-wgpu = "24"
-glyphon = "0.7"
 
 [profile.release]
 opt-level = "z"
