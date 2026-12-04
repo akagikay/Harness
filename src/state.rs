@@ -1320,6 +1320,31 @@ if !saved_conf.onboarded {
         }
     }
 
+    /// The provider one account set up for itself, if it has one.
+    ///
+    /// `None` means the account has no provider of its own - OR there is no
+    /// account database at all, which is the single-user install every turn was
+    /// before this existed. Both answers mean "use the install-wide provider",
+    /// which is what `HarnessConfig::resolve_provider_credentials` does when it
+    /// finds no account provider attached to a turn.
+    ///
+    /// The credential is decrypted HERE and never leaves the process. Callers
+    /// attach it to a per-turn config clone
+    /// (`HarnessConfig::account_provider`); the field is `#[serde(skip)]`, so it
+    /// cannot round-trip into `config_json` or out through `GET /api/config`.
+    pub fn account_provider_for(&self, account_id: &str) -> Option<crate::config::AccountProvider> {
+        let db = self.db.as_ref()?;
+        match db.account_provider_credential(account_id) {
+            Ok(Some(p)) => Some(p),
+            // A read failure is not "the account has no provider" - but it MUST
+            // NOT be surfaced as an error either, because the caller is in the
+            // middle of starting a turn. Falling back to the install-wide
+            // provider keeps the turn running, which is the safer of two bad
+            // answers for a read that should never fail.
+            _ => None,
+        }
+    }
+
     pub async fn update_session_model(&self, id: &str, model: String) {
         let updated = {
             let mut lock = self.sessions.write().await;

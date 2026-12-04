@@ -96,6 +96,22 @@ pub fn build_router(state: AppState) -> Router {
             "/api/accounts/:id",
             post(handlers::update_account).delete(handlers::delete_account),
         )
+        // A provider that belongs to ONE account, with the install-wide one in
+        // `custom_providers` as the fallback. Gated at `ManageAccounts` by the
+        // `/api/accounts/` prefix arm in `route_capability`, which is where the
+        // other account routes are gated - so an operator may set ANOTHER
+        // account's provider, which is the point of a pre-configured shared
+        // fallback being owner-managed.
+        //
+        // `GET` returns NO KEY FIELD AT ALL (see `get_account_provider` for why
+        // a redacted value is worse than an absent one), which is also why
+        // `POST` requires a fresh key in the body every time.
+        .route(
+            "/api/accounts/:id/provider",
+            get(handlers::get_account_provider)
+                .post(handlers::set_account_provider)
+                .delete(handlers::delete_account_provider),
+        )
         // The audit trail is admin-only: it names which accounts changed what, so
         // it is itself sensitive.
         .route("/api/audit", get(handlers::list_audit))

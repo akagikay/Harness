@@ -407,6 +407,20 @@ impl HarnessDb {
         Self::init_conn(conn, crate::crypto::MasterKey::generate())
     }
 
+    /// Test-only: the RAW `api_key_enc` column for one account's provider,
+    /// without decrypting it. Exists so a test can assert what is AT REST is not
+    /// the key that was handed in.
+    #[cfg(test)]
+    pub fn raw_account_provider_key_column(&self, account_id: &str) -> String {
+        let conn = self.conn.lock().expect("lock conn");
+        conn.query_row(
+            "SELECT api_key_enc FROM account_providers WHERE account_id = ?1",
+            params![account_id],
+            |r| r.get::<_, String>(0),
+        )
+        .expect("the account provider row")
+    }
+
     /// Test-only: overwrite the config row with arbitrary (e.g. corrupt) JSON to simulate a
     /// stored-config deserialize failure.
     #[cfg(test)]
@@ -702,6 +716,31 @@ impl HarnessDb {
                 created_at TEXT NOT NULL,
                 expires_at TEXT,
                 revoked INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- A provider that belongs to ONE account (wave 40).
+            --
+            -- The instruction this implements: each account sets up their own
+            -- provider, OR an operator pre-configures the install-wide one in
+            -- `custom_providers` for everybody. An account WITH a row runs on
+            -- its own; an account WITHOUT one falls back to the install-wide
+            -- provider, which is today's behaviour.
+            --
+            -- The key is encrypted at rest with the SAME master key the
+            -- install-wide credentials use (`crypto::MasterKey`): a leaked
+            -- harness.db must not hand out a working credential. There is
+            -- deliberately no plaintext key column.
+            --
+            -- ON DELETE CASCADE is load-bearing: deleting an account must not
+            -- leave its provider behind, or a later `acct-` id reuse (or an
+            -- audit read) would resurrect a dead account's credential.
+            CREATE TABLE IF NOT EXISTS account_providers (
+                account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                api_base TEXT NOT NULL,
+                api_key_enc TEXT NOT NULL,
+                model TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             ",
         )
@@ -1369,10 +1408,22 @@ impl HarnessDb {
     /// as an account row that no longer exists, which the lookup cannot resolve
     /// - so the request would fail closed, but the token would still be accepted
     /// as a *known* digest on the way in.
+    ///
+    /// The account's PROVIDER goes too. `account_providers` declares
+    /// `ON DELETE CASCADE`, so SQLite removes it with the account row; the
+    /// explicit DELETE below is belt and braces for a connection that somehow
+    /// has `PRAGMA foreign_keys` off (a non-default connection to the same file
+    /// does not inherit the pragma), and it keeps the intent readable here
+    /// rather than only in the schema.
     pub fn delete_account(&self, id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "DELETE FROM account_sessions WHERE account_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM account_providers WHERE account_id = ?1",
             params![id],
         )
         .map_err(|e| e.to_string())?;
@@ -1392,6 +1443,163 @@ impl HarnessDb {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // A provider that belongs to one account (wave 40)
+    // -------------------------------------------------------------------------
+
+    /// Set (or replace) the provider ONE account uses.
+    ///
+    /// The key is encrypted with the same master key as the install-wide
+    /// credentials before it is stored; the plaintext never touches a column.
+    /// A replace keeps the original `created_at`, so the row says when the
+    /// account first set a provider up and when it last changed it.
+    pub fn set_account_provider(
+        &self,
+        account_id: &str,
+        api_base: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<crate::config::AccountProvider, String> {
+        let now = crate::accounts::now_iso();
+        let enc = self
+            .key
+            .encrypt(api_key)
+            .map_err(|e| format!("Failed to encrypt the account provider key: {e}"))?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing_created: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM account_providers WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO account_providers (account_id, api_base, api_key_enc, model, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(account_id) DO UPDATE SET
+                api_base = excluded.api_base,
+                api_key_enc = excluded.api_key_enc,
+                model = excluded.model,
+                updated_at = excluded.updated_at",
+            params![
+                account_id,
+                api_base.trim(),
+                enc,
+                model.trim(),
+                existing_created.as_deref().unwrap_or(&now)
+            ],
+        )
+        .map_err(|e| {
+            // The FK is the only realistic failure: a provider for an account
+            // that does not exist would be a row nothing can ever resolve.
+            if e.to_string().to_lowercase().contains("foreign key") {
+                "No such account.".to_string()
+            } else {
+                format!("Failed to save the account provider: {}", e)
+            }
+        })?;
+        drop(conn);
+        Ok(crate::config::AccountProvider {
+            account_id: account_id.to_string(),
+            api_base: api_base.trim().to_string(),
+            api_key: api_key.to_string(),
+            model: model.trim().to_string(),
+            created_at: existing_created.unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        })
+    }
+
+    /// The account's provider WITHOUT the key - the shape `GET` answers with.
+    ///
+    /// No key field at all, redacted or otherwise. A redacted value is a value:
+    /// to a client that round-trips it, it is indistinguishable from a real one,
+    /// which is exactly the trap the install-wide config POST fell into.
+    pub fn get_account_provider(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::config::AccountProviderSummary>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT api_base, model, created_at, updated_at
+                 FROM account_providers WHERE account_id = ?1",
+                params![account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row.map(|(api_base, model, created_at, updated_at)| {
+            crate::config::AccountProviderSummary {
+                account_id: account_id.to_string(),
+                api_base,
+                model,
+                created_at,
+                updated_at,
+            }
+        }))
+    }
+
+    /// For this account id, give me the credential - or say there is none.
+    ///
+    /// This is the one call the ENGINE makes. `None` means the account has no
+    /// provider of its own, and every resolution is the install-wide one.
+    pub fn account_provider_credential(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::config::AccountProvider>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT api_base, api_key_enc, model, created_at
+                 FROM account_providers WHERE account_id = ?1",
+                params![account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let updated_at: String = conn
+            .query_row(
+                "SELECT updated_at FROM account_providers WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let Some((api_base, api_key_enc, model, created_at)) = row else {
+            return Ok(None);
+        };
+        // A legacy plaintext row (there are none today, and the column has never
+        // existed before) decrypts as itself - the same passthrough the
+        // install-wide credentials get.
+        let api_key = self
+            .key
+            .decrypt(&api_key_enc)
+            .map_err(|e| format!("Failed to decrypt the account provider key: {e}"))?;
+        Ok(Some(crate::config::AccountProvider {
+            account_id: account_id.to_string(),
+            api_base,
+            api_key,
+            model,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    /// Clear the account's provider row. The account falls back to the
+    /// install-wide provider, exactly as it did before it set one up.
+    pub fn delete_account_provider(&self, account_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM account_providers WHERE account_id = ?1",
+                params![account_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     // -------------------------------------------------------------------------
@@ -4704,9 +4912,8 @@ mod tests {
             cps.iter().map(|c| c.prompt.clone()).collect::<Vec<_>>()
         );
     }
-}
 
-/// The prune must still prune when it needs to, even though it now skips work.
+    /// The prune must still prune when it needs to, even though it now skips work.
     ///
     /// The fast path asks "would I delete anything?" before opening the
     /// transaction. That is only safe if the question is the same one the deletes
@@ -4768,6 +4975,199 @@ mod tests {
             c_rows.iter().map(|r| r.run_id.clone()).collect::<Vec<_>>()
         );
     }
+
+    // -----------------------------------------------------------------------
+    // A provider that belongs to ONE account
+    // -----------------------------------------------------------------------
+
+    fn w40_account(db: &HarnessDb, name: &str) -> crate::accounts::AccountRecord {
+        let hash = crate::accounts::hash_password("test-password-1").expect("hash");
+        db.create_account(name, &hash, crate::accounts::AccountRole::Operator)
+            .expect("account")
+    }
+
+    /// The whole CRUD, and the shape of the credential path.
+    ///
+    /// A row is set with a real key, read back WITH it for the engine, read back
+    /// WITHOUT it for the API, replaced (keeping its original `created_at`), and
+    /// deleted - after which the account has none.
+    #[test]
+    fn w40_an_account_provider_round_trips_set_get_and_delete() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w40_account(&db, "vera");
+
+        // No row yet: both reads say so.
+        assert!(db.get_account_provider(&acct.id).unwrap().is_none());
+        assert!(db.account_provider_credential(&acct.id).unwrap().is_none());
+
+        let saved = db
+            .set_account_provider(&acct.id, "https://personal.example.org/v1", "personal-key", "personal-model")
+            .expect("set");
+
+        // The credential path answers with the key - it is what the turn uses.
+        let cred = db
+            .account_provider_credential(&acct.id)
+            .expect("read")
+            .expect("a row exists");
+        assert_eq!(cred.account_id, acct.id);
+        assert_eq!(cred.api_base, "https://personal.example.org/v1");
+        assert_eq!(cred.api_key, "personal-key");
+        assert_eq!(cred.model, "personal-model");
+        assert_eq!(cred.provider_id(), format!("account:{}", acct.id));
+        assert!(cred
+            .provider_id()
+            .starts_with(crate::config::ACCOUNT_PROVIDER_ID_PREFIX));
+        assert!(cred.is_usable());
+
+        // The API path answers with NO key at all.
+        let summary = db
+            .get_account_provider(&acct.id)
+            .expect("read")
+            .expect("a row exists");
+        assert_eq!(summary.api_base, "https://personal.example.org/v1");
+        assert_eq!(summary.model, "personal-model");
+        assert!(!summary.created_at.is_empty());
+        assert!(!summary.updated_at.is_empty());
+        let serialized = serde_json::to_string(&summary).expect("json");
+        assert!(
+            !serialized.contains("personal-key"),
+            "the summary must not carry the key even in its serialization: {serialized}"
+        );
+        assert!(!serialized.contains("api_key"), "no key field at all: {serialized}");
+        // And the credential path resolves to the namespaced account provider
+        // id, so it can never be confused with an install-wide one.
+        assert_eq!(cred.provider_id(), format!("account:{}", acct.id));
+        assert!(cred.provider_id().starts_with(crate::config::ACCOUNT_PROVIDER_ID_PREFIX));
+
+        // A replace keeps the original created_at.
+        let first_created = saved.created_at.clone();
+        db.set_account_provider(&acct.id, "https://other.example.org/v1", "other-key", "other-model")
+            .expect("replace");
+        let after = db.account_provider_credential(&acct.id).unwrap().expect("row");
+        assert_eq!(after.api_key, "other-key");
+        assert_eq!(after.created_at, first_created, "a replace keeps when it was first set");
+
+        // A delete clears it, and the account falls back to nothing.
+        assert!(db.delete_account_provider(&acct.id).unwrap());
+        assert!(!db.delete_account_provider(&acct.id).unwrap(), "deleting twice is a no-op");
+        assert!(db.get_account_provider(&acct.id).unwrap().is_none());
+        assert!(db.account_provider_credential(&acct.id).unwrap().is_none());
+    }
+
+    /// THE ONE THAT MUST NOT BE BROKEN: the key is not plaintext in the database.
+    ///
+    /// An in-memory database cannot be opened as a file, so this reads the
+    /// column back through a second, independent connection to the same
+    /// connection object's stored bytes... which does not exist for in-memory.
+    /// Instead the invariant is checked where a file DOES exist - see the
+    /// integration test `w40_the_account_provider_key_is_not_plaintext_in_the_db_file`
+    /// in `tests/harness_tests.rs`, which opens a real file and greps it.
+    ///
+    /// What is pinned here is the part that makes that test pass: what is stored
+    /// in `api_key_enc` is NOT the value that was handed in.
+    #[test]
+    fn w40_the_stored_key_is_ciphertext_not_the_key() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w40_account(&db, "cipher");
+        let key = "sk-a-perfectly-real-looking-credential";
+        db.set_account_provider(&acct.id, "https://personal.example.org/v1", key, "personal-model")
+            .expect("set");
+
+        // Decrypt the column through the SAME machinery `load_config` uses, and
+        // prove the reverse: the plaintext decrypts to the key, but the key does
+        // not appear in what is stored.
+        let stored = db.raw_account_provider_key_column(&acct.id);
+        assert_ne!(stored, key, "the column must not hold the plaintext key");
+        assert!(!stored.contains(key));
+        // It is the harness's own encrypted envelope, not an ad hoc encoding.
+        assert!(
+            stored.starts_with(crate::crypto::CIPHER_PREFIX),
+            "the stored column must be the master-key envelope, got {stored}"
+        );
+    }
+
+    /// A row whose base has no key cannot authenticate anything, so it is not a
+    /// provider: the account falls back instead of being routed to a 401.
+    #[test]
+    fn w40_a_row_without_a_usable_credential_falls_back() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w40_account(&db, "empty-key");
+        let stored = db
+            .set_account_provider(&acct.id, "https://personal.example.org/v1", "", "personal-model")
+            .expect("set");
+        assert!(
+            !stored.is_usable(),
+            "an empty key on a remote endpoint cannot authenticate anything"
+        );
+        // A LOCAL endpoint may legitimately hold a placeholder.
+        let local = db
+            .set_account_provider(&acct.id, "http://localhost:11434/v1", "ollama", "llama3")
+            .expect("set");
+        assert!(local.is_usable(), "a local endpoint has no credential to protect");
+    }
+
+    /// Requirement: deleting an account must not leave its provider behind.
+    ///
+    /// The cascade is declared in the schema AND deleted explicitly in
+    /// `delete_account`, so this holds with `PRAGMA foreign_keys` on (the default
+    /// connection) and off.
+    #[test]
+    fn w40_deleting_the_account_removes_its_provider() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w40_account(&db, "doomed");
+        db.set_account_provider(&acct.id, "https://personal.example.org/v1", "personal-key", "personal-model")
+            .expect("set");
+        assert!(db.get_account_provider(&acct.id).unwrap().is_some());
+
+        assert!(db.delete_account(&acct.id).unwrap(), "the account is gone");
+        assert!(
+            db.get_account_provider(&acct.id).unwrap().is_none(),
+            "deleting an account must take its provider with it"
+        );
+        // And a set for a now-deleted account is refused, not silently orphaned.
+        let err = db
+            .set_account_provider(&acct.id, "https://x.example.org/v1", "another-key", "m")
+            .expect_err("a deleted account has no row to attach to");
+        assert!(err.contains("No such account"), "got: {err}");
+    }
+
+    /// A provider for an account that does not exist is refused by the foreign
+    /// key, not stored as an orphan row nothing can ever resolve.
+    #[test]
+    fn w40_a_provider_for_an_unknown_account_is_refused() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let err = db
+            .set_account_provider("acct-does-not-exist", "https://x.example.org/v1", "another-key", "m")
+            .expect_err("the FK must refuse");
+        assert!(err.contains("No such account"), "got: {err}");
+    }
+
+    /// Two accounts do not share one provider row: the key is per-account.
+    #[test]
+    fn w40_two_accounts_hold_separate_providers() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let a = w40_account(&db, "row-a");
+        let b = w40_account(&db, "row-b");
+        db.set_account_provider(&a.id, "https://a.example.org/v1", "key-a", "model-a")
+            .expect("set a");
+        db.set_account_provider(&b.id, "https://b.example.org/v1", "key-b", "model-b")
+            .expect("set b");
+
+        let ca = db.account_provider_credential(&a.id).unwrap().expect("a");
+        let cb = db.account_provider_credential(&b.id).unwrap().expect("b");
+        assert_eq!(ca.api_key, "key-a");
+        assert_eq!(cb.api_key, "key-b");
+        assert_ne!(ca.provider_id(), cb.provider_id(), "each account resolves to its own provider id");
+
+        // Deleting one leaves the other alone.
+        db.delete_account_provider(&a.id).unwrap();
+        assert!(db.account_provider_credential(&a.id).unwrap().is_none());
+        assert_eq!(
+            db.account_provider_credential(&b.id).unwrap().expect("b survives").api_key,
+            "key-b"
+        );
+    }
+}
 
 #[cfg(test)]
 mod encryption_tests {

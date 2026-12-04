@@ -654,6 +654,10 @@ async fn generate_session_title_with_model(
     session_id: String,
     first_user_text: String,
     use_mock: bool,
+    // The account whose turn this title is naming. The title call must
+    // authenticate exactly like the turn did, or it fails with a 401 that has
+    // nothing to do with the user's prompt.
+    turn_account: Option<&str>,
 ) {
     let session_config = {
         let cfg = { state.config.read().await.clone() };
@@ -673,7 +677,18 @@ async fn generate_session_title_with_model(
         } else {
             None
         };
-        if orch {
+        let account_provider = turn_account.and_then(|a| state.account_provider_for(a));
+        // THE CARRY, before the resolve rather than after it - the same reason
+        // `spawn_session_turn` attaches it first: attaching it after
+        // `with_model_override` returns leaves `provider`/`api_base`/`api_key`
+        // as the install-wide ones, and the title call would then 401 on a turn
+        // that had just succeeded.
+        let cfg_for_turn = {
+            let mut cfg_for_turn = cfg.clone();
+            cfg_for_turn.account_provider = account_provider.clone();
+            cfg_for_turn
+        };
+        let mut resolved = if orch {
             let orch_m = if !cfg.orchestrator.model.trim().is_empty() {
                 cfg.orchestrator.model.as_str()
             } else if !sess_model.trim().is_empty() && sess_model != "mock" {
@@ -686,7 +701,7 @@ async fn generate_session_title_with_model(
             } else {
                 Some(sess_provider.as_str())
             };
-            cfg.with_model_override(orch_m, orch_p, eff_override)
+            cfg_for_turn.with_model_override(orch_m, orch_p, eff_override)
         } else {
             let eff_m = if !sess_model.trim().is_empty() && sess_model != "mock" {
                 sess_model.as_str()
@@ -698,8 +713,11 @@ async fn generate_session_title_with_model(
             } else {
                 Some(sess_provider.as_str())
             };
-            cfg.with_model_override(eff_m, eff_p, eff_override)
-        }
+            cfg_for_turn.with_model_override(eff_m, eff_p, eff_override)
+        };
+        // Belt and braces: the clone carries it, and it stays carried.
+        resolved.account_provider = account_provider.clone();
+        resolved
     };
 
     if use_mock || session_config.mock_mode {
@@ -768,6 +786,7 @@ fn maybe_generate_session_title(
     session_id: &str,
     first_user_text: &str,
     use_mock: bool,
+    turn_account: Option<&str>,
 ) {
     // A bare slash-command turn reaches the runner as "Execute /rsi security".
     // Ask the model about "/rsi security" instead, so it names the command the
@@ -781,9 +800,27 @@ fn maybe_generate_session_title(
     }
     let state = state.clone();
     let session_id = session_id.to_string();
+    let turn_account = turn_account.map(str::to_string);
     tokio::spawn(async move {
-        generate_session_title_with_model(state, session_id, seed, use_mock).await;
+        generate_session_title_with_model(state, session_id, seed, use_mock, turn_account.as_deref())
+            .await;
     });
+}
+
+/// The account the current request is acting as, for provider resolution.
+///
+/// This is how the account reaches the turn. `Principal::account_id()` is a
+/// *stored* id, not the `username`, because the provider row is keyed by
+/// `accounts.id` (the foreign key that makes `ON DELETE CASCADE` work); the
+/// username is not unique across a rename. It is `None` for `LocalTrusted`
+/// (single-user local mode - no account, so the install-wide provider applies
+/// exactly as before), `Anonymous` and `StaticToken`.
+fn turn_account_id(state: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
+    current_principal(state, headers)
+        .account_id()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Spawn a unified background turn runner that executes `AgentLoopRunner::run_with_messages`,
@@ -800,6 +837,12 @@ pub fn spawn_session_turn(
     bcast_tx: broadcast::Sender<HarnessEvent>,
     cancel_notify: Arc<tokio::sync::Notify>,
     use_mock: bool,
+    // The account whose turn this is, so its own provider can be used. `None`
+    // is `LocalTrusted` / `Anonymous` / `StaticToken` - the install-wide
+    // provider, exactly as before. A `///` doc comment cannot go on a function
+    // parameter, and the reason this exists at all belongs here rather than in
+    // the signature.
+    turn_account: Option<String>,
 ) {
     tokio::spawn(async move {
         let mut current_task = task;
@@ -848,12 +891,37 @@ pub fn spawn_session_turn(
                 .map(|p| p.path.clone())
                 .unwrap_or_else(|| config.sandbox_root.clone());
 
+            // THE ACCOUNT'S OWN PROVIDER. Read fresh on every turn, not once per
+            // spawn: a queued prompt draining two turns later must see a provider
+            // the account set up in between, and `DELETE` must restore the
+            // fallback without a restart. `None` means no account, or an account
+            // with no row - both of which resolve to the install-wide provider.
+            let account_provider = turn_account
+                .as_deref()
+                .and_then(|acct| state.account_provider_for(acct));
+
             let eff_override = if !sess_effort.trim().is_empty() {
                 Some(sess_effort.as_str())
             } else if session_orch_mode {
                 Some(config.orchestrator.thinking_effort.as_str())
             } else {
                 None
+            };
+            // THE CARRY, made BEFORE the resolve rather than after it. Attaching
+            // the provider after `with_model_override` would be the bug that
+            // looks right and is not: the resolver would have run without it,
+            // so `provider`/`api_base`/`api_key` would come back as the
+            // install-wide ones and only the FIELD would be set - a fake that
+            // every later `with_model_override` on this clone would resolve
+            // differently. So the config the resolver runs on IS the one that
+            // carries the account, and it travels with the result, so a
+            // subagent, an auto-title call and a remote execution server that
+            // hand the same config to another `with_model_override` all resolve
+            // the SAME way.
+            let config_for_turn = {
+                let mut cfg = config.clone();
+                cfg.account_provider = account_provider.clone();
+                cfg
             };
             let mut session_config = if session_orch_mode {
                 let orch_m = if !config.orchestrator.model.trim().is_empty() && (sess_model.trim().is_empty() || sess_model == config.model) {
@@ -868,7 +936,7 @@ pub fn spawn_session_turn(
                 } else {
                     Some(config.orchestrator.provider_id.as_str())
                 };
-                let mut orch_cfg = config.with_model_override(orch_m, orch_p, eff_override);
+                let mut orch_cfg = config_for_turn.with_model_override(orch_m, orch_p, eff_override);
                 orch_cfg.orchestrator.enabled = true;
                 orch_cfg
             } else {
@@ -882,8 +950,21 @@ pub fn spawn_session_turn(
                 } else {
                     Some(config.provider.as_str())
                 };
-                config.with_model_override(eff_m, eff_p, eff_override)
+                config_for_turn.with_model_override(eff_m, eff_p, eff_override)
             };
+            // Belt and braces: the clone carries it, and it stays carried.
+            session_config.account_provider = account_provider.clone();
+            // THE CARRY. Attaching the provider AFTER `with_model_override` would be the
+            // bug that looks right and is not: the resolver would have run
+            // without it, so `provider`/`api_base`/`api_key` would be the
+            // install-wide ones and only the FIELD would be set - a fake that
+            // every later `with_model_override` on this clone would then
+            // resolve differently. So the clone the resolver runs on IS the one
+            // that carries the account, and it travels with the result, so a
+            // subagent, an auto-title call and a remote execution server that
+            // hand the same config to another `with_model_override` all resolve
+            // the SAME way.
+            session_config.account_provider = account_provider.clone();
             session_config.sandbox_root = project_path;
             // A project may span several folders. The in-process runner learns
             // them through `resolve_session_roots`, but a *remote* execution
@@ -1166,7 +1247,7 @@ pub fn spawn_session_turn(
                     // inside the spawned task by the title still being the
                     // untouched default.
                     if turn_is_first {
-                        maybe_generate_session_title(&state, &session_id, &turn_task, use_mock);
+                        maybe_generate_session_title(&state, &session_id, &turn_task, use_mock, turn_account.as_deref());
                     }
 
                     // Catch any prompt enqueued in the tiny window between pop_queued_prompt and update_session_status
@@ -1206,7 +1287,7 @@ pub fn spawn_session_turn(
                             .await;
                         // Auto-continue (opt-in): schedule the same resume the
                         // Continue button performs, after an exponential delay.
-                        maybe_schedule_auto_continue(state.clone(), session_id.clone());
+                        maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
                     }
                     break;
                 }
@@ -1223,7 +1304,7 @@ pub fn spawn_session_turn(
                                 fatal: true,
                             })
                             .await;
-                        maybe_schedule_auto_continue(state.clone(), session_id.clone());
+                        maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
                     }
                     break;
                 }
@@ -1242,8 +1323,10 @@ pub fn spawn_session_turn(
 /// when the session has exhausted its attempts, or when the session is no longer
 /// there - and it always announces what it is about to do, because a silent
 /// retry looks identical to a hung agent.
-fn maybe_schedule_auto_continue(state: AppState, session_id: String) {
+fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_account: Option<String>) {
     tokio::spawn(async move {
+        // The account the failed turn was running as, carried into the retry.
+        let continue_account = turn_account;
         let cfg = { state.config.read().await.clone() };
         let ac = cfg.auto_continue.clone();
         drop(cfg);
@@ -1351,6 +1434,10 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String) {
             bcast_tx,
             cancel_notify,
             use_mock,
+            // The same account the turn that failed was running as: an
+            // auto-continued retry is the SAME person's turn, so it must use
+            // the SAME provider they configured.
+            continue_account.clone(),
         );
     });
 }
@@ -1381,6 +1468,7 @@ const CHECKPOINT_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::fr
 
 pub async fn create_session(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<CreateTaskRequest>,
 ) -> Result<Json<CreateTaskResponse>, (StatusCode, Json<serde_json::Value>)> {
     let config = { state.config.read().await.clone() };
@@ -1487,6 +1575,9 @@ pub async fn create_session(
     };
 
     let use_mock = payload.mock.unwrap_or(config.mock_mode);
+    // Who is sending this turn, so their own provider is used. Read before the
+    // `state` move below - `turn_account_id` borrows it.
+    let turn_account = turn_account_id(&state, &headers);
     if has_work {
         spawn_session_turn(
             state,
@@ -1499,6 +1590,7 @@ pub async fn create_session(
             bcast_tx,
             cancel_notify,
             use_mock,
+            turn_account,
         );
     } else {
         // Nothing to run: leave the session idle and ready for the composer.
@@ -4477,8 +4569,11 @@ pub struct SendMessageRequest {
 pub async fn send_session_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<SendMessageRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Read before the `state` move below - `turn_account_id` borrows it.
+    let turn_account = turn_account_id(&state, &headers);
     let mode = payload
         .mode
         .as_deref()
@@ -4613,6 +4708,7 @@ pub async fn send_session_message(
                             bcast_tx,
                             cancel_notify,
                             use_mock,
+                            turn_account,
                         );
                     }
                 }
@@ -4670,6 +4766,7 @@ pub async fn send_session_message(
         bcast_tx,
         cancel_notify,
         use_mock,
+        turn_account,
     );
 
     Ok(Json(serde_json::json!({
@@ -4689,6 +4786,7 @@ pub async fn send_session_message(
 pub async fn continue_session_turn(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !state.ensure_session_loaded(&id).await {
         return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
@@ -4705,6 +4803,8 @@ pub async fn continue_session_turn(
 
     let conf = { state.config.read().await.clone() };
     let use_mock = conf.mock_mode;
+    // Read before the `state` move below - `turn_account_id` borrows it.
+    let turn_account = turn_account_id(&state, &headers);
 
     let (bcast_tx, cancel_notify, project_id) = state
         .reset_cancel_notify(&id)
@@ -4728,6 +4828,7 @@ pub async fn continue_session_turn(
         bcast_tx,
         cancel_notify,
         use_mock,
+        turn_account,
     );
 
     Ok(Json(serde_json::json!({
@@ -9258,6 +9359,137 @@ pub struct CreateAccountRequest {
     pub username: String,
     pub password: String,
     pub role: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// A provider that belongs to ONE account
+// ---------------------------------------------------------------------------
+
+/// `GET /api/accounts/:id/provider` - does this account have its own provider?
+///
+/// **No key field at all**, and that is the whole point. The install-wide
+/// `GET /api/config` answers `api_key` as the redaction marker, and a
+/// read-modify-write round trip of that shape stored the redacted string back
+/// as the credential - which cost an hour of live verification and ended in a
+/// confusing 401 on every later turn. A redacted value is a value: to a client
+/// that round-trips it, it is indistinguishable from a real one. So there is
+/// nothing here for a client to send back, and `POST` therefore requires a
+/// fresh key every time.
+#[derive(Deserialize)]
+pub struct SetAccountProviderRequest {
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+/// `GET /api/accounts/:id/provider`.
+pub async fn get_account_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    // A provider for an account that does not exist is a 404, not an empty
+    // answer: a caller who cannot tell the two apart cannot audit either, and
+    // "no provider" reads as a perfectly normal state that simply has no row.
+    db.list_accounts()
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?
+        .iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| ApiError::from((StatusCode::NOT_FOUND, "No such account.".to_string())))?;
+
+    let summary = db
+        .get_account_provider(&id)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let (has_provider, api_base, model, created_at, updated_at) = match summary {
+        Some(s) => (true, s.api_base, s.model, s.created_at, s.updated_at),
+        None => (false, String::new(), String::new(), String::new(), String::new()),
+    };
+    // Written out by hand rather than derived, exactly like `account_json`:
+    // one added field is a leak, and the field that must never be added here
+    // is the key.
+    Ok(Json(serde_json::json!({
+        "has_provider": has_provider,
+        "account_id": id,
+        "api_base": api_base,
+        "model": model,
+        "created_at": created_at,
+        "updated_at": updated_at,
+    })))
+}
+
+/// `POST /api/accounts/:id/provider` - set (or replace) the account's provider.
+///
+/// The key is ALWAYS required and ALWAYS fresh. There is no read-modify-write
+/// round trip to protect against here, because `GET` never returns a key to
+/// send back: a caller who wants to change only the model re-sends the key.
+/// A body whose key is the redaction marker is refused BY NAME, so the caller
+/// learns what they did rather than getting a 401 three turns later.
+pub async fn set_account_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<SetAccountProviderRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    let accounts = db
+        .list_accounts()
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let target = accounts
+        .iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| ApiError::from((StatusCode::NOT_FOUND, "No such account.".to_string())))?;
+
+    crate::config::validate_account_provider_input(&payload.api_base, &payload.api_key, &payload.model)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+    db.set_account_provider(&id, &payload.api_base, &payload.api_key, &payload.model)
+        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+    // Naming the account, never the key: the audit trail records that a
+    // credential was set, not what it was.
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "account_provider_set",
+        &target.username,
+        &format!("api_base={}, model={}", payload.api_base.trim(), payload.model.trim()),
+    );
+    Ok(Json(serde_json::json!({ "status": "set" })))
+}
+
+/// `DELETE /api/accounts/:id/provider` - clear it; the account falls back to the
+/// install-wide provider.
+pub async fn delete_account_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
+    };
+    let accounts = db
+        .list_accounts()
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let target = accounts
+        .iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| ApiError::from((StatusCode::NOT_FOUND, "No such account.".to_string())))?;
+
+    let _ = db
+        .delete_account_provider(&id)
+        .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "account_provider_deleted",
+        &target.username,
+        "",
+    );
+    Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
 /// `POST /api/accounts` - add an account (admin only).

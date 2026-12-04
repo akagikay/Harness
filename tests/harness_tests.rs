@@ -13769,3 +13769,505 @@ fn test_the_tray_is_off_by_default_for_the_standalone_config_path() {
         "an unrelated flag must not open a tray"
     );
 }
+
+// ============================================================================
+// Wave 40: a provider that belongs to ONE account
+//
+// The instruction: "Each account has to set up their own provider, OR there can
+// be a pre-configured provider setup, all managed in the wgpu."
+//
+// The second half already existed: the install-wide `custom_providers`, which
+// the Settings UI manages. This wave builds the first half - a provider
+// belonging to one account - with the install-wide one as the fallback.
+//
+// Two properties are load-bearing here and are pinned as tests:
+//
+//   1. A turn made by an account that HAS a provider of its own uses THAT
+//      provider. An account that has NOT falls back to the install-wide one.
+//      There is no third case.
+//   2. The key is never readable through the API, and never plaintext at rest.
+//
+// #2 exists because of the shape of the OLD bug. `GET /api/config` answered
+// `api_key` as the literal string `__harness_redacted__`, `POST /api/config`
+// IGNORED an incoming top-level `api_base` on purpose, and a read-modify-write
+// round trip therefore stored the REDACTED STRING back as the credential -
+// which cost an hour of live verification of the last release and ended in a
+// confusing 401 on every later turn. So the routes here have NO key field at
+// all and REQUIRE a fresh one on write.
+// ============================================================================
+
+/// A router holding a real account database, plus a handle to that database so
+/// a test can drive the same rows the handlers do (set a provider, read the row,
+/// delete an account) without an extra endpoint.
+async fn w40_router() -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    deepseek_harness_rs::db::HarnessDb,
+) {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let dir = std::env::temp_dir().join(format!("harness-acct-w40-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = dir.clone();
+    let mut state = AppState::new(cfg);
+    // The same database the handlers resolve against.
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    (format!("http://{}", addr), h, db)
+}
+
+/// Bootstrap the first admin and return its session token.
+async fn w40_admin(base: &str) -> String {
+    let (status, created) = post_json(
+        base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 200, "the first account must be creatable: {created:?}");
+    created["token"]
+        .as_str()
+        .expect("setup signs the admin in")
+        .to_string()
+}
+
+/// Create a second account and return its id.
+async fn w40_account(base: &str, admin: &str, username: &str) -> String {
+    let (status, created) = post_json(
+        base,
+        "/api/accounts",
+        Some(admin),
+        json!({"username": username, "password": "another-pass-1", "role": "operator"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{created:?}");
+    created["account"]["id"].as_str().expect("id").to_string()
+}
+
+/// A config configured the way an operator would configure the install-wide
+/// provider: one `custom_providers` entry, mirrored at the top level, which is
+/// what `activate_provider` does.
+fn w40_install_wide() -> HarnessConfig {
+    let mut cfg = HarnessConfig::default();
+    cfg.custom_providers = vec![CustomProvider {
+        id: "shared".into(),
+        name: "Shared".into(),
+        api_base: "https://shared.example.com/v1".into(),
+        api_key: "shared-key".into(),
+        default_model: "shared-model".into(),
+        is_active: true,
+        enabled: true,
+    }];
+    cfg.provider = "shared".into();
+    cfg.api_base = "https://shared.example.com/v1".into();
+    cfg.api_key = "shared-key".into();
+    cfg.model = "shared-model".into();
+    cfg
+}
+
+/// Requirement 1 + 2 + 6, driven through the real resolution engine.
+///
+/// The account's own provider is resolved on a PER-TURN config clone, so this
+/// builds that clone exactly as `spawn_session_turn` does: start from the
+/// shared config, call `with_model_override`, attach the account's provider.
+/// No row -> the install-wide provider. A row -> the account's own, with its
+/// base, its key and its model. Delete the row -> the fallback is back.
+#[tokio::test]
+async fn w40_the_accounts_own_provider_is_used_by_its_turn_and_falls_back_without_one() {
+    let (base, srv, db) = w40_router().await;
+    let admin = w40_admin(&base).await;
+    let account_id = w40_account(&base, &admin, "vera").await;
+    let shared = w40_install_wide();
+
+    // --- 1) NO ROW: a turn by this account resolves the install-wide provider.
+    assert!(
+        db.account_provider_credential(&account_id).unwrap().is_none(),
+        "no row means no account provider"
+    );
+    let no_account_turn = shared.with_model_override("shared-model", None, None);
+    assert_eq!(no_account_turn.provider, "shared");
+    assert_eq!(no_account_turn.api_base, "https://shared.example.com/v1");
+    assert_eq!(no_account_turn.api_key, "shared-key");
+    assert_eq!(no_account_turn.model, "shared-model");
+
+    // --- 2) A ROW: the account's own provider runs the turn.
+    let stored = db
+        .set_account_provider(
+            &account_id,
+            "https://personal.example.org/v1",
+            "personal-key",
+            "personal-model",
+        )
+        .expect("set");
+    // Readable for a turn through the same `AppState` path the engine uses.
+    let mut reader = AppState::new(shared.clone());
+    reader.db = Some(db.clone());
+    let carried = reader
+        .account_provider_for(&account_id)
+        .expect("the row is readable for a turn");
+    assert_eq!(carried.api_key, "personal-key");
+
+    // The turn the way the engine builds it: the account's provider is attached to
+    // the config BEFORE `with_model_override` resolves, which is what lets the
+    // account's model win (and not just its credential).
+    let account_turn = {
+        let cfg = {
+            let mut base = shared.clone();
+            base.account_provider = Some(stored.clone());
+            base
+        };
+        cfg.with_model_override("", None, None)
+    };
+    assert_eq!(account_turn.provider, stored.provider_id());
+    assert_eq!(account_turn.api_base, "https://personal.example.org/v1");
+    assert_eq!(account_turn.api_key, "personal-key");
+    assert_eq!(
+        account_turn.model, "personal-model",
+        "its model, not the install-wide default's"
+    );
+
+    // An explicit hint for the install-wide default still names ITS provider:
+    // the account's own provider is only the default when nothing more specific
+    // was asked for (requirement 8, tested more fully below).
+    let hinted = shared.with_model_override("shared-model", Some("shared"), None);
+    assert_eq!(hinted.provider, "shared");
+
+    // --- 6) DELETE restores the fallback.
+    assert!(db.delete_account_provider(&account_id).expect("delete"));
+    let after_delete = shared.with_model_override("shared-model", None, None);
+    assert_eq!(after_delete.provider, "shared");
+    assert_eq!(after_delete.api_base, "https://shared.example.com/v1");
+    assert_eq!(after_delete.api_key, "shared-key");
+
+    // And through `AppState`, so the read path is exercised too: setting the
+    // row back makes it visible to the turn resolver.
+    let mut state = AppState::new(shared.clone());
+    state.db = Some(db.clone());
+    assert!(
+        state.account_provider_for(&account_id).is_none(),
+        "a deleted row is no row"
+    );
+    db.set_account_provider(
+        &account_id,
+        "https://personal.example.org/v1",
+        "personal-key",
+        "personal-model",
+    )
+    .expect("set again");
+    let read_back = state
+        .account_provider_for(&account_id)
+        .expect("the account's own provider");
+    assert_eq!(read_back.api_key, "personal-key");
+    assert!(read_back.is_usable(), "the decrypted row is usable");
+    assert_eq!(read_back.provider_id(), format!("account:{account_id}"));
+
+    srv.abort();
+}
+
+/// Requirement 3: the key is not plaintext in the database file.
+///
+/// A leaked `harness.db` must not hand out a working credential - which is the
+/// whole reason `crypto::MasterKey` exists. A file-backed database is opened,
+/// written, closed and grepped.
+#[test]
+fn w40_the_account_provider_key_is_not_plaintext_in_the_db_file() {
+    use deepseek_harness_rs::db::HarnessDb;
+
+    let dir = std::env::temp_dir().join(format!("harness-w40-plaintext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("harness.db");
+
+    let secret = "sk-a-perfectly-real-looking-credential";
+    let account_id = {
+        let db = HarnessDb::open(&db_path).expect("open");
+        let hash = deepseek_harness_rs::accounts::hash_password("test-password-1").unwrap();
+        let acct = db
+            .create_account(
+                "leakcheck",
+                &hash,
+                deepseek_harness_rs::accounts::AccountRole::Operator,
+            )
+            .expect("account");
+        db.set_account_provider(
+            &acct.id,
+            "https://personal.example.org/v1",
+            secret,
+            "personal-model",
+        )
+        .expect("set");
+        // Flush the WAL into the main file so the grep sees everything.
+        let _ = db.optimize();
+        acct.id
+    };
+
+    let bytes = std::fs::read(&db_path).expect("read the db file");
+    let blob = String::from_utf8_lossy(&bytes);
+    assert!(
+        !blob.contains(secret),
+        "the account provider key must not be plaintext in the database file"
+    );
+    // And it is the harness's own encrypted envelope, not an ad hoc encoding
+    // somebody could reverse without the master key.
+    assert!(
+        blob.contains(deepseek_harness_rs::crypto::CIPHER_PREFIX),
+        "the stored column must be the master-key envelope"
+    );
+
+    // A fresh open decrypts it back - which is what a real turn does.
+    let reopened = HarnessDb::open(&db_path).expect("reopen");
+    let cred = reopened
+        .account_provider_credential(&account_id)
+        .expect("read")
+        .expect("a row");
+    assert_eq!(cred.api_key, secret, "the master key still decrypts it");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Requirement 4 + 5 + 6, on the routes.
+///
+/// GET returns NO KEY FIELD AT ALL, and its body cannot be fed back to POST as
+/// a valid credential - which is the trap above, pinned as a test. A POST whose
+/// key is the redaction marker is refused with a message NAMING it.
+#[tokio::test]
+async fn w40_get_returns_no_key_field_and_post_refuses_the_redaction_marker() {
+    let (base, srv, _db) = w40_router().await;
+    let admin = w40_admin(&base).await;
+
+    // --- 4) An unknown account is a 404, not an empty answer.
+    let (status, missing) =
+        get_json(&base, "/api/accounts/no-such-account/provider", Some(&admin)).await;
+    assert_eq!(status, 404, "{missing:?}");
+
+    let account_id = w40_account(&base, &admin, "vera").await;
+
+    // Before any row.
+    let (status, before) =
+        get_json(&base, &format!("/api/accounts/{account_id}/provider"), Some(&admin)).await;
+    assert_eq!(status, 200, "{before:?}");
+    assert_eq!(before["has_provider"], Value::Bool(false));
+    let serialized = serde_json::to_string(&before).unwrap();
+    for forbidden in ["api_key", "key", "token", "secret"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "GET must return no key field at all, found {forbidden} in {serialized}"
+        );
+    }
+
+    // Set one for real.
+    let (status, set) = post_json(
+        &base,
+        &format!("/api/accounts/{account_id}/provider"),
+        Some(&admin),
+        json!({"api_base": "https://personal.example.org/v1", "api_key": "sk-a-real-credential", "model": "personal-model"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{set:?}");
+
+    let (status, after) =
+        get_json(&base, &format!("/api/accounts/{account_id}/provider"), Some(&admin)).await;
+    assert_eq!(status, 200, "{after:?}");
+    assert_eq!(after["has_provider"], Value::Bool(true));
+    assert_eq!(after["api_base"], "https://personal.example.org/v1");
+    assert_eq!(after["model"], "personal-model");
+    assert!(!after["created_at"].as_str().unwrap_or("").is_empty());
+    assert!(!after["updated_at"].as_str().unwrap_or("").is_empty());
+    let serialized = serde_json::to_string(&after).unwrap();
+    for forbidden in ["api_key", "key", "token", "secret"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "GET must return no key field at all, found {forbidden} in {serialized}"
+        );
+    }
+
+    // --- 5) The redaction marker is refused, with a message that names it.
+    let (status, refused) = post_json(
+        &base,
+        &format!("/api/accounts/{account_id}/provider"),
+        Some(&admin),
+        json!({"api_base": "https://personal.example.org/v1", "api_key": "__harness_redacted__", "model": "personal-model"}),
+    )
+    .await;
+    assert_eq!(status, 400, "the redaction marker must be refused: {refused:?}");
+    let message = refused["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("__harness_redacted__"),
+        "the refusal must NAME the marker, got: {message}"
+    );
+
+    // A trivially short key, and an empty one, are refused too.
+    for (key, why) in [("short", "too short"), ("", "empty")] {
+        let (status, body) = post_json(
+            &base,
+            &format!("/api/accounts/{account_id}/provider"),
+            Some(&admin),
+            json!({"api_base": "https://personal.example.org/v1", "api_key": key, "model": "personal-model"}),
+        )
+        .await;
+        assert_eq!(status, 400, "a {why} key must be refused: {body:?}");
+    }
+
+    // Every refusal above left the row exactly as it was.
+    let (_status, still) =
+        get_json(&base, &format!("/api/accounts/{account_id}/provider"), Some(&admin)).await;
+    assert_eq!(still["api_base"], "https://personal.example.org/v1");
+    assert!(still.get("api_key").is_none(), "no key field at all: {still:?}");
+
+    // --- 6) DELETE clears it.
+    let status = status_only(
+        &base,
+        reqwest::Method::DELETE,
+        &format!("/api/accounts/{account_id}/provider"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, gone) =
+        get_json(&base, &format!("/api/accounts/{account_id}/provider"), Some(&admin)).await;
+    assert_eq!(status, 200, "{gone:?}");
+    assert_eq!(gone["has_provider"], Value::Bool(false));
+
+    // Gated the way the other account routes are, on the SAME capability table:
+    // every method on `/api/accounts/:id/provider` is `ManageAccounts`, which
+    // is what `create_account`/`update_account` are gated at. A remote caller
+    // with no credential is refused by the middleware before any handler runs.
+    use deepseek_harness_rs::web::security::route_capability as cap;
+    use std::convert::TryFrom;
+    for m in ["GET", "POST", "DELETE"] {
+        let method = axum::http::Method::try_from(m).unwrap();
+        assert_eq!(
+            cap(&method, &format!("/api/accounts/{account_id}/provider")),
+            Some(deepseek_harness_rs::accounts::Capability::ManageAccounts),
+            "{m} on the account provider route must be admin-only"
+        );
+    }
+
+    srv.abort();
+}
+
+/// Requirement 7: deleting the account removes its provider.
+///
+/// The cascade is declared in the schema AND deleted explicitly in
+/// `delete_account`, so a leaked database cannot leave a dead account's
+/// credential behind.
+#[tokio::test]
+async fn w40_deleting_the_account_removes_its_provider() {
+    let (base, srv, db) = w40_router().await;
+    let admin = w40_admin(&base).await;
+    let account_id = w40_account(&base, &admin, "doomed").await;
+
+    db.set_account_provider(
+        &account_id,
+        "https://personal.example.org/v1",
+        "personal-key",
+        "personal-model",
+    )
+    .expect("set");
+    assert!(db
+        .account_provider_credential(&account_id)
+        .unwrap()
+        .is_some());
+
+    let status = status_only(
+        &base,
+        reqwest::Method::DELETE,
+        &format!("/api/accounts/{account_id}"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, 200, "the account is deleted");
+    assert!(
+        db.get_account_provider(&account_id).unwrap().is_none(),
+        "deleting an account must take its provider with it"
+    );
+
+    srv.abort();
+}
+
+/// Requirement 8: an automation / project / orchestrator hint still wins over
+/// the account's default.
+///
+/// The precedence, stated where it is decided: a hint that NAMES an install-wide
+/// provider is an explicit request and wins. The account's own provider is the
+/// DEFAULT when nothing more specific was asked for.
+#[tokio::test]
+async fn w40_an_explicit_provider_hint_still_beats_the_accounts_default() {
+    let mut cfg = w40_install_wide();
+    // The install-wide default is a DIFFERENT provider from the one the hint
+    // names: if the hint were the install-wide default it would be the echo the
+    // account's own provider is allowed to beat, which is not what this asserts.
+    cfg.provider = "shared".into();
+    cfg.api_base = "https://shared.example.com/v1".into();
+    cfg.api_key = "shared-key".into();
+    cfg.custom_providers = vec![CustomProvider {
+        id: "team".into(),
+        name: "Team".into(),
+        api_base: "https://team.example.com/v1".into(),
+        api_key: "team-key".into(),
+        default_model: "team-model".into(),
+        is_active: true,
+        enabled: true,
+    }];
+    cfg.account_provider = Some(deepseek_harness_rs::config::AccountProvider {
+        account_id: "acct-8".into(),
+        api_base: "https://personal.example.org/v1".into(),
+        api_key: "personal-key".into(),
+        model: "personal-model".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+
+    // A hint naming a provider wins, whatever the account's own default is.
+    for hint in ["team", "Team"] {
+        let (pid, base, key) = cfg.resolve_provider_credentials("team-model", Some(hint));
+        assert_eq!(
+            (pid.as_str(), base.as_str(), key.as_str()),
+            ("team", "https://team.example.com/v1", "team-key"),
+            "an automation/project/orchestrator hint must name ITS provider: {hint}"
+        );
+        let turn = cfg.with_model_override("team-model", Some(hint), None);
+        assert_eq!(turn.api_base, "https://team.example.com/v1");
+        assert_eq!(turn.api_key, "team-key");
+    }
+
+    // The account's own provider is what a turn with NO explicit hint uses.
+    let turn = cfg.with_model_override("", None, None);
+    assert_eq!(turn.provider, "account:acct-8");
+    assert_eq!(turn.api_base, "https://personal.example.org/v1");
+    assert_eq!(turn.api_key, "personal-key");
+    assert_eq!(turn.model, "personal-model");
+}
+
+/// Requirement 9: an unauthenticated loopback request still uses the
+/// install-wide provider.
+///
+/// `LocalTrusted` is what a loopback caller with no credential resolves to, and
+/// `Principal::account_id()` is `None` for it - so nothing is carried and the
+/// single-user path resolves exactly as it did before this wave.
+#[tokio::test]
+async fn w40_an_unauthenticated_loopback_request_uses_the_install_wide_provider() {
+    // The principal that reaches an unauthenticated loopback turn has no
+    // account. That single fact is what makes requirement 9 hold, and it is
+    // asserted on the real type rather than on a copy of it.
+    assert!(
+        deepseek_harness_rs::accounts::Principal::LocalTrusted
+            .account_id()
+            .is_none(),
+        "LocalTrusted has no account, so the install-wide provider applies"
+    );
+
+    // And the resolution is unchanged when no account provider is attached.
+    let shared = w40_install_wide();
+    let turn = shared.with_model_override("shared-model", None, None);
+    assert_eq!(turn.provider, "shared");
+    assert_eq!(turn.api_base, "https://shared.example.com/v1");
+    assert_eq!(turn.api_key, "shared-key");
+    assert_eq!(turn.model, "shared-model");
+}

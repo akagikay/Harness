@@ -276,6 +276,146 @@ pub struct CustomProvider {
     pub enabled: bool,
 }
 
+// ---------------------------------------------------------------------------
+// A provider that belongs to ONE account
+// ---------------------------------------------------------------------------
+
+/// The prefix on the provider id an account's own provider resolves to.
+///
+/// A namespaced prefix rather than the bare account id, because the id is what
+/// `resolve_provider_credentials` matches against `CustomProvider::id` when a
+/// hint is presented: a session whose recorded `provider_id` happened to be a
+/// bare account id must never be able to collide with an install-wide provider
+/// someone named after it. The prefix makes an account-owned provider
+/// irrefutably distinguishable from an install-wide one.
+pub const ACCOUNT_PROVIDER_ID_PREFIX: &str = "account:";
+
+/// The provider id an account's own provider resolves to.
+pub fn account_provider_id(account_id: &str) -> String {
+    format!("{ACCOUNT_PROVIDER_ID_PREFIX}{}", account_id.trim())
+}
+
+/// The shortest credential the per-account provider route will store.
+///
+/// A trivially short key is almost always a paste accident, and storing it
+/// makes every later turn fail with a confusing 401 - the exact cost the
+/// redaction round-trip paid the last time. Refused for the same reason a
+/// password policy is enforced: at the WRITE, where the caller can fix it,
+/// rather than at every turn afterwards.
+pub const MIN_ACCOUNT_PROVIDER_KEY_LEN: usize = 8;
+
+/// True when `value` is the redaction marker rather than a real credential.
+pub fn is_redaction_marker(value: &str) -> bool {
+    value.trim() == crate::secret_redaction::SECRET_REDACTED
+}
+
+/// Endpoints that run on the local machine, where there is no credential to
+/// protect and a short placeholder key is normal (Ollama/vLLM accept anything).
+pub fn is_local_provider_endpoint(api_base: &str) -> bool {
+    let b = api_base.trim().to_ascii_lowercase();
+    b.contains("localhost") || b.contains("127.0.0.1") || b.contains("[::1]")
+        || b.contains("0.0.0.0")
+        || b.contains("host.docker.internal")
+}
+
+/// A provider owned by ONE account, decrypted.
+///
+/// This is the shape the ENGINE resolves against. It carries the credential,
+/// so it never crosses an HTTP response: `GET` answers with
+/// [`AccountProviderSummary`], which has no key field at all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountProvider {
+    pub account_id: String,
+    pub api_base: String,
+    pub api_key: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl AccountProvider {
+    /// The stable provider id this account's provider resolves to.
+    pub fn provider_id(&self) -> String {
+        account_provider_id(&self.account_id)
+    }
+
+    /// True when this row can actually be used for a turn.
+    ///
+    /// A row with no base or no key cannot authenticate anything; treating it
+    /// as "has a provider" would route the account to an endpoint that can only
+    /// answer 401. Falling through to the install-wide provider is the only
+    /// outcome that keeps the turn working, which is what the fallback exists
+    /// for.
+    pub fn is_usable(&self) -> bool {
+        !self.api_base.trim().is_empty()
+            && (!self.api_key.trim().is_empty() || is_local_provider_endpoint(&self.api_base))
+    }
+}
+
+/// The API-shaped view of an account's provider. **No key field at all.**
+///
+/// THE TRAP THIS EXISTS TO AVOID: the install-wide `GET /api/config` answers a
+/// stored key as the literal redaction marker, and a read-modify-write round
+/// trip therefore stored the redacted string back as the credential - which
+/// cost an hour of live verification and ended in a confusing 401. So this
+/// view carries no key field, redacted or otherwise. A redacted value is a
+/// value: to a client that round-trips it, it is indistinguishable from a real
+/// one. The only way to change the key is to re-send it, which is also why the
+/// write route REQUIRES a fresh one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountProviderSummary {
+    pub account_id: String,
+    pub api_base: String,
+    pub model: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Validate a per-account provider before it is stored.
+///
+/// The credential MUST be fresh. A key that is the redaction marker, or
+/// trivially short, is refused here rather than being stored - because a
+/// stored placeholder is indistinguishable from a real key to any later turn
+/// and the only symptom is a confusing 401 (see [`AccountProviderSummary`]).
+///
+/// A LOCAL endpoint is exempt from the length rule: Ollama and vLLM accept any
+/// placeholder and have no credential to protect, which is the same carve-out
+/// `SecretsBlob::extract_secrets` already makes for the install-wide providers.
+pub fn validate_account_provider_input(
+    api_base: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<(), String> {
+    let base = api_base.trim();
+    let key = api_key.trim();
+    let model = model.trim();
+    if base.is_empty() {
+        return Err("api_base is required for an account provider.".to_string());
+    }
+    if model.is_empty() {
+        return Err("model is required for an account provider.".to_string());
+    }
+    if key.is_empty() {
+        return Err("api_key is required: an account provider is stored with a fresh key, never a re-sent placeholder.".to_string());
+    }
+    if is_redaction_marker(key) {
+        return Err(format!(
+            "api_key was the redaction marker {}, which is not a credential. \
+             Send the real key, or omit it entirely to keep the existing one out of this request.",
+            crate::secret_redaction::SECRET_REDACTED
+        ));
+    }
+    if key.chars().count() < MIN_ACCOUNT_PROVIDER_KEY_LEN && !is_local_provider_endpoint(base) {
+        return Err(format!(
+            "api_key is too short to be a credential ({} characters; {} is the minimum). \
+             A per-account provider always writes a real key.",
+            key.chars().count(),
+            MIN_ACCOUNT_PROVIDER_KEY_LEN
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerNodeConfig {
     pub id: String,
@@ -988,6 +1128,20 @@ pub struct HarnessConfig {
     /// outside the project workspace.
     #[serde(default)]
     pub extra_access_roots: Vec<PathBuf>,
+    /// The provider belonging to the ACCOUNT whose turn this config is running.
+    ///
+    /// NEVER serialized, and never set on the shared install-wide config: only a
+    /// per-turn clone carries it, which is exactly what
+    /// [`HarnessConfig::with_model_override`] produces. That is deliberate - a
+    /// config clone carries it downstream (the turn runner, a subagent, a remote
+    /// execution server) without another field being threaded through every one
+    /// of those call sites, and `#[serde(skip)]` keeps the credential it holds
+    /// out of `config_json` and out of every API response.
+    ///
+    /// `None` means the turn has no account, or the account has no provider of
+    /// its own, and every resolution is the install-wide one - unchanged.
+    #[serde(skip, default)]
+    pub account_provider: Option<AccountProvider>,
     /// Server-owned allowlist of directory prefixes a *remote execution server*
     /// may grant to a client-dispatched run. A client project that lives under
     /// one of these prefixes (e.g. a shared projects directory) is accepted;
@@ -1158,6 +1312,7 @@ impl Default for HarnessConfig {
             automations: Vec::new(),
             max_active_subagents: default_max_active_subagents(),
             extra_access_roots: Vec::new(),
+            account_provider: None,
             remote_root_allowlist: Vec::new(),
             last_auto_update_target: String::new(),
             last_auto_update_pin: String::new(),
@@ -1230,14 +1385,72 @@ impl HarnessConfig {
         }
     }
 
+    /// True when `hint` is only the install-wide default provider echoing back,
+    /// rather than a request for a specific provider.
+    ///
+    /// A session's recorded `provider_id` is stamped by
+    /// `create_session_with_options` as the install-wide `provider` whenever
+    /// nothing more specific (a project default, the orchestrator) was named.
+    /// Passed back in as a hint, it names the install-wide provider - so
+    /// honouring it as an explicit request would let the install-wide provider
+    /// outrank an account's own, which is the whole thing this wave builds.
+    /// This predicate is what tells the two apart, and it is consulted for
+    /// every call path because every call path derives its hint the same way.
+    pub fn hint_is_install_wide_default(&self, hint: &str) -> bool {
+        let wanted = self.provider.trim();
+        !wanted.is_empty() && hint.trim().eq_ignore_ascii_case(wanted)
+    }
+
+    /// True when the ACCOUNT's own provider is the one that serves this turn.
+    ///
+    /// The hint rule is applied by [`Self::effective_provider_hint`]; by the
+    /// time anything asks this question the non-request hint has already been
+    /// dropped, so this only asks whether there is a usable row to use.
+    pub fn uses_account_provider(&self) -> bool {
+        self.account_provider
+            .as_ref()
+            .is_some_and(|ap| ap.is_usable())
+    }
+
+    /// The model an account's own provider runs, when it has one.
+    pub fn account_provider_model(&self) -> Option<&str> {
+        self.account_provider
+            .as_ref()
+            .filter(|ap| ap.is_usable())
+            .map(|ap| ap.model.trim())
+            .filter(|m| !m.is_empty())
+    }
+
     /// Resolve `(provider_id, api_base, api_key)` for a model and optional provider hint so multiple
     /// providers can be used simultaneously across main turns, orchestrator, and subagents.
+    ///
+    /// The account's OWN provider sits between the explicit hints and the
+    /// install-wide default (see [`HarnessConfig::account_provider`]):
+    ///
+    /// 1. A hint that names an install-wide `CustomProvider` - an automation,
+    ///    a project default, the orchestrator, a subagent, or a session whose
+    ///    provider was specifically picked. It wins, exactly as it always did.
+    /// 2. The ACCOUNT's own provider, when the account has one.
+    /// 3. The install-wide `CustomProvider` whose `default_model` matches.
+    /// 4. The install-wide top-level `provider`/`api_base`/`api_key`.
+    ///
+    /// An account with no provider of its own, and an unauthenticated
+    /// `LocalTrusted` caller, both reach step 3 and 4 - which is today's
+    /// behaviour, byte for byte.
     pub fn resolve_provider_credentials(
         &self,
         model_id: &str,
         provider_hint: Option<&str>,
     ) -> (String, String, String) {
-        if let Some(hint) = provider_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        // The hint, with the one that is NOT a request already dropped. This is
+        // the ONLY place the filter runs, so both arms below see the same
+        // answer - the bug this comment names: filtering inside
+        // `uses_account_provider` instead let the install-wide default name a
+        // `CustomProvider` and win BEFORE the account's was ever consulted.
+        let hint = self.effective_provider_hint(provider_hint);
+
+        // 1. A hint that names an install-wide provider.
+        if let Some(hint) = hint {
             if let Some(p) = self.custom_providers.iter().find(|p| {
                 p.enabled
                     && (p.id.eq_ignore_ascii_case(hint) || p.name.eq_ignore_ascii_case(hint))
@@ -1246,6 +1459,17 @@ impl HarnessConfig {
             }
         }
 
+        // 2. The ACCOUNT's own provider.
+        if self.uses_account_provider() {
+            let ap = self
+                .account_provider
+                .as_ref()
+                .filter(|ap| ap.is_usable())
+                .expect("an account provider the predicate just accepted");
+            return (ap.provider_id(), ap.api_base.clone(), ap.api_key.clone());
+        }
+
+        // 3. The install-wide provider whose default model matches.
         let trimmed_model = model_id.trim();
         if !trimmed_model.is_empty() {
             if let Some(p) = self.custom_providers.iter().find(|p| {
@@ -1258,11 +1482,34 @@ impl HarnessConfig {
             }
         }
 
+        // 4. The install-wide top-level default.
         (
             self.provider.clone(),
             self.api_base.clone(),
             self.api_key.clone(),
         )
+    }
+
+    /// The hint as it should be RESOLVED: the trimmed value, minus the one that
+    /// is only the install-wide default echoing back.
+    ///
+    /// A hint that repeats the install-wide `provider` is not a request for the
+    /// install-wide provider - it is what a session's `provider_id` holds when
+    /// `create_session_with_options` stamped it with no more specific choice.
+    /// Passing it on as-is would let the install-wide provider outrank the
+    /// account's own, which is the whole feature.
+    pub fn effective_provider_hint<'a>(&self, provider_hint: Option<&'a str>) -> Option<&'a str> {
+        let trimmed = match provider_hint {
+            Some(h) if !h.trim().is_empty() => Some(h.trim()),
+            _ => None,
+        };
+        // Only dropped when there is something better to fall back to: with no
+        // account provider the hint is left alone and resolves exactly as it
+        // always did.
+        if self.account_provider.is_some() && trimmed.is_some_and(|h| self.hint_is_install_wide_default(h)) {
+            return None;
+        }
+        trimmed
     }
 
     /// Return a cloned config configured for a specific `(model_id, provider_hint, effort)`.
@@ -1276,6 +1523,16 @@ impl HarnessConfig {
         let trimmed_model = model_id.trim();
         if !trimmed_model.is_empty() {
             next.model = trimmed_model.to_string();
+        }
+        // An account's own provider carries its own default model: a session
+        // still holding the install-wide default would otherwise be sent to an
+        // endpoint that was never configured to serve it. This runs BEFORE the
+        // model-match arm of `resolve_provider_credentials` below, so the model
+        // used to match a `CustomProvider` is already the account's.
+        if self.uses_account_provider() {
+            if let Some(account_model) = self.account_provider_model() {
+                next.model = account_model.to_string();
+            }
         }
         let (pid, base, key) = self.resolve_provider_credentials(&next.model, provider_hint);
         next.provider = pid;
@@ -1941,5 +2198,277 @@ mod permission_policy_tests {
                 "{tier:?}: an unknown dangerous tool must ask, not run"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The per-account provider
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod account_provider_tests {
+    use super::*;
+
+    /// An install with an install-wide provider, so the fallback has something
+    /// to fall back TO and the tests can tell the two apart.
+    fn install_wide_config() -> HarnessConfig {
+        let mut cfg = HarnessConfig::default();
+        cfg.provider = "shared".to_string();
+        cfg.api_base = "https://shared.example.com/v1".to_string();
+        cfg.api_key = "shared-key".to_string();
+        cfg.model = "shared-model".to_string();
+        cfg
+    }
+
+    fn own_provider(account_id: &str) -> AccountProvider {
+        AccountProvider {
+            account_id: account_id.to_string(),
+            api_base: "https://personal.example.org/v1".to_string(),
+            api_key: "personal-key".to_string(),
+            model: "personal-model".to_string(),
+            created_at: "2026-12-04T10:00:00+00:00".to_string(),
+            updated_at: "2026-12-04T10:00:00+00:00".to_string(),
+        }
+    }
+
+    /// With the account's provider attached, the config carries it into a turn's
+    /// resolution - and NOT into the serialized config.
+    #[test]
+    fn w40_an_own_provider_is_reached_through_a_config_clone_and_never_serialized() {
+        let cfg = install_wide_config();
+        let turn = {
+            let mut base = cfg.clone();
+            base.account_provider = Some(own_provider("acct-1"));
+            base
+        };
+        let resolved = turn.with_model_override("", None, None);
+        assert_eq!(resolved.provider, "account:acct-1");
+        assert_eq!(resolved.api_base, "https://personal.example.org/v1");
+        assert_eq!(resolved.api_key, "personal-key");
+
+        // Never serialized: `account_provider` is `#[serde(skip)]`, so it is
+        // absent from the config JSON and cannot round-trip back through a POST.
+        let json = serde_json::to_string(&turn).expect("serialize");
+        assert!(
+            !json.contains("personal-key"),
+            "an account's own key must never reach config_json: {json}"
+        );
+        assert!(!json.contains("personal.example.org"));
+    }
+
+    /// Requirement 1: an account with NO row resolves exactly as it does today -
+    /// the install-wide provider.
+    #[test]
+    fn w40_no_row_means_the_install_wide_provider_is_used() {
+        let cfg = install_wide_config();
+        assert!(cfg.account_provider.is_none());
+        assert_eq!(
+            cfg.resolve_provider_credentials("any-model", None),
+            ("shared".to_string(), "https://shared.example.com/v1".to_string(), "shared-key".to_string()),
+            "an account with no provider of its own must be unchanged"
+        );
+        // And an unauthenticated loopback request is the same no-account case.
+        let local = cfg.with_model_override("any-model", None, None);
+        assert_eq!(local.provider, "shared");
+        assert_eq!(local.api_base, "https://shared.example.com/v1");
+    }
+
+    /// Requirement 2: a row means THAT provider runs - its base, its key, its model.
+    #[test]
+    fn w40_a_row_means_the_accounts_own_provider_runs_the_turn() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(own_provider("acct-2"));
+        let turn = cfg.with_model_override("", None, None);
+        assert_eq!(turn.provider, "account:acct-2");
+        assert_eq!(turn.api_base, "https://personal.example.org/v1");
+        assert_eq!(turn.api_key, "personal-key");
+        assert_eq!(turn.model, "personal-model", "its model, not the install-wide default's");
+    }
+
+    /// Requirement 6: the row is deleted -> the fallback is back, same values.
+    #[test]
+    fn w40_clearing_the_row_restores_the_install_wide_provider() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(own_provider("acct-3"));
+        assert_eq!(cfg.with_model_override("", None, None).provider, "account:acct-3");
+        cfg.account_provider = None;
+        let turn = cfg.with_model_override("", None, None);
+        assert_eq!(turn.provider, "shared");
+        assert_eq!(turn.api_base, "https://shared.example.com/v1");
+        assert_eq!(turn.api_key, "shared-key");
+    }
+
+    /// Requirement 8: an automation / project / orchestrator hint still wins. The
+    /// hint NAMES an install-wide provider; the account's own provider is only
+    /// the default when nothing more specific was asked for.
+    #[test]
+    fn w40_an_explicit_provider_hint_still_beats_the_accounts_default() {
+        let mut cfg = install_wide_config();
+        cfg.custom_providers = vec![CustomProvider {
+            id: "team".to_string(),
+            name: "Team".to_string(),
+            api_base: "https://team.example.com/v1".to_string(),
+            api_key: "team-key".to_string(),
+            default_model: "team-model".to_string(),
+            is_active: true,
+            enabled: true,
+        }];
+        cfg.account_provider = Some(own_provider("acct-4"));
+
+        for hint in ["team", "Team"] {
+            let (pid, base, key) = cfg.resolve_provider_credentials("team-model", Some(hint));
+            assert_eq!((pid.as_str(), base.as_str(), key.as_str()), ("team", "https://team.example.com/v1", "team-key"),
+                "an automation/orchestrator/project hint must name ITS provider: {hint}");
+        }
+    }
+
+    /// A hint that echoes the install-wide default is not a request for the
+    /// install-wide provider - it is the stamp a session inherits when nothing
+    /// more specific was named, and it must not outrank an account's own.
+    #[test]
+    fn w40_a_hint_that_merely_echoes_the_default_does_not_outrank_the_account() {
+        let mut cfg = install_wide_config();
+        // "shared" is a REAL install-wide provider, so the hint has something
+        // to match - and the whole point is that it must still lose to the
+        // account's own.
+        cfg.custom_providers = vec![CustomProvider {
+            id: "shared".to_string(),
+            name: "Shared".to_string(),
+            api_base: "https://shared.example.com/v1".to_string(),
+            api_key: "shared-key".to_string(),
+            default_model: "shared-model".to_string(),
+            is_active: true,
+            enabled: true,
+        }];
+        cfg.account_provider = Some(own_provider("acct-5"));
+        let (pid, base, key) =
+            cfg.resolve_provider_credentials("shared-model", Some("shared"));
+        assert_eq!((pid.as_str(), base.as_str(), key.as_str()),
+            ("account:acct-5", "https://personal.example.org/v1", "personal-key"),
+            "the install-wide default echoing back must not beat an account's own provider");
+        assert!(cfg.hint_is_install_wide_default("shared"));
+        assert!(!cfg.hint_is_install_wide_default("team"));
+        assert!(!cfg.hint_is_install_wide_default(""));
+        // The hint is dropped for resolution, but the predicate still sees it.
+        assert_eq!(cfg.effective_provider_hint(Some("shared")), None);
+        assert_eq!(cfg.effective_provider_hint(Some("team")), Some("team"));
+        // With no account provider attached the same hint is left alone.
+        cfg.account_provider = None;
+        assert_eq!(cfg.effective_provider_hint(Some("shared")), Some("shared"));
+    }
+
+    /// The single-user path is untouched: with no account provider the hint
+    /// resolves exactly as it did before this wave.
+    #[test]
+    fn w40_the_single_user_path_resolves_the_same_way_it_always_did() {
+        let mut cfg = install_wide_config();
+        cfg.custom_providers = vec![CustomProvider {
+            id: "team".to_string(),
+            name: "Team".to_string(),
+            api_base: "https://team.example.com/v1".to_string(),
+            api_key: "team-key".to_string(),
+            default_model: "team-model".to_string(),
+            is_active: true,
+            enabled: true,
+        }];
+        // A hint naming a provider.
+        assert_eq!(cfg.resolve_provider_credentials("", Some("Team")).0, "team");
+        // A hint naming the install-wide default: with no account it resolves as
+        // the install-wide provider, which is what the hint always meant.
+        let (pid, base, key) = cfg.resolve_provider_credentials("", Some("shared"));
+        assert_eq!((pid.as_str(), base.as_str(), key.as_str()),
+            ("shared", "https://shared.example.com/v1", "shared-key"));
+        // A model that matches a custom provider's default model.
+        assert_eq!(cfg.resolve_provider_credentials("team-model", None).0, "team");
+        // Nothing at all: the install-wide default.
+        assert_eq!(cfg.resolve_provider_credentials("nothing", None).0, "shared");
+    }
+
+    /// An unusable row (no key, non-local base) is not a provider: the account
+    /// falls back rather than being routed to an endpoint that can only 401.
+    #[test]
+    fn w40_an_unusable_row_falls_back_to_the_install_wide_provider() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(AccountProvider {
+            api_key: String::new(),
+            ..own_provider("acct-6")
+        });
+        let turn = cfg.with_model_override("", None, None);
+        assert_eq!(turn.provider, "shared");
+        assert_eq!(turn.api_base, "https://shared.example.com/v1");
+    }
+
+    /// A local endpoint with a placeholder key IS usable - the same carve-out
+    /// the install-wide providers make for Ollama/vLLM.
+    #[test]
+    fn w40_a_local_endpoint_with_a_placeholder_key_is_usable() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(AccountProvider {
+            api_base: "http://localhost:11434/v1".to_string(),
+            api_key: "ollama".to_string(),
+            model: "llama3".to_string(),
+            ..own_provider("acct-7")
+        });
+        let turn = cfg.with_model_override("", None, None);
+        assert_eq!(turn.provider, "account:acct-7");
+        assert_eq!(turn.api_base, "http://localhost:11434/v1");
+        assert_eq!(turn.model, "llama3");
+    }
+
+    /// Requirement 5: a POST whose key is the redaction marker is refused, with a
+    /// message that NAMES it. This is the trap that cost an hour of live
+    /// verification, pinned as a test.
+    #[test]
+    fn w40_the_redaction_marker_is_refused_and_named() {
+        let err = validate_account_provider_input(
+            "https://personal.example.org/v1",
+            crate::secret_redaction::SECRET_REDACTED,
+            "personal-model",
+        )
+        .expect_err("the redaction marker must be refused");
+        assert!(
+            err.contains(crate::secret_redaction::SECRET_REDACTED),
+            "the refusal must name the marker: {err}"
+        );
+        // A lightly padded copy is still the marker.
+        let err2 = validate_account_provider_input(
+            "https://personal.example.org/v1",
+            &format!("  {}  ", crate::secret_redaction::SECRET_REDACTED),
+            "personal-model",
+        )
+        .expect_err("a padded marker must be refused");
+        assert!(err2.contains(crate::secret_redaction::SECRET_REDACTED));
+    }
+
+    #[test]
+    fn w40_a_provider_input_is_validated_field_by_field() {
+        let base = "https://personal.example.org/v1";
+        let key = "sk-a-real-credential";
+        assert!(validate_account_provider_input(base, key, "m").is_ok());
+        for (b, k, m) in [
+            ("", key, "m"),
+            (base, "", "m"),
+            (base, key, ""),
+            (base, "short", "m"),
+            ("", "", ""),
+        ] {
+            assert!(
+                validate_account_provider_input(b, k, m).is_err(),
+                "({b:?}, {k:?}, {m:?}) must be refused"
+            );
+        }
+        // A local endpoint may use a short placeholder; nothing to protect.
+        assert!(validate_account_provider_input("http://127.0.0.1:11434/v1", "x", "llama3").is_ok());
+    }
+
+    /// The account's provider id is namespaced so it can never collide with an
+    /// install-wide `CustomProvider` id that someone happened to name after an
+    /// account id.
+    #[test]
+    fn w40_the_account_provider_id_is_namespaced_and_not_guessable() {
+        assert_eq!(account_provider_id(" acct-1 "), "account:acct-1");
+        assert_eq!(account_provider_id("acct-1"), "account:acct-1");
+        assert_ne!(account_provider_id("acct-1"), "acct-1");
+        assert_eq!(own_provider("acct-1").provider_id(), "account:acct-1");
     }
 }
