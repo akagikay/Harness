@@ -150,7 +150,17 @@ pub struct CompactionReport {
 pub struct ConversationContext {
     pub messages: Vec<ChatMessage>,
     pub max_tool_output_bytes: usize,
-    pub max_context_chars: usize,
+    /// The ONE budget policy for this context, in TOKENS.
+    ///
+    /// Wave 8E 1b: this struct used to also carry `max_context_chars` - a 128KB
+    /// character budget written at construction and READ BY NOTHING anywhere in
+    /// the repo. The model's real window is resolved per turn by
+    /// `capabilities::effective_max_context_tokens` and written into
+    /// `memory_config.max_context_tokens` by the caller (`loop_runner`,
+    /// `state::compact_session_memory`), so the char field was a second,
+    /// contradictory budget in a different unit that no code path consulted.
+    /// It is removed rather than wired up: there is exactly one budget now,
+    /// and it is the one the API counts against.
     pub memory_config: MemoryConfig,
     pub compactions_count: usize,
 }
@@ -160,7 +170,6 @@ impl ConversationContext {
         Self {
             messages: Vec::with_capacity(32),
             max_tool_output_bytes,
-            max_context_chars: 128 * 1024, // 128KB fallback budget
             memory_config: MemoryConfig::default(),
             compactions_count: 0,
         }
@@ -171,7 +180,6 @@ impl ConversationContext {
         Self {
             messages,
             max_tool_output_bytes,
-            max_context_chars: 128 * 1024,
             memory_config: MemoryConfig::default(),
             compactions_count: 0,
         }
@@ -211,16 +219,28 @@ impl ConversationContext {
 
     /// Automatic two-tier compaction triggered when estimated tokens exceed the configured threshold.
     pub fn compact_if_needed(&mut self) -> Option<CompactionReport> {
-        self.run_compaction(false)
+        self.run_compaction(false, 0)
+    }
+
+    /// [`compact_if_needed`], counting `extra_tokens` of non-conversation payload
+    /// (the tool schemas that ride every request) against the trigger - so the
+    /// threshold is evaluated against the same number the API will count
+    /// (wave 8E 1c, round-17 critic P2).
+    pub fn compact_if_needed_with_extra_tokens(
+        &mut self,
+        extra_tokens: usize,
+    ) -> Option<CompactionReport> {
+        self.run_compaction(false, extra_tokens)
     }
 
     /// Force two-tier compaction (used by manual compact endpoint or explicit memory pressure handling).
     pub fn force_compact(&mut self) -> Option<CompactionReport> {
-        self.run_compaction(true)
+        self.run_compaction(true, 0)
     }
 
-    fn run_compaction(&mut self, force: bool) -> Option<CompactionReport> {
-        let report = compact_messages_with_config(&mut self.messages, &self.memory_config, force);
+    fn run_compaction(&mut self, force: bool, extra_tokens: usize) -> Option<CompactionReport> {
+        let report =
+            compact_messages_with_extra(&mut self.messages, &self.memory_config, force, extra_tokens);
         if report.is_some() {
             self.compactions_count += 1;
         }
@@ -245,9 +265,34 @@ pub fn compact_messages_with_config(
     memory_config: &MemoryConfig,
     force: bool,
 ) -> Option<CompactionReport> {
-    let before_tokens = estimate_messages_tokens(messages);
+    compact_messages_with_extra(messages, memory_config, force, 0)
+}
+
+/// [`compact_messages_with_config`], with `extra_tokens`: the tokens of payload
+/// that rides along with every request but is not part of the conversation -
+/// the tool schemas (round-17 critic P2).
+///
+/// The auto-compact trigger and the fold target are both evaluated against
+/// `conversation + extra` - the same number the API will count - so a window
+/// the schemas nearly fill on their own compacts the conversation down to what
+/// is left of the budget, instead of measuring the conversation alone and
+/// overshooting the window forever (wave 8E 1c).
+pub fn compact_messages_with_extra(
+    messages: &mut Vec<ChatMessage>,
+    memory_config: &MemoryConfig,
+    force: bool,
+    extra_tokens: usize,
+) -> Option<CompactionReport> {
+    // Per-message estimates are computed once per mutation phase and reused by
+    // the fold loop below, which used to re-estimate the WHOLE vector (re-
+    // serializing every tool_calls array with serde_json) once per candidate
+    // fold count - quadratic in the number of groups (wave 8E part 2).
+    let mut per_msg: Vec<usize> = messages.iter().map(estimate_message_tokens).collect();
+    let before_tokens: usize = per_msg.iter().sum();
     let trigger_tokens = trigger_tokens_for(memory_config);
-    if !force && before_tokens <= trigger_tokens {
+    // What the conversation may use after the non-compactable payload is paid.
+    let conv_budget = trigger_tokens.saturating_sub(extra_tokens);
+    if !force && before_tokens.saturating_add(extra_tokens) <= trigger_tokens {
         return None;
     }
     if messages.is_empty() {
@@ -342,17 +387,32 @@ pub fn compact_messages_with_config(
         }
     }
 
+    // Re-estimate ONLY the mutated zone: tiers 0-2 touch nothing outside
+    // [start_idx, recent_start), so the prefix and the recent window keep
+    // their old per-message numbers (wave 8E part 2).
+    for i in start_idx..recent_start {
+        per_msg[i] = estimate_message_tokens(&messages[i]);
+    }
+    let post_stage1_tokens: usize = per_msg.iter().sum();
+
     // Stage 2 (Merge working memory + pair-safe atomic group fold).
-    let post_stage1_tokens = estimate_messages_tokens(messages);
+    //
+    // The middle zone is walked BY INDEX from here on. The old version cloned
+    // every middle message into a Vec and then cloned them all again into
+    // atomic groups, and re-estimated the ENTIRE vector once per candidate
+    // fold count - quadratic in the number of groups. Index ranges + prefix
+    // sums make each iteration O(1) arithmetic (plus the working-memory build,
+    // which is bounded by WORKING_MEMORY_MAX_CHARS on output).
+    let suffix_len = messages.len().saturating_sub(recent_start);
     let mut existing_wms: Vec<String> = Vec::new();
-    let mut middle_non_wm: Vec<ChatMessage> = Vec::new();
-    for msg in &messages[start_idx..recent_start] {
-        if is_working_memory_msg(msg) {
-            if let Some(ref c) = msg.content {
+    let mut middle_idx: Vec<usize> = Vec::new();
+    for i in start_idx..recent_start {
+        if is_working_memory_msg(&messages[i]) {
+            if let Some(ref c) = messages[i].content {
                 existing_wms.push(c.clone());
             }
         } else {
-            middle_non_wm.push(msg.clone());
+            middle_idx.push(i);
         }
     }
 
@@ -362,11 +422,12 @@ pub fn compact_messages_with_config(
         Some(existing_wms.join("\n"))
     };
 
-    let groups = partition_atomic_groups(&middle_non_wm);
+    let groups = partition_atomic_group_ranges(&middle_idx, messages);
     let mut messages_folded = 0usize;
 
     let should_fold = !groups.is_empty()
-        && (post_stage1_tokens > trigger_tokens || (force && groups.len() > 2));
+        && (post_stage1_tokens.saturating_add(extra_tokens) > trigger_tokens
+            || (force && groups.len() > 2));
     let should_merge_redundant_wm = existing_wms.len() > 1;
 
     if should_fold {
@@ -376,54 +437,99 @@ pub fn compact_messages_with_config(
             1
         };
 
-        let prefix_slice = &messages[..start_idx];
-        let suffix_slice = &messages[recent_start..];
+        // prefix[i] = sum of per_msg[0..i]; any contiguous range is O(1).
+        //
+        // It has per_msg.len() + 1 entries, not per_msg.len(): the leading 0 is
+        // prefix[0] = the sum of nothing, and it is what makes `prefix[len]` the
+        // sum of ALL messages addressable. Without it the last element of the
+        // vec is `prefix[len - 1]` and line 448's `prefix[messages.len()]` indexes
+        // one past the end - an out-of-bounds panic on the shortest conversations,
+        // which is exactly where the pair-safe fold runs first.
+        let mut prefix: Vec<usize> = Vec::with_capacity(per_msg.len() + 1);
+        prefix.push(0usize);
+        let mut acc = 0usize;
+        for &t in per_msg.iter() {
+            acc += t;
+            prefix.push(acc);
+        }
+        let system_sum = prefix[start_idx];
+        let suffix_sum = prefix[messages.len()] - prefix[recent_start];
+        let mut group_sums: Vec<usize> = Vec::with_capacity(groups.len());
+        for &(ga, gb) in groups.iter() {
+            let mut s = 0usize;
+            for &mi in middle_idx[ga..gb].iter() {
+                s += per_msg[mi];
+            }
+            group_sums.push(s);
+        }
+        let mut group_suffix_sums: Vec<usize> = vec![0usize; group_sums.len() + 1];
+        for g in (0..group_sums.len()).rev() {
+            group_suffix_sums[g] = group_suffix_sums[g + 1] + group_sums[g];
+        }
+
         let mut fold_count = min_fold.min(groups.len());
+        // The working-memory block built for the CURRENT fold candidate; kept
+        // so the rebuild below reuses it instead of building it a second time.
+        let mut candidate: Option<ChatMessage> = None;
 
         while fold_count <= groups.len() {
-            let candidate_wm = if memory_config.enable_working_memory {
-                Some(ChatMessage::user(build_working_memory_block(
+            if memory_config.enable_working_memory {
+                let folded: Vec<&ChatMessage> = groups[..fold_count]
+                    .iter()
+                    .flat_map(|&(ga, gb)| middle_idx[ga..gb].iter())
+                    .map(|&mi| &messages[mi])
+                    .collect();
+                candidate = Some(ChatMessage::user(build_working_memory_block(
                     merged_existing_wm.as_deref(),
-                    &groups[..fold_count],
+                    &folded,
                     memory_config.summarize_compacted_turns,
-                )))
-            } else {
-                None
-            };
+                )));
+            }
 
-            let est = estimate_tokens_parts(
-                prefix_slice,
-                candidate_wm.as_ref(),
-                &groups[fold_count..],
-                suffix_slice,
-            );
-            if est <= trigger_tokens || fold_count == groups.len() {
+            let est = system_sum
+                + group_suffix_sums[fold_count]
+                + suffix_sum
+                + candidate
+                    .as_ref()
+                    .map(estimate_message_tokens)
+                    .unwrap_or(0);
+            if est <= conv_budget || fold_count == groups.len() {
                 break;
             }
             fold_count += 1;
         }
 
-        messages_folded = groups[..fold_count].iter().map(|g| g.len()).sum();
+        messages_folded = groups[..fold_count].iter().map(|&(ga, gb)| gb - ga).sum();
 
-        let mut rebuilt = Vec::with_capacity(messages.len());
-        rebuilt.extend_from_slice(prefix_slice);
+        let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+        rebuilt.extend_from_slice(&messages[..start_idx]);
         if memory_config.enable_working_memory {
-            rebuilt.push(ChatMessage::user(build_working_memory_block(
-                merged_existing_wm.as_deref(),
-                &groups[..fold_count],
-                memory_config.summarize_compacted_turns,
-            )));
+            match candidate {
+                Some(wm) => rebuilt.push(wm),
+                None => {
+                    let folded: Vec<&ChatMessage> = groups[..fold_count]
+                        .iter()
+                        .flat_map(|&(ga, gb)| middle_idx[ga..gb].iter())
+                        .map(|&mi| &messages[mi])
+                        .collect();
+                    rebuilt.push(ChatMessage::user(build_working_memory_block(
+                        merged_existing_wm.as_deref(),
+                        &folded,
+                        memory_config.summarize_compacted_turns,
+                    )));
+                }
+            }
         }
-        for grp in &groups[fold_count..] {
-            rebuilt.extend(grp.iter().cloned());
+        for &(ga, gb) in groups[fold_count..].iter() {
+            for &mi in middle_idx[ga..gb].iter() {
+                rebuilt.push(messages[mi].clone());
+            }
         }
-        rebuilt.extend_from_slice(suffix_slice);
+        rebuilt.extend_from_slice(&messages[recent_start..]);
         *messages = rebuilt;
     } else if should_merge_redundant_wm {
-        let prefix_slice = &messages[..start_idx];
-        let suffix_slice = &messages[recent_start..];
-        let mut rebuilt = Vec::with_capacity(messages.len());
-        rebuilt.extend_from_slice(prefix_slice);
+        let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+        rebuilt.extend_from_slice(&messages[..start_idx]);
         if memory_config.enable_working_memory {
             rebuilt.push(ChatMessage::user(build_working_memory_block(
                 merged_existing_wm.as_deref(),
@@ -431,12 +537,49 @@ pub fn compact_messages_with_config(
                 memory_config.summarize_compacted_turns,
             )));
         }
-        rebuilt.extend(middle_non_wm);
-        rebuilt.extend_from_slice(suffix_slice);
+        for &mi in middle_idx.iter() {
+            rebuilt.push(messages[mi].clone());
+        }
+        rebuilt.extend_from_slice(&messages[recent_start..]);
         *messages = rebuilt;
     }
 
-    let after_tokens = estimate_messages_tokens(messages);
+    let mut after_tokens: usize = if should_fold || should_merge_redundant_wm {
+        messages.iter().map(estimate_message_tokens).sum()
+    } else {
+        post_stage1_tokens
+    };
+
+    // Wave 8E 1d ("overshot with no way back"): tiers 0-2 and the fold only
+    // ever touched [start_idx, recent_start). When the PRESERVED recent window
+    // alone (system + working memory + the last `preserve` messages) is over
+    // the conversation budget - typically one huge tool result inside it -
+    // compaction used to run every turn, fold everything foldable, and still
+    // land over the trigger: no way back under the window. Give it one: prune
+    // oversized tool outputs inside the recent window too. Only `content` is
+    // touched, never message structure, so tool-call pairs stay intact.
+    if !force && suffix_len > 0 && after_tokens.saturating_add(extra_tokens) > trigger_tokens {
+        let recent_from = messages.len().saturating_sub(suffix_len);
+        let mut recent_pruned = 0usize;
+        for msg in &mut messages[recent_from..] {
+            if msg.role != "tool" {
+                continue;
+            }
+            if let Some(ref mut c) = msg.content {
+                if c != SUPERSEDED_TOMBSTONE && c.len() > prune_limit {
+                    if let Some(compacted) = smart_prune_tool_output(c, prune_limit) {
+                        *c = compacted;
+                        recent_pruned += 1;
+                    }
+                }
+            }
+        }
+        if recent_pruned > 0 {
+            pruned_outputs += recent_pruned;
+            after_tokens = messages.iter().map(estimate_message_tokens).sum();
+        }
+    }
+
     if pruned_outputs > 0 || messages_folded > 0 || after_tokens < before_tokens {
         Some(CompactionReport {
             before_tokens,
@@ -521,22 +664,6 @@ fn weighted_text_units(s: &str) -> usize {
         // Multi-byte UTF-8 (e.g. CJK/emoji) tokenizes closer to byte density than pure char count.
         (chars + bytes).div_ceil(2)
     }
-}
-
-fn estimate_tokens_parts(
-    prefix: &[ChatMessage],
-    wm: Option<&ChatMessage>,
-    remaining_groups: &[Vec<ChatMessage>],
-    suffix: &[ChatMessage],
-) -> usize {
-    let mut total = estimate_messages_tokens(prefix);
-    if let Some(w) = wm {
-        total += estimate_message_tokens(w);
-    }
-    for grp in remaining_groups {
-        total += estimate_messages_tokens(grp);
-    }
-    total + estimate_messages_tokens(suffix)
 }
 
 fn is_working_memory_msg(msg: &ChatMessage) -> bool {
@@ -709,31 +836,41 @@ fn snap_clean_start(s: &str, min_bytes: usize) -> usize {
     start
 }
 
-/// Partition messages into atomic groups so an `assistant` with `tool_calls` and all its trailing
+/// Partition the middle-zone messages - given as indices into the full vector,
+/// working-memory blocks excluded - into atomic GROUP RANGES `(start, end)`
+/// over `items`, so an `assistant` with `tool_calls` and all its trailing
 /// `tool` response messages always move or fold together.
-fn partition_atomic_groups(slice: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
-    let mut groups: Vec<Vec<ChatMessage>> = Vec::new();
-    let mut idx = 0;
-    while idx < slice.len() {
-        let msg = &slice[idx];
+///
+/// Wave 8E part 2: this replaces a version returning cloned
+/// `Vec<Vec<ChatMessage>>`, which cloned the whole middle zone twice per
+/// compaction just so the fold loop could sum it. The walk - and therefore the
+/// grouping, including orphan-tool absorption - is identical; the caller reads
+/// messages by reference and sums precomputed per-message estimates.
+fn partition_atomic_group_ranges(items: &[usize], messages: &[ChatMessage]) -> Vec<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let msg = &messages[items[i]];
         if msg.role == "assistant" && msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
-            let mut grp = vec![msg.clone()];
-            idx += 1;
-            while idx < slice.len() && slice[idx].role == "tool" {
-                grp.push(slice[idx].clone());
-                idx += 1;
+            let mut end = i + 1;
+            while end < items.len() && messages[items[end]].role == "tool" {
+                end += 1;
             }
-            groups.push(grp);
+            groups.push((i, end));
+            i = end;
         } else if msg.role == "tool" {
+            // Orphan tool result: absorb into the preceding group when there is
+            // one (groups tile items[0..i], so the last group ends exactly at
+            // `i`), otherwise it stands alone - exactly like the old version.
             if let Some(last) = groups.last_mut() {
-                last.push(msg.clone());
+                last.1 = i + 1;
             } else {
-                groups.push(vec![msg.clone()]);
+                groups.push((i, i + 1));
             }
-            idx += 1;
+            i += 1;
         } else {
-            groups.push(vec![msg.clone()]);
-            idx += 1;
+            groups.push((i, i + 1));
+            i += 1;
         }
     }
     groups
@@ -741,10 +878,10 @@ fn partition_atomic_groups(slice: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
 
 fn build_working_memory_block(
     existing_wm: Option<&str>,
-    folded_groups: &[Vec<ChatMessage>],
+    folded: &[&ChatMessage],
     summarize_turns: bool,
 ) -> String {
-    let new_msg_count: usize = folded_groups.iter().map(|g| g.len()).sum();
+    let new_msg_count: usize = folded.len();
 
     if !summarize_turns {
         return cap_chars(
@@ -765,9 +902,8 @@ fn build_working_memory_block(
         parse_existing_working_memory(prev, &mut goals, &mut files, &mut tools, &mut open_context);
     }
 
-    for grp in folded_groups {
-        for msg in grp {
-            match msg.role.as_str() {
+    for msg in folded {
+        match msg.role.as_str() {
                 "user" => {
                     if let Some(ref c) = msg.content {
                         let clean = collapse_ws(c);
@@ -810,7 +946,6 @@ fn build_working_memory_block(
                     }
                 }
                 _ => {}
-            }
         }
     }
 

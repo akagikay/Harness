@@ -804,8 +804,17 @@ impl AgentLoopRunner {
             let tools_schema_tokens =
                 crate::engine::context::estimate_tool_schema_tools(&tools_schema);
 
-            // Auto-compact conversation memory before each model call when threshold is exceeded
-            if let Some(report) = context.compact_if_needed() {
+            // Auto-compact conversation memory before each model call when threshold is exceeded.
+            //
+            // The tool schemas are passed as `extra_tokens`, which is what makes the
+            // trigger and the fold target one number: conversation PLUS the payload
+            // that rides every request and that compaction cannot shrink. Without it
+            // the trigger is measured over the conversation alone, so a short window
+            // whose schemas alone eat most of it compacts on an earlier threshold
+            // than the meter reports - and at the far end it keeps compacting on
+            // every turn for an estimate that never reaches the limit, because the
+            // part it cannot reach is the part it never counted.
+            if let Some(report) = context.compact_if_needed_with_extra_tokens(tools_schema_tokens) {
                 // If compaction ran and the request is STILL over the configured
                 // window once the schemas are counted, the limit is unreachable
                 // rather than merely exceeded: the system prompt and the tool

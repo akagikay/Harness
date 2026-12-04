@@ -1419,6 +1419,12 @@ mod tests {
         );
     }
 
+    // Wave 8E 1a: this test existed but carried no `#[test]` attribute, so it
+    // never ran (cargo reported "function is never used"). The assertions are
+    // the contract: auto-detect overrides a smaller explicit config, a zero
+    // config falls through to the inferred window, and an unrecognised model
+    // reports 0 (unknown) rather than a made-up number.
+    #[test]
     fn test_effective_max_context_tokens_and_capabilities() {
         assert_eq!(
             effective_max_context_tokens("openai/gpt-5", 128_000, true, None),
