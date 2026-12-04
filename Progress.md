@@ -4468,3 +4468,115 @@ principal exists. The gap that leaves is named rather than hidden.
 
 Counts: 442 unit (+9) and 153 integration (+1), all green, no new warnings from
 any file touched. Committed as `854ee5f` and `4ff79ff`, both pushed.
+
+---
+
+## Wave 8F: the model can change its own harness - and the finding it surfaced
+
+The operator asked: "ability for the model to also add models / provider /
+subagents/ modify harness config and it refresh live, etc.."
+
+### What landed
+
+**Providers.** `POST /api/providers` takes a fresh key in one call. `GET` answers
+no key field at all - not a redacted one - and `POST` refuses the redaction marker
+by name with a 400:
+
+    api_key was the redaction marker __harness_redacted__, which is not a
+    credential. Send the real key. There is no way to read a stored key back:
+    GET /api/providers answers no key field at all.
+
+That wording is the whole design. `GET /api/config` answers `api_key` as the
+marker and `POST /api/config` ignores an incoming `api_base`, so a read-modify-
+write stores the MARKER as the credential - which cost an hour of live
+verification last release, chasing a 401 that was not a 401. The new route has no
+value to round-trip, so the trap cannot be sprung through it.
+
+Adding is additive only: a duplicate id is a 409, never an overwrite. A stored
+credential can therefore never be re-pointed at an attacker's endpoint, which is
+the one thing a provider-adding API could otherwise do that no gate can undo.
+
+The key is encrypted at rest, proved against the raw database file's bytes rather
+than an API that would tell me whatever it wanted. A provider added through the
+API is selectable by its id on the next turn with no restart, and an unusable row
+- a base with no key - falls back rather than erroring the turn.
+
+**Subagents.** `POST /api/subagents` persists into
+`HarnessConfig.orchestrator.subagent_profiles`, the store the spawn path already
+reads. There is deliberately no `tools` field: `read_only` can only narrow, never
+widen past the spawning session's toolset. That is the escalation bound, and it is
+why the route can sit at `ManageTools` without it being a hole.
+
+**Config, live.** `spawn_session_turn` re-reads `state.config` every turn, so this
+was already true and was verified rather than assumed. `max_context_tokens`,
+`auto_compact_threshold_pct` and `preserve_recent_messages` all change the next
+turn's behaviour.
+
+One thing that looks like a bug and is not, and is worth a settings page of its
+own: setting `max_context_tokens` alone does not take effect while
+`auto_detect_context` is on, because auto-detection then overrides it with the
+model's real window. Turn auto-detect off and the configured value sticks. A UI
+that does not show `auto_detect_context` beside the window will look broken.
+
+### The finding that matters more than the feature
+
+The account gate holds. An Operator key scoped to `view` + `run_agent`:
+
+    GET  /api/providers            -> 200   (View)
+    POST /api/providers            -> 403   (ManageSettings)
+    POST /api/subagents            -> 403   (ManageTools)
+    DELETE /api/subagents/research -> 403
+    POST /api/providers/active     -> 403
+
+An Admin key gets 201. Every new route is named in `route_capability`, and a test
+pins the table.
+
+**But the gate is not the real boundary.** `resolve_principal_inner`, under
+"nothing presented":
+
+    // Nothing presented. Loopback is the operator's own machine.
+    if from_loopback { Principal::LocalTrusted } else { Principal::Anonymous }
+
+unconditionally, with no `accounts_exist` term. So a credential-less LOOPBACK
+caller is full admin even when accounts exist. Verified live on port 8744, with an
+account created first so this is not the no-accounts fallback: a POST with no
+credential at all got `201` on `/api/providers` and `200` on `/api/subagents`.
+
+This is PRE-EXISTING. It is byte-identical at HEAD~1, and `git log -S` dates it to
+`83e32f7` - "the trust boundary is the peer address, not a credential" - which is
+a deliberate decision from an earlier wave, not something this work introduced. It
+applies to `POST /api/config` today, which already lets a credential-less loopback
+caller rewrite the whole install.
+
+What bounds it today, and it is worth being precise about each one:
+
+1. The harness's own `web_fetch` tool refuses loopback, link-local, private and
+   `169.254.169.254`, so the HTTP tool the model is GIVEN cannot reach this API.
+2. Adding is additive-only, so a stored credential cannot be re-pointed.
+3. Keys are encrypted at rest and never readable back.
+4. A subagent definition cannot grant a tool.
+
+The honest residual: a model with `bash` and network egress can `curl` the
+loopback API as `LocalTrusted`. Closing it means changing the trust rule for ALL
+admin routes, and that rule is load-bearing - it is how the tray's admin console
+drives the loopback API with no credential, which is the entire reason the
+peer-address rule exists. It is a design decision with a blast radius across the
+auth system, not a bug fix, and it is recorded here rather than buried in a commit
+message so the next person does not have to rediscover it.
+
+One shape it COULD take, for whoever picks it up: the tray is the one caller that
+legitimately has no credential, and it is the one caller that is not a `curl`. A
+per-install token minted at startup and handed to the tray in memory - never
+written to disk, never shown - would let "nothing presented + loopback" fall to
+`Anonymous` when accounts exist, without breaking the console. That is a decision
+about what the tray is, and it is not mine to make in a wave about providers.
+
+### Verified
+
+Every claim above was reproduced live rather than trusted: the marker refused
+with a 400 and that exact message, GET answering no `api_key` key on both the list
+and the single row, the key absent from the raw database file, the duplicate
+re-point refused with a 409 leaving the stored base untouched, and the subagent
+definition and the provider both present after a kill-and-restart.
+
+Counts: 444 unit (+2) and 160 integration (+7). Committed as `58986f2`.
