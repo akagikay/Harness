@@ -8,6 +8,7 @@ pub mod remote;
 pub mod skill_router;
 pub mod state;
 pub mod tray;
+pub mod tray_harness;
 pub mod web;
 
 pub mod automation;

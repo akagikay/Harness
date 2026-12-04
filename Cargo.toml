@@ -47,11 +47,27 @@ argon2 = "0.5"
 # There was a native WINDOW here too, drawn with wgpu and laid out with glyphon,
 # which drew the credentials listing and then grew into the local client. It was
 # removed: what it rendered was visibly broken in ways no test could see, and the
-# web UI is the operator's surface. So the deps are gone and the tray is an icon,
-# a menu, a clipboard and a browser launch - nothing here needs a GPU or a text
-# rasteriser, and the icon is built as bytes rather than with an image crate.
+# client it grew into was not usable in the time it had. The window is back, and
+# it is a different job: an ADMIN CONSOLE. A console lists things, shows the
+# selected one, and takes a command line - there is no transcript to stream, no
+# SSE to follow and no turn to wait on, which were the parts that made the last
+# one hard. The icon is still built as bytes rather than with an image crate.
 tray-icon = "0.19"
 winit = "0.30"
+
+# The admin console's GPU side: wgpu draws the composited frame, winit owns the
+# window. Without a GPU surface the console can only name itself in its title.
+#
+# NOTE ON GLYPHON. glyphon 0.7's own `TextRenderer`/`TextAtlas` are built
+# against wgpu 23 and CANNOT be used with wgpu 24 - the types do not unify, so
+# cargo would build both and a `wgpu` 24 `Device` could not be handed to
+# `glyphon::TextAtlas`. The text path therefore uses glyphon's RE-EXPORTS
+# (`Buffer`, `FontSystem`, `Attrs`, `Metrics`, `Family`, `Shaping`,
+# `SwashCache`), which are cosmic-text types with NO wgpu dependency at all:
+# they shape and rasterise the glyphs, and the small blit pipeline below draws
+# them. That is the whole text side of the window, with no second wgpu pinned.
+wgpu = "24"
+glyphon = "0.7"
 
 [profile.release]
 opt-level = "z"

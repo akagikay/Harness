@@ -57,6 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `HarnessConfig::default()` above has ALREADY read the variable into
     // `config.update_repo`, so removing the env var is not enough - the config
     // field has to be reset too, or the bad value is what the updater uses.
+    let mut ui_harness: Option<PathBuf> = None;
     let bad_repo = std::env::var("HARNESS_UPDATE_REPO")
         .ok()
         .filter(|v| !v.trim().is_empty() && !is_valid_repo_slug(v));
@@ -87,6 +88,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              \x20 --server-id <ID>             Server identity for remote dispatch\n\
              \x20 --remote-allow <PATH>        Root a client-dispatched run may access (repeatable)\n\
              \x20 --check-update               Check GitHub for a newer release\n\
+             \x20 --ui-harness <DIR>           Drive the admin console with no window\n\
+             \x20                              and no GPU, capture every frame into DIR,\n\
+             \x20                              and exit non-zero if a step fails\n\
              \x20 --update                     Download, verify and install the latest release\n\
              \x20 --update-pin <VERSION>       Install (or roll back to) that exact release\n\
              \x20 --version, -V                Print version and exit\n\
@@ -158,6 +162,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // server and client binaries do not even have this arm, so a
                 // stray `--tray` passed to them is simply not a flag they know.
                 tray = true;
+            }
+            // The UI harness: drive the admin console and capture what it drew,
+            // with no window and no GPU. Headless by design, so the tray is NOT
+            // started for it and no server either - it is a test that runs on
+            // every build, and it exits with its own status.
+            "--ui-harness" if i + 1 < args.len() => {
+                ui_harness = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
             }
             "--update-pin" if i + 1 < args.len() => {
                 // `--update-pin --update` used to swallow the next flag and then
@@ -241,6 +253,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
         i += 1;
+    }
+
+    // The UI harness runs headless and EXITS: it drives the admin console and
+    // captures what it drew, with no window, no GPU, no tray and no server, and
+    // answers with a status so it is a test that can be run on every build.
+    // Parsed beside `--tray` and run before any server starts, because the tray
+    // is NOT started for it - it is headless by design.
+    if let Some(dir) = ui_harness {
+        let status = deepseek_harness_rs::tray::run_ui_harness(&dir);
+        std::process::exit(status);
     }
 
     if let Ok(port_str) = std::env::var("PORT") {
