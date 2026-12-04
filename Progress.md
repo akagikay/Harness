@@ -4128,3 +4128,113 @@ writes the code:
 The verification plan also records the tray-menu recipe that wave 6 finally solved - `WM_RBUTTONDOWN`
 and nothing else works, and the first Down is absorbed while the menu finishes opening - so that is
 not rediscovered, and the correct handling of the `#32768` visibility trap.
+
+---
+
+## Wave 7 lands: the surface is the local client, and three defects came out of running it
+
+The requirement was that the harness be usable in the wgpu surface, with the web UI for
+remotes. Wave 6 drew the credentials listing in it; this wave makes it usable. Built by
+a subagent against a spec at `C:\Users\Akagikay\AppData\Local\Temp\opencode\wave7-spec.md`
+(rewritten against what wave 6 actually left rather than the assumption it was first
+written under), verified by running it on this machine.
+
+**The verified end-to-end run.** Type `say hi in five words` on the keyboard of this
+console session, press Enter, and the surface draws: `you: say hi in five words`,
+`queued: say hi in five words`, `step 1 of 0`, a streaming
+`answer: The user said "say hi in five words". I need...`, `metrics: 0 tools, 152
+tokens`, `tokens: 1846 of 262144`, and `Hi there, how are you? - turn finished`. Tab
+moved between sessions and the status line followed. Every one of those came off the
+loopback API; nothing was re-derived.
+
+### The shape
+
+The window is a CLIENT, not a second engine. `ClientLink` owns a thread with its own
+current-thread tokio runtime and hands frames back over an mpsc channel the winit loop
+drains, so there is no agent loop, no tool executor, no permission store and no session
+store in `src/tray.rs`. Two things the spec pinned down because they would otherwise
+have been decided implicitly:
+
+- `reqwest::blocking` DOES NOT EXIST here. The crate is declared
+  `default-features = false`, so the obvious implementation - a blocking client on the
+  tray thread - would not have compiled. The tray needs its own runtime, which is also
+  the only answer to "the winit loop must never block".
+- SSE is `data:` frames over a byte stream, in TWO shapes - the live `HarnessEvent` and
+  the `{"__replay": true, "event": ...}` replayed-history wrapper - and the stream
+  CLOSES when a turn ends, so a client must reconnect per turn. `map_frame` renders
+  every variant that carries words and never the raw JSON.
+
+The client thread takes one command at a time, which is what stops two turns
+interleaving on one transcript and stops a `Send` arriving mid-`attach_stream` having to
+choose which socket to abandon.
+
+### Three defects, every one of them found only by running it
+
+1. **A fresh install could not reach the harness at all.** The menu item that opens the
+   surface was gated on `has_owner_code() || a live invitation`. That was wave 6's
+   reading, from when the window was a credentials VIEWER: a listing with nothing in it
+   had nothing to open. On a fresh install - no owner code, no invitation - the item was
+   greyed out and Enter on a disabled item does nothing, so the operator had NO way to
+   run the agent locally. Which is the one thing the window exists for. The item is now
+   always enabled and `refresh_menu` no longer decides anything.
+
+2. **F1 from the session list went to the listing, and the conversation could become
+   unreachable.** `toggle_listing` opened the listing from ANY mode, so F1 on the
+   session list went to the listing and F1 there returned to the session list: the two
+   non-client views ping-ponged while the conversation was unreachable. On a fresh
+   install it was unreachable FOR GOOD, because the session list has no session to open
+   and Enter on an empty list does nothing. The hint line in that view already said "F1
+   conversation" - the behaviour just did not honour it.
+
+3. **Control characters were typed into the prompt line as glyphs.** Windows delivers
+   Backspace as both a named key and a control character in the same event; the
+   named-key arm deleted a character and the fallback arm then pushed `\u{8}` as text,
+   drawing a tofu box into the prompt. Found by pressing a real backspace into the
+   running surface and reading what it drew.
+
+A fourth, found by reading: a doc comment left attached to the wrong struct when a new
+one was inserted before it. `SurfaceState`'s whole doc sat on `FrameChannels`, and
+`SurfaceState` had none - which is the cost of a mid-file insert in a 4700-line file,
+and which compiles cleanly.
+
+### What the live run also settled about synthetic input
+
+`PostMessage` of `WM_KEYDOWN` + `WM_CHAR` + `WM_KEYUP` does NOT reproduce a keystroke.
+winit's `KeyEventBuilder` needs the `WM_CHAR` to arrive while the `event_info` the
+keydown created is still open (`winit-0.30.13/src/platform_impl/windows/keyboard.rs`:
+"Received a CHAR message but no `event_info` was available... returning"), so a
+synthetic char with a gap after its keydown is DISCARDED and one posted while the loop
+is behind can render as doubled glyphs. Neither is the app. `SendInput` through the real
+input path - with `AttachThreadInput` to take the foreground, because
+`SetForegroundWindow` alone is refused - types exactly one character per keystroke. Every
+typing claim in this wave was checked that way, not by posting messages.
+
+### Verified
+
+Unit 385 -> 428 (+43; 49 tray tests, 26 of them new), integration unchanged at 146, all
+green, no new warnings, no BOM, no non-ASCII damage. And on the rendered window: the
+frame is fully presented, the card is the intended colour, the first line of every view
+is drawn, a turn streams into the transcript as words, Tab moves between sessions, and a
+refused request says so rather than spinning.
+
+### Things this wave did not do, so they are not forgotten
+
+- **`GET /api/config` redacts.** It answers `api_key` as `__harness_redacted__` and
+  `api_base` as empty, and `POST /api/config` IGNORES an incoming `api_base` (a
+  deliberate anti-exfiltration guard: a config POST must not be able to redirect model
+  traffic). So configuring a provider means going through `custom_providers`, and a
+  read-modify-write round trip silently stores the redacted key back. Verifying a live
+  turn therefore means setting the real key in ONE post, never round-tripping.
+- **`model unset` on a fresh install is the SESSION's model, not the install's.** With
+  no session the status line reads `no session yet - idle - model unset`, which reads as
+  "this install has no model" and is false when one is configured. The honest fix is
+  either a wording change or an endpoint that answers the install's model without
+  carrying the key.
+- **`maybe_refresh_sessions` queues behind an open stream.** One command is in flight at
+  a time, so the 2-second session poll cannot run while a turn streams and arrives as a
+  burst afterwards - a ten-minute turn queues about 300 refreshes. Bounded and harmless
+  on loopback, but it is traffic the pre-wave-7 tray did not generate.
+- **`block_on` can still panic** on `Poll::Pending` after a million polls; the wave-6
+  record of it still stands.
+- **Still no clipboard paste** into the prompt line (no Ctrl+A/Ctrl+V), and the window
+  opens at 520x360 - a conversation-sized default with the operator able to resize.
