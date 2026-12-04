@@ -13726,6 +13726,129 @@ async fn test_reference_tokens_are_bounded_and_use_limited() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
+/// The loopback caller that presents NOTHING is the operator at their own machine,
+/// and the invitation routes must not tell it to sign in.
+///
+/// This is the defect that made the tray's admin console half-dead. The middleware
+/// resolved such a caller as `LocalTrusted` - access rule step 3, no credential and
+/// a loopback peer - and authorised it; `list_reference_tokens` then re-resolved the
+/// principal from the HEADERS ALONE, answered `Anonymous` for a caller that had
+/// presented nothing, and returned "manage_accounts required". The web UI never saw
+/// it, because it always carries a session cookie. A client that presents nothing
+/// - the tray, `curl` on the machine, any loopback script - saw a 403 that named a
+/// credential the caller does not have and cannot get.
+///
+/// Two claims, and they are different from each other:
+///
+///   1. The route is reachable AT ALL from loopback with no credential (it used to
+///      be a 403, and minting was a 401 "Sign in to issue an invitation").
+///   2. The identity the server reports for that caller, and the capabilities it
+///      says it holds - which used to be `anonymous` with none of them.
+#[tokio::test]
+async fn test_a_loopback_caller_with_no_credential_is_not_anonymous() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let dir = std::env::temp_dir().join(format!("harness-localtrusted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .unwrap();
+    });
+    let base = format!("http://{}", addr);
+
+    // One account, so the install is no longer single-user: the LocalTrusted branch
+    // that "no accounts at all" would give is NOT what is under test here.
+    let (status, _) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // --- 1. loopback + no credential READS the invitations -------------------
+    let (status, list) = get_json(&base, "/api/auth/reference-tokens", None).await;
+    assert_eq!(
+        status, 200,
+        "a loopback caller presenting nothing is LocalTrusted, not Anonymous: {list:?}"
+    );
+    assert!(list["tokens"].is_array(), "the wrapper is still there: {list}");
+
+    // --- 2. loopback + no credential MINTS one --------------------------------
+    // The mint route is the one that answered 401 "Sign in to issue an invitation"
+    // for exactly this caller, which is the wrong question to ask a caller who is
+    // the operator at the machine and needs no signing in to be there.
+    let (status, minted) = post_json(
+        &base,
+        "/api/auth/reference-tokens",
+        None,
+        json!({"name": "from the tray", "grants_role": "viewer", "uses_total": 1}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "minting from the machine with no credential must work: {minted:?}"
+    );
+    assert_eq!(minted["invitation"]["name"], "from the tray");
+    let minted_id = minted["invitation"]["id"].as_str().unwrap().to_string();
+
+    // --- 3. the minted invitation is really there -----------------------------
+    let (status, list) = get_json(&base, "/api/auth/reference-tokens", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["tokens"].as_array().unwrap().len(),
+        1,
+        "the invitation minted without a credential is listed: {list}"
+    );
+
+    // --- 4. revoking it, still from loopback with no credential ---------------
+    let (status, _) = post_json(
+        &base,
+        &format!("/api/auth/reference-tokens/{minted_id}/revoke"),
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "revoking from the machine must work");
+
+    // --- 5. the identity the server reports for that caller --------------------
+    // `me` is the route that answers "who am I" - and it used to answer
+    // "anonymous" with no capabilities for the very caller that had just been
+    // authorised as the operator at the machine.
+    let (status, me) = get_json(&base, "/api/auth/me", None).await;
+    assert_eq!(status, 200, "{me:?}");
+    assert_eq!(
+        me["principal"], "local",
+        "a loopback caller presenting nothing is LocalTrusted, not Anonymous: {me}"
+    );
+    assert_eq!(
+        me["is_account"], Value::Bool(false),
+        "it is local trust, not a signed-in account - there is no session here: {me}"
+    );
+    let caps = me["capabilities"].as_array().unwrap();
+    assert!(
+        caps.iter().any(|c| c == "manage_accounts"),
+        "and it holds the operator's capabilities, not none of them: {me}"
+    );
+    assert_eq!(
+        me["accounts_exist"],
+        Value::Bool(true),
+        "the account that made this non-single-user is really there, so this is not the no-accounts fallback: {me}"
+    );
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
 /// The tray is opt-in, and the standalone binary's config path never enables it.
 ///
 /// The tray is the LOCAL display channel for the owner code, so it lives on the

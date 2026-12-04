@@ -815,8 +815,12 @@ fn maybe_generate_session_title(
 /// username is not unique across a rename. It is `None` for `LocalTrusted`
 /// (single-user local mode - no account, so the install-wide provider applies
 /// exactly as before), `Anonymous` and `StaticToken`.
-fn turn_account_id(state: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
-    current_principal(state, headers)
+fn turn_account_id(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    attached: Option<&crate::accounts::Principal>,
+) -> Option<String> {
+    current_principal(state, headers, attached)
         .account_id()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1469,6 +1473,7 @@ const CHECKPOINT_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::fr
 pub async fn create_session(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<CreateTaskRequest>,
 ) -> Result<Json<CreateTaskResponse>, (StatusCode, Json<serde_json::Value>)> {
     let config = { state.config.read().await.clone() };
@@ -1577,7 +1582,7 @@ pub async fn create_session(
     let use_mock = payload.mock.unwrap_or(config.mock_mode);
     // Who is sending this turn, so their own provider is used. Read before the
     // `state` move below - `turn_account_id` borrows it.
-    let turn_account = turn_account_id(&state, &headers);
+    let turn_account = turn_account_id(&state, &headers, attached.as_ref().map(|e| &e.0));
     if has_work {
         spawn_session_turn(
             state,
@@ -2469,7 +2474,7 @@ mod reference_token_tests {
             vec!["s1".to_string()],
         );
 
-        let err = mint_reference_token(State(state.clone()), headers.clone(), mint_request("admin", vec![]))
+        let err = mint_reference_token(State(state.clone()), headers.clone(), None, mint_request("admin", vec![]))
             .await
             .expect_err("an operator must not mint an admin invitation");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
@@ -2486,7 +2491,7 @@ mod reference_token_tests {
         // `may_grant` never had a caller it could refuse. An operator who CAN mint
         // a viewer invitation and CANNOT mint an admin one is the whole feature,
         // and both halves are asserted in this one test.
-        let ok = mint_reference_token(State(state.clone()), headers, mint_request("viewer", vec!["s1".to_string()]))
+        let ok = mint_reference_token(State(state.clone()), headers, None, mint_request("viewer", vec!["s1".to_string()]))
             .await
             .expect("an operator may invite a viewer - that is the entire point");
         assert_eq!(ok.0["invitation"]["grants_role"], "viewer");
@@ -2501,7 +2506,7 @@ mod reference_token_tests {
             crate::accounts::AccountRole::Admin,
             Vec::new(),
         );
-        let ok = mint_reference_token(State(state), admin_headers, mint_request("viewer", vec!["s1".to_string()]))
+        let ok = mint_reference_token(State(state), admin_headers, None, mint_request("viewer", vec!["s1".to_string()]))
             .await
             .expect("an admin may invite a viewer");
         assert_eq!(ok.0["invitation"]["grants_role"], "viewer");
@@ -2526,6 +2531,7 @@ mod reference_token_tests {
         let err = mint_reference_token(
             State(state.clone()),
             headers.clone(),
+            None,
             mint_request("viewer", vec!["s1".to_string(), "s2".to_string()]),
         )
         .await
@@ -2539,7 +2545,7 @@ mod reference_token_tests {
         // An EMPTY scope under a SCOPED issuer would mean every server, so it is
         // refused too - otherwise a two-server account could mint an invitation
         // covering all of them.
-        let err = mint_reference_token(State(state.clone()), headers.clone(), mint_request("viewer", vec![]))
+        let err = mint_reference_token(State(state.clone()), headers.clone(), None, mint_request("viewer", vec![]))
             .await
             .expect_err("an unscoped invitation under a scoped issuer is every server");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
@@ -2557,7 +2563,7 @@ mod reference_token_tests {
             crate::accounts::AccountRole::Admin,
             Vec::new(),
         );
-        let ok = mint_reference_token(State(state), admin_headers, mint_request("viewer", vec![]))
+        let ok = mint_reference_token(State(state), admin_headers, None, mint_request("viewer", vec![]))
             .await
             .expect("an unscoped admin may invite everywhere");
         assert_eq!(ok.0["invitation"]["server_scope"], serde_json::json!([]));
@@ -4570,10 +4576,11 @@ pub async fn send_session_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<SendMessageRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Read before the `state` move below - `turn_account_id` borrows it.
-    let turn_account = turn_account_id(&state, &headers);
+    let turn_account = turn_account_id(&state, &headers, attached.as_ref().map(|e| &e.0));
     let mode = payload
         .mode
         .as_deref()
@@ -4787,6 +4794,7 @@ pub async fn continue_session_turn(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !state.ensure_session_loaded(&id).await {
         return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
@@ -4804,7 +4812,7 @@ pub async fn continue_session_turn(
     let conf = { state.config.read().await.clone() };
     let use_mock = conf.mock_mode;
     // Read before the `state` move below - `turn_account_id` borrows it.
-    let turn_account = turn_account_id(&state, &headers);
+    let turn_account = turn_account_id(&state, &headers, attached.as_ref().map(|e| &e.0));
 
     let (bcast_tx, cancel_notify, project_id) = state
         .reset_cancel_notify(&id)
@@ -8458,6 +8466,7 @@ fn minter_authority(p: &crate::accounts::Principal) -> (crate::accounts::Account
 pub async fn mint_reference_token(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(request): Json<MintReferenceTokenRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Who is asking - resolved through BOTH credential shapes, not just sessions.
@@ -8478,7 +8487,7 @@ pub async fn mint_reference_token(
     let principal = if account_count(&state) == 0 {
         crate::accounts::Principal::LocalTrusted
     } else {
-        match resolve_any_credential(&state, &headers) {
+        match resolve_any_credential(&state, &headers, attached.as_ref().map(|e| &e.0)) {
             Some(p) => p,
             None => {
                 return Err(ApiError::from((StatusCode::UNAUTHORIZED,
@@ -8567,8 +8576,9 @@ pub async fn mint_reference_token(
 pub async fn list_reference_tokens(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = current_principal(&state, &headers);
+    let principal = current_principal(&state, &headers, attached.as_ref().map(|e| &e.0));
     if !principal.can(crate::accounts::Capability::ManageAccounts) {
         return Err(ApiError::from((
             StatusCode::FORBIDDEN,
@@ -8595,9 +8605,10 @@ pub async fn list_reference_tokens(
 pub async fn revoke_reference_token(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = current_principal(&state, &headers);
+    let principal = current_principal(&state, &headers, attached.as_ref().map(|e| &e.0));
     if !principal.can(crate::accounts::Capability::ManageAccounts) {
         return Err(ApiError::from((
             StatusCode::FORBIDDEN,
@@ -9052,8 +9063,9 @@ pub async fn auth_logout(
 pub async fn auth_me(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Json<serde_json::Value> {
-    let principal = current_principal(&state, &headers);
+    let principal = current_principal(&state, &headers, attached.as_ref().map(|e| &e.0));
     let caps: Vec<&'static str> = crate::accounts::Capability::all()
         .iter()
         .filter(|c| principal.can(**c))
@@ -9155,12 +9167,13 @@ pub async fn auth_setup(
 pub async fn list_api_keys(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
             "No account database on this installation.".to_string())));
     };
-    let Some(principal) = resolve_any_credential(&state, &headers) else {
+    let Some(principal) = resolve_any_credential(&state, &headers, attached.as_ref().map(|e| &e.0)) else {
         return Err(ApiError::from((StatusCode::UNAUTHORIZED,
             "Sign in to manage your API keys.".to_string())));
     };
@@ -9181,7 +9194,15 @@ pub async fn list_api_keys(
 fn resolve_any_credential(
     state: &AppState,
     headers: &axum::http::HeaderMap,
+    attached: Option<&crate::accounts::Principal>,
 ) -> Option<crate::accounts::Principal> {
+    // The middleware's answer first: it resolved the same credential against the
+    // same database AND the peer address. Re-resolving here is how a caller the
+    // middleware identified as LocalTrusted (loopback, no credential presented)
+    // came back as "no credential at all" and got a 401 telling them to sign in.
+    if let Some(principal) = attached {
+        return Some(principal.clone());
+    }
     let tok = session_token_from_headers(headers)?;
     let db = state.db.as_ref()?;
     if let Ok(Some(acct)) = db.find_account_by_session_token(&tok) {
@@ -9222,13 +9243,14 @@ pub struct CreateApiKeyRequest {
 pub async fn create_api_key(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<CreateApiKeyRequest>,
 ) -> Result<Response, ApiError> {
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
             "No account database on this installation.".to_string())));
     };
-    let Some(principal) = resolve_any_credential(&state, &headers) else {
+    let Some(principal) = resolve_any_credential(&state, &headers, attached.as_ref().map(|e| &e.0)) else {
         return Err(ApiError::from((StatusCode::UNAUTHORIZED,
             "Sign in to create an API key.".to_string())));
     };
@@ -9293,12 +9315,13 @@ pub async fn revoke_api_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE,
             "No account database on this installation.".to_string())));
     };
-    let Some(principal) = resolve_any_credential(&state, &headers) else {
+    let Some(principal) = resolve_any_credential(&state, &headers, attached.as_ref().map(|e| &e.0)) else {
         return Err(ApiError::from((StatusCode::UNAUTHORIZED,
             "Sign in to revoke your API keys.".to_string())));
     };
@@ -9617,6 +9640,7 @@ pub async fn delete_account(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
@@ -9638,7 +9662,9 @@ pub async fn delete_account(
                     .to_string())));
         }
     }
-    let self_id = current_principal(&state, &headers).account_id().map(str::to_string);
+    let self_id = current_principal(&state, &headers, attached.as_ref().map(|e| &e.0))
+        .account_id()
+        .map(str::to_string);
     if self_id.as_deref() == Some(id.as_str()) {
         return Err(ApiError::from((StatusCode::CONFLICT,
             "You cannot delete the account you are signed in as.".to_string())));
@@ -9736,8 +9762,19 @@ fn account_count(state: &AppState) -> usize {
 /// account it describes has been deleted, which is exactly when the trail is most
 /// likely to be wanted. Best-effort by design - a failure to identify the actor
 /// must not undo the action being audited - so it falls back to `local`.
+///
+/// DELIBERATELY header-only, and NOT taking the principal the middleware
+/// attached. One of its callers is `redeem_reference_token`, which lives on
+/// `/api/auth/reference` - a PUBLIC route, gated at `None`, so no middleware
+/// principal exists for it and the headers are the only honest source there.
+/// Threading an `Option<&Principal>` through every audit call would give eleven
+/// handlers a parameter used once each for a LABEL, which is a much larger diff
+/// than the defect it fixes is worth. The gap it leaves is named rather than
+/// hidden: a loopback caller that presents nothing is recorded as `anonymous`
+/// rather than `local`. It moves no capability decision anywhere - it is a label
+/// on a row, and it is asserted by this comment.
 fn audit_actor(state: &AppState, headers: &axum::http::HeaderMap) -> String {
-    current_principal(state, headers).label()
+    current_principal(state, headers, None).label()
 }
 
 /// Write one audit row, best-effort.
@@ -9843,7 +9880,31 @@ fn session_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String>
 
 /// Resolve the principal from the request, with no database lookup when the
 /// account system is off.
-fn current_principal(state: &AppState, headers: &axum::http::HeaderMap) -> crate::accounts::Principal {
+///
+/// `attached` is the principal the SECURITY MIDDLEWARE already resolved and put
+/// in the request's extensions, and it is preferred whenever it is there. This
+/// function used to resolve from headers alone, which was a SECOND OPINION on
+/// the same question - the exact thing the middleware's own comment says it fixed
+/// - and the two disagreed for one caller: a loopback client that presents
+/// nothing. `security_middleware` answers `LocalTrusted` for it (access rule
+/// step 3: no credential, peer is loopback), while a header-only re-resolution
+/// answers `Anonymous`, which holds NO capability at all. A request the
+/// middleware had authorised as the operator at their own machine therefore
+/// arrived at `GET /api/auth/reference-tokens` as a 403 "manage_accounts
+/// required". The web UI never saw it because it always carries a session
+/// cookie; only a credential-less client - the tray's admin console - did, and
+/// its whole Invitations area was dead behind a 403 that named the wrong fix.
+///
+/// The header path stays as the fallback for a router built without the
+/// middleware, which is what every in-process test in this file is.
+fn current_principal(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    attached: Option<&crate::accounts::Principal>,
+) -> crate::accounts::Principal {
+    if let Some(principal) = attached {
+        return principal.clone();
+    }
     let count = account_count(state);
     if count == 0 {
         return crate::accounts::Principal::LocalTrusted;
