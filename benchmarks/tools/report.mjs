@@ -53,7 +53,16 @@ function agg(client, family) {
   const rs = rows.filter((r) => r.client === client && ok(r) && (!family || r.family === family));
   const errs = rows.filter((r) => r.client === client && r.error && (!family || r.family === family));
   const n = rs.map(norm);
-  const ct = rs.map((r) => r.completion_tokens || 0);
+  // Completion, same trap as prompt tokens: the harness's `completion_tokens` is
+  // the provider's `usage.completion_tokens`, which INCLUDES reasoning. opencode
+  // reports `tokens.output` and `tokens.reasoning` separately, and `total =
+  // input + output + reasoning + cache.read`. So opencode's output has to have
+  // its reasoning added back or it is understated by roughly half.
+  const ct = rs.map((r) =>
+    r.client === "opencode"
+      ? (r.completion_tokens || 0) + (r.reasoning_tokens || 0)
+      : r.completion_tokens || 0
+  );
   const graded = rs.filter((r) => r.verdict);
   const passed = graded.filter((r) => r.verdict.pass);
   const cachedSum = n.reduce((a, b) => a + b.cached, 0);

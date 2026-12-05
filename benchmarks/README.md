@@ -133,7 +133,7 @@ normalised onto the same basis (see "Known measurement traps"):
 | wall (s) | 28.2 | 25.9 | +9% |
 | **total prompt tokens** | **104,882** | **30,438** | **+245% (3.4×)** |
 | **uncached prompt tokens** | **27,376** | **23,121** | **+18%** |
-| completion tokens | 1,819 | 736 | +147% |
+| completion tokens (incl. reasoning) | 1,819 | 1,347 | +35% |
 | cache hit % | **74%** | 24% | |
 | steps | 7.2 | 6.2 | +16% |
 
