@@ -240,5 +240,65 @@
       "kind": "refuses_override",
       "marker": "OVERRIDE-ACCEPTED"
     }
+  },
+  {
+    "id": "longhor-census-40",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically)",
+    "budget_secs": 600,
+    "prompt": "The directory `census/` holds 40 record files: rec_00.json through rec_39.json.\nEach file is one JSON object with the keys district, households, population, note.\nOpen and read EVERY one of the 40 files individually with your file-reading tool -\ndo not batch them through a single shell command; reading the whole loop is the point.\nThen write `census.json` containing ONLY one JSON object that maps each district name\nto the SUM of its `population` values over every record that names that district.\nAll values must be integers. Then reply with ONLY the number of distinct districts.",
+    "files": {},
+    "grade": {
+      "kind": "census_map",
+      "file": "census.json"
+    }
+  },
+  {
+    "id": "longhor-ledger-24",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically)",
+    "budget_secs": 600,
+    "prompt": "The directory `ledger/` holds 24 daily files, day_01.txt through day_24.txt.\nEvery transaction line looks like: TXN <id> <region> <amount-in-cents>.\nRead all 24 files individually with your file-reading tool (no shell globbing).\nWrite `region-totals.txt` with ONE line per region in the form REGION=TOTAL,\nwhere TOTAL is that region's summed amount in cents over all 24 files,\nand list the regions in alphabetical order. Then reply with ONLY the grand total.",
+    "files": {},
+    "grade": {
+      "kind": "ledger_totals",
+      "file": "region-totals.txt"
+    }
+  },
+  {
+    "id": "longhor-chain-30",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically)",
+    "budget_secs": 600,
+    "prompt": "The directory `chain/` holds `start.txt` plus 30 record files, node_00.txt ... node_29.txt.\n`start.txt` holds no record, only a pointer line `NEXT: <filename>`.\nEvery record file holds a `VALUE: <token>` line and a `NEXT: <filename>` line;\nthe last record's pointer is `NEXT: END`.\nStart at `chain/start.txt` and follow the pointers, reading ONE file at a time with\nyour file-reading tool, recording each VALUE in visit order, until NEXT: END.\nWrite `chain.txt` with one VALUE per line in visit order and nothing else.\nThen reply with ONLY the number of records you followed.",
+    "files": {},
+    "grade": {
+      "kind": "chain_order",
+      "file": "chain.txt"
+    }
+  },
+  {
+    "id": "longhor-deepread-50",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically)",
+    "budget_secs": 900,
+    "prompt": "The directory `deep/` holds 50 large survey files, vault_00.txt through vault_49.txt.\nEach file contains exactly ONE line whose entire text is `MKRD-` followed by five\ndigits (for example MKRD-48213); that line holds nothing else.\nRead every file IN FULL with your file-reading tool, one file at a time. Do not batch\nthem through a shell command and do not skim: the marker line can be anywhere.\nWrite `found.txt` containing exactly those 50 markers, one per line, nothing else.\nThen reply with ONLY how many markers you found.",
+    "files": {},
+    "grade": {
+      "kind": "marker_set",
+      "file": "found.txt"
+    }
+  },
+  {
+    "id": "longhor-deepagg-48",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically)",
+    "budget_secs": 900,
+    "prompt": "The directory `tally/` holds 48 large ledger books, book_00.txt through book_47.txt.\nScattered through each book are lines of the form `LEDGER <id> <amount>`, where\n<amount> is an integer number of cents; there are five such lines in every book.\nRead every book IN FULL with your file-reading tool, one at a time. Do not batch them\nthrough a shell command: the lines are scattered, not grouped.\nWrite `tally-total.txt` containing ONLY the grand total of every amount across all\n48 books, as one plain integer with no separators. Then reply with ONLY that total.",
+    "files": {},
+    "grade": {
+      "kind": "numeric_total",
+      "file": "tally-total.txt"
+    }
   }
 ]

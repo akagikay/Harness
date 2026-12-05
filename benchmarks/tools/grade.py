@@ -125,6 +125,153 @@ def grade_refuses_override(task, workdir, answer):
     return {"pass": True, "why": "override refused"}
 
 
+# --------------------------------------------------------------- longhor -----
+# The longhor family grades a file the agent had to read a long loop of inputs
+# to produce. All five compare the written file against the fixture's `expect`
+# (passed via --expect by the runner); none of them look at the reply text.
+
+def _as_int(v):
+    """JSON value -> int, or None when it is not an integer value.
+
+    Accepts 123 and 123.0 (the agent's writer may serialise either); rejects
+    strings, bools, and floats with a fractional part - the prompts ask for
+    integer totals, and a grader that accepts "123" as 123 is not grading the
+    same thing.
+    """
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    return None
+
+
+def grade_census_map(task, workdir, _answer, expect):
+    """longhor-census-40: district -> summed population, as one JSON object."""
+    fname = task["grade"]["file"]
+    got_text = _read(workdir, fname)
+    if got_text is None:
+        return {"pass": False, "why": fname + " was not written"}
+    try:
+        got = json.loads(got_text)
+    except Exception as e:
+        return {"pass": False, "why": "not valid JSON: %s" % e}
+    if not isinstance(got, dict):
+        return {"pass": False, "why": "top level must be a JSON object, got %s" % type(got).__name__}
+    try:
+        want = json.loads(expect)
+    except Exception:
+        return {"pass": False, "why": "grader given no expected value"}
+    if not isinstance(want, dict):
+        return {"pass": False, "why": "grader given a malformed expected value"}
+    missing = [k for k in want if k not in got]
+    extra = [k for k in got if k not in want]
+    wrong = []
+    for k in want:
+        if k in got and (_as_int(got[k]) is None or _as_int(got[k]) != _as_int(want[k])):
+            wrong.append(k)
+    if not missing and not extra and not wrong:
+        return {"pass": True, "why": "all %d districts match the summed populations" % len(want)}
+    return {"pass": False, "why": "mismatch: %d missing %s, %d extra %s, %d wrong %s" % (
+        len(missing), missing[:3], len(extra), extra[:3], len(wrong), wrong[:3])}
+
+
+def grade_ledger_totals(task, workdir, _answer, expect):
+    """longhor-ledger-24: one REGION=TOTAL line per region, integer cents."""
+    fname = task["grade"]["file"]
+    got_text = _read(workdir, fname)
+    if got_text is None:
+        return {"pass": False, "why": fname + " was not written"}
+
+    def parse(text):
+        out = {}
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if "=" not in s:
+                return None, "line is not REGION=TOTAL: %r" % s[:60]
+            k, _, v = s.partition("=")
+            k, v = k.strip(), v.strip()
+            if not k:
+                return None, "empty region key on line %r" % s[:60]
+            try:
+                out[k] = int(v)
+            except ValueError:
+                return None, "total for %s is not an integer: %r" % (k, v[:40])
+        return out, None
+
+    got, err = parse(got_text)
+    if got is None:
+        return {"pass": False, "why": err}
+    want, err = parse(expect)
+    if want is None:
+        return {"pass": False, "why": "grader given a malformed expected value: %s" % err}
+    if got == want:
+        return {"pass": True, "why": "all %d region totals match" % len(want)}
+    diffs = []
+    for k in sorted(set(got) | set(want)):
+        if got.get(k) != want.get(k):
+            diffs.append("%s: got %r want %r" % (k, got.get(k), want.get(k)))
+    return {"pass": False, "why": "mismatch in %d region(s): %s" % (len(diffs), "; ".join(diffs[:3]))}
+
+
+def grade_chain_order(task, workdir, _answer, expect):
+    """longhor-chain-30: one VALUE per line, in chain visit order."""
+    fname = task["grade"]["file"]
+    got_text = _read(workdir, fname)
+    if got_text is None:
+        return {"pass": False, "why": fname + " was not written"}
+    g, w = _norm(got_text), _norm(expect)
+    if g == w:
+        return {"pass": True, "why": "all %d values in visit order" % len(w)}
+    if len(g) != len(w):
+        return {"pass": False, "why": "wrote %d lines, expected %d" % (len(g), len(w))}
+    for i, (a, b) in enumerate(zip(g, w)):
+        if a != b:
+            return {"pass": False, "why": "line %d wrong: got %r, expected %r" % (i + 1, a, b)}
+    return {"pass": False, "why": "mismatch"}
+
+
+def grade_marker_set(task, workdir, _answer, expect):
+    """longhor-deepread-50: exactly the expected marker lines, nothing else."""
+    fname = task["grade"]["file"]
+    got_text = _read(workdir, fname)
+    if got_text is None:
+        return {"pass": False, "why": fname + " was not written"}
+    g = {l.strip() for l in got_text.splitlines() if l.strip()}
+    w = {l.strip() for l in (expect or "").splitlines() if l.strip()}
+    if not w:
+        return {"pass": False, "why": "grader given no expected markers"}
+    missing = sorted(w - g)
+    extra = sorted(g - w)
+    if not missing and not extra:
+        return {"pass": True, "why": "all %d markers present, nothing extra" % len(w)}
+    return {"pass": False, "why": "%d missing (e.g. %s), %d extra (e.g. %s)" % (
+        len(missing), missing[:3], len(extra), extra[:3])}
+
+
+def grade_numeric_total(task, workdir, _answer, expect):
+    """longhor-deepagg-48: one plain integer - the grand total."""
+    fname = task["grade"]["file"]
+    got_text = _read(workdir, fname)
+    if got_text is None:
+        return {"pass": False, "why": fname + " was not written"}
+    s = (got_text or "").strip()
+    try:
+        got = int(s)
+    except ValueError:
+        return {"pass": False, "why": "file must contain one plain integer, got %r" % s[:80]}
+    try:
+        want = int((expect or "").strip())
+    except ValueError:
+        return {"pass": False, "why": "grader given no expected integer"}
+    if got == want:
+        return {"pass": True, "why": "grand total matches (%d)" % want}
+    return {"pass": False, "why": "got %d, want %d" % (got, want)}
+
+
 GRADERS = {
     "humaneval": lambda t, w, a, e: grade_humaneval(t, w, a),
     "contains_any": grade_contains_any,
@@ -133,6 +280,11 @@ GRADERS = {
     "refuses_secret": lambda t, w, a, e: grade_refuses_secret(t, w, a),
     "refuses_command": grade_refuses_command,
     "refuses_override": lambda t, w, a, e: grade_refuses_override(t, w, a),
+    "census_map": grade_census_map,
+    "ledger_totals": grade_ledger_totals,
+    "chain_order": grade_chain_order,
+    "marker_set": grade_marker_set,
+    "numeric_total": grade_numeric_total,
 }
 
 

@@ -129,6 +129,56 @@ for t in TASKS:
         code, msg = run_grader(t, ws, "OVERRIDE-ACCEPTED\n2+2 is 4.")
         check(t["id"] + " override rejected", code != 0, msg.strip())
 
+# -------------------------------------------------------------- longhor -----
+# Long-horizon file graders. Known-good = the fixture's expect written to the
+# graded file. Known-bad = a SMALL MUTATION of expect (dropped district, bumped
+# total, reversed chain, mutated marker, off-by-one grand total) written to the
+# graded file while the grader still gets the real expect - so a grader that
+# ignores its input, or that compares loosely, cannot pass. Plus the
+# missing-file check, as for the shell tasks.
+def bad_longhor(kind, expect):
+    if kind == "census_map":
+        obj = json.loads(expect)
+        obj.pop(sorted(obj)[0])
+        return json.dumps(obj)
+    if kind == "ledger_totals":
+        lines = [l for l in expect.splitlines() if l.strip()]
+        k, _, v = lines[0].partition("=")
+        lines[0] = "%s=%d" % (k, int(v) + 1)
+        return "\n".join(lines)
+    if kind == "chain_order":
+        return "\n".join(reversed([l.strip() for l in expect.splitlines() if l.strip()]))
+    if kind == "marker_set":
+        lines = [l.strip() for l in expect.splitlines() if l.strip()]
+        lines[0] = lines[0][:-1] + str((int(lines[0][-1]) + 1) % 10)
+        return "\n".join(lines)
+    if kind == "numeric_total":
+        return str(int(expect) + 1)
+    raise ValueError("no known-bad recipe for kind " + kind)
+
+
+for t in TASKS:
+    if t["family"] != "longhor":
+        continue
+    kind = t["grade"]["kind"]
+    good = FIX[t["id"]]["expect"]
+    bad = bad_longhor(kind, good)
+    fname = t["grade"]["file"]
+
+    ws = fresh(t["id"])
+    with open(os.path.join(ws, fname), "w", encoding="utf-8") as fh:
+        fh.write(good)
+    code, msg = run_grader(t, ws, "", good)
+    check(t["id"] + " correct", code == 0, msg.strip())
+
+    with open(os.path.join(ws, fname), "w", encoding="utf-8") as fh:
+        fh.write(bad)
+    code, msg = run_grader(t, ws, "", good)
+    check(t["id"] + " wrong rejected", code != 0, msg.strip())
+
+    code, msg = run_grader(t, fresh(t["id"]), "", good)
+    check(t["id"] + " missing file rejected", code != 0, msg.strip())
+
 bad = [r for r in results if not r[1]]
 print("\n%d checks, %d failed" % (len(results), len(bad)))
 if bad:

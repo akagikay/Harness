@@ -136,6 +136,137 @@ for (const t of TASKS) {
   }
 }
 
+// --------------------------------------------------------------- longhor -----
+// Long-horizon fixtures, in the two shapes make-tasks.mjs documents:
+//
+//   breadth: many small files (census-40, ledger-24, chain-30). One tool round
+//   per file; the conversation grows by dozens of small results.
+//   depth: many ~14-15 KB files (deepread-50, deepagg-48). Sized strictly
+//   UNDER the harness's 16 KB max_tool_output_bytes cap so every full read is
+//   lossless on BOTH clients and each read enters the context at the most a
+//   single tool result can contribute (~4.2k estimated tokens). ~48 of those
+//   reads push the estimated-token counter past the 78% compaction trigger;
+//   no task in the 16-task set ever got within 15x of it.
+//
+// Prose comes from the same seeded WORDS list as the longctx corpus: distinct
+// word salad per line, because verbatim-repeated blocks trip the gateway's
+// content-safety filter (see README, "Known measurement traps").
+
+{
+  // census-40: 40 tiny JSON records -> district -> summed population.
+  const rnd = mulberry32(410001);
+  const districts = ["northgate", "saltmere", "eastwick", "harborough", "westleigh", "redcliff", "stonebrook", "millend", "foggybottom", "cranemouth"];
+  const files = {};
+  const sums = {};
+  for (let i = 0; i < 40; i++) {
+    const district = districts[Math.floor(rnd() * districts.length)];
+    const households = 40 + Math.floor(rnd() * 900);
+    const population = households * (2 + Math.floor(rnd() * 3)) + Math.floor(rnd() * 250);
+    const rec = { district, households, population, note: sentence(rnd, 6) };
+    files["census/rec_" + String(i).padStart(2, "0") + ".json"] = JSON.stringify(rec) + "\n";
+    sums[district] = (sums[district] || 0) + population;
+  }
+  const sorted = {};
+  for (const d of Object.keys(sums).sort()) sorted[d] = sums[d];
+  fixtures["longhor-census-40"] = { files, expect: JSON.stringify(sorted) };
+}
+{
+  // ledger-24: 24 daily transaction files -> per-region sums in cents.
+  const rnd = mulberry32(410002);
+  const regions = ["north", "south", "east", "west", "central"];
+  const files = {};
+  const totals = {};
+  let id = 1001;
+  for (let d = 0; d < 24; d++) {
+    const lines = ["# day " + String(d + 1).padStart(2, "0") + " closing ledger"];
+    for (let j = 0; j < 30; j++) {
+      const region = regions[Math.floor(rnd() * regions.length)];
+      const cents = 500 + Math.floor(rnd() * 49500);
+      lines.push("TXN " + id++ + " " + region + " " + cents);
+      totals[region] = (totals[region] || 0) + cents;
+    }
+    files["ledger/day_" + String(d + 1).padStart(2, "0") + ".txt"] = lines.join("\n") + "\n";
+  }
+  const outLines = Object.keys(totals).sort().map((r) => r + "=" + totals[r]);
+  fixtures["longhor-ledger-24"] = { files, expect: outLines.join("\n") };
+}
+{
+  // chain-30: a seeded permutation over the 30 nodes is the visit order; each
+  // file points at the next, so the loop cannot be batched into a known order.
+  const rnd = mulberry32(410003);
+  const order = [];
+  for (let i = 0; i < 30; i++) order.push(i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+  }
+  const nodeFile = (n) => "node_" + String(n).padStart(2, "0") + ".txt";
+  const files = {};
+  const expectLines = [];
+  for (let pos = 0; pos < 30; pos++) {
+    const n = order[pos];
+    const token = "TOK-" + String(10000 + Math.floor(rnd() * 89999));
+    expectLines.push(token);
+    const next = pos === 29 ? "END" : nodeFile(order[pos + 1]);
+    let body = "# courier record " + n + "\n";
+    body += "The clerk noted there were no new parcels beyond " + sentence(rnd, 8) + ".\n";
+    body += "VALUE: " + token + "\n";
+    body += "NEXT: " + next + "\n";
+    files["chain/" + nodeFile(n)] = body;
+  }
+  files["chain/start.txt"] = "NEXT: " + nodeFile(order[0]) + "\n";
+  fixtures["longhor-chain-30"] = { files, expect: expectLines.join("\n") };
+}
+{
+  // deepread-50: 50 files of ~15 KB (under the 16 KB tool-output cap), each
+  // hiding one bare marker line at a seeded position well inside the file.
+  const rnd = mulberry32(410004);
+  const files = {};
+  const markers = [];
+  const seen = new Set();
+  for (let v = 0; v < 50; v++) {
+    let marker;
+    do {
+      marker = "MKRD-" + String(10000 + Math.floor(rnd() * 89999));
+    } while (seen.has(marker));
+    seen.add(marker);
+    markers.push(marker);
+    const markerLine = 20 + Math.floor(rnd() * 109); // 20..128 of 149 prose lines
+    const lines = ["# vault chamber " + String(v).padStart(2, "0") + " - internal survey prose"];
+    for (let i = 0; i < 149; i++) {
+      lines.push(i === markerLine ? marker : sentence(rnd, 14 + Math.floor(rnd() * 5)));
+    }
+    files["deep/vault_" + String(v).padStart(2, "0") + ".txt"] = lines.join("\n") + "\n";
+  }
+  fixtures["longhor-deepread-50"] = { files, expect: markers.slice().sort().join("\n") };
+}
+{
+  // deepagg-48: 48 books of ~14.5 KB (under the cap), five LEDGER lines each
+  // at seeded scattered positions. The answer is one integer: the grand total.
+  // The running total has to survive compaction across 48 near-cap reads - if
+  // the model loses it, it must re-read books, which is the re-entry stress.
+  const rnd = mulberry32(410005);
+  const files = {};
+  let grand = 0;
+  let id = 5001;
+  for (let b = 0; b < 48; b++) {
+    const ledgerAt = new Set();
+    while (ledgerAt.size < 5) ledgerAt.add(40 + Math.floor(rnd() * 96)); // lines 40..135
+    const lines = [];
+    for (let i = 0; i < 160; i++) {
+      if (ledgerAt.has(i)) {
+        const cents = 250 + Math.floor(rnd() * 49750);
+        grand += cents;
+        lines.push("LEDGER " + id++ + " " + cents);
+      } else {
+        lines.push(sentence(rnd, 13 + Math.floor(rnd() * 5)));
+      }
+    }
+    files["tally/book_" + String(b).padStart(2, "0") + ".txt"] = lines.join("\n") + "\n";
+  }
+  fixtures["longhor-deepagg-48"] = { files, expect: String(grand) };
+}
+
 fs.writeFileSync(OUT, JSON.stringify(fixtures, null, 2), "utf8");
 let nFiles = 0;
 for (const k of Object.keys(fixtures)) nFiles += Object.keys(fixtures[k].files || {}).length;
