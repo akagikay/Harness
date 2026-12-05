@@ -8184,6 +8184,37 @@ pub async fn update_permissions(
     headers: axum::http::HeaderMap,
     Json(mut payload): Json<UpdatePermissionsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // THE MOST DANGEROUS WRITE IN THE PRODUCT, and the one place the loopback
+    // trust rule is worth narrowing.
+    //
+    // Wave 13, the red team round, measured exactly what a credential-less
+    // LOOPBACK caller can do on an install that HAS accounts: set the permission
+    // policy to `yolo`, add a provider pointing at an attacker's endpoint, mint an
+    // admin invitation, and rewrite the standing goal. All of it, with no
+    // credential at all, because `resolve_principal_inner` treats "nothing
+    // presented, peer is loopback" as `LocalTrusted` with no `accounts_exist` term.
+    //
+    // That rule is load-bearing - it is how the tray's admin console drives the
+    // loopback API - so removing it outright is a design change with a blast radius
+    // across the whole auth system and every in-process test in the suite. But this
+    // ONE route is different from the others: the console never calls it, the web
+    // UI always carries a session when it does, and `yolo` hands the AGENT an
+    // unjailed shell with no approval prompt. It is the one write where an
+    // unattended local process has no legitimate business being the caller.
+    //
+    // So it is narrowed HERE, in the handler, rather than in the rule: when the
+    // install has accounts and the caller presented nothing, refuse. A signed-in
+    // operator, an API key with `manage_settings`, and the single-user (no
+    // accounts) install are all unchanged.
+    if account_count(&state) > 0 && session_token_from_headers(&headers).is_none() {
+        return Err(ApiError::from((
+            StatusCode::UNAUTHORIZED,
+            "Changing the permission policy needs a signed-in session on this \
+             install. A request from this machine with no credential is refused \
+             rather than trusted: this route hands the agent an unjailed shell."
+                .to_string(),
+        )));
+    }
     let parse_mode = |value: Option<String>| -> Result<Option<crate::config::PermissionMode>, ApiError> {
         match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(None),

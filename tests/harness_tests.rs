@@ -15366,3 +15366,92 @@ async fn test_the_goal_route_is_gated_at_manage_settings_on_a_write() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// Wave 13, the red team round: the ONE write a credential-less loopback caller
+/// may no longer make.
+///
+/// Measured before the fix, on an install that HAS accounts: a request with no
+/// credential at all could set the permission policy to `yolo`, add a provider
+/// pointing at an attacker's endpoint, mint an admin invitation, and rewrite the
+/// standing goal. Every one of them, because `resolve_principal_inner` treats
+/// "nothing presented, peer is loopback" as `LocalTrusted` with no `accounts_exist`
+/// term.
+///
+/// That rule is load-bearing - it is how the tray's admin console drives the
+/// loopback API - so removing it outright is a design change with a blast radius
+/// across the auth system. This route is the one write where an unattended local
+/// process has no legitimate business being the caller: the console never calls it,
+/// the web UI always carries a session when it does, and `yolo` hands the AGENT an
+/// unjailed shell with no approval prompt. So it is narrowed here, in the handler,
+/// rather than in the rule.
+#[tokio::test]
+async fn test_a_credential_less_caller_cannot_set_the_permission_policy() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let temp_dir = std::env::temp_dir().join(format!("harness-redteam-perms-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    // An account, so this is NOT the no-accounts fallback: `accounts_exist` is true.
+    let (status, created) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{created:?}");
+    let admin_token = created["token"].as_str().unwrap().to_string();
+
+    // The mode starts where every install starts.
+    let (status, before) = get_json(&base, "/api/security/permissions", None).await;
+    assert_eq!(status, 200, "{before:?}");
+    let mode = before["mode"].as_str().unwrap_or_default().to_string();
+
+    // THE ATTACK: no credential, from loopback, on an install with accounts.
+    let (status, refused) = post_json(
+        &base,
+        "/api/security/permissions",
+        None,
+        json!({"mode": "yolo"}),
+    )
+    .await;
+    assert_eq!(
+        status, 401,
+        "a credential-less local caller must not be able to set yolo: {refused:?}"
+    );
+    assert!(
+        refused["error"].as_str().unwrap_or("").contains("signed-in session"),
+        "the refusal must say what is missing, not just refuse: {refused:?}"
+    );
+    // And nothing changed.
+    let (status, after) = get_json(&base, "/api/security/permissions", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        after["mode"].as_str().unwrap_or_default(),
+        mode,
+        "the refused write must leave the policy where it was"
+    );
+
+    // THE LEGITIMATE PATH, unchanged: a signed-in operator still sets it.
+    let (status, set) = post_json(
+        &base,
+        "/api/security/permissions",
+        Some(&admin_token),
+        json!({"mode": "autonomous"}),
+    )
+    .await;
+    assert_eq!(status, 200, "a signed-in operator sets the policy: {set:?}");
+    assert_eq!(set["permissions"]["mode"], "autonomous");
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
