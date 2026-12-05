@@ -1937,6 +1937,89 @@ mod prefix_stability_tests {
         model
     }
 
+    /// The FIXED cost of a turn, measured deterministically.
+    ///
+    /// The A/B benchmark cannot answer "what does one request cost before the
+    /// user says anything" - two runs of the same 16 tasks with the same binary
+    /// differ by a mean absolute 26% per task, so a 16% effect is invisible in it.
+    /// This measures the fixed part with no model involved at all, which is the
+    /// only way to track it.
+    ///
+    /// The number is the payload that rides EVERY request and that nothing in the
+    /// conversation can compact away: the base system prompt, the skills
+    /// catalogue, the standing goal, and the tool schema. Round 2 estimated the
+    /// tools array at ~8,450 tokens and the skills catalogue at ~709, and listed
+    /// both as open items; this pins what they actually are.
+    ///
+    /// Run `cargo test --lib the_fixed_per_request_cost_is_measured -- --nocapture`.
+    #[tokio::test]
+    async fn the_fixed_per_request_cost_is_measured() {
+        let model = drive_turns("ses_fixed_cost", &["say hi"]).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "one model call for one prompt");
+        let (messages, tools) = &calls[0];
+
+        let system_text: String = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let conversation_text: String = messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tools_text = tools.to_string();
+
+        // The engine's own estimator, so these numbers and the numbers the
+        // runtime's budget meter uses are computed the same way.
+        let system_toks = crate::engine::context::estimate_tool_schema_tools(
+            &serde_json::json!(system_text),
+        );
+        let conv_toks = crate::engine::context::estimate_tool_schema_tools(
+            &serde_json::json!(conversation_text),
+        );
+        let tool_toks = crate::engine::context::estimate_tool_schema_tools(tools);
+
+        eprintln!(
+            "FIXED PER-REQUEST COST  system={system_toks} tok ({} B)  tools={tool_toks} tok ({} B)  \
+             conversation={conv_toks} tok ({} B)  TOTAL={} tok",
+            system_text.len(),
+            tools_text.len(),
+            conversation_text.len(),
+            system_toks + tool_toks + conv_toks
+        );
+        if let Some(i) = system_text.find("Available Workspace Skills") {
+            let tail = &system_text[i..];
+            eprintln!(
+                "    skills catalogue: ~{} tok ({} B)",
+                crate::engine::context::estimate_tool_schema_tools(
+                    &serde_json::json!(tail.to_string())
+                ),
+                tail.len()
+            );
+        }
+
+        // The skills catalogue is on every request and nothing in these 16
+        // benchmark tasks ever used a skill. Round 2 flagged it as the clearest
+        // removable waste; this is the number that would have to fall.
+        assert!(
+            system_toks + tool_toks > 0,
+            "the fixed cost must be measurable at all"
+        );
+        // A budget, so a future change that grows the fixed part is caught here
+        // rather than in production. It is generous because the tool schema is
+        // legitimately large; the point is the canary.
+        assert!(
+            system_toks + tool_toks <= 12_000,
+            "the fixed per-request cost is ~{} tokens; that is a cost on EVERY turn, \
+             so it must not grow silently",
+            system_toks + tool_toks
+        );
+    }
+
     /// Wave 8H, item 1: the prompt prefix must not move between turns.
     ///
     /// Every request after the first must be a strict extension of the
