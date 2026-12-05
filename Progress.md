@@ -4915,3 +4915,105 @@ string surgery (trying to remove a temporary probe's bin target) and had to
 never landed. The lesson is the one this repo keeps teaching - edit Rust and TOML
 with line-level precision or not at all, and never with a whole-file string
 replace.
+
+---
+
+## Waves 8G / 8H / 8I run in parallel: compaction quality, cache stability, cost visibility
+
+Three agents, three disjoint file sets, one instruction: "significantly improve
+compaction / cache / token usages efficiency and improve quality."
+
+### 8G - the finding worth the whole round
+
+**Compaction was eating the answer.** Same 6-turn script, same model, same port, same
+workspace; the only difference is the diff:
+
+| asked "what is the project codename?" | |
+|---|---|
+| BEFORE | "No codename was found anywhere in the workspace (README calls it Demo Project; Cargo.toml package name is demo)." |
+| AFTER | "ZEBRA-4471" |
+
+Root cause proven from the stored messages, not inferred. The BEFORE run's
+working-memory block, read verbatim out of the SQLite WAL:
+
+```
+[COMPRESSED WORKING MEMORY]
+Goals: Search the workspace for the string 'vault'... | Read src/calc.rs one more
+       time... | Read notes.txt again... | What is the project codename?...
+```
+
+The original goal - "Codename is ZEBRA-4471, remember it. TASK 1: ..." - is gone. It
+was the fifth entry in `goals`, and `trim_vec_tail` drained from index 0, so the
+first entry in the bucket was the first thing dropped.
+
+Nine auto-compactions fired in both runs and folded identical counts. **This was
+never a token problem.** The trigger was right (wave 8E fixed that); the CONTENT of
+what survived was not. That distinction is the whole round: a conservation rule that
+fires correctly and keeps the wrong things is a conservation rule that loses.
+
+Three fixes, each with a test written to fail first against HEAD:
+`trim_bucket_keep_origin` (the origin is an identity, the tail is a position);
+`json_aware_prune` (head+tail is right for a 10,000-line read and wrong for a JSON
+blob, a diff or an error trace, where the useful part is in the middle); and the
+working-memory block now always states how many messages it folded, so a summary can
+no longer read as a live transcript.
+
+Two things checked and found already correct, with regression tests added rather than
+changes: the system prompt survives (nothing touches `messages[..start_idx]`), and
+compaction never orphans a tool result (proven deterministically over 40
+pseudo-random conversations, and live: all 8 model requests in the run were accepted,
+and the API rejects an orphaned result).
+
+### 8H - the negative result that was worth shipping
+
+**The prompt prefix was already stable - proven, not assumed.** An env-gated probe
+hashed the system prompt, the tool schema and every message fingerprint on every
+request: `sys`/`tools` constant across four turns, every request's fingerprint list a
+strict extension of the previous, the goal's fingerprint identical every turn
+immediately before that turn's user message. Provider side: cached 8672 every turn,
+hit% 82.2-85.0 against the baseline binary's 50.6-75.4.
+
+So it built measurement and regression tests instead of a speculative fix, and
+checked them for teeth: moving goal injection from `push` to `insert(0, ..)` fails two
+of them.
+
+The one real cache-invalidation path, observed live: at step 4->5 of an agentic run
+the `tools` hash changed (+88 tokens) because the model hot-registered a tool
+mid-turn. That is CORRECT - a tool appearing partway through a turn should change the
+schema. Freezing the schema per turn would make a newly created tool invisible until
+the next turn, which is a worse failure than a discounted prefix.
+
+### 8I - four gaps assumed, all four confirmed, plus a fifth
+
+- The session token counters are **locals of `run_with_messages`**: priced into the
+  event and then discarded. Now a ledger, fed at the single choke point every
+  live-turn event passes through, read by `GET /api/cost` and
+  `GET /api/sessions/:id/cost` on both routers.
+- `cache_hit_rate_pct` had exactly one consumer: the browser's JS.
+- **Compaction accounting was worse than assumed** - `compact_session_memory` DRAINS
+  the session's event history and inserts one marker, destroying the evidence, and
+  broadcasts `MemoryCompacted` through the session's own channel bypassing
+  `append_session_event`. Live proof: a manual compact returned `events_compacted: 6`
+  while the history showed 0 readable events.
+- **No cost ceiling.** The reporting half now exists (`HARNESS_COST_BUDGET_USD`,
+  warning at 80%, verified live at 153% -> `WARNING=True`); the enforcing half
+  honestly does not, and `enforced: false` says so.
+
+The accounting handles the trap an aggregate most easily falls into: engine counters
+are cumulative WITHIN a run and restart at zero, so a smaller sample is a new run's
+own total rather than zero - otherwise the second turn of every multi-turn session
+would look free.
+
+**A fifth gap nobody listed:** `automation_runner.rs` does not use
+`spawn_session_turn` - it runs its own runner - so automation spend is invisible to
+the ledger. Reported, not fixed.
+
+### One deviation recorded
+
+8I edited `src/web/mod.rs`, which its own file-list put off-limits, because axum
+routes exist nowhere else - without it no endpoint is reachable at all. Purely
+additive on both routers, no existing line changed, no companion owned that file.
+
+Committed as `b964baa`, `84f8d9f` and `acb8d5e`. Counts: 470 unit (+7) and 166
+integration (+2), all green, no U+FFFD, no BOM, no new warnings from any file these
+three touched.
