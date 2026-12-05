@@ -4766,3 +4766,81 @@ and its create endpoints nest (`{"status":"created","account":{...}}`), so a sha
 assumption is a guess, and a guess in a test is a red test in someone else's wave.
 
 Committed as `7b66047`. Counts: 456 unit (unchanged), 163 integration (+3).
+
+---
+
+## Wave 13: the red team round - a credential-less local caller holds full admin
+
+The operator asked for "run rounds of UI / UX / featuire / red team". This is the
+third. Its headline is not a new defect: it is the one wave 8F flagged and left, now
+measured precisely, and narrowed where narrowing is safe.
+
+### The attack, measured
+
+On an install that HAS accounts, a request with **no credential at all**, from
+loopback, could:
+
+| route | result |
+|---|---|
+| `POST /api/security/permissions` | `200` - the policy set to **yolo** |
+| `POST /api/providers` | `201` - a provider at an attacker's endpoint |
+| `POST /api/subagents` | `200` - a subagent with an arbitrary prompt |
+| `POST /api/goal` | `200` - the standing goal rewritten |
+| `POST /api/auth/reference-tokens` | `200` - an **admin** invitation minted |
+
+Every one of them, because `resolve_principal_inner` treats "nothing presented, peer
+is loopback" as `LocalTrusted` with no `accounts_exist` term. With an account system
+in place, the account system is decorative **from the machine it runs on** - and that
+is the machine where a model-driven `bash`+`curl` would be running.
+
+### Why it is not fixed outright
+
+That rule is load-bearing. It is how the tray's admin console drives the loopback API
+with no credential, which is the entire reason the peer-address rule exists. Removing
+it means changing the trust rule for ALL admin routes - and the whole integration
+suite is written on "loopback + nothing = LocalTrusted", so it is not a fix, it is a
+migration of 164 tests plus a design decision about what the tray is.
+
+A red team round that leaves its top finding completely untouched is theatre. So the
+one write where narrowing is unambiguously safe is narrowed.
+
+### What is narrowed, and why there
+
+`POST /api/security/permissions` is the one write where an unattended local process
+has no legitimate business being the caller:
+
+- the tray's console never calls it;
+- the web UI always carries a session when it does;
+- and `yolo` hands the AGENT an unjailed shell with no approval prompt - the highest
+  consequence of anything on the list.
+
+The guard lives in the handler, not in the rule, and fires only when the install HAS
+accounts and the caller presented nothing. A signed-in operator, an API key with
+`manage_settings`, and the single-user (no accounts) install are all unchanged.
+
+Verified live on port 8709, with an account present:
+
+```
+mode before : safe
+THE ATTACK: credential-less loopback caller sets yolo
+  REFUSED: 401 {"error":"Changing the permission policy needs a signed-in
+    session on this install. A request from this machine with no credential is
+    refused rather than trusted: this route hands the agent an unjailed shell."}
+  mode after  : safe
+the legitimate path: a signed-in operator
+  signed-in -> 200
+```
+
+And the suite stays green at 456 unit, 164 integration (+1) - which is the evidence
+that the narrowing did not break the load-bearing rule everywhere else.
+
+### What is still open, stated rather than buried
+
+The provider, subagent, goal and invitation routes remain reachable the same way.
+Closing them is not another handler guard - each one would need the design decision
+described above. The shape that would work, recorded for whoever picks it up: mint a
+per-install token at startup, hand it to the tray in memory only, never write it, and
+let "nothing presented + loopback + accounts exist" fall to `Anonymous`. That is a
+decision about what the tray is, and it is not this wave's to make.
+
+Committed as `aec1ecd`.
