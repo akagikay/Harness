@@ -15455,3 +15455,382 @@ async fn test_a_credential_less_caller_cannot_set_the_permission_policy() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+// ---------------------------------------------------------------------------
+// Wave 8I: cost visibility - the four numbers an operator could not see
+// ---------------------------------------------------------------------------
+
+/// The operator's four blind spots, end to end over HTTP:
+///
+/// 1. A per-session cost aggregate that is readable AFTER the run. The engine's
+///    `session_prompt_tokens` / `session_completion_tokens` /
+///    `session_cached_tokens` are locals of `run_with_messages`, so before this
+///    there was nothing to ask after the fact.
+/// 2. The cache hit rate and the compaction count on `/api/metrics`, which used
+///    to exist only inside the SSE stream.
+/// 3. Compaction accounting. This is the one that was worse than uninstrumented:
+///    `compact_session_memory` DRAINS the session's event history and leaves a
+///    single marker, so compaction destroyed the evidence of the turns before
+///    it - and the engine broadcasts its `MemoryCompacted` straight through the
+///    session's sender, never through the event sink, so a compaction the
+///    operator explicitly requested was counted nowhere.
+/// 4. The reporting half of a cost ceiling (the pure thresholds are in
+///    `test_cost_rollup_accounting_and_budget_thresholds`).
+#[tokio::test]
+async fn test_cost_api_install_and_session_aggregate() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_cost_api_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // BEFORE any turn: the endpoints exist and report a zeroed, shaped answer.
+    let metrics_before: Value = client
+        .get(format!("{}/api/metrics", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Gap 2: the cache hit rate and the compaction count are on the operator's
+    // dashboard endpoint, not only in the stream.
+    assert!(metrics_before["cache_hit_rate_pct"].as_f64().is_some());
+    assert!(metrics_before["compaction_count"].as_u64().is_some());
+    assert!(metrics_before["messages_folded"].as_u64().is_some());
+    assert!(metrics_before["tokens_reclaimed"].as_u64().is_some());
+    assert!(metrics_before["total_tokens"].as_u64().is_some());
+    assert!(metrics_before["estimated_cost_usd"].as_f64().is_some());
+    assert_eq!(metrics_before["cost_over_budget"], false);
+
+    let cost_before: Value = client
+        .get(format!("{}/api/cost", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The shape this repo's list endpoints use: a wrapper object carrying the
+    // array, plus the install-wide total the operator reads first. NOT the
+    // create convention's nested `account`-style object, and NOT a bare array.
+    assert!(cost_before["install"].is_object());
+    assert!(cost_before["sessions"].is_array());
+    assert!(cost_before["budget"].is_object());
+    assert!(cost_before["budget"]["budget_usd"].is_null(), "unset by default");
+    assert_eq!(cost_before["budget"]["enforced"], false);
+    assert_eq!(cost_before["budget"]["warning_threshold_pct"], 80.0);
+
+    // Run a real turn through the real pipeline, with the mock model.
+    let created: Value = client
+        .post(format!("{}/api/sessions", base))
+        .json(&json!({ "task": "Cost visibility turn", "mock": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["session_id"].as_str().unwrap().to_string();
+
+    for _ in 0..240 {
+        let sessions: Vec<Value> = client
+            .get(format!("{}/api/sessions", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if sessions
+            .iter()
+            .any(|s| s["id"] == session_id && s["status"] != "running")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // GAP 1 + 2: the session's tokens, cache rate and cost are readable AFTER
+    // the run has finished - which is the whole point, because nothing kept them.
+    let cost_after: Value = client
+        .get(format!("{}/api/cost", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let find_row = |body: &Value| -> Value {
+        body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["session_id"] == session_id)
+            .unwrap_or_else(|| panic!("session {session_id} must appear in the cost aggregate: {body:?}"))
+            .clone()
+    };
+    let row = find_row(&cost_after);
+    assert!(row["prompt_tokens"].as_u64().unwrap() > 0, "mock turns are not free");
+    assert!(row["total_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(
+        row["total_tokens"].as_u64().unwrap(),
+        row["prompt_tokens"].as_u64().unwrap() + row["completion_tokens"].as_u64().unwrap()
+    );
+    // One usage sample per model round-trip: the mock model makes two.
+    assert_eq!(row["model_turns"], 2);
+    assert!(row["cache_hit_rate_pct"].as_f64().is_some());
+    assert!(row["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+    // ...and the install-wide rollup carries it.
+    assert!(
+        cost_after["install"]["total_tokens"].as_u64().unwrap()
+            >= row["total_tokens"].as_u64().unwrap()
+    );
+    assert!(cost_after["install"]["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(cost_after["install"]["sessions_tracked"].as_u64().unwrap() >= 1);
+
+    // The per-session endpoint answers the same number for one session.
+    let one: Value = client
+        .get(format!("{}/api/sessions/{}/cost", base, session_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["session_id"], session_id);
+    assert_eq!(one["total_tokens"], row["total_tokens"]);
+    assert_eq!(one["estimated_cost_usd"], row["estimated_cost_usd"]);
+    assert!(one["budget"].is_object(), "each session gets its own ceiling view");
+
+    // An unknown session is still a 404. A session that merely has no spend yet
+    // is NOT (see `get_session_cost`), and a freshly created one proves it:
+    let idle: Value = client
+        .post(format!("{}/api/sessions/create", base))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // `/api/sessions/create` answers a bare `SessionSummary` (`id`), NOT the
+// `session_id` the task-creation endpoint answers and NOT a nested object -
+// the shape trap this repo keeps setting.
+let idle_id = idle["id"].as_str().unwrap().to_string();
+    let idle_resp = client
+        .get(format!("{}/api/sessions/{}/cost", base, idle_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idle_resp.status(), 200, "a session with no spend is not an error");
+    let idle_cost: Value = idle_resp.json().await.unwrap();
+    assert_eq!(idle_cost["total_tokens"], 0);
+    assert_eq!(idle_cost["model_turns"], 0);
+
+    let missing = client
+        .get(format!("{}/api/sessions/no-such-session/cost", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // GAP 3: compaction is now counted, with the tokens it reclaimed. Seed a
+    // fat context so compaction has something to fold, exactly as the
+    // pre-existing compact-endpoint test does.
+    {
+        let mut lock = state.sessions.write().await;
+        let sess = lock.get_mut(&session_id).unwrap();
+        sess.llm_messages = vec![
+            ChatMessage::system("System"),
+            ChatMessage::user("Turn 1"),
+            ChatMessage::assistant(Some("Resp 1 ".repeat(80)), None, None),
+            ChatMessage::user("Turn 2"),
+            ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![make_tool_call("c1", "read_file", r#"{"path":"a"}"#)]),
+            ),
+            ChatMessage::tool("c1", "Big tool output ".repeat(300)),
+            ChatMessage::user("Turn 3"),
+            ChatMessage::assistant(Some("Resp 3 ".repeat(40)), None, None),
+            ChatMessage::user("Turn 4"),
+            ChatMessage::assistant(Some("Resp 4".into()), None, None),
+            ChatMessage::user("Turn 5"),
+            ChatMessage::assistant(Some("Resp 5".into()), None, None),
+            ChatMessage::user("Turn 6"),
+            ChatMessage::assistant(Some("Resp 6".into()), None, None),
+        ];
+        for i in 0..14 {
+            sess.history.push(HarnessEvent::MessageDelta {
+                delta: format!("extra-{}", i),
+            });
+        }
+    }
+
+    let compact: Value = client
+        .post(format!("{}/api/sessions/{}/compact", base, session_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compact["status"], "compacted");
+
+    let cost_compacted: Value = client
+        .get(format!("{}/api/cost", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = find_row(&cost_compacted);
+    // Exactly one: the default 128k window means the mock turn never
+    // auto-compacted, so the only compaction counted is the requested one.
+    assert_eq!(row["compactions"], 1);
+    assert_eq!(row["last_compaction_reason"], "manual_compact");
+    assert!(row["messages_folded"].as_u64().unwrap() > 0);
+    assert!(
+        row["tokens_reclaimed"].as_u64().unwrap() > 0,
+        "compaction must report what it reclaimed, or a managed budget and an exhausted one look identical"
+    );
+
+    let metrics_after: Value = client
+        .get(format!("{}/api/metrics", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        metrics_after["compaction_count"].as_u64().unwrap()
+            >= metrics_before["compaction_count"].as_u64().unwrap() + 1
+    );
+    assert!(metrics_after["total_tokens"].as_u64().unwrap() > 0);
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// The accounting itself, exercised directly rather than through the shared
+/// process-wide ledger (every test in this binary shares one ledger, so an
+/// HTTP-level assertion about totals would race its neighbours).
+///
+/// The case that matters most is the SECOND RUN of one session: the engine's
+/// counters are cumulative within a run and restart at zero on the next one, so
+/// an aggregate that treats a smaller sample as "no change" would make the
+/// second turn of every multi-turn session free.
+#[tokio::test]
+async fn test_cost_rollup_accounting_and_budget_thresholds() {
+    use deepseek_harness_rs::web::handlers::{
+        cost_budget_status, cumulative_delta, SessionCostRollup,
+    };
+
+    // ---- the delta between a growing counter and a restarted one
+    assert_eq!(cumulative_delta(500, 500), 0);
+    assert_eq!(cumulative_delta(900, 500), 400);
+    assert_eq!(
+        cumulative_delta(120, 900),
+        120,
+        "a smaller sample is a NEW RUN: its whole value is that run's own total"
+    );
+
+    let mut r = SessionCostRollup::default();
+    // Fresh: nothing spent, nothing cached, nothing folded.
+    assert_eq!(r.total_tokens(), 0);
+    assert_eq!(r.cache_hit_rate_pct(), 0.0);
+    assert_eq!(r.estimated_cost_usd(), 0.0);
+    assert_eq!(r.model_turns, 0);
+
+    // Two samples of ONE run: the engine's counters are cumulative.
+    r.fold_token_usage(1_000, 200, 400, 2_000, 128_000);
+    r.fold_token_usage(1_500, 400, 700, 3_000, 128_000);
+    assert_eq!(r.prompt_tokens, 1_500, "cumulative, not summed");
+    assert_eq!(r.completion_tokens, 400);
+    assert_eq!(r.cached_tokens, 700);
+    assert_eq!(r.total_tokens(), 1_900);
+    assert_eq!(r.model_turns, 2);
+    assert!((r.cache_hit_rate_pct() - 46.666_668).abs() < 0.001);
+    let expected_cost = 1_500.0 * 0.000_000_15 + 400.0 * 0.000_000_60;
+    assert!((r.estimated_cost_usd() - expected_cost).abs() < 1e-15);
+    assert_eq!(r.current_context_tokens, 3_000);
+    assert_eq!(r.max_context_tokens, 128_000);
+
+    // A SECOND run of the same session: counters restart at zero.
+    r.fold_token_usage(300, 50, 100, 1_000, 128_000);
+    assert_eq!(r.prompt_tokens, 1_800);
+    assert_eq!(r.completion_tokens, 450);
+    assert_eq!(r.cached_tokens, 800);
+    assert_eq!(r.total_tokens(), 2_250);
+    assert_eq!(r.model_turns, 3);
+
+    // Compaction: counted, with what it reclaimed and why.
+    r.fold_compaction(9_000, 2_500, 7, "auto_threshold");
+    r.fold_compaction(2_400, 900, 3, "manual_compact");
+    assert_eq!(r.compactions, 2);
+    assert_eq!(r.messages_folded, 10);
+    assert_eq!(r.tokens_reclaimed, (9_000 - 2_500) + (2_400 - 900));
+    assert_eq!(r.last_compaction_reason, "manual_compact");
+    // A compaction that reclaimed nothing still counts as one that ran.
+    r.fold_compaction(500, 500, 0, "auto_threshold");
+    assert_eq!(r.compactions, 3);
+
+    // The totals JSON the endpoints serve carries the derived numbers.
+    let json = r.totals_json();
+    assert_eq!(json["total_tokens"], 2_250);
+    assert_eq!(json["compactions"], 3);
+    assert!(json["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(
+        json.get("current_context_tokens").is_none(),
+        "the point-in-time context window must not leak into an aggregate"
+    );
+
+    // ---- the cost ceiling: the reporting half
+    let unset = cost_budget_status(None, 12.5);
+    assert!(unset["budget_usd"].is_null());
+    assert!(unset["pct_used"].is_null());
+    assert!(unset["remaining_usd"].is_null());
+    assert_eq!(unset["warning"], false);
+    assert_eq!(unset["over_budget"], false);
+    assert_eq!(unset["source"], "unset");
+    assert_eq!(
+        unset["enforced"], false,
+        "a ceiling reported here stops nothing; that is the engine's job"
+    );
+
+    let under = cost_budget_status(Some(10.0), 2.0);
+    assert!((under["pct_used"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+    assert_eq!(under["warning"], false);
+    assert_eq!(under["over_budget"], false);
+    assert!((under["remaining_usd"].as_f64().unwrap() - 8.0).abs() < 1e-9);
+
+    let warned = cost_budget_status(Some(1.0), 0.8);
+    assert!((warned["pct_used"].as_f64().unwrap() - 80.0).abs() < 1e-9);
+    assert_eq!(warned["warning"], true, "at exactly the threshold the operator is warned");
+    assert_eq!(warned["over_budget"], false, "a warning is not a stop");
+
+    let over = cost_budget_status(Some(1.0), 1.25);
+    assert_eq!(over["over_budget"], true);
+    assert_eq!(over["warning"], true);
+    assert_eq!(over["remaining_usd"], 0.0, "remaining never goes negative");
+
+    // A nonsense ceiling is ignored rather than dividing by zero.
+    let zero = cost_budget_status(Some(0.0), 5.0);
+    assert!(zero["pct_used"].is_null());
+    assert_eq!(zero["over_budget"], false);
+}

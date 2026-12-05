@@ -155,6 +155,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/filesystem/delete", post(handlers::delete_path))
         .route("/api/permissions/:perm_id/decision", post(handlers::decide_permission))
         .route("/api/metrics", get(handlers::get_metrics))
+        // Cost visibility (wave 8I): the per-session and install-wide token,
+        // cache and compaction aggregate that used to exist only as a stream
+        // event, plus the reporting half of a cost ceiling. Read-only, over
+        // state that already exists.
+        .route("/api/cost", get(handlers::get_cost))
+        .route("/api/sessions/:id/cost", get(handlers::get_session_cost))
         .route("/api/config", get(handlers::get_config).post(handlers::update_config))
         .route("/api/db/optimize", post(handlers::db_optimize))
         .route("/api/update/check", get(handlers::check_update))
@@ -301,6 +307,10 @@ pub fn build_server_router(state: AppState) -> Router {
         .route("/api/filesystem/rename", post(handlers::rename_path))
         .route("/api/filesystem/delete", post(handlers::delete_path))
         .route("/api/metrics", get(handlers::get_metrics))
+        // Cost visibility (wave 8I), on the headless router too: an execution
+        // server has no UI, so a run's spend would otherwise be invisible.
+        .route("/api/cost", get(handlers::get_cost))
+        .route("/api/sessions/:id/cost", get(handlers::get_session_cost))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(

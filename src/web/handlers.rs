@@ -1196,6 +1196,13 @@ pub fn spawn_session_turn(
                     continue;
                 }
                 state.append_session_event(&session_id, evt.clone()).await;
+                // Cost retention. Every event of a live turn passes through
+                // here, so this is the one choke point that can turn the
+                // stream's per-turn usage snapshot into something that
+                // outlives the run - the engine's own accumulators are locals
+                // of `run_with_messages` and die with it. Only the two
+                // usage-bearing events move a number.
+                record_cost_event(&session_id, &evt);
                 // A pending permission prompt is the one event a user must never
                 // lose: the agent is BLOCKED on it. Flush the snapshot the moment
                 // it is raised (mid-turn, long before the next status transition)
@@ -1808,6 +1815,15 @@ pub async fn decide_permission(
 
 static METRICS_SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
 
+/// Process + install-wide cost posture.
+///
+/// The cost fields below are the answer to the operator's "am I paying for
+/// cache / is my context being managed" question, and they are read from the
+/// same process-lifetime ledger `GET /api/cost` serves. They used to live ONLY
+/// inside the SSE stream: `HarnessEvent::TokenUsageUpdate` carries the cache hit
+/// rate and the cost, but an operator looking at the running process (the
+/// dashboard this endpoint feeds) could not see either, and neither could any
+/// script polling a headless server.
 #[derive(Serialize)]
 pub struct MetricsResponse {
     pub process_rss_mb: f64,
@@ -1818,6 +1834,23 @@ pub struct MetricsResponse {
     pub active_sessions_count: usize,
     pub active_subagents: usize,
     pub os_name: String,
+    /// Share of prompt tokens served from cache, 0-100.
+    pub cache_hit_rate_pct: f32,
+    /// Tokens billed across every session this process has run.
+    pub total_tokens: usize,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+    /// Engine-priced estimate of everything this process has spent.
+    pub estimated_cost_usd: f64,
+    /// How many times context has been folded, and how many messages went.
+    pub compaction_count: usize,
+    pub messages_folded: usize,
+    /// Tokens compaction has reclaimed (`before - after`, summed).
+    pub tokens_reclaimed: usize,
+    /// Set when an install-wide ceiling is configured (see `COST_BUDGET_ENV`).
+    pub cost_budget_usd: Option<f64>,
+    pub cost_over_budget: bool,
 }
 
 pub async fn get_metrics(State(state): State<AppState>) -> Json<MetricsResponse> {
@@ -1851,6 +1884,11 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<MetricsResponse>
     };
     let active_subagents = state.total_active_subagents().await;
 
+    let (cost_totals, cost_budget) = {
+        let ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        (ledger.install.clone(), cost_budget_usd())
+    };
+
     let os_name = System::name().unwrap_or_else(|| "Unknown".into());
 
     Json(MetricsResponse {
@@ -1862,7 +1900,483 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<MetricsResponse>
         active_sessions_count,
         active_subagents,
         os_name,
+        cache_hit_rate_pct: cost_totals.cache_hit_rate_pct(),
+        total_tokens: cost_totals.total_tokens(),
+        prompt_tokens: cost_totals.prompt_tokens,
+        completion_tokens: cost_totals.completion_tokens,
+        cached_tokens: cost_totals.cached_tokens,
+        estimated_cost_usd: cost_totals.estimated_cost_usd(),
+        compaction_count: cost_totals.compactions,
+        messages_folded: cost_totals.messages_folded,
+        tokens_reclaimed: cost_totals.tokens_reclaimed,
+        cost_over_budget: cost_budget.is_some_and(|b| cost_totals.estimated_cost_usd() >= b),
+        cost_budget_usd: cost_budget,
     })
+}
+
+// ============================================================================
+// Cost visibility: per-session + install-wide token, cache and compaction
+// accounting, and the reporting half of a cost ceiling (wave 8I)
+// ============================================================================
+//
+// `HarnessEvent::TokenUsageUpdate` already carries `current_context_tokens`,
+// `max_context_tokens`, `prompt_tokens`, `completion_tokens`, `total_tokens`,
+// `cached_tokens`, `cache_hit_rate_pct` and `estimated_cost_usd`, and
+// `MemoryCompacted` already carries `messages_folded` plus the before/after token
+// counts. All four of the operator's blind spots are therefore not missing DATA
+// but missing RETENTION:
+//
+//   1. Per-session cost. `loop_runner` accumulates `session_prompt_tokens`,
+//      `session_completion_tokens` and `session_cached_tokens` as LOCALS of
+//      `run_with_messages` and prices them into the event. They die with the
+//      run, so there is no "this session has cost $X of a $Y budget" and no way
+//      to ask after the fact.
+//   2. Cache hit rate. It is a field of a stream event, so it is readable only
+//      while a turn is running.
+//   3. Compaction accounting. Worse than uninstrumented:
+//      `AppState::compact_session_memory` DRAINS the session's event history and
+//      leaves a single marker event behind, so compaction destroys the evidence
+//      of the turns that preceded it. A context budget that is being exhausted
+//      rather than managed looks exactly like one that is working.
+//   4. No cost ceiling. Nothing anywhere holds a budget, a warning threshold or
+//      a stop.
+//
+// The accumulation below is deliberately minimal and sits entirely in this file:
+// every event that passes through the session event sink (`spawn_session_turn`)
+// is folded into a process-lifetime ledger, and `GET /api/cost` reads it back.
+// Nothing in the engine is touched.
+
+/// The engine's own price assumptions, in USD per token.
+///
+/// Restated rather than imported: `loop_runner` computes `estimated_cost_usd`
+/// from two inline literals and exposes no constant. They are the same two
+/// numbers, so a session total built from them matches the last
+/// `TokenUsageUpdate` of a run to the cent.
+pub const COST_PER_PROMPT_TOKEN_USD: f64 = 0.000_000_15;
+pub const COST_PER_COMPLETION_TOKEN_USD: f64 = 0.000_000_60;
+
+/// The environment variable that sets an install-wide cost ceiling, in USD.
+///
+/// It is read per request rather than cached, so an operator can tighten or
+/// clear it without a restart, and it needs no config field (this module's file
+/// budget does not extend to `config.rs`).
+pub const COST_BUDGET_ENV: &str = "HARNESS_COST_BUDGET_USD";
+
+/// The fraction of the budget at which the operator is WARNED - not stopped.
+/// Enforcement is the engine's job (see `cost_budget_status`).
+pub const COST_WARNING_THRESHOLD_PCT: f64 = 80.0;
+
+/// Accumulated token / cache / compaction accounting for one session, or for
+/// the install as a whole.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SessionCostRollup {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+    /// How many `TokenUsageUpdate` samples this is built from: one per model
+    /// round-trip, so it is the number of times the session has paid.
+    pub model_turns: usize,
+    pub compactions: usize,
+    pub messages_folded: usize,
+    /// Tokens compaction reclaimed, summed as `before_tokens - after_tokens`.
+    /// This is the number that separates a context budget that is being MANAGED
+    /// from one that is being EXHAUSTED.
+    pub tokens_reclaimed: usize,
+    pub last_compaction_reason: String,
+    /// The context window as of the last sample. A point-in-time pair rather
+    /// than an accumulator, which is why it is never summed install-wide.
+    pub current_context_tokens: usize,
+    pub max_context_tokens: usize,
+    /// The previous sample's running totals. The engine's counters are
+    /// CUMULATIVE within one run and restart at zero on the next run of the
+    /// same session, so a sample BELOW the previous one means "a new run
+    /// started" and its whole value is that run's own total - not zero.
+    #[serde(skip)]
+    last_prompt_tokens: usize,
+    #[serde(skip)]
+    last_completion_tokens: usize,
+    #[serde(skip)]
+    last_cached_tokens: usize,
+}
+
+impl SessionCostRollup {
+    pub fn total_tokens(&self) -> usize {
+        self.prompt_tokens + self.completion_tokens
+    }
+
+    /// Share of prompt tokens served from cache, 0-100.
+    ///
+    /// Derived from the accumulated totals rather than copied from the last
+    /// sample's field, so a session's number is one number for the whole
+    /// session rather than the last run's.
+    pub fn cache_hit_rate_pct(&self) -> f32 {
+        if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            ((self.cached_tokens as f64 / self.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0) as f32
+        }
+    }
+
+    /// Engine-priced estimate, from the accumulated totals.
+    pub fn estimated_cost_usd(&self) -> f64 {
+        self.prompt_tokens as f64 * COST_PER_PROMPT_TOKEN_USD
+            + self.completion_tokens as f64 * COST_PER_COMPLETION_TOKEN_USD
+    }
+
+    /// The accumulated totals as a JSON object, without the two point-in-time
+    /// context-window fields (they are meaningless once more than one session is
+    /// involved, and a sum of them would be a lie).
+    pub fn totals_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "model_turns": self.model_turns,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens(),
+            "cached_tokens": self.cached_tokens,
+            "cache_hit_rate_pct": self.cache_hit_rate_pct(),
+            "estimated_cost_usd": self.estimated_cost_usd(),
+            "compactions": self.compactions,
+            "messages_folded": self.messages_folded,
+            "tokens_reclaimed": self.tokens_reclaimed,
+            "last_compaction_reason": self.last_compaction_reason,
+        })
+    }
+
+    /// Fold one `TokenUsageUpdate` sample in, converting the engine's running
+    /// total into a delta.
+    ///
+    /// Public so the accounting can be exercised directly: a test that proves
+    /// the delta and price math through the HTTP surface has to share this
+    /// process's single ledger with every other test.
+    pub fn fold_token_usage(
+        &mut self,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        cached_tokens: usize,
+        current_context_tokens: usize,
+        max_context_tokens: usize,
+    ) {
+        self.prompt_tokens += cumulative_delta(prompt_tokens, self.last_prompt_tokens);
+        self.completion_tokens +=
+            cumulative_delta(completion_tokens, self.last_completion_tokens);
+        self.cached_tokens += cumulative_delta(cached_tokens, self.last_cached_tokens);
+        self.last_prompt_tokens = prompt_tokens;
+        self.last_completion_tokens = completion_tokens;
+        self.last_cached_tokens = cached_tokens;
+        self.model_turns += 1;
+        self.current_context_tokens = current_context_tokens;
+        self.max_context_tokens = max_context_tokens;
+    }
+
+    /// Fold one `MemoryCompacted` event in. Public for the same reason as
+    /// `fold_token_usage`.
+    pub fn fold_compaction(
+        &mut self,
+        before_tokens: usize,
+        after_tokens: usize,
+        messages_folded: usize,
+        reason: &str,
+    ) {
+        self.compactions += 1;
+        self.messages_folded += messages_folded;
+        self.tokens_reclaimed += before_tokens.saturating_sub(after_tokens);
+        self.last_compaction_reason = reason.to_string();
+    }
+}
+
+/// Turn the engine's cumulative counters into this sample's contribution.
+///
+/// A value at or above the previous one is a running total that grew, so the
+/// delta is the difference. A value below it is a NEW RUN of the same session:
+/// the runners reset their counters to zero and climb again, and the whole
+/// value is that run's own total. Treating that as zero would make the second
+/// turn of a multi-turn session free.
+///
+/// Public for the same reason as the two fold methods: the multi-run case is
+/// the one an aggregate most easily gets wrong, and it deserves a direct test.
+pub fn cumulative_delta(new: usize, last: usize) -> usize {
+    if new >= last {
+        new - last
+    } else {
+        new
+    }
+}
+
+/// Process-lifetime ledger. `sessions` is per id; `install` is monotone and is
+/// never pruned, because a deleted conversation's spend is still spend - an
+/// install-wide total that drops when someone closes a session is worse than no
+/// total at all.
+#[derive(Default)]
+struct CostLedger {
+    sessions: HashMap<String, SessionCostRollup>,
+    install: SessionCostRollup,
+}
+
+static COST_LEDGER: OnceLock<Mutex<CostLedger>> = OnceLock::new();
+
+fn cost_ledger() -> &'static Mutex<CostLedger> {
+    COST_LEDGER.get_or_init(|| Mutex::new(CostLedger::default()))
+}
+
+/// Fold one engine event into the ledger.
+///
+/// Called from the session event sink, which every event of a live turn passes
+/// through. Only `TokenUsageUpdate` and `MemoryCompacted` move a number;
+/// everything else is dropped without ever taking the lock, so a chatty
+/// streaming turn pays nothing for this.
+pub fn record_cost_event(session_id: &str, event: &HarnessEvent) {
+    match event {
+        HarnessEvent::TokenUsageUpdate {
+            current_context_tokens,
+            max_context_tokens,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            ..
+        } => {
+            let mut ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger.install.fold_token_usage(
+                *prompt_tokens,
+                *completion_tokens,
+                *cached_tokens,
+                *current_context_tokens,
+                *max_context_tokens,
+            );
+            ledger
+                .sessions
+                .entry(session_id.to_string())
+                .or_default()
+                .fold_token_usage(
+                    *prompt_tokens,
+                    *completion_tokens,
+                    *cached_tokens,
+                    *current_context_tokens,
+                    *max_context_tokens,
+                );
+        }
+        HarnessEvent::MemoryCompacted {
+            before_tokens,
+            after_tokens,
+            messages_folded,
+            reason,
+        } => {
+            let mut ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger.install.fold_compaction(
+                *before_tokens,
+                *after_tokens,
+                *messages_folded,
+                reason,
+            );
+            ledger
+                .sessions
+                .entry(session_id.to_string())
+                .or_default()
+                .fold_compaction(*before_tokens, *after_tokens, *messages_folded, reason);
+        }
+        _ => {}
+    }
+}
+
+/// Every per-session rollup currently held. For tests and for callers that
+/// want the numbers without going through HTTP.
+pub fn cost_ledger_snapshot() -> HashMap<String, SessionCostRollup> {
+    cost_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .clone()
+}
+
+/// The install-wide rollup: monotone, and never pruned with a session.
+pub fn install_cost_rollup() -> SessionCostRollup {
+    cost_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .install
+        .clone()
+}
+
+/// Drop the rollups of ids that are neither a live session nor a live server
+/// run, so a long-lived process cannot grow one entry per conversation ever
+/// opened. Returns how many were dropped. The install-wide total is untouched.
+pub fn prune_cost_ledger(live: &std::collections::HashSet<String>) -> usize {
+    let mut ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let before = ledger.sessions.len();
+    ledger.sessions.retain(|id, _| live.contains(id));
+    before - ledger.sessions.len()
+}
+
+/// The install-wide ceiling, if one is configured.
+pub fn cost_budget_usd() -> Option<f64> {
+    std::env::var(COST_BUDGET_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// The pure half of the cost ceiling: given a budget and what has been spent,
+/// say where the operator stands.
+///
+/// This is deliberately a pure function of its two arguments - the handler only
+/// has to fetch them - so the 80% warning and the over-budget line can be
+/// tested without mutating the process environment (which would race the other
+/// tests in this binary).
+///
+/// `enforced: false` is the honest answer to "does this stop anything": a
+/// ceiling that actually halts a turn has to be raised inside the agent loop,
+/// before the model call that would breach it, and `src/engine/loop_runner.rs`
+/// is not this module's file to edit.
+pub fn cost_budget_status(budget_usd: Option<f64>, used_usd: f64) -> serde_json::Value {
+    let used = if used_usd.is_finite() && used_usd > 0.0 {
+        used_usd
+    } else {
+        0.0
+    };
+    let pct_used = budget_usd.filter(|b| *b > 0.0).map(|b| used / b * 100.0);
+    serde_json::json!({
+        "budget_usd": budget_usd,
+        "used_usd": used,
+        "remaining_usd": budget_usd.map(|b| (b - used).max(0.0)),
+        "pct_used": pct_used,
+        "warning_threshold_pct": COST_WARNING_THRESHOLD_PCT,
+        "warning": pct_used.is_some_and(|p| p >= COST_WARNING_THRESHOLD_PCT),
+        "over_budget": pct_used.is_some_and(|p| p >= 100.0),
+        "source": if budget_usd.is_some() { COST_BUDGET_ENV } else { "unset" },
+        "enforced": false,
+        "enforcement_note": "Reporting only. A ceiling that stops a turn has to be enforced inside the agent loop (src/engine/loop_runner.rs) before the model call that would breach it; that file is owned elsewhere, so this reports where the operator stands and nothing more."
+    })
+}
+
+/// `GET /api/cost` - per-session and install-wide token / cost summary.
+///
+/// Read from the process-lifetime ledger fed by the session event sink, so it
+/// answers for a session after its run has ended - which nothing else could do,
+/// because the engine's accumulators are locals of the run.
+///
+/// Shape follows this repo's list convention (a wrapper object carrying the
+/// array), not the create convention (a nested object): a bare array here would
+/// leave nowhere to put the install-wide total, and `install` is the field the
+/// operator actually reads first.
+pub async fn get_cost(State(state): State<AppState>) -> Json<serde_json::Value> {
+    // Prune first, against live sessions AND live server runs, so an id that
+    // can never be inspected again stops costing memory. The install-wide
+    // rollup is not pruned, by design.
+    let live = {
+        // Two separate scopes rather than one: taking the sessions lock and the
+        // server-runs lock together would invent a lock order that no other
+        // code in the crate honours.
+        let mut live = std::collections::HashSet::new();
+        {
+            let sessions = state.sessions.read().await;
+            live.extend(sessions.keys().cloned());
+        }
+        {
+            let runs = state.server_runs.read().await;
+            live.extend(runs.keys().cloned());
+        }
+        live
+    };
+    prune_cost_ledger(&live);
+
+    let (sessions, install) = {
+        let ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        (ledger.sessions.clone(), ledger.install.clone())
+    };
+
+    let mut install_json = install.totals_json();
+    if let Some(obj) = install_json.as_object_mut() {
+        obj.insert("sessions_tracked".to_string(), serde_json::json!(sessions.len()));
+    }
+
+    let mut rows: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|(id, rollup)| {
+            let mut row = serde_json::Map::new();
+            row.insert("session_id".to_string(), serde_json::json!(id));
+            row.insert(
+                "current_context_tokens".to_string(),
+                serde_json::json!(rollup.current_context_tokens),
+            );
+            row.insert(
+                "max_context_tokens".to_string(),
+                serde_json::json!(rollup.max_context_tokens),
+            );
+            if let Some(obj) = rollup.totals_json().as_object() {
+                row.extend(obj.clone());
+            }
+            serde_json::Value::Object(row)
+        })
+        .collect();
+    // Most expensive first: the answer to "what is costing me money" should not
+    // require reading the whole list.
+    rows.sort_by(|a, b| {
+        b["estimated_cost_usd"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["estimated_cost_usd"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Json(serde_json::json!({
+        "install": install_json,
+        "budget": cost_budget_status(cost_budget_usd(), install.estimated_cost_usd()),
+        "sessions": rows,
+    }))
+}
+
+/// `GET /api/sessions/:id/cost` - one session's token / cost / compaction
+/// summary, with that session's own share of the ceiling.
+///
+/// A session that exists but has spent nothing answers 200 with zeroes rather
+/// than 404: that is the common case for a freshly created conversation, and a
+/// 404 would make the endpoint unusable as a poll target. Only an unknown id is
+/// an error.
+pub async fn get_session_cost(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rollup = {
+        let ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.sessions.get(&id).cloned()
+    };
+
+    match rollup {
+        Some(rollup) => Ok(Json(session_cost_json(&id, &rollup))),
+        None => {
+            if state.ensure_session_loaded(&id).await {
+                Ok(Json(session_cost_json(
+                    &id,
+                    &SessionCostRollup::default(),
+                )))
+            } else {
+                Err(ApiError::from((
+                    StatusCode::NOT_FOUND,
+                    "Session not found".to_string(),
+                )))
+            }
+        }
+    }
+}
+
+fn session_cost_json(id: &str, rollup: &SessionCostRollup) -> serde_json::Value {
+    let mut row = serde_json::Map::new();
+    row.insert("session_id".to_string(), serde_json::json!(id));
+    row.insert(
+        "current_context_tokens".to_string(),
+        serde_json::json!(rollup.current_context_tokens),
+    );
+    row.insert(
+        "max_context_tokens".to_string(),
+        serde_json::json!(rollup.max_context_tokens),
+    );
+    if let Some(obj) = rollup.totals_json().as_object() {
+        row.extend(obj.clone());
+    }
+    row.insert(
+        "budget".to_string(),
+        cost_budget_status(cost_budget_usd(), rollup.estimated_cost_usd()),
+    );
+    serde_json::Value::Object(row)
 }
 
 pub async fn get_config(State(state): State<AppState>) -> Json<HarnessConfig> {
@@ -5008,6 +5522,22 @@ pub async fn compact_session(
             // Compaction rewrote history/messages/checkpoints; persist or a restart
             // restores the full uncompacted context.
             state.persist_session_record(&id).await;
+            // The engine performs the compaction and then broadcasts the
+            // `MemoryCompacted` event through the session's sender DIRECTLY,
+            // rather than through `append_session_event`, and it drains the
+            // event history it replaces. So a compaction the operator
+            // explicitly requests would otherwise be counted nowhere and seen
+            // only once, in the stream, by whoever was watching. Record it here
+            // with the engine's own reason label.
+            record_cost_event(
+                &id,
+                &HarnessEvent::MemoryCompacted {
+                    before_tokens,
+                    after_tokens,
+                    messages_folded,
+                    reason: "manual_compact".to_string(),
+                },
+            );
             Ok(Json(serde_json::json!({
                 "session_id": id,
                 "status": "compacted",
@@ -6088,6 +6618,10 @@ pub async fn start_server_run(
                             h.history.push(evt.clone());
                         }
                     }
+                    // A headless execution server has no browser attached, so
+                    // its usage is never read off a stream by a human. Same
+                    // ledger the web router reports from, keyed by run id.
+                    record_cost_event(&run_id, &evt);
                     let _ = h.event_tx.send(evt);
                 }
             }
