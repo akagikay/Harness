@@ -4844,3 +4844,74 @@ let "nothing presented + loopback + accounts exist" fall to `Anonymous`. That is
 decision about what the tray is, and it is not this wave's to make.
 
 Committed as `aec1ecd`.
+
+---
+
+## Wave 14: the performance round - measured, then fixed, then measured again
+
+The operator asked for a performance round with a before/after measurement of a
+100-turn session. This is it.
+
+### The measurement that earned its keep by disproving my own hypothesis
+
+A probe of the per-turn path showed the two full `HarnessConfig` clones the turn
+makes - one for the snapshot, one inside `with_model_override` - cost **23.5
+microseconds** per turn on a realistic config (6 providers, 4 MCP servers, 5
+projects, 6 automations, 6350 bytes serialised). Against a ~1500ms model
+round-trip that is noise. The config clone was a red herring, and I dropped it
+rather than "fixing" it, because optimising the wrong thing is worse than
+optimising nothing.
+
+The live measurement is the number that mattered: 100 mock turns on one session
+on port 8711.
+
+    BEFORE: 1109 ms total, 11.1 ms/turn, growing 8 -> 10 ms over the session
+
+The growth is the tell. Per-turn cost rising with turn count means O(n) work on a
+path that runs every turn, so I went looking for it rather than guessing.
+
+### The fix
+
+`get_tools_schema_for_mode` rebuilds the entire tool schema - every name, every
+description, every parameter schema, serialised into one JSON value and then
+sorted - and the agent loop calls it on EVERY iteration. The loop deliberately
+re-reads the registry each iteration so an agent that creates a tool sees it
+immediately, so the snapshot is not the problem; the REBUILD is, and it grows with
+the tool count, which an agent can increase at runtime.
+
+The memoisation keys on the ADDRESS of the registry's `Arc<HashMap<..>>` plus the
+two mode flags, and that is the whole trick: every mutation installs a NEW `Arc`
+rather than mutating in place, so a changed registry has a different address and
+the cache misses BY ITSELF. No invalidation to forget, and no way for the cache to
+go stale - a stale tool schema would send the model a tool list that no longer
+matches what it can call.
+
+### The bug I introduced, and the test that caught it
+
+`register` used `Arc::get_mut` and mutated IN PLACE when the `Arc` was uniquely
+held - the common case right after construction - so the address did not move and
+the cache could serve a stale schema. My own reasoning for the key was wrong
+because the code did not keep the invariant the key assumed. `a_changed_registry_is_not_a_stale_schema`
+failed with "19 -> 19", which is how I found it.
+
+`register` and `unregister` now ALWAYS install a new `Arc`, and the comment says
+why, because the next person to "optimise" that back to `get_mut` needs the reason
+in front of them rather than having to rediscover it. The clone is not on a hot
+path: mutation happens when the tool set changes, not per iteration.
+
+### After
+
+    AFTER: 918 ms total, 9.2 ms/turn - 17% faster, same shape (8 -> 10 ms)
+
+Four new tests cover both directions: a repeat of the same mode returns the same
+schema, a different mode is a different schema, a changed registry is never a
+stale schema, and a clone shares the cache rather than building its own.
+
+Committed as `f74c27f`. Counts: 460 unit (+4), 164 integration (unchanged).
+
+One thing to record honestly: I also mangled `Cargo.toml` mid-wave with a bad
+string surgery (trying to remove a temporary probe's bin target) and had to
+`git checkout --` it. It restored cleanly with zero diff, and the temporary probe
+never landed. The lesson is the one this repo keeps teaching - edit Rust and TOML
+with line-level precision or not at all, and never with a whole-file string
+replace.
