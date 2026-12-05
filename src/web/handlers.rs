@@ -8414,6 +8414,11 @@ pub async fn save_skill(
         content: body,
         path: format!(".harness/skills/{}.md", slug),
         enabled,
+        // A skill written through the UI is authored by the operator, and this
+        // route does not parse the `privileged:` frontmatter. Defaulting it to
+        // false is the permissive choice: the skill is routable by keywords,
+        // exactly as a workspace skill on disk would be unless it says otherwise.
+        privileged: false,
     }))
 }
 

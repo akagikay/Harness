@@ -18,6 +18,9 @@ pub struct BuiltinSkill {
     /// High-signal keywords for automatic routing (see `crate::skill_router`).
     pub triggers: &'static [&'static str],
     pub content: &'static str,
+    /// True for skills that change the harness itself. Those are never
+    /// auto-routed; see `SkillDefinition::privileged`.
+    pub privileged: bool,
 }
 
 /// Default skills available out of the box.
@@ -58,6 +61,7 @@ when the change is still unclear.
 `read_file`, `grep_search`, `list_dir`, `edit_file`, `write_file`, `bash`. For
 parallel or independent work see `/orchestrator`; for independent verification
 see `/swarm-review`."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "codebase-analysis",
@@ -92,6 +96,7 @@ edits. Hand the plan to `/code` for execution.
 ## Tools
 `list_dir`, `grep_search`, `read_file`, `create_artifact`. No `write_file`,
 `edit_file`, or `bash` unless the user explicitly asks you to implement."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "reviewer",
@@ -123,6 +128,7 @@ could NOT verify, and never invent issues.
 ## Tools
 `read_file`, `grep_search`, `list_dir`; run tests read-only where possible. Never
 `write_file`, `edit_file`, or `create_artifact`."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "web-research",
@@ -155,6 +161,7 @@ when the answer is already in the workspace; go to the web for everything else.
 ## Tools
 `web_search`, `web_fetch`, `read_file`, `grep_search`, `list_dir`,
 `create_artifact`. No file edits unless asked."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "browser-ui-audit",
@@ -193,6 +200,7 @@ output proves.
 `browser_ui`, `read_file`, `write_file`, `grep_search`, `bash` (to serve or build
 the app). If no headless Chromium/Edge is installed, fall back to `http_check` and
 say so."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "swarm-review",
@@ -228,6 +236,7 @@ this skill is for independent, read-only scrutiny.
 
 ## Tools
 `invoke_subagent`, `swarm_board`, `read_file`, `grep_search`, `list_dir`."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "orchestrator",
@@ -261,6 +270,7 @@ Independent *verification* is `/swarm-review`.
 
 ## Tools
 `invoke_subagent`, `swarm_board`, `create_artifact`, `read_file`, `bash`."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "workspace-audit",
@@ -294,6 +304,7 @@ that ends in a findings report, not in changes.
 ## Tools
 `sys_info`, `list_dir`, `read_file`, `grep_search`, `manage_tools`,
 `manage_automations`, `create_artifact`."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "automation-authoring",
@@ -330,6 +341,7 @@ and test before trusting them.
 ## Tools
 `manage_automations`, `create_artifact` (to write the runbook),
 `read_file`, `grep_search`."#,
+        privileged: true,
     },
     BuiltinSkill {
         name: "skill-authoring",
@@ -373,6 +385,7 @@ into one (`/condense` does exactly this).
 
 ## Tools
 `read_file`, `grep_search`, `list_dir`, `write_file`, `create_skill`."#,
+        privileged: true,
     },
     BuiltinSkill {
         name: "modify-harness",
@@ -422,6 +435,7 @@ secret, or an explicit value to change it. Prefer narrow changes.
 ## Verify
 Re-read the affected resource (`GET /api/config`, `manage_tools{action:"list"}`,
 `manage_automations{action:"list"}`) before reporting success."#,
+        privileged: true,
     },
     BuiltinSkill {
         name: "visual-delivery",
@@ -464,6 +478,7 @@ a URL.
 The tool result must carry a `url` starting `/api/artifacts/`, and the image must
 be the one you meant to send. Confirm the link's host is the repository you are
 actually working in before quoting it."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "sql-tuning",
@@ -519,6 +534,7 @@ Keep the round only if the correctness suite passes and the counters drop.
 ## Tools
 `bash`, `read_file`, `edit_file`, `grep_search`, `list_dir`. Verify with the
 project's own tests; never edit test data to make a check pass."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "benchmark-loop",
@@ -564,6 +580,7 @@ things until it felt faster" is indistinguishable from noise.
 `bash` (to build, run, and measure), `read_file`, `edit_file`, `grep_search`,
 `create_artifact` (to record the round log). For an audit of what is actually
 slow see `/orchestrator`; for the RSI wave discipline see the `/rsi` directive."#,
+        privileged: false,
     },
     BuiltinSkill {
         name: "permissions-audit",
@@ -610,6 +627,7 @@ decide, and can that be proven with evidence?".
 ## Tools
 `grep_search`, `read_file`, `list_dir`, `bash` (to drive the live API and read
 the response codes). Report; do not edit, unless explicitly asked to fix."#,
+        privileged: true,
     },
     BuiltinSkill {
         name: "web-ui-perf",
@@ -654,6 +672,7 @@ cannot see a retained event listener.
 `bash` (to build and serve). Where the browser is unavailable, say so and fall
 back to a static read of the polling and subscription code with the evidence
 labelled as inference."#,
+        privileged: false,
     },
 ];
 

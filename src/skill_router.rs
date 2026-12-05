@@ -935,6 +935,7 @@ mod tests {
             content: "release notes changelog tags version".to_string(),
             path: ".harness/skills/release-notes.md".to_string(),
             enabled: true,
+            privileged: false,
         };
         let workspace = RoutableSkill::from_definition(&def);
         assert!(workspace.triggers.iter().any(|t| t == "release"));
@@ -1120,6 +1121,7 @@ mod tests {
             content: "release notes changelog tags version".to_string(),
             path: ".harness/skills/release-notes.md".to_string(),
             enabled: true,
+            privileged: false,
         };
         let workspace = RoutableSkill::from_definition(&def);
         let matches = route_skills(
