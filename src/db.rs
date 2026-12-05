@@ -2686,16 +2686,56 @@ impl HarnessDb {
     /// A `COUNT(*)` rather than `MAX(seq)`: if a row were ever written out of
     /// order the count is still the honest "how many rows exist", which is what
     /// the incremental append needs to decide what to do.
-    fn stored_event_count(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<usize, String> {
-        let n: i64 = tx
+/// How many events are stored for a session, as ONE index seek.
+    ///
+    /// Wave 15, the architecture round. This used to be
+    /// `SELECT COUNT(*) ... WHERE session_id = ?1`, which walks every row of the
+    /// index - and it runs on EVERY persist as well as every reconcile, so across
+    /// a session it is quadratic in the conversation's length even though the
+    /// persist itself is append-only. The write-amplification benchmark was
+    /// already green (355 row writes against a floor of 280 over 40 turns)
+    /// because it counts ROW WRITES and not STATEMENTS - so the COUNT scan was
+    /// invisible to it, which is exactly how a quadratic survives a green
+    /// benchmark.
+    ///
+    /// `MAX(seq) + 1` is the same number, and the index
+    /// `idx_conversation_events_session ON (session_id, seq)` makes it an
+    /// O(log n) tail seek instead of an O(n) walk. That is safe because `seq` is
+    /// DENSE FROM ZERO: every path that removes events removes a TAIL (`seq >= ?`,
+    /// the truncation) or the whole session, and the append path inserts at the
+    /// caller's own index - so no path can leave a gap. If one ever does, the
+    /// boundary check in the reconcile compares the stored row against the
+    /// caller's event at the same position and falls back to a full rewrite, so a
+    /// gap costs writes, never a lost event.
+    fn stored_event_count(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+    ) -> Result<usize, String> {
+
+        // `MAX(seq)` over an empty set is SQL NULL, not "no row" - which is two
+        // different things in rusqlite: `.optional()` handles the latter and a
+        // `get::<i64>` on NULL is a hard error. Reading it as an `Option` and
+        // mapping NULL to "no events" is what makes an empty log work, and the
+        // first version of this got that wrong and took eleven tests down with
+        // it - all of them the ones that persist an empty event list.
+        let n: Option<i64> = tx
             .query_row(
-                "SELECT COUNT(*) FROM conversation_events WHERE session_id = ?1",
+                "SELECT MAX(seq) FROM conversation_events WHERE session_id = ?1",
                 params![session_id],
-                |r| r.get(0),
+                |r| r.get::<_, Option<i64>>(0),
             )
-            .map_err(|e| e.to_string())?;
-        Ok(n.max(0) as usize)
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        // `None` (NULL) is an empty log: 0 events. Otherwise the count is
+        // `MAX(seq) + 1`, which is only equal to the row count because `seq` is
+        // dense from zero.
+        Ok(match n {
+            Some(max) => max.max(0) as usize + 1,
+            None => 0,
+        })
     }
+
 
     /// Reconcile a session's event log with the caller's, writing only what changed.
     ///
