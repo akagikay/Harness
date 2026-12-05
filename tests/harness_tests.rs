@@ -10068,6 +10068,119 @@ async fn test_queued_followup_keeps_a_badged_bubble_in_the_running_path() {
     srv.abort();
 }
 
+/// The advertised tool surface may be trimmed, but only where the tool still
+/// answers correctly.
+///
+/// `browser_ui` is the largest tool in the registry (~1,900 tokens of schema,
+/// ~30% of the advertised array), so it is the first to advertise a COMPACT
+/// schema and keep the full contract behind `manage_tools{action:"inspect"}`.
+/// This pins the two invariants that make that safe, because the saving is only
+/// worth having if neither can silently break:
+///
+///   1. Validation never reads the advertised schema. `PluginRegistry::
+///      execute_with_context` validates against `tool.contract()`, so a field that
+///      is not advertised is still accepted - and a field that IS advertised is
+///      still validated exactly as before.
+///   2. Every field the contract marks REQUIRED is advertised too. A required field
+///      that went missing from the advertised schema is the one thing that WOULD
+///      break a call, because the model cannot know to pass it.
+///
+/// The second half proves `inspect` still answers with the whole contract, so the
+/// discovery path is real rather than a comment claiming it.
+#[tokio::test]
+async fn test_a_trimmed_advertised_schema_is_still_the_whole_tool() {
+    use deepseek_harness_rs::plugins::browser_ui::BrowserUiPlugin;
+    use deepseek_harness_rs::plugins::meta_tools::ManageToolsPlugin;
+    use deepseek_harness_rs::plugins::PluginRegistry;
+    use deepseek_harness_rs::plugins::SessionToolContext;
+    use deepseek_harness_rs::plugins::ToolPlugin;
+    use deepseek_harness_rs::models::mock_client::MockClient;
+
+    let cfg = HarnessConfig::default();
+    let registry = PluginRegistry::new(&cfg);
+    let plugin = BrowserUiPlugin::new();
+
+    // 1. There IS a compact advertised form, and it is markedly smaller.
+    let advertised = plugin
+        .advertised_schema()
+        .expect("browser_ui must advertise a compact schema");
+    let full = plugin.contract().to_json_schema();
+    let advertised_bytes = advertised.to_string().len();
+    let full_bytes = full.to_string().len();
+    assert!(
+        advertised_bytes < full_bytes,
+        "the advertised form must be smaller than the full contract: {advertised_bytes} vs {full_bytes}"
+    );
+
+    // 2. Every REQUIRED field of the contract is still advertised. This is the
+    //    invariant that keeps a call valid rather than merely small.
+    let advertised_required: Vec<String> = advertised
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    for f in plugin.contract().fields.iter().filter(|f| f.required) {
+        assert!(
+            advertised_required.iter().any(|r| r == &f.name),
+            "required field '{}' must be advertised, or the model cannot know to pass it. \
+             advertised required: {advertised_required:?}",
+            f.name
+        );
+    }
+    // And the fields it drops really are gone from the advertised form.
+    assert!(
+        advertised.get("properties").and_then(|p| p.get("width")).is_none(),
+        "a trimmed field must not still be advertised, or the saving is imaginary"
+    );
+
+    // 3. `inspect` still answers with the FULL contract, field by field.
+    let temp_dir = std::env::temp_dir().join(format!("harness-inspect-{}", std::process::id()));
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let ctx = SessionToolContext {
+        session_id: "s".into(),
+        agent_id: "main".into(),
+        parent_id: None,
+        depth: 0,
+        max_depth: 2,
+        state: None,
+        swarm: None,
+        event_tx: None,
+        config: cfg.clone(),
+        registry: registry.clone(),
+        model: Arc::new(MockClient),
+        cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        sandbox_roots: vec![temp_dir.clone()],
+    };
+    let out = ManageToolsPlugin
+        .execute_with_context(
+            json!({ "action": "inspect", "name": "browser_ui" }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("inspect must answer for browser_ui");
+    let inspected: Value = serde_json::from_str(&out).expect("inspect answers JSON");
+    let names: Vec<&str> = inspected
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .map(|a| a.iter().filter_map(|f| f.get("name").and_then(|n| n.as_str())).collect())
+        .unwrap_or_default();
+    assert!(
+        names.contains(&"width"),
+        "inspect must still return the trimmed fields, so discovery is real: got {names:?}"
+    );
+    assert!(
+        inspected
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .len()
+            > 300,
+        "inspect must return the full description too, not the compact one"
+    );
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
 /// A queued prompt's inline chip must be linked to its queue entry, so a tray
 /// action can retire it.
 ///

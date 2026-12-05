@@ -132,6 +132,90 @@ impl BrowserUiPlugin {
     pub fn new() -> Self {
         Self
     }
+
+    /// What `browser_ui` ADVERTISES, which is deliberately not what it accepts.
+    ///
+    /// This is the single largest tool in the registry: ~1,900 tokens of schema,
+    /// ~30% of the whole advertised array, and most of that is viewport and
+    /// screenshot polish that a model writing a navigation call does not need to
+    /// see. The advertised form carries the two required fields in full, the
+    /// fields a call actually needs, and a one-line pointer for the rest.
+    ///
+    /// It is safe because validation never reads this. `PluginRegistry::
+    /// execute_with_context` validates arguments against `tool.contract()`, which
+    /// is the FULL contract, and `manage_tools` with `action: "inspect"` answers
+    /// with that full contract field by field. So every field that is not
+    /// advertised here is still accepted, still validated, and still documented -
+    /// it is simply not billed on every turn the model does not want it.
+    ///
+    /// If a field is added to the contract, it does not have to be added here;
+    /// `advertised_schema_is_not_the_whole_contract` fails if the two ever
+    /// disagree about the required ones, which is the only part that could
+    /// silently break a call.
+    fn advertised_schema_json() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["action", "url"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "description": "The browser/UI testing or debugging action to perform.",
+                    "enum": ["navigate", "screenshot", "eval", "inspect_dom", "interact",
+                             "snapshot", "debug_audit", "storage", "http_check"]
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Target URL or workspace-relative file path (e.g. http://127.0.0.1:3000, https://example.com, 'index.html', './dist/index.html', or a workspace file:/// URL)."
+                },
+                "expression": {
+                    "type": "string",
+                    "description": "JavaScript expression to evaluate on the page (for 'eval')."
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "CSS selector to inspect (for 'inspect_dom') or target (for 'interact' / 'http_check')."
+                },
+                "ref_id": {
+                    "type": "integer",
+                    "description": "1-based interactive element ref_id from a 'snapshot', an alternative to CSS 'selector'."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Visible text fallback to locate a target element when 'selector' and 'ref_id' are omitted."
+                },
+                "interaction": {
+                    "type": "string",
+                    "description": "Single interaction to run on the target (for 'interact' when 'steps' is omitted): click, fill, type, hover, press_key, scroll_to, wait_for_selector, wait_for_text, assert_text, assert_selector, assert_count, assert_value, eval, screenshot.",
+                    "enum": ["click", "dblclick", "fill", "type", "press_key", "select_option", "select",
+                             "hover", "wait_for_selector", "wait_for_text", "scroll_by", "scroll_to",
+                             "eval", "screenshot", "assert_text", "assert_selector", "assert_count",
+                             "assert_value"]
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Value to fill/type/select, key name for press_key, JS expression for eval, expected text for assert_text, an EXACT/COMPARATIVE count ('3', '>=3'), or the exact expected value for assert_value."
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "Workflow steps [{interaction, selector, ref_id, text, value, wait_ms, x, y, expression}] run sequentially in ONE browser launch (accepted by 'navigate' and 'interact')."
+                },
+                "storage_op": {
+                    "type": "string",
+                    "description": "Operation for 'storage': 'get', 'set', 'remove' or 'clear'.",
+                    "enum": ["get", "set", "remove", "clear"]
+                },
+                "storage_type": {
+                    "type": "string",
+                    "description": "Storage area for 'storage': 'all', 'local', 'session' or 'cookie'.",
+                    "enum": ["all", "local", "session", "cookie"]
+                },
+                "storage_key": {
+                    "type": "string",
+                    "description": "Key or cookie name for 'storage' when storage_op is 'set' or 'remove'."
+                }
+            }
+        })
+    }
 }
 
 impl Default for BrowserUiPlugin {
@@ -148,6 +232,37 @@ impl ToolPlugin for BrowserUiPlugin {
 
     fn description(&self) -> &str {
         "Autonomous Web & UI debugging tool: capture indexed interactive DOM snapshots ('snapshot'), run comprehensive CDP UI/network/layout/perf diagnostics ('debug_audit'), inspect/mutate cookies & web storage ('storage'), execute multi-step workflows in one browser launch ('navigate'/'interact' with 'steps'), capture viewport/full-page/element PNG screenshots into .harness_artifacts/screenshots/, evaluate JS, inspect DOM, or run fast HTTP checks. For CDP actions, workspace-relative paths (e.g. 'index.html', './dist/index.html') and workspace file:/// URLs are automatically served over an ephemeral loopback http://127.0.0.1 server."
+    }
+
+    /// Two-phase discovery for the largest tool in the registry: advertise the
+    /// compact schema above, keep every field live behind
+    /// `manage_tools{action:"inspect", name:"browser_ui"}`.
+    ///
+    /// The advertised description is shorter than `description()` on purpose -
+    /// the long one is the contract's, and `inspect` returns it whole. What is
+    /// added here is the sentence that tells the model where the rest lives,
+    /// which is the part that makes two-phase discovery two-phase rather than a
+    /// tool that quietly lost its options.
+    fn advertised_schema(&self) -> Option<Value> {
+        let mut f = Self::advertised_schema_json();
+        if let Some(obj) = f.as_object_mut() {
+            obj.insert(
+                "description".to_string(),
+                json!(
+                    "Autonomous Web & UI debugging tool: indexed interactive DOM snapshots ('snapshot'), CDP \
+                     UI/network/layout/perf diagnostics ('debug_audit'), cookie & web-storage inspection \
+                     ('storage'), multi-step workflows in one browser launch ('navigate'/'interact' with \
+                     'steps'), PNG screenshots into .harness_artifacts/screenshots/, JS evaluation, DOM \
+                     inspection, and fast HTTP checks. Workspace-relative paths and workspace file:/// URLs \
+                     are served over an ephemeral loopback server.\n\
+                     Viewport/screenshot options (width, height, preset, wait_ms, timeout_secs, \
+                     screenshot, screenshot_name, full_page, element_selector), http_check assertions \
+                     (assert_text, assert_status, headers) and 'actions' (alias for 'steps') are also \
+                     accepted: inspect them with manage_tools{\"action\":\"inspect\",\"name\":\"browser_ui\"}."
+                ),
+            );
+        }
+        Some(f)
     }
 
     fn contract(&self) -> ToolContract {

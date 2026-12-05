@@ -120,6 +120,36 @@ pub trait ToolPlugin: Send + Sync {
         self.contract().to_json_schema()
     }
 
+    /// A COMPACT schema to advertise instead of the full one.
+    ///
+    /// The advertised array is a fixed cost on every single request - measured at
+    /// ~6,400 tokens for the default registry, of which `browser_ui` alone is
+    /// ~1,900. Two-phase discovery keeps the tool fully available while only
+    /// shrinking what the model is shown: whatever this returns is what is sent,
+    /// and `manage_tools` with `action: "inspect"` still answers with the FULL
+    /// contract, field by field.
+    ///
+    /// This is safe for calls, and that is not an accident of the design:
+    /// `PluginRegistry::execute_with_context` validates the arguments against
+    /// `tool.contract()`, which is the full contract, never against what is
+    /// advertised. So a field that is not advertised can still be passed, and a
+    /// field that is advertised is still validated exactly as before. The only
+    /// thing a compact form costs is discoverability, and the description is
+    /// required to say where the detail lives.
+    ///
+    /// Returning `None` (the default) advertises the full schema, which is what
+    /// every existing tool does.
+    fn advertised_schema(&self) -> Option<Value> {
+        None
+    }
+
+    /// The schema actually sent to the model: the advertised form when the tool
+    /// declares one, the full contract otherwise.
+    fn schema_for_advertising(&self) -> Value {
+        self.advertised_schema()
+            .unwrap_or_else(|| self.contract().to_json_schema())
+    }
+
     async fn execute(&self, args: Value, sandbox: &Path) -> Result<String, String>;
 
     async fn execute_with_context(
@@ -348,7 +378,7 @@ impl PluginRegistry {
                     "function": {
                         "name": t.name(),
                         "description": t.description(),
-                        "parameters": t.parameter_schema()
+                        "parameters": t.schema_for_advertising()
                     }
                 })
             })
@@ -749,5 +779,58 @@ impl ToolPlugin for ProbeTool {
         let a = r.get_tools_schema_for_mode(true, false);
         let b = snapshot.get_tools_schema_for_mode(true, false);
         assert_eq!(a, b, "a clone of the registry reads the same schema");
+    }
+
+    /// The advertised tool surface is a fixed cost on EVERY request, and it is the
+    /// single largest line in the prompt.
+    ///
+    /// Measured against opencode CLI 1.19.6 on the same model, over a 16-task A/B:
+    /// the harness ships 20 tool schemas totalling ~8,450 tokens, where opencode
+    /// ships 10 and ~3,700. That gap is ~60% of every prompt the harness sends, so
+    /// it is the one thing worth measuring continuously rather than once.
+    ///
+    /// Run with `cargo test --lib advertised_tool_surface -- --nocapture` for the
+    /// per-tool breakdown.
+    #[test]
+    fn the_advertised_tool_surface_is_measured_and_budgeted() {
+        let r = registry();
+        let schema = r.get_tools_schema_for_mode(true, false);
+        let tools = schema.as_array().expect("the schema is an array");
+        let json = schema.to_string();
+        // The same estimator the engine uses for its own budget meter, so this
+        // number and the number the runtime counts are the same number.
+        let tokens = crate::engine::context::estimate_tool_schema_tools(&schema);
+
+        eprintln!("advertised tools: {}  schema bytes: {}  est. tokens: {}", tools.len(), json.len(), tokens);
+        let mut per: Vec<(String, usize)> = tools
+            .iter()
+            .map(|t| {
+                let name = t
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let bytes = t.to_string().len();
+                (name, bytes.div_ceil(4))
+            })
+            .collect();
+        per.sort_by(|a, b| b.1.cmp(&a.1));
+        for (name, t) in &per {
+            eprintln!("    {:<28} ~{:>5} tokens  ~{:>6} bytes", name, t, t * 4);
+        }
+
+        // The budget. It is a regression pin, not a target: the point is that
+        // anyone adding a tool with a long description hears about it here rather
+        // than by noticing the prompt got bigger in production.
+        assert!(
+            tools.len() <= 22,
+            "the harness advertises {} tools; the surface is a fixed per-request cost, so it must not grow silently: {per:?}",
+            tools.len()
+        );
+        assert!(
+            tokens <= 11_000,
+            "the advertised schema costs ~{tokens} tokens on every request; it is the largest line in the prompt, so it must not grow without a wave that says so"
+        );
     }
 }

@@ -147,7 +147,50 @@ The largest remaining gap is **completion tokens (2.5×)**, not prompt tokens �
 which is where the next wave should look, and is the opposite of where the
 un-normalised numbers pointed.
 
-## The two defects this round found and fixed
+## Run-to-run noise, and what a single A/B can and cannot resolve
+
+Two full runs of the same 16 tasks with the *same* harness binary differ by a
+mean absolute **26% per task** (he-10 fell 45%, he-88 rose 65%). The model's
+behaviour between runs is that variable, so a single A/B cannot resolve an effect
+smaller than roughly 30%.
+
+This is why the trimmed-tool-surface change below is verified by a deterministic
+unit measurement rather than by the A/B: the A/B's job for that change is to
+confirm nothing regressed (16/16, both runs), which it can do.
+
+## The tool surface, and the trim
+
+The advertised schema was measured per tool
+(`cargo test --lib the_advertised_tool_surface_is_measured_and_budgeted --
+--nocapture`):
+
+    before: 19 tools, 25,603 bytes, ~8,540 real tokens (at ~3.0 chars/token)
+    after:  19 tools, 21,428 bytes, ~7,140 real tokens
+      browser_ui          ~1,907 -> ~972 estimated tokens   (30% of the whole array)
+      swarm_board          ~682
+      invoke_subagent       ~587
+      manage_automations    ~533
+      manage_tools          ~475
+
+`browser_ui` was the largest single tool by a factor of three, and most of its
+7,628 bytes were viewport and screenshot polish. It now advertises a COMPACT
+schema (the two required fields in full, the fields a call needs, plus a one-line
+pointer), while the full contract stays live behind
+`manage_tools{action:"inspect", name:"browser_ui"}`.
+
+That is safe, and not by luck: `PluginRegistry::execute_with_context` validates
+arguments against `tool.contract()` — the **full** contract — never against what
+is advertised. A field not advertised can still be passed and is still validated.
+`test_a_trimmed_advertised_schema_is_still_the_whole_tool` pins both invariants
+(required fields stay advertised; `inspect` still returns `width` and the full
+description) and was mutation-checked by making the tool advertise nothing.
+
+The per-request saving is ~1,390 tokens (~16% of the fixed prompt). It is NOT
+visible in the A/B's aggregate, for the noise reason above: the aggregate moved
+1.7%, which is inside the ±26% spread. What the A/B does establish is that the
+trim cost no task — 16/16 in both runs.
+
+## The two defects found and fixed
 
 **Files written through the shell got a UTF-8 BOM.** Two of 16 tasks failed for
 one reason while the agent's answer was correct in both: `shell-json-aggregate`
@@ -156,10 +199,6 @@ wrote byte-perfect JSON that `json.loads` refuses ("Unexpected UTF-8 BOM"), and
 `write_file` was never called; the `bash` tool runs PowerShell 5.1, whose
 `Out-File`/`Set-Content` prepend a BOM. Fixed in `d4bddf3` by telling the agent
 the truth, and re-measured: both tasks now pass with no BOM in the bytes.
-
-**A queued prompt's inline chip has no lifecycle.** It is *not* a duplicate
-(both surfaces are by design), but removing or steering a prompt in the tray
-leaves the chip badged "Queued - runs next" forever. Recorded, not yet fixed.
 
 ## Task families
 
