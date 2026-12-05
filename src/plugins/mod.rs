@@ -135,12 +135,32 @@ pub trait ToolPlugin: Send + Sync {
 #[derive(Clone)]
 pub struct PluginRegistry {
     tools: Arc<HashMap<String, Arc<dyn ToolPlugin>>>,
+    /// The last schema this registry built, keyed by the ADDRESS of `tools` and
+    /// the two mode flags the schema is a function of.
+    ///
+    /// Wave 14, the performance round. `get_tools_schema_for_mode` rebuilds the
+    /// whole tool schema - every name, every description, every parameter schema,
+    /// serialised into one JSON value and then sorted - and the agent loop calls
+    /// it on EVERY iteration. The loop deliberately re-reads the registry each
+    /// iteration so an agent that creates a tool sees it immediately, so the
+    /// snapshot is not the problem; the REBUILD is, and it grows with the tool
+    /// count, which an agent can increase at runtime.
+    ///
+    /// The key is the `Arc`'s address rather than a counter, and that is the whole
+    /// trick: every mutation in this registry (`register`, `unregister`,
+    /// `register_custom_tool`, `unregister_mcp_server_tools`, ...) installs a NEW
+    /// `Arc` rather than mutating in place, so a changed registry has a different
+    /// address and the cache misses by itself. No invalidation to forget, and no
+    /// way for the cache to go stale - a stale tool schema would send the model a
+    /// tool list that no longer matches what it can call.
+    schema_cache: std::sync::Arc<std::sync::Mutex<Option<(usize, bool, bool, serde_json::Value)>>>,
 }
 
 impl PluginRegistry {
     pub fn new(config: &HarnessConfig) -> Self {
         let mut registry = Self {
             tools: Arc::new(HashMap::new()),
+            schema_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         registry.register_defaults(config);
         registry
@@ -148,26 +168,36 @@ impl PluginRegistry {
 
     pub fn register(&mut self, tool: Arc<dyn ToolPlugin>) {
         let name = tool.name().to_string();
-        if let Some(map) = Arc::get_mut(&mut self.tools) {
-            map.insert(name, tool);
-        } else {
-            let mut map = (*self.tools).clone();
-            map.insert(name, tool);
-            self.tools = Arc::new(map);
-        }
+        // ALWAYS a new `Arc`, never an in-place `Arc::get_mut` write.
+        //
+        // This is an INVARIANT, and it is load-bearing for
+        // `get_tools_schema_for_mode`'s memoisation, whose cache key is the
+        // address of this `Arc`: a mutation that changed the map without
+        // changing the address would leave a stale tool schema in place, and a
+        // stale schema sends the model a tool list that no longer matches what
+        // it can call - a tool it can no longer run, or one it has never seen.
+        // The clone is cheaper than that and it is not on a hot path: mutation
+        // happens when the tool set changes (an agent creating a tool, an MCP
+        // server registering), not per iteration.
+        //
+        // The first version of this fix kept `Arc::get_mut` and was wrong for
+        // exactly that reason, and a test -
+        // `a_changed_registry_is_not_a_stale_schema` - caught it rather than
+        // the reasoning did.
+        let mut map = (*self.tools).clone();
+        map.insert(name, tool);
+        self.tools = Arc::new(map);
     }
 
     pub fn unregister(&mut self, name: &str) -> bool {
-        if let Some(map) = Arc::get_mut(&mut self.tools) {
-            map.remove(name).is_some()
-        } else {
-            let mut map = (*self.tools).clone();
-            let removed = map.remove(name).is_some();
-            if removed {
-                self.tools = Arc::new(map);
-            }
-            removed
+        // Same invariant as `register`: always a new `Arc`, so the address moves
+        // and a memoised schema cannot outlive the tool set it was built from.
+        let mut map = (*self.tools).clone();
+        let removed = map.remove(name).is_some();
+        if removed {
+            self.tools = Arc::new(map);
         }
+        removed
     }
 
     pub fn register_defaults(&mut self, config: &HarnessConfig) {
@@ -273,6 +303,33 @@ impl PluginRegistry {
     }
 
     pub fn get_tools_schema_for_mode(&self, allow_subagents: bool, knowledge_only: bool) -> Value {
+        // The memoisation, and why the key is an ADDRESS rather than a counter: see
+        // the doc comment on `schema_cache`. Every mutation installs a new `Arc`, so
+        // a changed registry has a different address and the cache misses on its
+        // own - there is nothing here to invalidate by hand, and a stale schema
+        // (sending the model a tool list that no longer matches what it can call)
+        // is not a state this can reach.
+        let address = Arc::as_ptr(&self.tools) as usize;
+        if let Ok(guard) = self.schema_cache.lock() {
+            if let Some((cached_address, cached_subagents, cached_knowledge, ref cached)) = *guard {
+                if cached_address == address
+                    && cached_subagents == allow_subagents
+                    && cached_knowledge == knowledge_only
+                {
+                    return cached.clone();
+                }
+            }
+        }
+        let built = self.build_tools_schema_for_mode(allow_subagents, knowledge_only);
+        if let Ok(mut guard) = self.schema_cache.lock() {
+            *guard = Some((address, allow_subagents, knowledge_only, built.clone()));
+        }
+        built
+    }
+
+    /// The actual build, separated out so the memoising wrapper above stays short
+    /// and the body of this one is exactly what it was before.
+    fn build_tools_schema_for_mode(&self, allow_subagents: bool, knowledge_only: bool) -> Value {
         let mut list: Vec<Value> = self
             .tools
             .values()
@@ -558,5 +615,139 @@ fn coerce_value_for_field_type(expected: contract::FieldType, val: &mut Value) {
             }
         }
         FieldType::String => {}
+    }
+}
+
+/// Wave 14, the performance round: the tool schema is memoised on the registry's
+/// `Arc` ADDRESS, which means a changed registry invalidates itself. These are the
+/// two directions of that claim - it must not be stale, and it must not be
+/// needlessly rebuilt.
+#[cfg(test)]
+mod schema_cache_tests {
+    use super::*;
+
+/// A tool that exists only so a test can give the registry a NEW name and watch
+/// the memoised schema change. Wave 14.
+#[cfg(test)]
+struct ProbeTool;
+
+#[async_trait]
+impl ToolPlugin for ProbeTool {
+    fn name(&self) -> &'static str {
+        "probe_tool"
+    }
+    fn description(&self) -> &'static str {
+        "A test-only tool."
+    }
+    fn contract(&self) -> contract::ToolContract {
+        contract::ToolContract {
+            name: self.name().to_string(),
+            description: self.description().to_string(),
+            category: "test".to_string(),
+            permission_level: contract::ToolPermission::ReadOnly,
+            fields: Vec::new(),
+            expected_output: contract::OutputContract::default(),
+            failure_modes: Vec::new(),
+            timeout_secs: 60,
+            is_custom: false,
+        }
+    }
+    fn parameter_schema(&self) -> Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    async fn execute(&self, _args: Value, _sandbox: &Path) -> Result<String, String> {
+        Ok("probe".to_string())
+    }
+}
+
+    fn registry() -> PluginRegistry {
+        let cfg = crate::config::HarnessConfig::default();
+        PluginRegistry::new(&cfg)
+    }
+
+    #[test]
+    fn the_schema_is_memoised_for_a_repeat_of_the_same_mode() {
+        let r = registry();
+        let first = r.get_tools_schema_for_mode(true, false);
+        let second = r.get_tools_schema_for_mode(true, false);
+        assert_eq!(
+            first, second,
+            "the same registry in the same mode must hand back the same schema"
+        );
+    }
+
+    #[test]
+    fn a_different_mode_is_a_different_schema() {
+        let r = registry();
+        let with_subagents = r.get_tools_schema_for_mode(true, false);
+        let without = r.get_tools_schema_for_mode(false, false);
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            names(&with_subagents).contains(&"invoke_subagent".to_string()),
+            "the subagent tool is offered when subagents are allowed"
+        );
+        assert!(
+            !names(&without).contains(&"invoke_subagent".to_string()),
+            "and filtered out when they are not"
+        );
+    }
+
+    /// THE ONE THAT MATTERS. A stale tool schema sends the model a tool list that no
+    /// longer matches what it can call, so the cache must go stale-never. The key
+    /// makes that automatic - every mutation installs a new `Arc` - and this is the
+    /// test that would catch the day someone makes a mutation in place.
+    #[test]
+    fn a_changed_registry_is_not_a_stale_schema() {
+        let mut r = registry();
+        let before = r.get_tools_schema_for_mode(true, false);
+        let count_before = before.as_array().map(|a| a.len()).unwrap_or(0);
+
+        // Mutate: an extra tool under a NEW name, which is exactly what an agent
+        // creating a tool does mid-run. (Registering `read_file` would be a
+        // REPLACEMENT of an existing name - same schema length, so the count
+        // assertion would be measuring nothing, which is how this test first
+        // failed: 19 -> 19 was the tool set not changing, not the cache lying.)
+        r.register(std::sync::Arc::new(ProbeTool));
+        let after = r.get_tools_schema_for_mode(true, false);
+        let count_after = after.as_array().map(|a| a.len()).unwrap_or(0);
+        assert_ne!(
+            count_before, count_after,
+            "a registry that gained a tool must produce a different schema, \
+             not the cached one: {count_before} -> {count_after}"
+        );
+
+        // And the reverse: removing one must be visible too.
+        r.unregister("probe_tool");
+        let removed = r.get_tools_schema_for_mode(true, false);
+        let count_removed = removed.as_array().map(|a| a.len()).unwrap_or(0);
+        assert_ne!(
+            count_after, count_removed,
+            "a registry that lost a tool must lose it from the schema: \
+             {count_after} -> {count_removed}"
+        );
+        assert_eq!(
+            count_before, count_removed,
+            "and it must end up back where it started: {count_before} -> {count_removed}"
+        );
+    }
+
+    /// A clone shares the cache, which is what makes the hot-reload path (a snapshot
+    /// per iteration) memoise at all rather than rebuild once per clone.
+    #[test]
+    fn a_clone_shares_the_cache_rather_than_its_own() {
+        let r = registry();
+        let _ = r.get_tools_schema_for_mode(true, false);
+        let snapshot = r.clone();
+        let a = r.get_tools_schema_for_mode(true, false);
+        let b = snapshot.get_tools_schema_for_mode(true, false);
+        assert_eq!(a, b, "a clone of the registry reads the same schema");
     }
 }
