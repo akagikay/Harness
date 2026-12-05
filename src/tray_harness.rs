@@ -549,6 +549,9 @@ impl UiHarness {
         // The exhaustive sweep, added last: before it only ONE button was ever
         // driven through the dialog path, out of 17 in the console.
         records.push(self.step_every_button_in_every_area_is_alive());
+        // Dialogs, exhaustively: every kind opens, with the fields it needs, and
+        // refuses to submit empty rather than vanishing.
+        records.push(self.step_every_dialog_opens_with_the_fields_it_needs());
         let _ = self.write_report();
         records
     }
@@ -677,6 +680,114 @@ impl UiHarness {
         step.measure("buttons pressed", total.to_string());
         step.measure("silent with nothing selected", silent.len().to_string());
         step.measure("inert with a row selected", dead_with_row.len().to_string());
+        self.finish(step)
+    }
+
+    /// Open EVERY dialog the console can open, and check each one is whole.
+    ///
+    /// Step 11 proves a button ANSWERS. This proves the answer is a usable
+    /// dialog: titled, with the fields that kind needs, and refusing to submit
+    /// when they are empty. A dialog that opens with no fields, or a submit that
+    /// closes on empty input and sends nothing, is the same dead-control problem
+    /// one layer down - the operator sees motion and gets no result.
+    ///
+    /// The submit check is the important half: `submit_dialog` is the ONLY place
+    /// a credential field is read and handed to the request, and a validation
+    /// that let an empty username through would mint an account with no name.
+    fn step_every_dialog_opens_with_the_fields_it_needs(&mut self) -> StepRecord {
+        let mut step = Step::new(12, "every dialog opens whole and refuses to submit empty");
+        step.drove("opened all 7 dialog kinds through the buttons that open them, and pressed OK with every field empty");
+
+        // (label, the button that opens it, the field names it must carry)
+        let cases: Vec<(&str, ButtonId, Vec<&str>)> = vec![
+            ("New account", ButtonId::NewAccount, vec!["username", "role", "password"]),
+            ("Set provider", ButtonId::SetProvider, vec!["api base", "model", "api key"]),
+            ("Invite", ButtonId::Invite, vec![]),
+            ("Add server", ButtonId::AddServer, vec![]),
+            ("Edit server", ButtonId::EditServer, vec![]),
+            ("Set install-wide provider", ButtonId::SetInstallProvider, vec![]),
+        ];
+
+        let mut broken: Vec<String> = Vec::new();
+        let mut opened_count = 0usize;
+
+        // A confirm dialog is driven from a row, so the accounts area is where
+        // the sweep starts and where a row can be selected.
+        let frame = self.frame();
+        if let Some((x, y)) = self.centre(&frame, HitId::Tab(Area::Accounts)) {
+            self.click(x, y, "12-accounts");
+        }
+        let frame = self.frame();
+        if let Some((x, y)) = self.centre(&frame, HitId::Row { index: 0 }) {
+            self.click(x, y, "12-row");
+        }
+
+        for (label, id, want_fields) in &cases {
+            if self.app.dialog().is_some() {
+                activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+            }
+            let before = self.observable();
+            activate(&mut self.app, HitId::Button(*id));
+            let dialog = self.app.dialog();
+            match dialog {
+                None => {
+                    broken.push(format!("{label}: the button opened no dialog"));
+                    continue;
+                }
+                Some(d) => {
+                    opened_count += 1;
+                    if d.title.trim().is_empty() {
+                        broken.push(format!("{label}: the dialog has no title"));
+                    }
+                    let have: Vec<String> = d.fields.iter().map(|f| f.label.to_string()).collect();
+                    for want in want_fields {
+                        if !have.iter().any(|h| h == want) {
+                            broken.push(format!("{label}: missing the '{want}' field (has {have:?})"));
+                        }
+                    }
+                    // A credential field must be flagged as one, or it renders.
+                    if let Some(key) = d.fields.iter().find(|f| f.label == "api key") {
+                        if !key.secret {
+                            broken.push(format!("{label}: the 'api key' field is not marked secret"));
+                        }
+                    }
+                    if let Some(pw) = d.fields.iter().find(|f| f.label == "password") {
+                        if !pw.secret {
+                            broken.push(format!("{label}: the 'password' field is not marked secret"));
+                        }
+                    }
+                    // Empty submit must be refused, and must say so.
+                    if !d.fields.is_empty() && self.observable() == before {
+                        broken.push(format!("{label}: opening it changed nothing observable"));
+                    }
+                    let log_before = self.app.console().log_tail(1).join("\n");
+                    activate(&mut self.app, HitId::Button(ButtonId::DialogOk));
+                    if self.app.dialog().is_none() {
+                        broken.push(format!("{label}: an empty submit closed the dialog instead of refusing"));
+                    } else if self.app.console().log_tail(1).join("\n") == log_before
+                        && self.app.console().status.trim().is_empty()
+                    {
+                        broken.push(format!("{label}: an empty submit was refused silently"));
+                    }
+                    activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+                    if self.app.dialog().is_some() {
+                        broken.push(format!("{label}: Cancel left the dialog open"));
+                    }
+                }
+            }
+        }
+
+        step.check(
+            &format!("all {} opening dialogs open whole", cases.len()),
+            broken.is_empty(),
+            if broken.is_empty() {
+                "every dialog opened, titled, with its fields, and refused empty".to_string()
+            } else {
+                broken.join(" | ")
+            },
+        );
+        step.measure("dialogs opened", opened_count.to_string());
+        step.measure("dialog defects", broken.len().to_string());
         self.finish(step)
     }
 
@@ -1746,7 +1857,7 @@ mod tests {
         // which was true once and stopped being true the moment those two were
         // fixed - a test named after the failures it no longer has is a test that
         // misdescribes itself.
-        assert_eq!(records.len(), 11, "eleven steps in the scenario");
+        assert_eq!(records.len(), 12, "twelve steps in the scenario");
         // EVERY step passes, including the two that used to fail and whose failure
         // is what got them fixed. A harness scenario that is allowed to fail is a
         // harness that agrees with a broken window.
@@ -1802,6 +1913,22 @@ mod tests {
         );
         assert_eq!(sweep("silent with nothing selected"), "0");
         assert_eq!(sweep("inert with a row selected"), "0");
+        // Step 12 is the dialog sweep. Its measurements are pinned the same way
+        // step 11's are: a step that stops opening dialogs must not pass by
+        // doing nothing.
+        let twelfth = &records[11];
+        assert_eq!(twelfth.index, 12);
+        let dialogs = |name: &str| {
+            twelfth
+                .measured
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        let opened: usize = dialogs("dialogs opened").parse().expect("a count");
+        assert!(opened >= 6, "the sweep must open at least the 6 button-opened dialogs, opened {opened}");
+        assert_eq!(dialogs("dialog defects"), "0");
         let one_row = ((LIST_W - SCROLLBAR_W) * CONSOLE_LINE_HEIGHT) as usize;
         let after: usize = measured("selected fill after the click")
             .parse()

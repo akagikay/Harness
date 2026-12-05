@@ -3694,12 +3694,45 @@ impl TrayApp {
                     },
                 }
             }
-            DialogKind::SetProvider { account_id } => ClientRequest::SetProvider {
-                id: account_id.clone(),
-                base: dialog.value_of("api base"),
-                model: dialog.value_of("model"),
-                key: dialog.value_of("api key"),
-            },
+            DialogKind::SetProvider { account_id } => {
+                // An empty submit used to go straight through, so pressing OK on
+                // a pristine dialog sent a provider with no base, no model and no
+                // key. The API answered, the dialog closed, and the operator saw a
+                // log line that read as success - which is the worst of the three
+                // possible outcomes, because it is the only one the operator
+                // believes. `Invite` and `AddServer` already validated; these two
+                // provider arms did not.
+                let base = dialog.value_of("api base");
+                let model = dialog.value_of("model");
+                let key = dialog.value_of("api key");
+                if base.is_empty() || model.is_empty() || key.is_empty() {
+                    self.dialog = Some(dialog);
+                    self.console
+                        .push_log("a provider needs a base, a model and a FRESH key - \
+                                   none of the three may be empty");
+                    return;
+                }
+                // The redaction marker is not a credential. Reading a provider back
+                // through the API answers this string in place of the key, so a
+                // copy-paste of it would otherwise POST a request that the server
+                // refuses by name - and the console would log that as a provider
+                // change.
+                const REDACTED: &str = "__harness_redacted__";
+                if key == REDACTED {
+                    self.dialog = Some(dialog);
+                    self.console.push_log(
+                        "that is the redaction marker the API shows instead of a key, not a \
+                         key - paste the FRESH key",
+                    );
+                    return;
+                }
+                ClientRequest::SetProvider {
+                    id: account_id.clone(),
+                    base,
+                    model,
+                    key,
+                }
+            }
             DialogKind::Invite => {
                 let name = dialog.value_of("name");
                 let role = dialog.value_of("role");
@@ -3755,11 +3788,26 @@ impl TrayApp {
                     url,
                 }
             }
-            DialogKind::SetInstallProvider => ClientRequest::SetInstallProvider {
-                base: dialog.value_of("api base"),
-                model: dialog.value_of("model"),
-                key: dialog.value_of("api key"),
-            },
+            DialogKind::SetInstallProvider => {
+                let base = dialog.value_of("api base");
+                let model = dialog.value_of("model");
+                let key = dialog.value_of("api key");
+                if base.is_empty() || model.is_empty() || key.is_empty() {
+                    self.dialog = Some(dialog);
+                    self.console
+                        .push_log("the install-wide provider needs a base, a model and a \
+                                   FRESH key - none of the three may be empty");
+                    return;
+                }
+                const REDACTED: &str = "__harness_redacted__";
+                if key == REDACTED {
+                    self.dialog = Some(dialog);
+                    self.console
+                        .push_log("that is the redaction marker, not a key - paste the FRESH key");
+                    return;
+                }
+                ClientRequest::SetInstallProvider { base, model, key }
+            }
             DialogKind::ConfirmRemove { what, id } => {
                 let what = what.clone();
                 let id = id.clone();
