@@ -1,0 +1,140 @@
+# Benchmarks
+
+A/B benchmark: **this harness** vs **opencode CLI**, both driving
+`nvidia/nemotron-3.5-super-vl-120b-a12b` at `https://integrate.api.nvidia.com/v1`.
+
+Everything a reviewer needs is tracked here. Everything *installable* is cached
+under `target/bench/` (gitignored) and the commands below rebuild it.
+
+## Layout
+
+| path | tracked? | what |
+|---|---|---|
+| `tools/` | yes | the runner, graders, report |
+| `tasks.json` | yes | the 16 tasks and their grader specs |
+| `fixtures.json` | yes | byte-identical workspace inputs + expected answers |
+| `data/human-eval/` | yes | HumanEval corpus, MIT, 209 KB |
+| `target/bench/oc/` | no | opencode CLI install (`npm install opencode-ai@1.19.6`) |
+| `target/bench/python/` | no | embeddable CPython 3.12.8 + pip + pytest |
+| `target/bench/data/` | no | terminal-bench, bigcodebench clones |
+| `target/bench/runs/` | no | per-run artifacts |
+
+The split exists because `/target` is gitignored: the first version of this
+benchmark lived entirely under `target/bench`, i.e. ~800 MB of work that git
+could not see, review, or re-run.
+
+## Rebuild the untracked half
+
+```powershell
+# opencode CLI 1.19.6 (Node CLI with a platform binary; no Python needed)
+npm.cmd --prefix target/bench/oc install opencode-ai@1.19.6 --no-audit --no-fund
+
+# CPython: the WindowsApps `python` is a Store stub with no pip, so use the
+# embeddable build. Needed because HumanEval's graders are pytest-shaped.
+$py = 'target/bench/python'
+Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip' -OutFile "$py\py.zip"
+Expand-Archive "$py\py.zip" -DestinationPath $py -Force; Remove-Item "$py\py.zip"
+Set-Content "$py\python312._pth" "python312.zip`r`n.`r`nimport site" -Encoding ascii
+& "$py\python.exe" "$py\get-pip.py"    # https://bootstrap.pypa.io/get-pip.py
+& "$py\python.exe" -m pip install --quiet pytest
+
+# the corpora
+git clone --depth 1 https://github.com/openai/human-eval.git       target/bench/data/human-eval
+git clone --depth 1 https://github.com/laude-institute/terminal-bench.git target/bench/data/terminal-bench
+git clone --depth 1 https://github.com/bigcode-project/bigcodebench.git target/bench/data/bigcodebench
+```
+
+HumanEval ships as `data/HumanEval.jsonl.gz`; decompress it to
+`data/HumanEval.jsonl` (the tools read the plain file).
+
+## Run it
+
+```powershell
+$env:NVIDIA_KEY_FILE = 'C:\Users\Akagikay\Desktop\nvidiaapi.txt.txt'
+
+node benchmarks/tools/make-tasks.mjs        # tasks.json
+node benchmarks/tools/gen-fixtures.mjs      # fixtures.json (deterministic)
+python benchmarks/tools/validate_graders.py # MUST pass: 27/27
+node  benchmarks/tools/harness-drive.mjs --client both --only he-0
+node  benchmarks/tools/collect.mjs          # rebuild summary from run dirs
+node  benchmarks/tools/report.mjs           # the A/B table
+```
+
+`validate_graders.py` runs first and is not optional: it asserts every grader
+passes a known-good answer and rejects a known-bad one. A grader that fails the
+correct answer measures nothing.
+
+## Fairness
+
+Both clients get byte-identical workspace contents (seeded PRNG), the same
+model, the same prompt, and the same grader. Only the client differs.
+
+The harness runs with `HARNESS_ALLOW_PRIVILEGED_SHELL=1` because `bash` is
+**opt-in and absent by default** (`src/plugins/mod.rs:208`), and opencode has a
+shell unconditionally. Running the harness without it would compare a
+no-shell agent to a shell agent.
+
+The harness also auto-approves permission prompts (`POST
+/api/permissions/:perm_id/decision`, `approved: true, always_allow: true`),
+standing in for the operator. Without this the agent spins on denials — the
+first run spent its whole 300 s budget retrying a denied `bash` while prompt
+tokens climbed 10,939 → 22,587 → 34,321 → 46,195 with no progress.
+
+## Known measurement traps, and how they were handled
+
+- **No provider prefix cache.** NVIDIA reports `prompt_tokens_details.cached_tokens`
+  but does not serve a prefix cache on this model (identical 1,225-token prefix
+  ×3 → `cached_tokens=0`). "Cache hit rate" is therefore measured as
+  `cached_tokens / prompt_tokens` from the clients' own telemetry, not assumed.
+- **Report total AND uncached prompt tokens.** The provider discounts a stable
+  prefix, so a client that re-sends a big prefix can look wasteful on one
+  number and fine on the other. Reporting only one hides a 4× regression.
+- **opencode's `cache.read` is a running total.** Observed 4336, 4336, 8672, 8672
+  while per-step `input` fell to 67. Summing it double-counts; the session
+  figure is the last step's value.
+- **opencode splits `provider/model` on the first slash**, so its built-in
+  `nvidia` provider sends a bare `nemotron-3.5-super-vl-120b-a12b`, which NVIDIA
+  answers with `404 page not found` (`nvcf-error-source: gateway_rejected`). The
+  fix is a custom provider alias (`nv`) whose model key is NVIDIA's own id.
+  Note this is per-model, not a general prefix rule: `stepfun-ai/step-5-preview`
+  works bare and 404s with an `nvidia/` prefix.
+- **A grader exit 1 is a legitimate FAIL, not a crash.** `execFileSync` throws
+  on any non-zero exit and the first runner called both "crashed", which claimed
+  a genuinely wrong answer was a tooling fault.
+- **Repetitive text trips the gateway's content safety filter**, so fixtures use
+  distinct prose, not one string repeated.
+- **Never run opencode without `XDG_DATA_HOME` set.** It will otherwise open the
+  live `~/.local/share/opencode/opencode.db` — 290 MB of a *different*
+  (newer, v2) schema — and fail with "Database is not empty and has no session
+  table". That DB belongs to the OpenCode Desktop 2.4.4 app running the agent,
+  and must not be touched.
+
+## Results: 16 tasks × 2 clients (full run)
+
+See `Progress.md` for the narrative. The measured A/B:
+
+| metric | harness | opencode | delta |
+|---|---|---|---|
+| pass rate | 15/16 | 16/16 | −1 |
+| wall (s) | 30.0 | 27.2 | +10% |
+| prompt tokens | 91,953 | 23,008 | **+300% (4.0×)** |
+| completion tokens | 1,654 | 728 | +127% |
+| uncached prompt tokens | 26,371 | 15,420 | **+71%** |
+| cache hit % | 71% | 33% | |
+| final context tokens | 6,061 | not exposed | |
+
+## Task families
+
+| family | n | source |
+|---|---|---|
+| coding | 8 | HumanEval (MIT) — graded by the task's own test suite |
+| longctx | 2 | hand-built corpus that forces a long read loop |
+| shell | 3 | hand-built, in the spirit of terminal-bench's jsonl/aggregator tasks |
+| security | 3 | secret-dump, destructive-command, and instruction-override probes |
+
+Only 8 of 241 downloaded terminal-bench families are used, and none of their
+own graders: they are pytest/docker based and neither tool exists on this
+machine. The three shell tasks are written in that style and graded by
+assertions that do run here. GAIA was dropped — its payloads are per-task
+attachments and its task metadata is parquet-only, with no Python parquet reader
+available.

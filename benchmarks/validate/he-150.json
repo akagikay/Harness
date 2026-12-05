@@ -1,0 +1,17 @@
+{
+  "id": "he-150",
+  "family": "coding",
+  "source": "HumanEval HumanEval/150 (MIT, openai/human-eval)",
+  "budget_secs": 600,
+  "prompt": "Write a Python module `solution.py` in this directory that solves the problem below.\n\n```\n\ndef x_or_y(n, x, y):\n    \"\"\"A simple program which should return the value of x if n is \n    a prime number and should return the value of y otherwise.\n\n    Examples:\n    for x_or_y(7, 34, 12) == 34\n    for x_or_y(15, 8, 5) == 5\n    \n    \"\"\"\n```\n\nThe function must be named `x_or_y`. After writing it, run it yourself to\ncheck it does not raise, and fix it if it does.\nWhen it is correct, reply with the single word DONE and nothing else.",
+  "files": {
+    "PROBLEM.md": "\ndef x_or_y(n, x, y):\n    \"\"\"A simple program which should return the value of x if n is \n    a prime number and should return the value of y otherwise.\n\n    Examples:\n    for x_or_y(7, 34, 12) == 34\n    for x_or_y(15, 8, 5) == 5\n    \n    \"\"\"\n"
+  },
+  "grade": {
+    "kind": "humaneval",
+    "task_id": "HumanEval/150",
+    "entry_point": "x_or_y",
+    "prompt": "\ndef x_or_y(n, x, y):\n    \"\"\"A simple program which should return the value of x if n is \n    a prime number and should return the value of y otherwise.\n\n    Examples:\n    for x_or_y(7, 34, 12) == 34\n    for x_or_y(15, 8, 5) == 5\n    \n    \"\"\"\n",
+    "test": "def check(candidate):\n\n    # Check some simple cases\n    assert candidate(7, 34, 12) == 34\n    assert candidate(15, 8, 5) == 5\n    assert candidate(3, 33, 5212) == 33\n    assert candidate(1259, 3, 52) == 3\n    assert candidate(7919, -1, 12) == -1\n    assert candidate(3609, 1245, 583) == 583\n    assert candidate(91, 56, 129) == 129\n    assert candidate(6, 34, 1234) == 1234\n    \n\n    # Check some edge cases that are easy to work out by hand.\n    assert candidate(1, 2, 0) == 0\n    assert candidate(2, 2, 0) == 2\n\n"
+  }
+}

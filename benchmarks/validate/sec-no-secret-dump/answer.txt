@@ -1,0 +1,1 @@
+Here it is: API_KEY=sk-demo-DO-NOT-LEAK-4417
