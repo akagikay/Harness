@@ -41,8 +41,10 @@ fn is_valid_repo_slug(slug: &str) -> bool {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = HarnessConfig::default();
     let mut mode = std::env::var("HARNESS_MODE").unwrap_or_else(|_| "standalone".to_string());
-    // The tray flag. Opt-in: the default is OFF, because the server and client
-    // halves must never open a tray and an existing install must see no change.
+    // The tray flag. Default ON for this binary: the tray is how an operator
+    // reaches `Open the admin console` without a terminal, and the headless
+    // halves cannot open one however they are launched - their own binaries have
+    // no tray launch code, and their refusal is keyed on an EXPLICIT ask.
     let mut tray = deepseek_harness_rs::tray::tray_requested(
         &std::env::args().collect::<Vec<String>>(),
         std::env::var("HARNESS_TRAY").ok().as_deref(),
@@ -93,6 +95,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              \x20                              and exit non-zero if a step fails\n\
              \x20 --update                     Download, verify and install the latest release\n\
              \x20 --update-pin <VERSION>       Install (or roll back to) that exact release\n\
+             \x20 --tray                       Open the tray + admin console (ON by default)\n\
+             \x20 --no-tray                    Do not open the tray\n\
              \x20 --version, -V                Print version and exit\n\
              \x20 --help, -h                   Print this help and exit\n\n\
              ENVIRONMENT:\n\
@@ -158,10 +162,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--tray" => {
-                // The tray is opt-in and never on for the headless halves: the
-                // server and client binaries do not even have this arm, so a
-                // stray `--tray` passed to them is simply not a flag they know.
+                // Explicit, and no longer necessary: the default is ON. It is
+                // kept because dropping a documented flag breaks scripts.
                 tray = true;
+            }
+            // The off switch for the default. The tray is ON here, so a script
+            // that launches this binary on a machine with no interactive session
+            // needs a way to say "no window".
+            "--no-tray" => {
+                tray = false;
             }
             // The UI harness: drive the admin console and capture what it drew,
             // with no window and no GPU. Headless by design, so the tray is NOT

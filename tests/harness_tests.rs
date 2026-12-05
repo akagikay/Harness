@@ -13872,14 +13872,16 @@ async fn test_a_loopback_caller_with_no_credential_is_not_anonymous() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
-/// The tray is opt-in, and the standalone binary's config path never enables it.
+/// The tray is ON by default for the standalone binary, and only `--no-tray` /
+/// `HARNESS_TRAY=0` turns it off.
 ///
 /// The tray is the LOCAL display channel for the owner code, so it lives on the
-/// one binary that is meant to sit at the machine with a console session. This
-/// asserts the flag parse and nothing else: opening a window inside `cargo test`
-/// would hang the suite, so no tray, no winit loop and no icon are created here.
+/// one binary that is meant to sit at the machine with a console session, and
+/// the operator asked for it to start by default. This asserts the flag parse
+/// and nothing else: opening a window inside `cargo test` would hang the suite,
+/// so no tray, no winit loop and no icon are created here.
 #[test]
-fn test_the_tray_is_off_by_default_for_the_standalone_config_path() {
+fn test_the_tray_is_on_by_default_for_the_standalone_config_path() {
     use deepseek_harness_rs::tray::tray_requested;
 
     // A standalone configuration, exactly as the binary parses it.
@@ -13891,28 +13893,43 @@ fn test_the_tray_is_off_by_default_for_the_standalone_config_path() {
         "8080".to_string(),
     ];
     assert!(
-        !tray_requested(&standalone, None),
-        "an existing install with no tray flag must see no behaviour change"
+        tray_requested(&standalone, None),
+        "an ordinary flagless standalone launch now opens the tray"
     );
-    // Without the env fallback either.
+    // The explicit off switches, both of them.
     assert!(
         !tray_requested(&standalone, Some("0")),
-        "HARNESS_TRAY=0 is still off"
+        "HARNESS_TRAY=0 turns it off"
     );
+    assert!(
+        !tray_requested(&standalone, Some("")),
+        "an empty HARNESS_TRAY turns it off"
+    );
+    let no_flag: Vec<String> = vec!["harness".to_string(), "--no-tray".to_string()];
+    assert!(!tray_requested(&no_flag, None), "--no-tray turns it off");
 
-    // `--tray` turns it on for the standalone binary...
+    // `--tray` still turns it on, and still outranks a zero env.
     let with_flag: Vec<String> = vec!["harness".to_string(), "--tray".to_string()];
     assert!(tray_requested(&with_flag, None), "--tray enables the tray");
+    assert!(tray_requested(&with_flag, Some("0")), "the flag beats the env");
 
-    // ...and `HARNESS_TRAY=1` is the documented env fallback.
+    // ...and `HARNESS_TRAY=1` is the documented env way to ask for it.
     assert!(tray_requested(&standalone, Some("1")));
 
-    // Every other flag is inert, including the one a mis-read would have
-    // confused with this feature.
+    // An unrelated flag does not change the default: it used to mean "no tray",
+    // and now it means "whatever the default is", which is ON.
     let sandbox: Vec<String> = vec!["harness".to_string(), "--sandbox".to_string()];
     assert!(
-        !tray_requested(&sandbox, None),
-        "an unrelated flag must not open a tray"
+        tray_requested(&sandbox, None),
+        "an unrelated flag must leave the default alone, and the default is on"
+    );
+
+    // A UI-harness run is headless by design, so it stays OFF whatever the
+    // default says - that is the one launch shape where a tray would be wrong.
+    let ui: Vec<String> = vec!["harness".to_string(), "--ui-harness".to_string()];
+    assert!(
+        !tray_requested(&ui, None),
+        "a --ui-harness run opens no tray"
     );
 }
 

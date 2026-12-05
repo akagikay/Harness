@@ -2,9 +2,10 @@
 //!
 //! The owner code is generated on this machine and shown only over a loopback-only
 //! endpoint, so the operator needs a way to see it without a terminal. The tray is
-//! that way: an icon, a menu, a clipboard and a browser launch. It is opt-in
-//! (`--tray` / `HARNESS_TRAY=1`) and never on for the headless server or client
-//! binaries.
+//! that way: an icon, a menu, a clipboard and a browser launch. It is on by
+//! default for the standalone binary (`--no-tray` / `HARNESS_TRAY=0` turns it
+//! off) and never on for the headless server or client binaries, which have no
+//! tray launch code at all.
 //!
 //! It also opens a window. A previous wgpu surface drew the credentials listing
 //! and then grew into the local client, and it was removed again in 1.5.4: what it
@@ -2993,16 +2994,57 @@ pub fn icon_rgba() -> Vec<u8> {
     buf
 }
 
-/// Whether the tray flag is on for this process.
+/// Whether the tray is EXPLICITLY asked for: `--tray` on the command line or
+/// `HARNESS_TRAY=1` in the environment.
 ///
-/// `--tray` on the command line OR `HARNESS_TRAY=1` in the environment; the
-/// default is OFF, because the server and client halves must never open a tray
-/// and an existing install must see no behaviour change at all.
-pub fn tray_requested(args: &[String], env_tray: Option<&str>) -> bool {
+/// This is a separate question from [`tray_requested`] on purpose. The headless
+/// halves use it to decide whether to REFUSE, and they must refuse only when a
+/// tray was actually asked for - once the default became ON, asking
+/// "is the tray on?" and "did someone ask for a tray?" would have made
+/// `harness-server --help` print a refusal on every ordinary launch.
+fn tray_explicitly_requested(args: &[String], env_tray: Option<&str>) -> bool {
     if args.iter().any(|a| a == "--tray") {
         return true;
     }
     matches!(env_tray, Some(v) if v.trim() == "1")
+}
+
+/// Whether the tray flag is on for this process.
+///
+/// The tray is the standalone binary's own surface - the icon, the menu, and the
+/// way `Open the admin console` reaches the console window - and the operator
+/// asked for it to start by default. So the default is ON, and it is turned off
+/// only deliberately: `--no-tray` on the command line or `HARNESS_TRAY=0`.
+///
+/// The headless halves never call this for a decision: they have no tray launch
+/// code at all, and their refusal is driven by
+/// [`tray_explicitly_requested`] instead, so a flagless launch is silent.
+pub fn tray_requested(args: &[String], env_tray: Option<&str>) -> bool {
+    // A `--ui-harness` run is headless BY DESIGN: it drives the console with no
+    // window and no GPU and exits. It must not open a tray no matter what the
+    // default became, and asserting that here keeps the guarantee true even if
+    // main.rs's argument ordering ever changes.
+    if args.iter().any(|a| a == "--ui-harness") {
+        return false;
+    }
+    // The command line outranks the environment, in both directions, which is
+    // the precedence the flag had before the default flipped.
+    if args.iter().any(|a| a == "--no-tray") {
+        return false;
+    }
+    if args.iter().any(|a| a == "--tray") {
+        return true;
+    }
+    if let Some(v) = env_tray {
+        let v = v.trim();
+        if v == "0" || v.is_empty() {
+            return false;
+        }
+        if v == "1" {
+            return true;
+        }
+    }
+    true
 }
 
 /// The refusal a HEADLESS half prints when it is handed a tray request.
@@ -3020,7 +3062,7 @@ pub fn headless_tray_refusal(args: &[String], env_tray: Option<&str>) -> Option<
     if args.iter().any(|a| a == "--ui-harness") {
         return None;
     }
-    if tray_requested(args, env_tray) {
+    if tray_explicitly_requested(args, env_tray) {
         Some(
             "This binary runs headless and never opens a tray; ignoring --tray / HARNESS_TRAY=1. \
              The tray belongs to the standalone harness binary."
@@ -5810,21 +5852,31 @@ mod tests {
         assert!(quit.is_enabled(), "{QUIT_LABEL}");
     }
 
-    /// `--tray` and `HARNESS_TRAY=1` drive the flag; the default is OFF.
+    /// `--tray` and `HARNESS_TRAY=1` are the explicit asks; the default is ON
+    /// and only `--no-tray` / `HARNESS_TRAY=0` turns it back off.
     #[test]
-    fn the_flag_is_driven_by_the_cli_and_the_env_and_defaults_off() {
-        assert!(!tray_requested(&[], None), "the default must be OFF");
+    fn the_flag_is_driven_by_the_cli_and_the_env_and_defaults_on() {
+        // The default. The operator asked for the tray to start by default, so
+        // an ordinary flagless launch is what a tray run looks like now.
+        assert!(tray_requested(&[], None), "the default must be ON");
+        // An explicit opt-out, both ways.
         assert!(!tray_requested(&[], Some("0")), "HARNESS_TRAY=0 is OFF");
         assert!(!tray_requested(&[], Some("")), "an empty value is OFF");
-        assert!(tray_requested(&["--port".into(), "8080".into()], None) == false);
+        assert!(!tray_requested(&["--no-tray".to_string()], None), "--no-tray is OFF");
+        // A real request still wins, and `--no-tray` still wins over it. The command
+        // line outranks the environment in both directions, as it did before.
         assert!(tray_requested(&["--tray".to_string()], None), "--tray turns it on");
         assert!(tray_requested(&[], Some("1")), "HARNESS_TRAY=1 turns it on");
-        // The flag wins over a zero env, and the env over a missing flag.
         assert!(tray_requested(&["--tray".to_string()], Some("0")));
-        assert!(tray_requested(&["--tray".into()], Some("1")));
-        // Other flags are not the tray flag.
+        assert!(!tray_requested(&["--no-tray".to_string()], Some("1")));
+        // Other flags are not the tray flag, and they do not change the default.
         let args: Vec<String> = vec!["--mode".to_string(), "standalone".to_string()];
-        assert!(!tray_requested(&args, None));
+        assert!(tray_requested(&args, None), "an unrelated flag leaves the default on");
+        // A UI-harness run is headless by design, so it stays OFF whatever the
+        // default says.
+        let ui: Vec<String> = vec!["--ui-harness".to_string(), "C:\\frames".to_string()];
+        assert!(!tray_requested(&ui, None), "a --ui-harness run opens no tray");
+        assert!(!tray_requested(&ui, Some("1")), "not even with HARNESS_TRAY=1");
     }
 
     /// The server and client halves never open a tray: they refuse it with a
@@ -5836,9 +5888,14 @@ mod tests {
         // The headless halves refuse BOTH ways of asking, and say so.
         assert!(headless_tray_refusal(&["--tray".to_string()], None).is_some());
         assert!(headless_tray_refusal(&[], Some("1")).is_some());
-        // ...and they stay silent when the tray was not asked for at all.
+        // ...and they stay silent when the tray was not asked for at all. This
+        // is the case the default-on flip would have broken: a flagless
+        // `harness-server --help` must not print a refusal, because the refusal
+        // is keyed on an EXPLICIT ask and not on "the tray is on".
         assert!(headless_tray_refusal(&["--port".to_string(), "8081".to_string()], None).is_none());
         assert!(headless_tray_refusal(&[], Some("0")).is_none());
+        assert!(headless_tray_refusal(&[], None).is_none());
+        assert!(headless_tray_refusal(&["--no-tray".to_string()], None).is_none());
         // The refusal names the flag it is refusing, so the operator knows what
         // to drop.
         let words = headless_tray_refusal(&["--tray".to_string()], None).expect("a refusal");
