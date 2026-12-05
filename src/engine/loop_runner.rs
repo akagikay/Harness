@@ -530,7 +530,10 @@ impl AgentLoopRunner {
         };
 
         let host_env_line = if cfg!(windows) {
-            "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&', use PowerShell cmdlets / dir instead of Unix 'ls -la')"
+            "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&', use PowerShell \
+             cmdlets / dir instead of Unix 'ls -la'; write files with `write_file`/`edit_file`, \
+             NOT with `Out-File`/`Set-Content`/here-strings, which prepend a UTF-8 BOM that \
+             breaks strict parsers)"
         } else {
             "Host Environment: Unix (sh)"
         };

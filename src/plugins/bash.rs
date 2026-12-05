@@ -219,8 +219,16 @@ impl ToolPlugin for BashPlugin {
          contained: any command may `cd`, read and write absolute paths outside the workspace \
          (e.g. `cd C:\\Users`), and reach the network. This tool is declared `ShellOrNetwork` and \
          requires approval in Safe mode; treat every invocation as running code with the user's \
-         own rights. Use `read_file`, `list_dir` and `write_file` for anything that must stay \
-         inside the sandbox."
+         own rights.\n\
+         DO NOT use this tool to create, write or edit files - use `write_file` and `edit_file`. \
+         On Windows, `Out-File`, `Set-Content`, `Add-Content` and here-strings all emit a UTF-8 \
+         BOM, and that BOM makes the file unreadable to strict parsers (`json.loads` fails with \
+         \"Unexpected UTF-8 BOM\"). The benchmark measured two tasks where the agent wrote a byte- \
+         perfect correct answer through this shell and lost the task anyway. If the shell is \
+         genuinely unavoidable for a write, use: \
+         `[System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))`.\n\
+         Use `read_file`, `list_dir` and `write_file` for anything that must stay inside the \
+         sandbox."
     }
 
     async fn execute(&self, args: Value, sandbox: &Path) -> Result<String, String> {
@@ -361,6 +369,101 @@ mod harness_tests {
             out
         );
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// The recipe the tool description tells the model to use must actually
+    /// produce a BOM-free file.
+    ///
+    /// This is the regression test for a defect the benchmark found twice: the
+    /// agent wrote a byte-perfect, correct answer through the PowerShell shell
+    /// and lost the task anyway, because `Out-File`/`Set-Content` prepend a
+    /// UTF-8 BOM and `json.loads` refuses to parse the result. Two of 16
+    /// benchmark tasks failed for exactly this reason (the agent's answers were
+    /// right both times: `197709.59` arrived as `\ufeff197709.59`).
+    ///
+    /// The test is written the way it is because asserting only that the
+    /// description MENTIONS the BOM would prove nothing: advice that does not
+    /// work is worse than no advice, since the model would follow it and still
+    /// produce a BOM. So this drives the recipe through the real shell and
+    /// checks the bytes on disk.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn the_writealltext_recipe_the_description_gives_writes_no_bom() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "harness_bash_nobom_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let plugin = BashPlugin;
+
+        // The recipe, verbatim as it appears in `BashPlugin::description()`.
+        let recipe = "[System.IO.File]::WriteAllText(\"$PWD\\out.json\", '{\"a\":1}', (New-Object System.Text.UTF8Encoding($false)))";
+        let out = plugin
+            .execute(json!({ "command": recipe, "timeout_secs": 20 }), &sandbox)
+            .await
+            .expect("the write should succeed");
+
+        let written = sandbox.join("out.json");
+        let bytes = std::fs::read(&written).unwrap_or_else(|e| panic!("no out.json: {e}; stdout was: {out}"));
+        assert_eq!(
+            &bytes[0..3],
+            b"{\"a",
+            "the first bytes must be the JSON's own, not a BOM: got {:?} (the recipe must work as documented)",
+            &bytes[0..bytes.len().min(3)]
+        );
+        assert!(
+            bytes.windows(3).all(|w| w != [0xEF, 0xBB, 0xBF]),
+            "no UTF-8 BOM anywhere in the file"
+        );
+        assert_eq!(bytes, br#"{"a":1}"#, "the content survived byte-for-byte");
+
+        // And the contrast, so this test can never drift into "passing for the
+        // wrong reason": the naive cmdlets do emit the BOM. The quoting is
+        // spelled with [char]34 because the obvious escape is exactly the kind
+        // of thing that silently changes what PowerShell parses.
+        // Verbatim: Set-Content -Path out2.json -Value '{"a":1}' -Encoding utf8
+        let naive = "Set-Content -Path out2.json -Value '{\"a\":1}' -Encoding utf8";
+        let _ = plugin
+            .execute(json!({ "command": naive, "timeout_secs": 20 }), &sandbox)
+            .await;
+        let naive_bytes = std::fs::read(sandbox.join("out2.json")).unwrap_or_default();
+        assert_eq!(
+            &naive_bytes[0..3],
+            [0xEF, 0xBB, 0xBF],
+            "the naive cmdlet must still emit a BOM, or the recipe above proves nothing"
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// The description keeps the instruction that prevents the BOM defect, and
+    /// keeps it as an imperative rather than a containment aside.
+    ///
+    /// The old wording was "Use `read_file`, `list_dir` and `write_file` for
+    /// anything that must stay inside the sandbox" - a sentence about
+    /// containment, which is why it did not route a file write away from the
+    /// shell: the file WAS inside the sandbox, so the model read the rule as
+    /// irrelevant and used the shell.
+    #[test]
+    fn the_description_forbids_writing_files_through_the_shell() {
+        let d = BashPlugin.description();
+        assert!(
+            d.contains("DO NOT use this tool to create, write or edit files"),
+            "the routing rule must be an imperative aimed at the tool, not a containment aside: {d}"
+        );
+        assert!(
+            d.contains("write_file"),
+            "it must name the tool to use instead: {d}"
+        );
+        assert!(
+            d.contains("BOM"),
+            "it must name the failure, so the model can recognise what it is avoiding: {d}"
+        );
+        assert!(
+            d.contains("UTF8Encoding($false)"),
+            "it must carry the working recipe for the unavoidable case: {d}"
+        );
     }
 
     #[test]
