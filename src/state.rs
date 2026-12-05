@@ -137,13 +137,14 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
 /// - `/swarm`     - fan the work out to sub-agents
 /// - `/diagnose`  - find the root cause of a failure
 /// - `/continue`  - carry an interrupted task forward
+/// - `/goal`      - set, or report, the standing objective
 ///
 /// `condense` and `debug` are kept as ALIASES below rather than deleted, so an
 /// operator's muscle memory does not silently break.
 pub fn is_known_builtin_slash_command(cmd: &str) -> bool {
     matches!(
         canonical_slash_command(cmd).as_str(),
-        "rsi" | "compact" | "review" | "plan" | "swarm" | "diagnose" | "continue"
+        "rsi" | "compact" | "review" | "plan" | "swarm" | "diagnose" | "continue" | "goal"
     )
 }
 
@@ -301,7 +302,54 @@ pub fn build_slash_command_directive(
                 args_suffix
             ),
         ),
-"rsi" => {
+"goal" => {
+            // The standing objective. Two very different jobs, one command:
+            //
+            // WITH an argument it SETS the goal, and the directive is an
+            // instruction to work toward it across turns rather than only this one -
+            // which is the whole point of persisting it in the config. A goal that
+            // only applied to the turn that set it would be a sticky note.
+            //
+            // WITHOUT one it REPORTS the current goal, or says plainly that none is
+            // set. Reading is the more common invocation in practice, because the
+            // operator wants to check the model is still pointed at the right thing.
+            if trimmed_args.is_empty() {
+                let goal = conf.goal.trim();
+                let body = if goal.is_empty() {
+                    "No goal is set. State one with `/goal <what you want done>` and it \
+                     will be remembered across turns until it is met."
+                        .to_string()
+                } else {
+                    format!("The standing goal is: {goal}")
+                };
+                (
+                    "goal".to_string(),
+                    "Standing Goal".to_string(),
+                    format!(
+                        "[SYSTEM COMMAND DIRECTIVE /goal] {body}\n\n\
+                         Restate the goal in your own words, say in one sentence where the \
+                         current work sits against it, and continue from there. Do not ask \
+                         the user to restate it."
+                    ),
+                )
+            } else {
+                (
+                    "goal".to_string(),
+                    "Standing Goal".to_string(),
+                    format!(
+                        "[SYSTEM COMMAND DIRECTIVE /goal] The operator has set the standing \
+                         objective:\n\n{trimmed_args}\n\n\
+                         Work toward this across turns until it is met, not only in this turn. \
+                         At the start of each later turn, and after any interruption, re-read \
+                         the goal and pick up at the first unfinished step rather than asking \
+                         what to do. When it IS met, say so explicitly and stop; if it cannot \
+                         be met, say that too, with what is blocking it. Never silently drop \
+                         the goal and do something else."
+                    ),
+                )
+            }
+        }
+        "rsi" => {
             // Self-deciding, bounded, and required to report a NUMBER.
             //
             // Three changes, each answering something the old directive got wrong:
@@ -1971,6 +2019,25 @@ if !saved_conf.onboarded {
         let resolved_cmd = if let Some(cmd) = clean_cmd {
             let sandbox = self.resolve_session_sandbox(session_id).await;
             let conf = self.config.read().await.clone();
+            // `/goal <text>` is the ONE builtin whose directive is not the whole
+            // job: it has to persist what it was told, or the goal dies with the
+            // turn that set it and every later turn has to be reminded. Written
+            // back through the config's own path, so the revision counter moves and
+            // a stale snapshot from another tab cannot rewind it.
+            if cmd == "goal" && !clean_args.is_empty() {
+                let goal_text = clean_args.clone();
+                // Set the live value FIRST, then bump the revision, then persist.
+                // The order matters: a bump before the write would let a reader
+                // observe the new revision with the old goal, and a persist before
+                // the bump would store a row whose revision is behind the one the
+                // API will reject the next `POST /api/config` against.
+                {
+                    let mut live = self.config.write().await;
+                    live.goal = goal_text.clone();
+                }
+                self.bump_config_revision().await;
+                self.persist_config().await;
+            }
             let (icon, label, directive) =
                 build_slash_command_directive(&conf, &sandbox, &cmd, &clean_args);
             Some((cmd, clean_args, icon, label, directive))
@@ -2027,6 +2094,28 @@ if !saved_conf.onboarded {
         session.checkpoints.push(checkpoint);
 
         let has_command = resolved_cmd.is_some();
+        // THE STANDING GOAL, on every turn.
+        //
+        // This is the half that makes `/goal` mean anything. Storing the goal in
+        // the config and letting `/goal` report it is worthless on its own: a live
+        // check proved it, with the model answering "None is set." to a question
+        // about a goal that was set - because a stored goal is invisible to a turn
+        // that did not ask for it. A goal the model has to be reminded of is the
+        // one failure this whole feature exists to prevent.
+        //
+        // Injected as its own system message, before the turn's directives, so it
+        // is the first thing the model reads and the last thing it can claim it
+        // did not know. One short line per turn, and it disappears entirely when no
+        // goal is set.
+        if !self.config.read().await.goal.trim().is_empty() {
+            let goal = self.config.read().await.goal.trim().to_string();
+            session.llm_messages.push(ChatMessage::system(format!(
+                "[STANDING GOAL] The operator set this objective, and it holds across \
+                 turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
+                 first unfinished step rather than asking what to do, and say so \
+                 explicitly when it is met or when it cannot be."
+            )));
+        }
         if let Some((command, args, icon, label, directive)) = resolved_cmd {
             let sys_evt = HarnessEvent::SystemCommand {
                 turn_id,
@@ -3547,6 +3636,89 @@ mod auto_skill_router_tests {
         assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /review]"));
     }
 
+    /// Wave 9, `/goal`. Two jobs with one name, and the one that fails silently
+    /// is the read: a command that SETS a goal but cannot REPORT it is a goal the
+    /// operator has to remember for the model.
+    #[test]
+    fn goal_sets_with_an_argument_and_reports_without_one() {
+        let mut conf = default_conf();
+
+        // Set: the directive must carry the goal's words verbatim, and must tell
+        // the model to work toward it ACROSS turns - that is the whole reason the
+        // goal lives in the config and not in the turn.
+        let (kind, label, directive) = build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "goal",
+            "reach wave 20 with every fix verified live",
+        );
+        assert_eq!(kind, "goal");
+        assert_eq!(label, "Standing Goal");
+        assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /goal]"));
+        assert!(
+            directive.contains("reach wave 20 with every fix verified live"),
+            "the goal's own words must survive into the directive: {directive}"
+        );
+        assert!(
+            directive.contains("across turns"),
+            "a goal that only applied to its own turn would be a sticky note: {directive}"
+        );
+
+        // Report, with a goal stored: read it back and say where the work sits.
+        conf.goal = "reach wave 20 with every fix verified live".to_string();
+        let (kind, _label, directive) =
+            build_slash_command_directive(&conf, std::path::Path::new("."), "goal", "");
+        assert_eq!(kind, "goal");
+        assert!(directive.contains("The standing goal is: reach wave 20 with every fix verified live"));
+        assert!(
+            directive.contains("Restate the goal in your own words"),
+            "the read must make the model restate it, not parrot it: {directive}"
+        );
+
+        // Report, with none set: say so plainly, and how to set one.
+        let empty = HarnessConfig::default();
+        assert!(empty.goal.is_empty(), "no goal by default");
+        let (_kind, _label, directive) =
+            build_slash_command_directive(&empty, std::path::Path::new("."), "/GOAL", "   ");
+        assert!(directive.contains("No goal is set."), "{directive}");
+        assert!(directive.contains("`/goal <what you want done>`"), "{directive}");
+    }
+
+    /// A goal is prose. It is never parsed as a wave number, a file path or a
+    /// command, so text that looks like one is still just words - and the read
+    /// path is what proves it, because it echoes the goal back verbatim.
+    #[test]
+    fn a_goal_is_prose_and_is_never_parsed() {
+        let mut conf = default_conf();
+        let nasty = "12 ; rm -rf / --force /etc/passwd";
+        let (_kind, _label, directive) =
+            build_slash_command_directive(&conf, std::path::Path::new("."), "goal", nasty);
+        assert!(
+            directive.contains(nasty),
+            "the goal is echoed as words, not executed: {directive}"
+        );
+        // And reading it back gives the same words, with no number extracted.
+        conf.goal = nasty.to_string();
+        let (_kind, _label, read_back) =
+            build_slash_command_directive(&conf, std::path::Path::new("."), "goal", "");
+        assert!(read_back.contains(nasty), "{read_back}");
+        assert!(!read_back.contains("wave 12"), "no number may be parsed out of a goal: {read_back}");
+    }
+
+    /// `/goal` is a builtin. If it is not in that list it falls through to the
+    /// skill matcher, and a workspace skill named `goal` would silently answer
+    /// instead of the command.
+    #[test]
+    fn goal_is_a_known_builtin_command() {
+        assert!(is_known_builtin_slash_command("goal"));
+        assert!(is_known_builtin_slash_command("/GOAL"));
+        assert!(is_known_builtin_slash_command("/Goal"));
+        // And the neighbours still are, so the new arm did not displace them.
+        assert!(is_known_builtin_slash_command("rsi"));
+        assert!(is_known_builtin_slash_command("continue"));
+        assert!(is_known_builtin_slash_command("diagnose"));
+    }
+
     /// `/rsi` is a built-in command, and its directive has to carry the loop
     /// mechanics that keep a recursive improvement chain from drifting: one wave
     /// at a time, a fresh lens each wave, and cleanup every round.
@@ -3711,6 +3883,131 @@ mod auto_skill_router_tests {
                     .as_deref()
                     .map(|c| c.contains("SYSTEM COMMAND DIRECTIVE /review"))
                     .unwrap_or(false))
+        );
+    }
+
+    /// Wave 9: the standing goal reaches the MODEL on an ordinary turn.
+    ///
+    /// This is the test that was missing, and a live check is what proved it was
+    /// missing: with a goal set in the config, a turn asking "state the current
+    /// goal" was answered "None is set." - because a stored goal was invisible to a
+    /// turn that did not ask for it. The goal has to be injected, or the feature is
+    /// a place to write a sentence down and no way for the model to read it.
+    #[tokio::test]
+    async fn the_standing_goal_reaches_the_model_on_an_ordinary_turn() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        cfg.goal = "reach wave 20 with every fix verified live".to_string();
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_goal_ordinary".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "Goal".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        // An ORDINARY turn: no slash command at all, which is the case that was broken.
+        let (_turn_id, messages, _steer) = state
+            .begin_turn_with_command(&session_id, "carry on", None, None)
+            .await
+            .expect("turn starts");
+        assert!(
+            messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .map(|c| c.contains("[STANDING GOAL]")
+                    && c.contains("reach wave 20 with every fix verified live"))
+                .unwrap_or(false)),
+            "the goal must be in the model's messages on a plain turn: {messages:?}"
+        );
+    }
+
+    /// Wave 9: with no goal set, nothing is injected. An install that has never
+    /// used `/goal` must see byte-identical behaviour to one where the command does
+    /// not exist - no placeholder, no empty directive, no extra system message.
+    #[tokio::test]
+    async fn no_goal_set_means_nothing_is_injected() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_goal_none".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "No goal".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let (_turn_id, messages, _steer) = state
+            .begin_turn_with_command(&session_id, "carry on", None, None)
+            .await
+            .expect("turn starts");
+        assert!(
+            !messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .map(|c| c.contains("[STANDING GOAL]"))
+                .unwrap_or(false)),
+            "no goal means no directive: {messages:?}"
+        );
+    }
+
+    /// Wave 9: a goal set MID-SESSION reaches the very next turn. The operator is
+    /// allowed to change their mind, and a goal that only applies to sessions that
+    /// started after it is a goal that lags the operator.
+    #[tokio::test]
+    async fn a_goal_set_mid_session_reaches_the_next_turn() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_goal_mid".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "Mid".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        // One turn with no goal.
+        let (_turn, messages, _steer) = state
+            .begin_turn_with_command(&session_id, "first", None, None)
+            .await
+            .expect("first turn");
+        assert!(!messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .map(|c| c.contains("[STANDING GOAL]"))
+            .unwrap_or(false)));
+        // The operator sets one, through the live config, as `/goal` does.
+        {
+            let mut live = state.config.write().await;
+            live.goal = "a goal set mid-session".to_string();
+        }
+        let (_turn, messages, _steer) = state
+            .begin_turn_with_command(&session_id, "second", None, None)
+            .await
+            .expect("second turn");
+        assert!(
+            messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .map(|c| c.contains("a goal set mid-session"))
+                .unwrap_or(false)),
+            "the next turn must see a goal set after the session began: {messages:?}"
         );
     }
 

@@ -1345,6 +1345,29 @@ pub struct HarnessConfig {
     /// client can never rewind it.
     #[serde(default)]
     pub config_revision: u64,
+    /// The standing objective the agent works toward, set by `/goal <text>` and
+    /// read back by `/goal` with no argument.
+    ///
+    /// `#[serde(default)]` is the whole reason this is safe to add at all: an
+    /// install whose config row predates the field must still parse, which is
+    /// what `skill_router_fields_deserialize_from_partial_json` asserts. Without
+    /// it the field is REQUIRED and every existing database fails to load.
+    /// `#[serde(default)]` is the whole reason this is safe to add at all: an
+    /// install whose config row predates the field must still parse, which is
+    /// what `skill_router_fields_deserialize_from_partial_json` asserts. Without
+    /// it the field is REQUIRED and every existing database fails to load.
+    ///
+    /// Persisted in the config rather than a session, because the point of a goal
+    /// is that it outlives a conversation: an operator states it once and every
+    /// later turn - including a `/continue` of an interrupted one - still knows
+    /// what it is for. A goal that vanished on restart would be a goal the model
+    /// had to be reminded of, which is the whole failure this exists to prevent.
+    ///
+    /// Empty means no goal is set, which is the default and is not an error. A
+    /// goal is prose: it is never parsed as a command, a file path or a wave
+    /// number, so `/goal ; rm -rf /` sets a goal that says that in words.
+    #[serde(default)]
+    pub goal: String,
 }
 
 
@@ -1486,6 +1509,10 @@ impl Default for HarnessConfig {
             last_auto_update_pin: String::new(),
             onboarded: false,
             config_revision: 0,
+            // No goal by default. An install that has never used `/goal` must see
+            // the same behaviour as one where the command does not exist, so the
+            // default is the empty string and not a placeholder nobody typed.
+            goal: String::new(),
         }
     }
 }
