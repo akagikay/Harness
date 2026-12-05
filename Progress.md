@@ -4632,3 +4632,76 @@ its value unwrapped, because the `Result` that replaced the bare return is a wra
 and not a change to the success path.
 
 Counts: 452 unit (+2), 160 integration (unchanged). Committed as `8a27ad8`.
+
+---
+
+## Wave 11: the UI/UX round, and the first one that could actually run
+
+The operator asked for "run rounds of UI / UX / featuire / red team". This is the
+first of those rounds, and it is the first that could run at all: wave 8D's built-in
+harness produces 27 captures of every console state in seconds, so this round read
+frames instead of eyeballing a window. Four findings, all fixed, all with a test.
+
+### 1. The status line restated its own first three words
+
+```
+accounts - 3 rows - accounts area - tab to move, enter to run
+```
+
+The prefix already names the area. The third part spelled it again, which is three
+words that say the first three words again. A status line that repeats itself is one
+an operator stops reading, and this one repeated itself on every frame of every area.
+
+### 2. A cancellation said "cancelled" and nothing else
+
+Both the Cancel button and Escape pushed that single word - a status with no
+antecedent. The operator cancelled SOMETHING; the next screenshot read like a lost
+action rather than a declined one.
+
+Both now name it, through a new `DialogKind::short_title`. And my first attempt at
+that was wrong in a way only a capture could show: the message read
+"New account cancelled - nothing was changed", 41 characters against a 24-character
+narrow budget, and the live re-run produced
+
+```
+New account cancelled -.
+```
+
+- a message that names a thing and then cuts its own name off. That is worse than the
+one word it replaced, and it is why the short title exists at all. The test asserts
+the NOUN survives and allows the verb to clip, which is the same trade the keyboard
+hint already makes: at the narrowest width, knowing WHAT was cancelled beats knowing
+it was cancelled, which the closed box already shows.
+
+### 3. Two button labels said nothing
+
+`[ Edit ]` in the servers area did not say what it edited. `[ Which provider ]` was
+a question where a button should be an action - and a button that asks the operator a
+question is a button that has been read as text. `[ Edit server ]` and
+`[ Show provider ]`.
+
+### 4. A scrolling list hid the fact that it scrolled
+
+"30 rows" against eight visible lines gave the operator no evidence the other
+twenty-two existed, and no number for how far into the list they were. The scrollbar
+is 14 pixels wide at the right edge of a 240-pixel column, which is easy to miss; the
+status line said a number with no indication that the number was larger than the
+screen.
+
+The status now carries the range, and drops it entirely when the whole list fits:
+
+```
+accounts - 30 rows (showing 1-19) - tab moves, enter runs
+accounts - 3 rows - tab moves, enter runs
+```
+
+A short list is not padded with "1-3 of 3", because a range that never changes is
+noise.
+
+### Verified
+
+Through the harness, not by eyeballing: the re-run's transcript shows the redundant
+suffix gone from every area's status, both cancellations naming their dialog, and
+the scenario still 10/10 with exit 0. 456 unit (+4), 160 integration (unchanged).
+
+Committed as `1737778`.
