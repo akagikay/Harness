@@ -1244,12 +1244,12 @@ impl ButtonId {
             ButtonId::Invite => "[ Invite ]",
             ButtonId::Revoke => "[ Revoke ]",
             ButtonId::AddServer => "[ Add server ]",
-            ButtonId::EditServer => "[ Edit ]",
+            ButtonId::EditServer => "[ Edit server ]",
             ButtonId::UseServer => "[ Make active ]",
             ButtonId::Health => "[ Check health ]",
             ButtonId::RemoveServer => "[ Remove server ]",
             ButtonId::SetInstallProvider => "[ Set install-wide ]",
-            ButtonId::AskProvider => "[ Which provider ]",
+            ButtonId::AskProvider => "[ Show provider ]",
             ButtonId::Refresh => "[ Refresh ]",
             ButtonId::DialogOk => "[ OK ]",
             ButtonId::DialogCancel => "[ Cancel ]",
@@ -1440,6 +1440,44 @@ pub enum DialogKind {
 }
 
 impl DialogKind {
+    /// The words this dialog's box is headed by, and the words a cancellation
+    /// names. One source, so the title on screen and the title in the log after
+    /// pressing Escape cannot drift apart.
+    pub fn title(&self) -> String {
+        match self {
+            DialogKind::NewAccount => "New account".to_string(),
+            DialogKind::SetProvider { account_id } => {
+                format!("Set {account_id}'s provider")
+            }
+            DialogKind::Invite => "Invite".to_string(),
+            DialogKind::AddServer => "Add server".to_string(),
+            DialogKind::EditServer { id } => format!("Edit {id}"),
+            DialogKind::SetInstallProvider => "Set the install-wide provider".to_string(),
+            DialogKind::ConfirmRemove { what, id } => format!("Remove {what} {id}?"),
+        }
+    }
+
+    /// The SHORT name, for places a sentence will not fit: a log line, or a status
+    /// line at a narrow window.
+    ///
+    /// The first version of the cancellation message used `title()`, and a live
+    /// re-run showed the result at 240 pixels wide: "Set the install-wide pr." -
+    /// truncated mid-word, because "Set the install-wide provider cancelled" is
+    /// 41 characters against a 24-character budget. A cancellation that names what
+    /// was cancelled and then clips its own name is worse than one that names
+    /// nothing. So the log gets the short form and the box keeps the long one.
+    pub fn short_title(&self) -> &'static str {
+        match self {
+            DialogKind::NewAccount => "New account",
+            DialogKind::SetProvider { .. } => "Provider",
+            DialogKind::Invite => "Invitation",
+            DialogKind::AddServer => "Server",
+            DialogKind::EditServer { .. } => "Server",
+            DialogKind::SetInstallProvider => "Install provider",
+            DialogKind::ConfirmRemove { .. } => "Removal",
+        }
+    }
+
     /// The dialog this kind opens, with its fields pre-filled from what the
     /// console has already read.
     ///
@@ -1973,11 +2011,23 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
     // tells a keyboard-only operator what the keys are, and a narrow window
     // that drops it has dropped the keyboard.
     let count = console.rows().len();
-    let prefix = format!(
-        "{area} - {count} {noun}",
-        area = console.area.name(),
-        noun = if count == 1 { "row" } else { "rows" },
-    );
+    // HOW MANY ROWS, AND WHICH ONES ARE ON SCREEN.
+    //
+    // A plain "3 rows" is honest but not informative once the list is longer than
+    // the window: the operator sees eight rows, is told there are forty, and has
+    // nothing on screen that says the other thirty-two exist or how to reach them.
+    // The range is the one number that closes that, and it goes away entirely when
+    // the whole list is on screen, so a short list is not padded with a "1-3 of 3".
+    let viewport_rows = list_rows_visible(list.h);
+    let entries = console.list_entries(viewport_rows.max(1));
+    let shown = if entries.is_empty() || entries.len() == count {
+        format!("{count} {noun}", noun = if count == 1 { "row" } else { "rows" })
+    } else {
+        let first = entries.first().map(|(i, _)| *i).unwrap_or(0) + 1;
+        let last = entries.last().map(|(i, _)| *i).unwrap_or(0) + 1;
+        format!("{count} {noun} (showing {first}-{last})", noun = if count == 1 { "row" } else { "rows" })
+    };
+    let prefix = format!("{area} - {shown}", area = console.area.name());
     let budget = layout.status.budget();
     let hint_only = HINT.to_string();
     let short = format!("{prefix} - {HINT}");
@@ -2114,7 +2164,11 @@ pub fn activate(app: &mut TrayApp, target: HitId) {
     match target {
         HitId::Tab(area) => {
             app.console.set_area(area);
-            app.console.status = format!("{} area", area.name());
+            // NOT "{area} area". The status line's prefix already names the area, so this made
+    // the third part of the line a restatement of the first: "accounts - 3 rows -
+    // accounts area". The area's own name is the whole answer to "where am I", and
+    // a status that repeats itself in two words is one an operator stops reading.
+    app.console.status = area.name().to_string();
             app.focus = Focus::Tab(Area::ALL.iter().position(|a| *a == area).unwrap_or(0));
             // An area the console has not read yet is read on the way in, so a
             // tab that has never been shown is not a tab that says nothing.
@@ -3432,9 +3486,21 @@ impl TrayApp {
         match id {
             ButtonId::Refresh => self.send(ClientCommand::Load),
             ButtonId::DialogCancel => {
+                // Read the title BEFORE clearing: it is the whole point of naming
+                // what was cancelled, and a `None` dialog would fall back to a
+                // phrase as anonymous as the one this replaced.
+                let what = self
+                    .dialog
+                    .as_ref()
+                    .map(|d| d.kind.short_title())
+                    .unwrap_or("the dialog");
                 self.dialog = None;
                 self.focus = Focus::List;
-                self.console.push_log("cancelled");
+                // "cancelled" on its own is a status with no antecedent: the
+                // operator pressed Cancel on SOMETHING, and the screen should say
+                // what, or the next screenshot reads like a lost action rather than
+                // a declined one.
+                self.console.push_log(format!("{what} cancelled"));
             }
             ButtonId::DialogOk => self.submit_dialog(),
             ButtonId::NewAccount => self.open_dialog(DialogKind::NewAccount),
@@ -3850,10 +3916,19 @@ impl TrayApp {
             match update {
                 ClientUpdate::Rows { area, rows } => {
                     self.console.set_rows(area, rows);
+                    // NOT "read N rows in {area}". The status line's prefix already
+                    // names the area - "{area} - {count} rows" - so the third part
+                    // spelled it again and read "accounts - 3 rows - accounts
+                    // area". A status line that repeats itself in three words is a
+                    // status line an operator stops reading.
                     self.console.status = format!(
-                        "read {} rows in {area}",
+                        "read {} {}",
                         self.console.by_area.get(&area).map(|r| r.len()).unwrap_or(0),
-                        area = area.name()
+                        if self.console.by_area.get(&area).map(|r| r.len()).unwrap_or(0) == 1 {
+                            "row".to_string()
+                        } else {
+                            "rows".to_string()
+                        }
                     );
                 }
                 ClientUpdate::Install(fields) => {
@@ -3962,11 +4037,14 @@ impl TrayApp {
             Some(NamedKey::Enter) => self.activate_focused(),
             // Escape closes the dialog, or puts the focus back on the list.
             Some(NamedKey::Escape) => {
-                if self.dialog.take().is_some() {
-                    self.focus = Focus::List;
-                    self.console.push_log("cancelled");
-                } else {
-                    self.focus = Focus::List;
+                // Same fix as the Cancel button's: name the thing that was
+                // cancelled, so the log line is a record and not a shrug.
+                let what = self.dialog.as_ref().map(|d| d.kind.short_title());
+                self.dialog = None;
+                self.focus = Focus::List;
+                if let Some(what) = what {
+                    self.console
+                        .push_log(format!("{what} cancelled"));
                 }
             }
             // The editing keys go to the focused field and nowhere else.
@@ -6324,6 +6402,138 @@ mod tests {
                 "the hint survives, truncated, ahead of everything else: {width}x{height}: {last:?}"
             );
         }
+    }
+
+    /// Wave 11: a list longer than the window says WHICH ROWS ARE ON SCREEN.
+    ///
+    /// "30 rows" against eight visible lines leaves the operator with no evidence
+    /// the other twenty-two exist, and no number for how far into the list they are.
+    /// The range is what closes it - and it must VANISH when the whole list fits, so
+    /// a short list is not padded with "1-3 of 3".
+    #[test]
+    fn the_status_names_the_rows_on_screen_when_the_list_scrolls() {
+        let mut app = test_app();
+        let mut rows = Vec::new();
+        for i in 0..30 {
+            rows.push(Row {
+                id: format!("acct-{i}"),
+                label: format!("user-{i}"),
+                fields: vec![("id".to_string(), format!("acct-{i}"))],
+            });
+        }
+        app.console.set_rows(Area::Accounts, rows);
+        app.console.selected = 0;
+        app.console.status = "read 30 rows".to_string();
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let last = frame.lines.last().expect("the frame has lines");
+        assert!(
+            last.text.contains("showing 1-"),
+            "a scrolling list must say which rows are on screen: {last:?}"
+        );
+        // The whole list is on screen when the area has three rows, so no range.
+        let short = test_app();
+        let frame = ui_frame(&short, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let last = frame.lines.last().expect("the frame has lines");
+        assert!(
+            !last.text.contains("showing"),
+            "a list that fits needs no range: {last:?}"
+        );
+        assert!(last.text.contains("rows"), "{last:?}");
+    }
+
+    /// Wave 11: a cancellation names what was cancelled, and does not clip itself.
+    ///
+    /// The first version of this message read "New account cancelled - nothing was
+    /// changed", which is 41 characters against a 24-character narrow budget and
+    /// came out as "New account cancelled -." - a message that names a thing and
+    /// then cuts its own name off. A live re-run caught it, which is the whole
+    /// argument for the harness.
+    #[test]
+    fn a_cancellation_names_what_it_cancelled_and_survives_a_narrow_window() {
+        let mut app = test_app();
+        app.open_dialog(DialogKind::NewAccount);
+        app.press(ButtonId::DialogCancel);
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let log: Vec<&FrameLine> = frame
+            .lines
+            .iter()
+            .filter(|l| l.column == Column::Bottom)
+            .collect();
+        let words = log
+            .iter()
+            .find(|l| l.text.contains("cancelled"))
+            .expect("the cancellation is in the log");
+        assert!(
+            words.text.contains("New account") && words.text.ends_with("cancelled"),
+            "a cancellation names its dialog: {words:?}"
+        );
+        // The longest title there is, at the narrowest window: it must not be cut
+        // in half, which is what the short_title split exists for.
+        let mut app = test_app();
+        app.open_dialog(DialogKind::SetInstallProvider);
+        app.press(ButtonId::DialogCancel);
+        let frame = ui_frame(&app, 240.0, 300.0);
+        let log: Vec<&FrameLine> = frame
+            .lines
+            .iter()
+            .filter(|l| l.column == Column::Bottom)
+            .collect();
+        let words = log
+            .iter()
+            .find(|l| l.text.contains("cancelled") || l.text.contains("Install"))
+            .expect("the cancellation is in the log");
+        // What MUST survive is the NOUN - which dialog it was - because a
+        // cancellation with no antecedent is the defect this replaced. The verb may
+        // clip at the narrowest width, exactly as the hint does: a 24-character
+        // budget cannot hold "Install provider cancelled", and the operator is
+        // better served by knowing WHAT was cancelled than by knowing it was
+        // cancelled, which the closed box already shows.
+        assert!(
+            words.text.contains("Install provider"),
+            "the cancellation must name its dialog, even truncated: {words:?}"
+        );
+    }
+
+    /// Wave 11: the status line does not restate the area it already names.
+    ///
+    /// It used to read "accounts - 3 rows - accounts area", which is three words
+    /// that say the first three words again. A status line that repeats itself is
+    /// one an operator stops reading.
+    #[test]
+    fn the_status_line_does_not_restate_the_area_it_names() {
+        let mut app = test_app_with(Area::Servers, parse_servers(&serde_json::json!({
+            "active_server_id": "srv-a",
+            "servers": [
+                { "id": "srv-a", "name": "Box A", "url": "http://a:8080", "enabled": true }
+            ]
+        })));
+        app.console.selected = 0;
+        app.console.status = "read 1 row".to_string();
+        for area in Area::ALL {
+            let mut app = test_app_with(area, Vec::new());
+            app.console.status = "read the loopback API".to_string();
+            let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+            let last = frame.lines.last().expect("the frame has lines");
+            let named = format!("{} area", area.name());
+            assert!(
+                !last.text.contains(&named),
+                "the status restates its own area for {area:?}: {last:?}"
+            );
+        }
+    }
+
+    /// Wave 11: the two button labels that read as questions or as nothing.
+    ///
+    /// "[ Edit ]" in the servers area did not say what it edited, and
+    /// "[ Which provider ]" was a question where a button should be an action.
+    #[test]
+    fn button_labels_say_what_they_do() {
+        assert_eq!(ButtonId::EditServer.label(), "[ Edit server ]");
+        assert_eq!(ButtonId::AskProvider.label(), "[ Show provider ]");
+        // And the neighbours are untouched, so this is a rename and not a rewrite.
+        assert_eq!(ButtonId::AddServer.label(), "[ Add server ]");
+        assert_eq!(ButtonId::RemoveServer.label(), "[ Remove server ]");
+        assert_eq!(ButtonId::Refresh.label(), "[ Refresh ]");
     }
 
     /// The bottom band holds the log, newest last, and the status line below it.
