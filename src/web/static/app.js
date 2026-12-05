@@ -6701,8 +6701,17 @@ async function submitPromptText(rawTask, clearInput = false) {
                         // it is NOT "queued - runs next". There was no branch for
                         // this status at all, which is why the chip kept its
                         // queue badge permanently.
+                        //
+                        // The badge is cleared and the WORDS ARE KEPT. An earlier
+                        // draft of this arm also called `removeUserBubble`, a
+                        // helper that was never written, so pressing Enter in
+                        // steer mode threw a ReferenceError, the catch below
+                        // stripped the bubble, and the user's own message
+                        // vanished from the transcript with an internal error
+                        // card in its place. The words are what the user typed;
+                        // they reached the model; they belong on screen. A
+                        // SteeringApplied pill marks them as used.
                         clearUserBubbleQueuedBadge(queuedBubble);
-                        removeUserBubble(queuedBubble);
                     } else if (data.status === 'running' && data.turn_id) {
                         setSessionRunning(true);
                         activeTurnId = Number(data.turn_id);

@@ -623,7 +623,14 @@ impl AgentLoopRunner {
              - `browser_ui` directly supports workspace-relative paths (e.g. `\"index.html\"`) and workspace `file://` URLs via automatic local HTTP serving.\n\
              5. Self-Correction & Resource Efficiency:\n\
              - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified.\n\
-             6. Completion: When the task is accomplished, provide a clear, comprehensive final summary without invoking further tools.{}{}",
+             5a. PARALLEL TOOL CALLS - use them, they are the difference between a fast run and a slow one:\n\
+             - When you need several INDEPENDENT results, emit ALL of those tool calls in ONE response instead of one per turn. Reading ten files, checking five URLs, listing three directories: one message, ten calls.\n\
+             - The runtime executes independent read-only calls in the same turn (see `is_concurrent_safe_tool_call`), so they run concurrently and only cost ONE turn of prompt. A chain of fifty reads issued one at a time re-bills the whole conversation fifty times.\n\
+             - Only what depends on a previous result has to wait: a `write_file` whose content comes from a `read_file` is a later turn. Anything whose arguments you already know can go in this one.\n\
+             6. Completion: When the task is accomplished, provide a clear, comprehensive final summary without invoking further tools.\n\
+             - IF THE TASK NAMES AN OUTPUT FILE, CREATE IT FIRST. The summary is a description of work that is already on disk; it is not a substitute for the file. A task that says \"write `out.json`\" or \"create `report.md`\" is asking for that file, and finishing with only a chat answer means the task is NOT accomplished, no matter how correct the answer is.\n\
+             - Writing the file is the LAST tool call, before the summary. Read it back if the format matters.\n\
+             {}{}",
             self.sandbox.display(),
             host_env_line,
             subagent_note,

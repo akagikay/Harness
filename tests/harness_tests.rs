@@ -10192,6 +10192,76 @@ async fn test_a_trimmed_advertised_schema_is_still_the_whole_tool() {
 /// and left a stale queued bubble that a later upgrade-by-text-match could steal.
 /// The `'steered'` branch closes the same leak from the other end, since the
 /// server answers steer-mode with a status the client had no arm for.
+/// Every callee the steer arm names must be DEFINED, not merely referenced.
+///
+/// The test this one grew from asserted that the `'steered'` arm exists. It
+/// existed, and its only extra statement called `removeUserBubble` - a helper
+/// that was never written. So steer-mode Enter threw a ReferenceError, the catch
+/// below it stripped the optimistic bubble, and the user's own message vanished
+/// with an internal error card in its place. The original test passed the whole
+/// time, because it checked for the arm and not for the thing the arm needed.
+///
+/// A substring assertion can only see that a name appears; it cannot see whether
+/// it appears once (a call with no definition) or twice (a definition and a
+/// call). Counting is the difference, and it is cheap.
+#[tokio::test]
+async fn test_a_steered_send_does_not_call_a_helper_that_does_not_exist() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // The arm under test.
+    let running_branch = js
+        .find("A follow-up sent while a turn is running")
+        .expect("the running branch must carry its own comment");
+    let arm = &js[running_branch..(running_branch + 3600).min(js.len())];
+    assert!(
+        arm.contains("data.status === 'steered'"),
+        "the running branch must handle a steered response: {arm}"
+    );
+
+    // Every function name this arm calls must be declared somewhere in the file.
+    // One occurrence is a call with no definition, which is a crash at runtime
+    // that no substring test can see.
+    for callee in [
+        "clearUserBubbleQueuedBadge",
+        "upgradeUserBubbleTurnId",
+        "renderQueuedPromptsTray",
+    ] {
+        let count = js.matches(callee).count();
+        assert!(
+            count >= 2,
+            "'{callee}' is called but never declared - it would be a \
+             ReferenceError at runtime, and this test exists because exactly \
+             that shipped once ({count} occurrences in app.js)"
+        );
+    }
+
+    // The specific regression: a bubble must not be REMOVED on a steered send.
+    // The words reached the model, so they belong in the transcript.
+    //
+    // The check is for a CALL - `name(` with the paren - because the failure is
+    // documented in a comment in this very file, and a test that matched the bare
+    // word would be tripped by the explanation of the bug it is pinning. A
+    // mention is prose; a call is a crash.
+    assert!(
+        js.matches("removeUserBubble(").count() == 0,
+        "a steered send must keep the user's words in the transcript - removing \
+         them made the message vanish, and the helper it called did not exist"
+    );
+
+    srv.abort();
+}
+
 #[tokio::test]
 async fn test_a_queued_prompt_s_chip_is_linked_to_its_queue_entry() {
     let state = AppState::new(HarnessConfig::default());
