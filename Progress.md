@@ -5053,3 +5053,66 @@ papered over.
 
 GATE STATUS after wave 17: Part B 90/0 green, Part A walked clean. Both halves of the
 release gate are satisfied for 1.5.5.
+
+---
+
+## Wave 20: the honest-accounting pass
+
+The final wave closes the gaps the earlier rounds recorded but did not, and it
+closes them by proving the gap first.
+
+### The gap that mattered
+
+`/api/cost` was already live-verified for hand-typed turns: one real turn
+registered 9,993 prompt tokens and 10,021 total, one session tracked. But an
+automation is a different code path - it drains its own event channel and forwards
+to a live broadcaster - and nothing there fed the ledger.
+
+A successful automation run that spent **10,005 tokens** left `/api/cost` reporting
+an install total of **10,021**, unchanged. Telemetry confirmed the spend was real;
+the money-side said it never happened. An operator asking what the install spent
+was told a number that quietly omitted every automation - and the omission was
+invisible, because the ledger looked healthy for the one path it did cover.
+
+The fix is one `record_cost_event(&run_id, &event)` in the drain loop, at the single
+choke point every automation event already passes through. It is idempotent per
+(session, step), so it cannot double count with the live-turn sink, which these runs
+never reach anyway.
+
+Re-verified live: the same automation shape now spends 10,020 tokens and `/api/cost`
+reports an install total of 10,020. Exactly what was spent, nothing more.
+
+### The structured prune, no longer test-only - and the first attempt was not enough
+
+The first fixture was 17 KB and it "passed": the model answered correctly. But the
+prune threshold is 512 bytes and the read came back 16,458 chars, i.e. the whole
+file. **The prune never fired.** That proved the happy path, not the prune, and
+saying so is the difference between a verification and a decoration.
+
+Rebuilt at 109 KB with the answer at key 401 of 402: the read came back 16,459 chars
+- pruned, with a prune marker - and the model answered
+`GAZELLE-9902 is the answer, buried at key 401 of 402`. Every key survived, the
+answer survived verbatim, the filler did not. That is the prune working on a payload
+large enough to trigger it.
+
+Two things found while building the fixture rather than assumed: the workspace root
+is `<sandbox>\Project`, not `<sandbox>`; and a read-modify-write of `/api/config`
+reproduced the redaction trap for the second time this round, storing
+`__harness_redacted__` as the key and silently dropping `api_base` - the exact shape
+that cost an hour in 1.5.4. The provider was set correctly through
+`POST /api/providers`, one call with a real key, which is what 8F added it for.
+
+### What wave 20 deliberately does NOT close
+
+- **Ledger persistence.** Process-lifetime; a restart starts at zero. A
+  database-schema decision, not this wave's.
+- **Cost enforcement.** The reporting half exists (`HARNESS_COST_BUDGET_USD`,
+  warning at 80%). The enforcing half does not: `enforced: false` is the truth.
+- **The loopback-admin hole.** Its real fix is a design decision about what the
+  tray is - a per-install token handed to the tray in memory only - not another
+  handler guard. Narrowed where narrowing was safe, and recorded as open.
+
+Recorded as open rather than closed because a wave that claims these would be a
+wave that has stopped being honest about what it did.
+
+Committed as `482f597`. Counts: 471 unit (+1), 166 integration (unchanged).
