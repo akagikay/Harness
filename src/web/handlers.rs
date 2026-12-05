@@ -8093,6 +8093,69 @@ pub struct RotateTokenRequest {
     pub token: String,
 }
 
+/// The standing objective, read and written as its own resource.
+///
+/// The goal is a CONFIG field, so it used to be reachable only through
+/// `POST /api/config` - a whole-config snapshot, which is the wrong shape for a
+/// single sentence and the exact shape the redaction trap taught us to avoid - or
+/// through a `/goal` slash command, which needs a model turn to say one word. An
+/// operator who wants to read or change the objective on the machine that holds it
+/// should not have to run an agent to do it. Hence these three.
+#[derive(Deserialize)]
+pub struct SetGoalRequest {
+    /// The objective. Empty clears it.
+    #[serde(default)]
+    pub goal: String,
+}
+
+/// `GET /api/goal` - the standing objective, or nothing when none is set.
+pub async fn get_goal(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let conf = state.config.read().await;
+    let goal = conf.goal.trim().to_string();
+    Json(serde_json::json!({ "goal": goal, "set": !goal.is_empty() }))
+}
+
+/// `POST /api/goal` - set the objective, or clear it with an empty body.
+///
+/// Takes effect on the NEXT TURN, not the next restart: the standing goal is
+/// injected per turn from the live config, so a turn that starts after this returns
+/// sees it immediately. That is what makes it a live control rather than a setting.
+pub async fn set_goal(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<SetGoalRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let goal = payload.goal.trim().to_string();
+    // Bounded, and bounded for the same reason the goal is a config field rather
+    // than a document: a 40,000-word objective is not an objective, and it is
+    // injected into EVERY turn - a long one is a token bill on every turn.
+    const MAX_GOAL_CHARS: usize = 2_000;
+    if goal.chars().count() > MAX_GOAL_CHARS {
+        return Err(ApiError::from((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "A goal is at most {MAX_GOAL_CHARS} characters; this one is {}.",
+                goal.chars().count()
+            ),
+        )));
+    }
+    {
+        let mut conf = state.config.write().await;
+        conf.goal = goal.clone();
+    }
+    state.bump_config_revision().await;
+    state.persist_config().await;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "goal_changed",
+        "",
+        if goal.is_empty() { "cleared" } else { "set" },
+    );
+    Ok(Json(serde_json::json!({ "status": "set", "goal": goal })))
+}
+
+
 #[derive(Deserialize, Default)]
 pub struct UpdatePermissionsRequest {
     /// `safe` | `auto` | `autonomous` | `yolo` | `read_only`

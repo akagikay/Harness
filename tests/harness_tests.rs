@@ -15180,3 +15180,189 @@ async fn test_wave8f_config_change_takes_effect_on_the_next_turn() {
     srv.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
+
+/// Wave 12: the goal is a resource of its own, not a whole-config snapshot.
+///
+/// `/goal` shipped with only one way to set it - a slash command, which needs a model
+/// turn to say one word - and one way to read it, `POST /api/config`'s whole
+/// snapshot. An operator on the machine that holds the objective should not have to
+/// run an agent to change it, and should not have to read the entire config to see it.
+#[tokio::test]
+async fn test_the_goal_is_read_written_and_cleared_as_its_own_resource() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let temp_dir = std::env::temp_dir().join(format!("harness-goal-res-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    // Empty by default, and honestly so.
+    let (status, got) = get_json(&base, "/api/goal", None).await;
+    assert_eq!(status, 200, "{got:?}");
+    assert_eq!(got["goal"], "", "no goal by default");
+    assert_eq!(got["set"], Value::Bool(false));
+
+    // Set it, in one call, with one sentence.
+    let (status, set) = post_json(
+        &base,
+        "/api/goal",
+        None,
+        json!({"goal": "reach wave 20 with every fix verified live"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{set:?}");
+    assert_eq!(set["goal"], "reach wave 20 with every fix verified live");
+
+    // Read it back.
+    let (status, got) = get_json(&base, "/api/goal", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(got["goal"], "reach wave 20 with every fix verified live");
+    assert_eq!(got["set"], Value::Bool(true));
+
+    // It is on the LIVE config, so the next turn sees it - the whole point of it
+    // being a route rather than a file.
+    let (status, me) = get_json(&base, "/api/config", None).await;
+    assert_eq!(status, 200, "{me:?}");
+    assert_eq!(
+        me["goal"], "reach wave 20 with every fix verified live",
+        "the goal must be on the config the turns read, not in a row of its own"
+    );
+
+    // Clear it with an empty body.
+    let (status, cleared) = post_json(&base, "/api/goal", None, json!({"goal": ""})).await;
+    assert_eq!(status, 200, "{cleared:?}");
+    let (status, got) = get_json(&base, "/api/goal", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(got["goal"], "", "an empty goal clears it");
+    assert_eq!(got["set"], Value::Bool(false));
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Wave 12: a goal is bounded, because it is injected into EVERY turn.
+///
+/// A 40,000-word objective is not an objective, and it is not free: every turn pays
+/// for it in prompt tokens. So the route refuses one rather than storing it.
+#[tokio::test]
+async fn test_a_goal_longer_than_the_bound_is_refused() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let temp_dir = std::env::temp_dir().join(format!("harness-goal-long-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    let huge = "x".repeat(3_000);
+    let (status, refused) = post_json(&base, "/api/goal", None, json!({"goal": huge})).await;
+    assert_eq!(status, 400, "a goal is bounded: {refused:?}");
+    assert!(
+        refused["error"].as_str().unwrap_or("").contains("at most"),
+        "{refused:?}"
+    );
+    // And nothing was stored, so a refused goal is a goal that does not exist.
+    let (status, got) = get_json(&base, "/api/goal", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(got["set"], Value::Bool(false), "a refused goal must not persist");
+
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// Wave 12: writing the goal is ManageSettings, so a Viewer may read it and may not
+/// redirect the agent. Reading is a View.
+#[tokio::test]
+async fn test_the_goal_route_is_gated_at_manage_settings_on_a_write() {
+    let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
+    let temp_dir = std::env::temp_dir().join(format!("harness-goal-gate-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let mut state = AppState::new(cfg);
+    state.db = Some(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{}", addr);
+
+    // An admin, and a viewer under it.
+    let (status, created) = post_json(
+        &base,
+        "/api/auth/setup",
+        None,
+        json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let admin_token = created["token"].as_str().unwrap().to_string();
+    let (_, viewer) = post_json(
+        &base,
+        "/api/accounts",
+        Some(&admin_token),
+        json!({"username": "viewer", "password": "viewer-pass-123", "role": "viewer"}),
+    )
+    .await;
+    let viewer_id = viewer["account"]["id"].as_str().unwrap().to_string();
+    let key = format!("vk-{}", std::process::id());
+    let (_, minted) = post_json(
+        &base,
+        "/api/auth/keys",
+        Some(&admin_token),
+        json!({"name": key, "capabilities": ["view", "run_agent"]}),
+    )
+    .await;
+    let viewer_token = minted["key"].as_str().unwrap().to_string();
+
+    // The admin sets it.
+    let (status, set) = post_json(
+        &base,
+        "/api/goal",
+        Some(&admin_token),
+        json!({"goal": "the admin's objective"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{set:?}");
+
+    // A viewer READS it - it is one sentence about what the install is for.
+    let (status, got) = get_json(&base, "/api/goal", Some(&viewer_token)).await;
+    assert_eq!(status, 200, "a viewer may read the goal: {got:?}");
+    assert_eq!(got["goal"], "the admin's objective");
+
+    // ...and may NOT write it.
+    let (status, refused) = post_json(
+        &base,
+        "/api/goal",
+        Some(&viewer_token),
+        json!({"goal": "a viewer's redirect"}),
+    )
+    .await;
+    assert_eq!(status, 403, "a viewer must not redirect the agent: {refused:?}");
+    let (status, got) = get_json(&base, "/api/goal", Some(&viewer_token)).await;
+    assert_eq!(got["goal"], "the admin's objective", "the refused write stored nothing");
+
+    let _ = post_json(
+        &base,
+        &format!("/api/accounts/{}", viewer_id),
+        Some(&admin_token),
+        json!({"action": "delete"}),
+    )
+    .await;
+    srv.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}

@@ -559,6 +559,12 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // provider is the same class of act as choosing one: it decides where
         // the user's data goes next. An Operator or a Viewer may not do it.
         "/api/providers" => Some(if read { View } else { ManageSettings }),
+        // The standing objective (wave 12). Reading it is a View: it is one
+        // sentence about what this install is for, and a Viewer may see it.
+        // Writing it is ManageSettings, because the goal changes what the AGENT
+        // does on every turn - the same class of act as choosing a provider, and
+        // not something a Viewer or an Operator should be able to redirect.
+        "/api/goal" => Some(if read { View } else { ManageSettings }),
         "/api/models/remote" => Some(ManageSettings),
         "/api/automations" if !read => Some(ManageAutomations),
         // `/api/automation/logs` (singular) is deliberately NOT here: it is a
@@ -1315,6 +1321,12 @@ mod capability_tests {
         // with tool creation rather than with running an agent.
         assert_eq!(get("/api/subagents"), Some(Capability::View));
         assert_eq!(post("/api/subagents"), Some(Capability::ManageTools));
+
+        // The standing objective (wave 12): reading is a View - it is one sentence
+        // about what this install is for - and writing is ManageSettings, because
+        // it changes what the AGENT does on every turn.
+        assert_eq!(get("/api/goal"), Some(Capability::View));
+        assert_eq!(post("/api/goal"), Some(Capability::ManageSettings));
         assert_eq!(
             route_capability(&axum::http::Method::DELETE, "/api/subagents/research"),
             Some(Capability::ManageTools)

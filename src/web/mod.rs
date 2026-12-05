@@ -222,6 +222,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/providers/:id",
             get(handlers::get_provider).delete(handlers::delete_provider),
         )
+        // The standing objective, read and written on its own (wave 12).
+        //
+        // It is ONE sentence in the config and it is injected into every turn, so
+        // it gets its own resource rather than hiding in a whole-config snapshot -
+        // the same reasoning the provider routes follow.
+        .route("/api/goal", get(handlers::get_goal).post(handlers::set_goal))
         // Subagent DEFINITIONS (wave 8F) - not the live subagents of a session,
         // which live under `/api/sessions/:id/subagents/...`. Persisted in
         // `HarnessConfig.orchestrator.subagent_profiles`, which is the store
