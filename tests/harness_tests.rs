@@ -10068,6 +10068,97 @@ async fn test_queued_followup_keeps_a_badged_bubble_in_the_running_path() {
     srv.abort();
 }
 
+/// A queued prompt's inline chip must be linked to its queue entry, so a tray
+/// action can retire it.
+///
+/// The queued prompt renders in two places on purpose - the inline chip is the
+/// transcript's record and the tray is the management surface - so this is NOT a
+/// "remove the duplicate" test. What it pins is the linkage that was missing:
+/// without a queue id on the chip, removing or steering a prompt in the tray left
+/// the chip badged "Queued - runs next" forever, over words that will never run,
+/// and left a stale queued bubble that a later upgrade-by-text-match could steal.
+/// The `'steered'` branch closes the same leak from the other end, since the
+/// server answers steer-mode with a status the client had no arm for.
+#[tokio::test]
+async fn test_a_queued_prompt_s_chip_is_linked_to_its_queue_entry() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    let js = client
+        .get(format!("{base}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. The chip carries the queue id the server hands back, so tray actions can
+    //    find it.
+    let running_branch = js
+        .find("A follow-up sent while a turn is running")
+        .expect("the running branch must carry its own comment");
+    let body = &js[running_branch..(running_branch + 3200).min(js.len())];
+    assert!(
+        body.contains("queuedBubble.dataset.queueId = data.queue_id"),
+        "the running branch must stamp the bubble with the queue id, or the tray cannot retire the chip: {body}"
+    );
+
+    // 2. Steer-mode is answered by the server, and the client must have an arm
+    //    for it instead of leaving the queue badge on a message that left the
+    //    queue to become a steer injection.
+    assert!(
+        body.contains("data.status === 'steered'"),
+        "the running branch must handle a steered response, not just queued/running: {body}"
+    );
+
+    // 3. The lookup and the retirement helper exist, and are used by BOTH tray
+    //    actions - remove (the prompt never runs, so the bubble goes) and steer
+    //    (the words still reach the model, so the bubble stays).
+    let helpers = js
+        .find("function findQueuedBubble(queueId)")
+        .expect("a lookup by queue id must exist");
+    let helper_body = &js[helpers..(helpers + 1200).min(js.len())];
+    assert!(
+        helper_body.contains("data-queue-id"),
+        "the lookup must match on the queue id, not only on the first badged bubble: {helper_body}"
+    );
+    let retire = js
+        .find("function retireQueuedBubble(queueId, keepBubble)")
+        .expect("a retirer must exist");
+    assert!(
+        js[..retire].contains("clearUserBubbleQueuedBadge"),
+        "retiring must clear the badge; the comment above says why: {js}"
+    );
+
+    for (name, keep) in [
+        ("promoteQueuedPromptToSteer", "true"),
+        ("removeQueuedPrompt", "false"),
+    ] {
+        let at = js
+            .find(&format!("async function {name}(queueId)"))
+            .expect(name);
+        let action_body = &js[at..(at + 900).min(js.len())];
+        assert!(
+            action_body.contains(&format!("retireQueuedBubble(queueId, {keep})")),
+            "{name} must retire the chip (keepBubble={keep}): {action_body}"
+        );
+    }
+
+    // 4. The other surface survives. The chip must NOT be deleted outright, or
+    //    the round-15/17 fix it carries regresses.
+    assert!(
+        js.contains("function markUserBubbleQueued(bubble)"),
+        "the inline chip must still exist; it is the transcript's record of what the user sent: {js}"
+    );
+
+    srv.abort();
+}
+
 /// The raw file mode is what the sidebar's media previews render (`<img>`,
 /// `<audio>`, PDF frames), so it must answer bytes for a real image while
 /// refusing the master key exactly as the JSON mode does.

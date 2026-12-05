@@ -6685,7 +6685,24 @@ async function submitPromptText(rawTask, clearInput = false) {
                     const data = await res.json();
                     if (data.status === 'queued') {
                         queuedPrompts = Array.isArray(data.queue) ? data.queue : queuedPrompts;
+                        // Stamp the bubble with the queue id the server just
+                        // gave us. Without it the chip and the tray row are two
+                        // independent mirrors of the same prompt, so nothing
+                        // done on the tray (Remove, Steer) can find the chip -
+                        // and the chip keeps its "Queued - runs next" badge
+                        // forever for a prompt that will never run.
+                        if (queuedBubble && data.queue_id) {
+                            queuedBubble.dataset.queueId = data.queue_id;
+                        }
                         renderQueuedPromptsTray();
+                    } else if (data.status === 'steered') {
+                        // Steer-mode while a turn is running: the prompt reached
+                        // the model as a steer injection and left the queue, so
+                        // it is NOT "queued - runs next". There was no branch for
+                        // this status at all, which is why the chip kept its
+                        // queue badge permanently.
+                        clearUserBubbleQueuedBadge(queuedBubble);
+                        removeUserBubble(queuedBubble);
                     } else if (data.status === 'running' && data.turn_id) {
                         setSessionRunning(true);
                         activeTurnId = Number(data.turn_id);
@@ -7563,6 +7580,35 @@ function clearUserBubbleQueuedBadge(bubble) {
     if (badge) badge.remove();
 }
 
+/// Find the inline chip belonging to a queue entry, by the queue id stamped on
+/// it when the server answered. Falls back to the single badged bubble for the
+/// case where the id is not on the element (a bubble created before the stamp,
+/// or on a session replayed from history).
+function findQueuedBubble(queueId) {
+    if (!streamContainer) return null;
+    if (queueId) {
+        const byId = streamContainer.querySelector(
+            `.user-msg-bubble[data-queued="1"][data-queue-id="${queueId}"]`
+        );
+        if (byId) return byId;
+    }
+    return streamContainer.querySelector('.user-msg-bubble[data-queued="1"]');
+}
+
+/// Retire the inline chip for a prompt that left the queue.
+///
+/// Remove deletes a prompt that will never run, so its transcript echo must go
+/// with it - otherwise the user is left with a "Queued - runs next" chip over
+/// words that are never going to run. Steer leaves the words on their way to the
+/// model as a steer injection instead, so the chip is cleared there but kept.
+/// `keepBubble` selects between the two.
+function retireQueuedBubble(queueId, keepBubble) {
+    const bubble = findQueuedBubble(queueId);
+    if (!bubble) return;
+    clearUserBubbleQueuedBadge(bubble);
+    if (!keepBubble) bubble.remove();
+}
+
 /// Find the optimistic (not yet turn-id'd) bubble whose text matches, so an
 /// event about this message can upgrade the right element.
 function findOptimisticUserBubble(text) {
@@ -7732,6 +7778,10 @@ async function promoteQueuedPromptToSteer(queueId) {
         if (!res.ok) return;
         const data = await res.json();
         queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
+        // The prompt has left the queue and is on its way to the model as a
+        // steer injection. Its chip must stop claiming "runs next"; the words
+        // themselves stay in the transcript, because they really are being used.
+        retireQueuedBubble(queueId, true);
         renderQueuedPromptsTray();
     } catch (e) {
         console.error('Failed to promote queued prompt to steer', e);
@@ -7747,6 +7797,11 @@ async function removeQueuedPrompt(queueId) {
         if (!res.ok) return;
         const data = await res.json();
         queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
+        // This prompt will never run and never becomes a turn, so its inline
+        // chip goes too. Leaving it behind is the bug: a "Queued - runs next"
+        // badge over words nobody will ever act on, and worse, a stale
+        // data-queued bubble that a later upgrade-by-text-match can steal.
+        retireQueuedBubble(queueId, false);
         renderQueuedPromptsTray();
     } catch (e) {
         console.error('Failed to remove queued prompt', e);
