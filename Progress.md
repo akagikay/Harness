@@ -4580,3 +4580,55 @@ re-point refused with a 409 leaving the stored base untouched, and the subagent
 definition and the provider both present after a kill-and-restart.
 
 Counts: 444 unit (+2) and 160 integration (+7). Committed as `58986f2`.
+
+---
+
+## Wave 10: a flaky test that measured the scheduler, and a panic that could not happen
+
+Both of these were held out of earlier waves because each sat in a file another
+agent owned at the time. Neither is glamorous. Both are the kind that cost an
+afternoon, which is why they were worth the wait.
+
+### The flaky test was measuring the wrong thing
+
+`test_login_locks_out_after_repeated_failures` asserted, on its third attempt, that
+a wrong password must be a 401 "not a lockout this early". That is true only if the
+counter was empty when the test got there - and `login_throttle` is a
+PROCESS-GLOBAL counter keyed on the username, shared by every test in
+`harness_tests.rs`.
+
+`test_account_bootstrap_then_the_access_matrix` also posts a wrong password as
+`admin`. So the question this test was really answering was "has that other test
+run yet?", which is a question about thread scheduling. On a quiet run it passes; on
+a loaded one it fails, for a reason that has nothing to do with the lockout logic.
+
+The collision ran the other way too: thirteen failures from this test could lock out
+`admin` under the other one and fail ITS 401 assertion. So isolating one protects
+both, and the fix is a unique username per run - the same shape the owner-code and
+reference-token throttle tests already use, because a shared global needs a distinct
+key per test.
+
+Measured, not argued: 12 consecutive runs of the test alone, and 8 full-suite passes
+at `--test-threads=16`, where the interleaving is at its worst. 20/20 green.
+
+### The panic that could not happen
+
+`block_on` panicked with "wgpu request futures resolve immediately", on the
+reasoning that the million-poll bound was therefore unreachable. A panic on that
+thread is bounded by nothing: the tray runs on the process's only other thread
+alongside the tokio runtime, so taking it down takes the server with it. The one
+code path that "cannot happen" is the one that turned a slow adapter into a dead
+process.
+
+It returns `Err` now, and both callers already held the graceful answer - a missing
+adapter or device becomes an `Err(String)` in `surface_setup`, which
+`open_console` answers with a log line and a window that draws nothing, which is
+strictly better than no harness at all. A request that never resolves is the same
+fact as one that failed, and it now reaches the same place.
+
+Two tests, and they are about the discriminator rather than about wgpu: a `pending()`
+future produces `Err` naming the bound it hit, and a `ready()` future still returns
+its value unwrapped, because the `Result` that replaced the bare return is a wrapper
+and not a change to the success path.
+
+Counts: 452 unit (+2), 160 integration (unchanged). Committed as `8a27ad8`.
