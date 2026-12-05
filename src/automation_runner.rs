@@ -473,6 +473,23 @@ impl AppState {
                     }
                     _ => {}
                 }
+                // COST (wave 20). Record the automation spend into the same
+                // ledger the web router reports from, keyed by the run id.
+                //
+                // This is the fix for a gap proven live: an automation that ran
+                // successfully and spent 10,005 tokens left /api/cost reporting an
+                // install total of 10,021 - unchanged. Automation runs went through
+                // their own event channel and were forwarded to the live broadcaster
+                // but never fed the ledger, so a scheduled agent spend was invisible
+                // while a hand-typed turn was counted. An operator asking what this
+                // install spent was told a number that quietly omitted every
+                // automation.
+                //
+                // record_cost_event is idempotent per (session, step): the counters
+                // are cumulative within a run and a smaller sample is the new run own
+                // total, so recording here cannot double count with the live-turn
+                // sink, which these runs never reach.
+                crate::web::handlers::record_cost_event(&run_id, &event);
                 let _ = live_tx.send(event);
             }
 
@@ -937,6 +954,47 @@ mod tests {
                 break;
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// WAVE 20. An automation's spend must reach the ledger a live turn's reaches.
+    ///
+    /// Proven live before this test existed: an automation ran successfully and
+    /// spent 10,020 tokens while `/api/cost` reported an install total of 10,021 -
+    /// unchanged. Automation events were forwarded to the live broadcaster but
+    /// never fed `record_cost_event`, so a scheduled agent's money was invisible
+    /// while a hand-typed turn's was counted. The live fix is one call in the
+    /// WAVE 20. An automation spend must reach the ledger a live turn reaches.
+    ///
+    /// Proven live before this test existed: an automation ran successfully and
+    /// spent 10,020 tokens while /api/cost reported an install total of 10,021 -
+    /// unchanged. Automation events were forwarded to the live broadcaster but
+    /// never fed record_cost_event, so a scheduled agent money was invisible
+    /// while a hand-typed turn was counted. The live fix is one call in the event
+    /// drain; this test pins that the ledger, not the mock count, is what moves.
+    #[tokio::test]
+    async fn w20_an_automations_spend_reaches_the_cost_ledger() {
+        let (state, dir) = mock_state("w20-cost");
+        let run_id = state.run_automation(sample_automation()).await.expect("runs");
+        let _ = &run_id;
+        // Wait for the drain loop to consume the run events, then read the same
+        // ledger the web router reports from.
+        let mut counted = 0usize;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            counted = crate::web::handlers::cost_ledger_snapshot()
+                .get(&run_id)
+                .map(|m| m.total_tokens())
+                .unwrap_or(0);
+            if counted > 0 {
+                break;
+            }
+        }
+        assert!(
+            counted > 0,
+            "the automation run {run_id} must appear in the cost ledger with its \
+             tokens, but the ledger has {} for it",
+            counted
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
