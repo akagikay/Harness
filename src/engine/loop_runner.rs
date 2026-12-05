@@ -33,6 +33,30 @@ fn is_harness_system_prompt(content: &str) -> bool {
     PREFIXES.iter().any(|p| content.starts_with(p))
 }
 
+/// A stable 64-bit fingerprint (FNV-1a) of the given bytes.
+///
+/// Used by the `HARNESS_PREFIX_PROBE` diagnostic to compare request
+/// prefixes across turns without emitting the conversation itself.
+/// FNV-1a is hand-rolled because it is stable across Rust versions and
+/// processes - unlike `DefaultHasher`, whose algorithm is free to change.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// A deterministic fingerprint of one conversation message: its role and
+/// the FNV-1a of its canonical serialization. Two requests that share a
+/// prefix share these fingerprints exactly, message for message - which
+/// is what makes a moved or rewritten message visible across turns.
+fn message_fingerprint(msg: &crate::engine::context::ChatMessage) -> String {
+    let canonical = serde_json::to_string(msg).unwrap_or_default();
+    format!("{}:{:016x}", msg.role, fnv1a64(canonical.as_bytes()))
+}
+
 /// Best-effort human message from a caught panic payload.
 fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -647,6 +671,15 @@ impl AgentLoopRunner {
         event_tx: mpsc::Sender<HarnessEvent>,
     ) -> Result<(String, Vec<ChatMessage>), String> {
         let start_time = Instant::now();
+        // The operator's prompt-cache audit. With HARNESS_PREFIX_PROBE set,
+        // every model request prints a fingerprint of its message prefix
+        // (system message, tool schema, and one fingerprint per message),
+        // so prompt-cache stability can be checked byte-for-byte across
+        // turns without emitting the conversation. Off by default; when
+        // off, the only cost is this one env lookup per turn.
+        let prefix_probe = std::env::var("HARNESS_PREFIX_PROBE")
+            .map(|v| !v.trim().is_empty() && v.trim() != "0")
+            .unwrap_or(false);
         let mut total_tool_calls = 0;
         let mut total_tokens = 0;
         let mut swarm_exit_nudges = 0usize;
@@ -846,6 +879,32 @@ impl AgentLoopRunner {
                         reason: "auto_threshold".into(),
                     })
                     .await;
+            }
+
+            if prefix_probe {
+                // The exact request prefix, as fingerprints. Across turns of
+                // one session the `sys` and `tools` fields must never move,
+                // and each request's `fps` must be a strict extension of the
+                // previous request's - that extension IS the prompt-cache hit.
+                let sys_fp = context
+                    .messages
+                    .first()
+                    .map(message_fingerprint)
+                    .unwrap_or_else(|| "none".to_string());
+                let tools_fp =
+                    format!("{:016x}", fnv1a64(tools_schema.to_string().as_bytes()));
+                let fps: Vec<String> =
+                    context.messages.iter().map(message_fingerprint).collect();
+                eprintln!(
+                    "[PREFIX-PROBE] step={} msgs={} conv_est={} schema_tokens={} sys={} tools={} fps={}",
+                    step,
+                    context.messages.len(),
+                    context.estimate_tokens(),
+                    tools_schema_tokens,
+                    sys_fp,
+                    tools_fp,
+                    fps.join(",")
+                );
             }
 
             // Stream turn from model (with 1 transient retry) or handle user stop cancellation
@@ -1771,4 +1830,194 @@ fn extract_browser_snapshot(raw_output: &str, args: &serde_json::Value) -> Optio
         console_errors,
         dom_summary,
     })
+}
+
+#[cfg(test)]
+mod prefix_stability_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    /// A model that records every request it receives and answers with a
+    /// fixed final text. No tool calls, so each turn is exactly one model
+    /// call and the recorded list is exactly what went on the wire.
+    struct RecordingModel {
+        calls: std::sync::Mutex<Vec<(Vec<ChatMessage>, serde_json::Value)>>,
+        answer: String,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for RecordingModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((messages.to_vec(), tools.clone()));
+            Ok(ModelTurnResult {
+                content: Some(self.answer.clone()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 8,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+            })
+        }
+    }
+
+    /// The canonical wire identity of one message. Two messages with equal
+    /// canonical strings are byte-identical to a provider.
+    fn canonical(m: &ChatMessage) -> String {
+        serde_json::to_string(m).expect("ChatMessage serializes")
+    }
+
+    /// Drive consecutive turns through the REAL state + runner path - the
+    /// same `begin_turn_with_command` -> `AgentLoopRunner` -> `save_llm_messages`
+    /// chain the web handler uses - and return the model that saw every
+    /// request. A goal is set, so the standing-goal injection is exercised
+    /// on every turn; the auto skill router is off, so the only injected
+    /// content is the goal and the turn's own prompt.
+    async fn drive_turns(session_id: &str, prompts: &[&str]) -> Arc<RecordingModel> {
+        let mut cfg = HarnessConfig::default();
+        // A private, empty sandbox: the skills snippet scans it, and the
+        // test must not depend on (or race with) whatever is in the repo
+        // or in another test's temp folder.
+        cfg.sandbox_root = std::env::temp_dir().join(format!("harness_prefix_{}", session_id));
+        cfg.goal = "keep the prompt prefix stable".to_string();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        state
+            .create_session_with_options(
+                session_id.to_string(),
+                "prefix".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let model = Arc::new(RecordingModel {
+            calls: std::sync::Mutex::new(Vec::new()),
+            answer: "ack".to_string(),
+        });
+
+        for prompt in prompts {
+            let (_turn, prior, steer) = state
+                .begin_turn_with_command(session_id, prompt, None, None)
+                .await
+                .expect("turn starts");
+            let (tx, _rx) = mpsc::channel(64);
+            let runner = AgentLoopRunner::new(
+                session_id.to_string(),
+                prompt.to_string(),
+                cfg.clone(),
+                registry.clone(),
+                model.clone(),
+                Some(state.clone()),
+            )
+            .with_prior_messages(prior)
+            .with_steer_inbox(steer);
+            let (_answer, msgs) = runner
+                .run_with_messages(tx)
+                .await
+                .expect("turn completes");
+            state.save_llm_messages(session_id, msgs).await;
+        }
+        model
+    }
+
+    /// Wave 8H, item 1: the prompt prefix must not move between turns.
+    ///
+    /// Every request after the first must be a strict extension of the
+    /// previous one - the same messages, byte for byte, in the same order,
+    /// with only new messages appended AFTER them. That extension is what
+    /// a provider's prompt cache can hit; one reordered or rewritten
+    /// message throws the whole discount away for every later turn. The
+    /// tool schema rides every request and must not move either.
+    #[tokio::test]
+    async fn the_request_prefix_is_identical_across_consecutive_turns() {
+        let model =
+            drive_turns("ses_prefix_ext", &["first message", "second message", "third message"])
+                .await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "one model call per turn");
+        let req1 = &calls[0].0;
+        let req2 = &calls[1].0;
+        let req3 = &calls[2].0;
+
+        // The system message never moves and never changes.
+        assert_eq!(req1[0].role, "system");
+        assert_eq!(canonical(&req1[0]), canonical(&req2[0]));
+        assert_eq!(canonical(&req1[0]), canonical(&req3[0]));
+
+        // Request 2 extends request 1; request 3 extends request 2.
+        assert!(req2.len() > req1.len(), "turn 2 must add messages");
+        for (i, m1) in req1.iter().enumerate() {
+            assert_eq!(
+                canonical(m1),
+                canonical(&req2[i]),
+                "message {} moved or changed between turn 1 and turn 2",
+                i
+            );
+        }
+        for (i, m2) in req2.iter().enumerate() {
+            assert_eq!(
+                canonical(m2),
+                canonical(&req3[i]),
+                "message {} moved or changed between turn 2 and turn 3",
+                i
+            );
+        }
+
+        // The tool schema rides every request unchanged.
+        let schema1 = calls[0].1.to_string();
+        assert_eq!(schema1, calls[1].1.to_string(), "the tool schema moved between turns");
+        assert_eq!(schema1, calls[2].1.to_string(), "the tool schema moved between turns");
+    }
+
+    /// The standing goal is re-injected every turn, and its position is
+    /// the one thing that could silently break the prefix: a goal that
+    /// lands at a different depth each turn pushes every later message
+    /// out of the cached range. It must ALWAYS land directly before the
+    /// turn's own user message - appended after everything already in the
+    /// history - and every earlier goal injection must stay exactly where
+    /// it was, byte-identical.
+    #[tokio::test]
+    async fn the_standing_goal_lands_directly_before_each_turns_user_message() {
+        let model = drive_turns("ses_goal_pos", &["alpha", "beta", "gamma"]).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (turn, (req, _tools)) in calls.iter().enumerate() {
+            let n = req.len();
+            assert!(n >= 2, "turn {} needs at least two messages", turn + 1);
+            assert_eq!(
+                req[n - 1].role, "user",
+                "turn {}: the turn's own prompt must be the last message",
+                turn + 1
+            );
+            let penult = req[n - 2].content.as_deref().unwrap_or("");
+            assert!(
+                penult.starts_with("[STANDING GOAL]")
+                    && penult.contains("keep the prompt prefix stable"),
+                "turn {}: the goal must sit directly before the user message, got: {:?}",
+                turn + 1,
+                penult
+            );
+        }
+        // The goal injected on turn 1 is still at the same depth on turn
+        // 3, byte-identical: later turns append, they never rewrite.
+        assert_eq!(
+            canonical(&calls[0].0[1]),
+            canonical(&calls[2].0[1]),
+            "an earlier goal injection moved or changed"
+        );
+    }
 }

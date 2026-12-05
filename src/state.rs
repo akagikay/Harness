@@ -4040,3 +4040,118 @@ mod auto_skill_router_tests {
             .unwrap_or(true)));
     }
 }
+
+#[cfg(test)]
+mod subagent_definition_sync_tests {
+    use super::*;
+
+    fn profile(id: &str, system_prompt: &str) -> crate::config::SubagentProfileConfig {
+        crate::config::SubagentProfileConfig {
+            id: id.to_string(),
+            name: format!("{} name", id),
+            description: format!("{} description", id),
+            system_prompt: system_prompt.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Wave 8H, item 4: `sync_subagent_definitions_into_board` runs on EVERY
+    /// turn, including queued-prompt drains. When nothing changed it must be
+    /// a true no-op on the board: same tags, same values, and `created_at`
+    /// unmoved. Wave 14 proved `create_or_update_specialist` skips unchanged
+    /// rows; this proves it at the sync level, against the board the turn
+    /// path actually reads.
+    #[tokio::test]
+    async fn syncing_unchanged_definitions_changes_nothing_on_the_board() {
+        let mut cfg = HarnessConfig::default();
+        cfg.orchestrator.subagent_profiles.clear();
+        cfg.orchestrator
+            .subagent_profiles
+            .push(profile("scout", "Report what you see."));
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_sync_noop".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "sync".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        let first = state
+            .sync_subagent_definitions_into_board(&session_id)
+            .await;
+        let board = state
+            .get_session_swarm(&session_id)
+            .await
+            .expect("board exists after the first sync");
+        let before = board.list_specialists().await;
+        let second = state
+            .sync_subagent_definitions_into_board(&session_id)
+            .await;
+        let after = board.list_specialists().await;
+
+        assert_eq!(first, 1, "one definition with instructions was mirrored");
+        assert_eq!(second, 1, "the second sync mirrors the same one");
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.len(), 1);
+        let (b, a) = (&before[0], &after[0]);
+        assert_eq!(b.id, a.id);
+        assert_eq!(b.name, a.name);
+        assert_eq!(b.specialty, a.specialty);
+        assert_eq!(b.default_read_only, a.default_read_only);
+        assert_eq!(
+            b.created_at, a.created_at,
+            "an unchanged sync must not move created_at"
+        );
+    }
+
+    /// The positive control: the no-op above is not "the sync does nothing,
+    /// ever". A definition whose instructions changed must be mirrored on
+    /// the next sync.
+    #[tokio::test]
+    async fn a_changed_definition_is_mirrored_on_the_next_sync() {
+        let mut cfg = HarnessConfig::default();
+        cfg.orchestrator.subagent_profiles.clear();
+        cfg.orchestrator
+            .subagent_profiles
+            .push(profile("scout", "Report what you see."));
+        let state = crate::state::AppState::new(cfg.clone());
+        let session_id = "ses_sync_change".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "sync".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        state
+            .sync_subagent_definitions_into_board(&session_id)
+            .await;
+        {
+            let mut live = state.config.write().await;
+            live.orchestrator.subagent_profiles[0].system_prompt =
+                "Report what you see, and cite paths.".to_string();
+        }
+        state
+            .sync_subagent_definitions_into_board(&session_id)
+            .await;
+        let board = state
+            .get_session_swarm(&session_id)
+            .await
+            .expect("board exists");
+        let spec = board
+            .get_specialist("scout")
+            .await
+            .expect("specialist mirrored");
+        assert_eq!(spec.specialty, "Report what you see, and cite paths.");
+    }
+}
