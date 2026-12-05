@@ -89,6 +89,19 @@ tokens climbed 10,939 → 22,587 → 34,321 → 46,195 with no progress.
 - **Report total AND uncached prompt tokens.** The provider discounts a stable
   prefix, so a client that re-sends a big prefix can look wasteful on one
   number and fine on the other. Reporting only one hides a 4× regression.
+- **The two clients report prompt tokens on different bases, and the first
+  version of this benchmark compared them as if they were the same.** The
+  harness's `prompt_tokens` is the API's `usage.prompt_tokens` — the *total* for
+  the request, cached part included. opencode's `step_finish.tokens.input` is the
+  prompt *without* the cached part. Proof from the captured events: one step
+  reported `input=3,731` alongside `cache.read=4,336`, and cached cannot exceed
+  total. The consequence was that opencode's column was already net of cache,
+  while the harness's still included it — so the harness's deficit was
+  overstated on "total prompt tokens", and the "uncached = prompt − cached"
+  line then subtracted the cache a second time, understating opencode. `report.mjs`
+  now normalises both: `total` = billed for the whole request, `uncached` = billed
+  at full rate. The corrected gap is 3.4× total but only 1.18× uncached, and the
+  harness's cache hit rate (74%) is *better* than opencode's (24%).
 - **opencode's `cache.read` is a running total.** Observed 4336, 4336, 8672, 8672
   while per-step `input` fell to 67. Summing it double-counts; the session
   figure is the last step's value.
@@ -111,17 +124,42 @@ tokens climbed 10,939 → 22,587 → 34,321 → 46,195 with no progress.
 
 ## Results: 16 tasks × 2 clients (full run)
 
-See `Progress.md` for the narrative. The measured A/B:
+See `Progress.md` for the narrative. The measured A/B, with the two clients
+normalised onto the same basis (see "Known measurement traps"):
 
 | metric | harness | opencode | delta |
 |---|---|---|---|
-| pass rate | 15/16 | 16/16 | −1 |
-| wall (s) | 30.0 | 27.2 | +10% |
-| prompt tokens | 91,953 | 23,008 | **+300% (4.0×)** |
-| completion tokens | 1,654 | 728 | +127% |
-| uncached prompt tokens | 26,371 | 15,420 | **+71%** |
-| cache hit % | 71% | 33% | |
-| final context tokens | 6,061 | not exposed | |
+| pass rate | 16/16 | 16/16 | equal |
+| wall (s) | 28.2 | 25.9 | +9% |
+| **total prompt tokens** | **104,882** | **30,438** | **+245% (3.4×)** |
+| **uncached prompt tokens** | **27,376** | **23,121** | **+18%** |
+| completion tokens | 1,819 | 736 | +147% |
+| cache hit % | **74%** | 24% | |
+| steps | 7.2 | 6.2 | +16% |
+
+The headline is NOT "the harness burns 4× the tokens". The per-request prompt is
+3.4× larger, but that extra prefix is stable, so the provider caches it: the
+harness lands a 74% cache hit against opencode's 24%, and the tokens actually
+billed at full rate are within 18%. The gap that remains on the billed number is
+small.
+
+The largest remaining gap is **completion tokens (2.5×)**, not prompt tokens —
+which is where the next wave should look, and is the opposite of where the
+un-normalised numbers pointed.
+
+## The two defects this round found and fixed
+
+**Files written through the shell got a UTF-8 BOM.** Two of 16 tasks failed for
+one reason while the agent's answer was correct in both: `shell-json-aggregate`
+wrote byte-perfect JSON that `json.loads` refuses ("Unexpected UTF-8 BOM"), and
+`shell-csv-total` wrote the exactly right total arriving as `\ufeff197709.59`.
+`write_file` was never called; the `bash` tool runs PowerShell 5.1, whose
+`Out-File`/`Set-Content` prepend a BOM. Fixed in `d4bddf3` by telling the agent
+the truth, and re-measured: both tasks now pass with no BOM in the bytes.
+
+**A queued prompt's inline chip has no lifecycle.** It is *not* a duplicate
+(both surfaces are by design), but removing or steering a prompt in the tray
+leaves the chip badged "Queued - runs next" forever. Recorded, not yet fixed.
 
 ## Task families
 

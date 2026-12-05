@@ -10,6 +10,25 @@
 import fs from "node:fs";
 import path from "node:path";
 
+// The two clients do NOT report the same thing, and the first version of this
+// report silently compared unlike quantities.
+//
+//   harness   prompt_tokens = the API's usage.prompt_tokens, i.e. the TOTAL for
+//             that request, cached part included. cached_tokens is reported
+//             separately.
+//   opencode  step_finish.tokens.input is the request's prompt WITHOUT the
+//             cached part. Proof: one step reported input=3,731 together with
+//             cache.read=4,336, and cached cannot exceed total.
+//
+// So opencode's "prompt tokens" was already net of cache, and the previous
+// "uncached = prompt - cached" line then subtracted the cache a SECOND time,
+// understating opencode. Meanwhile the harness's figure still included cache,
+// which overstated the gap against it.
+//
+// Both are normalised here:
+//   total    = what the provider billed for the whole request
+//   uncached = the part the provider charged at full rate
+
 import { BENCH, RUNS } from "../paths.mjs";
 const file = process.argv[2] || path.join(RUNS, "summary.json");
 const rows = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -18,15 +37,27 @@ const ok = (r) => r && !r.error;
 const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
 const pct = (n, d) => (d ? (100 * n) / d : 0);
 
+function norm(r) {
+  // total and uncached, on the same basis for both clients.
+  if (r.client === "opencode") {
+    const uncached = r.prompt_tokens || 0;            // tokens.input excludes cache
+    const total = uncached + (r.cached_tokens || 0); // + the cumulative cache.read
+    return { total, uncached, cached: r.cached_tokens || 0 };
+  }
+  const total = r.prompt_tokens || 0;                 // includes the cached part
+  const nearestCached = Math.min(total, r.cached_tokens || 0);
+  return { total, uncached: Math.max(0, total - nearestCached), cached: nearestCached };
+}
+
 function agg(client, family) {
   const rs = rows.filter((r) => r.client === client && ok(r) && (!family || r.family === family));
   const errs = rows.filter((r) => r.client === client && r.error && (!family || r.family === family));
-  const pt = rs.map((r) => r.prompt_tokens || 0);
+  const n = rs.map(norm);
   const ct = rs.map((r) => r.completion_tokens || 0);
-  const cached = rs.map((r) => r.cached_tokens || 0);
-  const uncached = pt.map((p, i) => Math.max(0, p - cached[i]));
   const graded = rs.filter((r) => r.verdict);
   const passed = graded.filter((r) => r.verdict.pass);
+  const cachedSum = n.reduce((a, b) => a + b.cached, 0);
+  const totalSum = n.reduce((a, b) => a + b.total, 0);
   return {
     n: rs.length,
     errors: errs.length,
@@ -37,11 +68,11 @@ function agg(client, family) {
     steps: mean(rs.map((r) => r.steps || 0)),
     tools: mean(rs.map((r) => r.tool_calls || 0)),
     perms: mean(rs.map((r) => r.permission_prompts || 0)),
-    pt: mean(pt),
+    pt: mean(n.map((x) => x.total)),
     ct: mean(ct),
-    cached: mean(cached),
-    uncached: mean(uncached),
-    cache_pct: pct(cached.reduce((a, b) => a + b, 0), pt.reduce((a, b) => a + b, 0)),
+    cached: mean(n.map((x) => x.cached)),
+    uncached: mean(n.map((x) => x.uncached)),
+    cache_pct: pct(cachedSum, totalSum),
     ctx: mean(rs.map((r) => r.current_context_tokens || 0).filter((x) => x > 0)),
   };
 }
