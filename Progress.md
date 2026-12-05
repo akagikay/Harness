@@ -4705,3 +4705,64 @@ suffix gone from every area's status, both cancellations naming their dialog, an
 the scenario still 10/10 with exit 0. 456 unit (+4), 160 integration (unchanged).
 
 Committed as `1737778`.
+
+---
+
+## Wave 12: the feature round - the goal is a resource, not a config field
+
+The operator asked for "run rounds of UI / UX / featuire / red team". This is the
+second of those rounds, and it starts from the gap `/goal` shipped with.
+
+`/goal` was built in wave 9 with exactly one way to SET it - a slash command, which
+needs a model turn to say one word - and one way to READ it: `POST /api/config`'s
+whole-config snapshot. An operator on the machine that holds the objective should not
+have to run an agent to change it, and should not have to read the entire config to
+see it.
+
+### The gap
+
+The goal is injected into EVERY turn - that is the whole feature - so it is also read
+by everything, all the time. But there was no way to touch it without either a model
+turn or a full config write. A settings page would have had to do a read-modify-write
+on the entire config to change one sentence, which is the shape that cost an hour of
+live verification last release.
+
+### The fix
+
+Three routes, all `ManageSettings` on a write and `View` on a read:
+
+- `GET /api/goal` - the objective, or `{"goal":"","set":false}` when none is set.
+  Honest about the empty case rather than omitting the field.
+- `POST /api/goal` - set it, or clear it with an empty body.
+- The bound, at 2000 characters: the goal is injected into every turn, so a
+  40,000-word one is a token bill on every turn.
+
+And it takes effect on the NEXT TURN, because the goal is injected per turn from the
+live config - a live control rather than a setting.
+
+### Verified
+
+Real server, real model. Set the goal through HTTP on port 8707 and the next turn -
+a real turn on the real NVIDIA endpoint - answered:
+
+```
+MODEL: reach wave 20 with every fix verified live
+```
+
+not "none is set", which is what the same turn said before the route existed.
+
+Three tests: read/write/clear, the bound (400, and nothing stored), and the gating
+with a real viewer API key that gets 200 on the read and 403 on the write.
+
+### Two of my own defects, both caught by running the suite
+
+A blanket find-and-replace across `tests/harness_tests.rs` changed
+`minted["token"]` in the reference-token test - a file-wide edit for a one-line
+change - and `POST /api/accounts` nests its answer under `account`, so
+`viewer["id"]` was None. Both were caught by running the suite rather than reading
+it. The second one is worth remembering generally: **this repo's list endpoints
+return wrappers** (`{"accounts":[...]}`, `{"providers":[...]}`, `{"servers":[...]}`)
+and its create endpoints nest (`{"status":"created","account":{...}}`), so a shape
+assumption is a guess, and a guess in a test is a red test in someone else's wave.
+
+Committed as `7b66047`. Counts: 456 unit (unchanged), 163 integration (+3).
