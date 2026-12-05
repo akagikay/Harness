@@ -546,11 +546,165 @@ impl UiHarness {
         records.push(self.step_every_focusable_thing_is_reachable());
         records.push(self.step_a_narrow_window_still_tiles());
         records.push(self.step_the_selected_row_fill_is_one_row_tall());
+        // The exhaustive sweep, added last: before it only ONE button was ever
+        // driven through the dialog path, out of 17 in the console.
+        records.push(self.step_every_button_in_every_area_is_alive());
         let _ = self.write_report();
         records
     }
 
     // ---- 1. Open on the right frame ------------------------------------
+    /// Drive EVERY button in EVERY area, in BOTH states, and assert none of them is
+    /// silent.
+    ///
+    /// Why this step exists: the operator reported the console as "VERY buggy",
+    /// and the reason it felt that way is not a layout defect - it is that SIX of
+    /// the EIGHT row-requiring buttons did nothing at all when no row was
+    /// selected. No dialog, no request, no status change, no log line. A control
+    /// that cannot answer for itself is indistinguishable from a broken one, and
+    /// the operator is right to call it broken.
+    ///
+    /// Two of the eight (`SetProvider`, `EditServer`) already said
+    /// "select a row first"; the other six returned in silence. That asymmetry is
+    /// what let it ship: the code reads as a guard clause in eight places, when
+    /// only two of them are a guard and six are a dead end.
+    ///
+    /// So this step does not check that a button OPENS A DIALOG. It checks that
+    /// EVERY button, pressed with NOTHING selected, says something. That is the
+    /// property that makes the console feel alive, and it is the one that was
+    /// missing. Then it presses each again with a row selected and checks that
+    /// the console changed in either direction - a dialog opened, a command went
+    /// out, or a log line was written. Silence is the failure in both runs.
+    fn step_every_button_in_every_area_is_alive(&mut self) -> StepRecord {
+        let mut step = Step::new(11, "every button in every area answers when pressed");
+        step.drove("walked all 4 areas and every button the console draws, twice: once with nothing selected, once with a row selected");
+
+        // Start from a known place: the accounts area, nothing selected.
+        if let Some((x, y)) = self.centre(&self.frame(), HitId::Tab(Area::Accounts)) {
+            self.click(x, y, "11a-accounts-tab");
+        }
+
+        let mut silent: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        let mut dead_with_row: Vec<String> = Vec::new();
+
+        for area in Area::ALL {
+            // Move to the area.
+            let frame = self.frame();
+            if let Some((x, y)) = self.centre(&frame, HitId::Tab(area)) {
+                self.click(x, y, &format!("11-{}-tab", area.name()));
+            }
+            // Let the area's own rows arrive before pressing anything that needs
+            // a selection: a button pressed against an empty list is a different
+            // state from one pressed against a populated one, and both matter.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+
+            // Every button this area draws, read from the frame's own hit map so
+            // this cannot drift from what is on screen.
+            let frame = self.frame();
+            let mut ids: Vec<ButtonId> = Vec::new();
+            for hit in &frame.hits {
+                if let HitId::Button(id) = hit.id {
+                    if !ids.contains(&id) && !matches!(id, ButtonId::DialogOk | ButtonId::DialogCancel) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids.sort_by_key(|b| b.label());
+            if ids.is_empty() {
+                step.check(
+                    &format!("the {} area draws buttons", area.name()),
+                    false,
+                    "the area's frame holds no Button hits at all".to_string(),
+                );
+                continue;
+            }
+
+            // ---- run 1: nothing selected. EVERY button must say something. ----
+            for id in &ids {
+                total += 1;
+                let before = self.observable();
+                // `activate`, not `TrayApp::press`: the private method is not
+                // reachable from here, and going through the same public entry
+                // the window's MouseInput path uses means this step exercises the
+                // real dispatch rather than a copy of it.
+                activate(&mut self.app, HitId::Button(*id));
+                if self.observable() == before {
+                    silent.push(format!("{}/{} pressed with nothing selected said nothing", area.name(), id.label()));
+                }
+            }
+
+            // ---- run 2: a row selected. Each must DO something. ----
+            let frame = self.frame();
+            let has_row = frame.hits.iter().any(|h| matches!(h.id, HitId::Row { .. }));
+            if has_row {
+                if let Some((x, y)) = self.centre(&frame, HitId::Row { index: 0 }) {
+                    self.click(x, y, &format!("11-{}-row", area.name()));
+                }
+                for id in &ids {
+                    // Close any dialog the previous button left open, so "opened"
+                    // means THIS press opened one rather than an earlier one.
+                    if self.app.dialog().is_some() {
+                        activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+                    }
+                    let before = self.observable();
+                    activate(&mut self.app, HitId::Button(*id));
+                    if self.observable() == before {
+                        dead_with_row.push(format!("{}/{}", area.name(), id.label()));
+                    }
+                }
+            }
+        }
+
+        step.check(
+            &format!("all {total} buttons say something when pressed with nothing selected"),
+            silent.is_empty(),
+            if silent.is_empty() {
+                "every button answered".to_string()
+            } else {
+                format!("{} of {} were silent: {}", silent.len(), total, silent.join(" | "))
+            },
+        );
+        step.check(
+            "no button is inert once a row is selected",
+            dead_with_row.is_empty(),
+            if dead_with_row.is_empty() {
+                "every button did something with a row selected".to_string()
+            } else {
+                format!("inert: {}", dead_with_row.join(", "))
+            },
+        );
+        step.measure("buttons pressed", total.to_string());
+        step.measure("silent with nothing selected", silent.len().to_string());
+        step.measure("inert with a row selected", dead_with_row.len().to_string());
+        self.finish(step)
+    }
+
+    /// Every observable effect a button press can have, as one comparable value.
+    ///
+    /// The first version of this compared only the status line and the log, and
+    /// reported five buttons as silent that were not: they opened a dialog, or
+    /// handed a command to the HTTP thread, and neither of those writes to the
+    /// status line or the log. A check that misses the two most common ways a
+    /// button can be alive is worse than no check, because it sends the next
+    /// reader to fix code that already worked.
+    ///
+    /// So the comparison is: did a dialog open, did the frame's own text change,
+    /// did the console's log change, or did a command go out. If none of the
+    /// four, the press had no effect the operator could perceive.
+    fn observable(&self) -> String {
+        let frame = self.frame();
+        let status = frame.lines.last().map(|l| l.text.clone()).unwrap_or_default();
+        let lines: Vec<String> = frame.lines.iter().map(|l| l.text.clone()).collect();
+        let log = self.app.console().log_tail(8).join("\n");
+        let dialog = self.app.dialog().map(|d| d.kind.short_title().to_string()).unwrap_or_default();
+        format!(
+            "dialog={dialog}|commands={}|status={status}|log={log}|lines={:#?}",
+            self.app.commands_sent(),
+            lines
+        )
+    }
+
     fn step_open_on_the_right_frame(&mut self) -> StepRecord {
         let mut step = Step::new(1, "open on the right frame");
         step.drove("no rows at all, the console's own first frame");
@@ -1581,12 +1735,18 @@ mod tests {
     /// Neither is fixed here. Fixing them is a decision for the production code,
     /// and this test's job is to keep the measurement honest and reproducible.
     #[test]
-    fn the_scenario_passes_eight_steps_and_records_the_two_that_fail() {
+    fn the_scenario_passes_every_step_including_the_exhaustive_button_sweep() {
         let dir = scratch("scenario");
         let mut harness =
             UiHarness::new(&dir, WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32).expect("a harness");
         let records = harness.run_scenario();
-        assert_eq!(records.len(), 10, "ten steps in the scenario");
+        // Eleven, after the operator reported the console as dead in places and
+        // step 11 was added to drive EVERY button in EVERY area. The name change
+        // is deliberate: it used to say "eight steps ... and the two that fail",
+        // which was true once and stopped being true the moment those two were
+        // fixed - a test named after the failures it no longer has is a test that
+        // misdescribes itself.
+        assert_eq!(records.len(), 11, "eleven steps in the scenario");
         // EVERY step passes, including the two that used to fail and whose failure
         // is what got them fixed. A harness scenario that is allowed to fail is a
         // harness that agrees with a broken window.
@@ -1620,6 +1780,28 @@ mod tests {
                 .map(|(_, value)| value.clone())
                 .unwrap_or_default()
         };
+        // Step 11 is the sweep the operator's report made necessary: it asserts
+        // that no button is silent and no button is inert. Its measurements are
+        // pinned to the counts it actually took, so a step that stops driving
+        // buttons - a hit map that empties, an area that stops drawing them -
+        // fails here rather than passing by doing nothing.
+        let eleventh = &records[10];
+        assert_eq!(eleventh.index, 11);
+        let sweep = |name: &str| {
+            eleventh
+                .measured
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        let pressed: usize = sweep("buttons pressed").parse().expect("a count");
+        assert!(
+            pressed >= 17,
+            "the sweep must drive at least the console's 17 buttons, drove {pressed}"
+        );
+        assert_eq!(sweep("silent with nothing selected"), "0");
+        assert_eq!(sweep("inert with a row selected"), "0");
         let one_row = ((LIST_W - SCROLLBAR_W) * CONSOLE_LINE_HEIGHT) as usize;
         let after: usize = measured("selected fill after the click")
             .parse()

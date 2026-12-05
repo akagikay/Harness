@@ -3363,6 +3363,14 @@ pub struct TrayApp {
     /// `present()` has actually got through, and a frame that was drawn but
     /// never presented is drawn again on the next wake.
     presented: Presented,
+    /// How many commands this console has handed to the HTTP thread.
+    ///
+    /// A counter, because "did that button do anything" is otherwise
+    /// unanswerable from outside: a command that goes out changes no frame line,
+    /// no status and no log until the answer arrives, and a command whose answer
+    /// never comes is exactly the case worth catching. It is what lets the e2e
+    /// harness tell a live button from a dead one without a server.
+    commands_sent: std::sync::atomic::AtomicUsize,
     /// The modifier state the last `ModifiersChanged` reported.
     ///
     /// winit's `KeyEvent` does NOT carry the modifiers - they arrive on their
@@ -3398,6 +3406,7 @@ impl TrayApp {
             window: None,
             last_frame: None,
             presented: Presented::new(),
+            commands_sent: std::sync::atomic::AtomicUsize::new(0),
             modifiers: Modifiers::default(),
             pointer: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
@@ -3434,6 +3443,7 @@ impl TrayApp {
             window: None,
             last_frame: None,
             presented: Presented::new(),
+            commands_sent: std::sync::atomic::AtomicUsize::new(0),
             modifiers: Modifiers::default(),
             pointer: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
@@ -3515,12 +3525,19 @@ impl TrayApp {
     /// console with no thread yet (no window has ever been opened) says so in
     /// the log rather than doing the thing locally.
     fn send(&mut self, command: ClientCommand) {
+        self.commands_sent
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(link) = self.link.as_ref() {
             link.send(command);
         } else {
             self.console
                 .push_log("the console has no HTTP thread yet - open the window");
         }
+    }
+
+    /// How many commands this console has sent. See the field's comment.
+    pub fn commands_sent(&self) -> usize {
+        self.commands_sent.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Press a button: open its dialog, or make its request.
@@ -3569,6 +3586,12 @@ impl TrayApp {
             }
             ButtonId::ClearProvider => {
                 let Some(row) = self.console.selected_row().cloned() else {
+                    // A pressed button that does nothing and says nothing is the
+                    // bug, not a feature: the operator cannot tell a dead control
+                    // from a control that worked. Six of the eight row-requiring
+                    // buttons used to return silently here while `SetProvider` and
+                    // `EditServer` (below) said "select a row first".
+                    self.console.push_log("select a row first - there is no provider to clear");
                     return;
                 };
                 self.send(ClientCommand::Run(ClientRequest::ClearProvider {
@@ -3577,6 +3600,7 @@ impl TrayApp {
             }
             ButtonId::ToggleDisabled => {
                 let Some(row) = self.console.selected_row().cloned() else {
+                    self.console.push_log("select a row first - there is nothing to disable");
                     return;
                 };
                 let disabled = row.field("disabled") != Some("true");
@@ -3600,24 +3624,28 @@ impl TrayApp {
             }
             ButtonId::UseServer => {
                 let Some(row) = self.console.selected_row().cloned() else {
+                    self.console.push_log("select a server first - there is no server to activate");
                     return;
                 };
                 self.send(ClientCommand::Run(ClientRequest::UseServer { id: row.id }));
             }
             ButtonId::Health => {
                 let Some(row) = self.console.selected_row().cloned() else {
+                    self.console.push_log("select a server first - there is nothing to check");
                     return;
                 };
                 self.send(ClientCommand::Run(ClientRequest::Health { id: row.id }));
             }
             ButtonId::AskProvider => {
                 let Some(row) = self.console.selected_row().cloned() else {
+                    self.console.push_log("select a row first - there is no provider to ask about");
                     return;
                 };
                 self.send(ClientCommand::Run(ClientRequest::AskProvider { id: row.id }));
             }
             ButtonId::Revoke => {
                 let Some(row) = self.console.selected_row().cloned() else {
+                    self.console.push_log("select an invitation first - there is nothing to revoke");
                     return;
                 };
                 self.send(ClientCommand::Run(ClientRequest::Revoke { id: row.id }));
@@ -5947,6 +5975,7 @@ mod tests {
             window: None,
             last_frame: None,
             presented: Presented::new(),
+            commands_sent: std::sync::atomic::AtomicUsize::new(0),
             modifiers: Modifiers::default(),
             pointer: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),

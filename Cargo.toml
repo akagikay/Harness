@@ -19,6 +19,10 @@ name = "harness-server"
 path = "src/bin/harness_server.rs"
 
 [[bin]]
+name = "harness-mcp"
+path = "src/bin/harness_mcp.rs"
+
+[[bin]]
 name = "harness-cli"
 path = "src/bin/harness_cli.rs"
 
