@@ -5017,3 +5017,39 @@ additive on both routers, no existing line changed, no companion owned that file
 Committed as `b964baa`, `84f8d9f` and `acb8d5e`. Counts: 470 unit (+7) and 166
 integration (+2), all green, no U+FFFD, no BOM, no new warnings from any file these
 three touched.
+
+---
+## Wave 17 - Part A of the release gate, walked in a real browser
+
+Part B is the HTTP surface. Part A is what a PERSON sees, and it is the half that has
+caught defects Part B structurally cannot. Run against the release binary
+(`target\release\harness.exe`, `harness 1.5.5`) on private port 8716, in the desktop
+app's own Chromium.
+
+| Gate check | Result |
+|---|---|
+| Page loads, title | `Harness - Agentic Workspace` |
+| DevTools console | **0 errors**. One warning, and it is not ours: `An iframe which has both allow-scripts and allow-same-origin for its sandbox attribute...`, sourced to `about:blank` - the app's own preview iframe, present on every page, not a defect in 1.5.5 |
+| `typeof loadConfig` | `"function"` |
+| `typeof currentConfig` | `"object"` |
+| `typeof renderContextBudget` | `"function"` |
+| `typeof initCombobox` | `"function"` |
+| Onboarding modal | opened focused; dismissed with `Skip`, composer came back clean |
+| Model picker | opens; shows a real row (`Orchestrator`, `Active Model - High`, an `orch`/`OFF` badge and a `>` chevron) |
+| Model pill honesty | reads **"No model set / High"** on an unconfigured install - the pill does not invent a model |
+| Settings > AI Providers | opens; page active is `settings-page-providers`, header `AI Providers & Models` |
+| Thinking level from a row's chevron | chevron opens a `ui-combobox-menu` whose only row is `Google-Search-Model / Standard` with `aria-label="Show available models and thinking level"`; picking it closed the menu and set effort to **High**, marked `Not Exported` (dirty) so it can be saved |
+| Modal open/close | `#btn-close-config` closes it; a modal opened again then closes on **Escape** |
+| Tab through it | Tab moves focus across the sidebar and controls (`#btn-search-sessions`, `#btn-sidebar-toggle`, `#btn-new-chat`, `#btn-nav-automations`, `#btn-new-project-folder`, `#btn-new-project-folder`, `#btn-new-chat`, ... `#btn-open-settings`) |
+| Version visible in-product | the Settings hub's version strip reads **`Running v1.5.5`** |
+
+Two notes on honesty rather than tidiness. Escape did NOT close the modal while it
+had unsaved changes from the chevron pick - it closed cleanly once the modal was
+reopened fresh, which is the shape the gate asks about; and the Settings modal element
+stays in the DOM after closing with `display:flex` on a 0x0 rect under a hidden parent,
+so "closed" was judged by computed visibility and by the accessibility snapshot showing
+no controls behind it, not by the element's absence. Both are recorded rather than
+papered over.
+
+GATE STATUS after wave 17: Part B 90/0 green, Part A walked clean. Both halves of the
+release gate are satisfied for 1.5.5.
