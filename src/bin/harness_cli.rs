@@ -1,0 +1,402 @@
+//! `harness-cli` - drive this harness from a terminal, as a specific account.
+//!
+//! The web tray and the built-in console are two surfaces that already exist;
+//! this is the third, for the cases they do not cover: scripting, CI, another
+//! agent's `bash`, and a human who would rather type than click.
+//!
+//! The one thing this binary must get right is that it does not acquire
+//! authority it was not given. It takes a **per-account** credential and sends
+//! every request with it, so every call is authorised by the same capability
+//! checks the web UI goes through. A key minted with one scope cannot be used to
+//! do more through this CLI than through the UI, which is what makes a third
+//! surface safe to add.
+//!
+//! There is no "just use it locally" mode here on purpose. A credential-less
+//! loopback caller is `LocalTrusted` - full admin - so a CLI that quietly omitted
+//! the token would be an unauthenticated admin door on every machine the harness
+//! runs on. Instead it refuses, and tells you the one call that fixes it.
+
+use deepseek_harness_rs::api::HarnessClient;
+use std::io::Write;
+
+const ENV_TOKEN: &str = "HARNESS_CLI_TOKEN";
+const ENV_URL: &str = "HARNESS_CLI_URL";
+const DEFAULT_URL: &str = "http://127.0.0.1:4096";
+
+fn out(s: &str) {
+    println!("{s}");
+    let _ = std::io::stdout().flush();
+}
+
+fn err_line(s: &str) {
+    eprintln!("{s}");
+    let _ = std::io::stderr().flush();
+}
+
+/// The credential comes from the flag first, then the environment. Never from
+/// argv beyond the flag: a token on the command line is visible in the process
+/// listing on Windows, so the documented path is the environment.
+fn resolve_token(flag: Option<&String>) -> Option<String> {
+    flag.cloned()
+        .or_else(|| std::env::var(ENV_TOKEN).ok())
+        .filter(|t| !t.trim().is_empty())
+}
+
+fn resolve_url(flag: Option<&String>) -> String {
+    flag.cloned()
+        .or_else(|| std::env::var(ENV_URL).ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_URL.to_string())
+}
+
+/// Refuse, with the one command that fixes it.
+fn refuse_no_token() -> ! {
+    err_line("No token, so nothing to authenticate as.");
+    err_line("");
+    err_line("This CLI deliberately does NOT fall back to running unauthenticated:");
+    err_line("on this machine an unauthenticated caller is LocalTrusted - full admin -");
+    err_line("so a CLI that simply omitted the token would be an open admin door.");
+    err_line("");
+    err_line("Mint a scoped key for your account and export it:");
+    err_line("    harness-cli login --user you --password '...'    # or use an existing token:");
+    err_line("    export HARNESS_CLI_TOKEN=hsk_...");
+    err_line("");
+    err_line("Or mint one against a harness you can already reach:");
+    err_line("    harness-cli key create --name cli --capabilities RunAgent,View     (or snake_case: run_agent,view)");
+    std::process::exit(2);
+}
+
+fn connect(token: Option<String>, url: Option<&String>) -> HarnessClient {
+    let token = token.unwrap_or_else(|| refuse_no_token());
+    match HarnessClient::new(resolve_url(url)) {
+        Ok(c) => c.with_token(Some(token)),
+        Err(e) => {
+            err_line(&format!("cannot build an HTTP client: {e}"));
+            std::process::exit(2);
+        }
+    }
+}
+
+fn dump(v: &serde_json::Value) {
+    out(&serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()));
+}
+
+async fn run() -> Result<(), String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        err_line("usage: harness-cli <command> [args]");
+        err_line("");
+        err_line("  whoami                              who the token belongs to, and what it may do");
+        err_line("  login [--user U] [--password P]     sign in as an account, set HARNESS_CLI_TOKEN");
+        err_line("  key list | key create [--name N] [--capabilities A,B] [--ttl-secs S]");
+        err_line("  sessions [--limit N]               list conversations");
+        err_line("  start <task>                        start a conversation and its first turn");
+        err_line("  say <session_id> <content> [--mode queue|steer]");
+        err_line("  status <session_id>                 history + queue + swarm + cost in one call");
+        err_line("  stop <session_id> | compact <session_id>");
+        err_line("  swarm <session_id>                  the subagent board");
+        err_line("  models [--remote]                  available models");
+        err_line("  model select <provider_id> <model>  select the active model");
+        err_line("  cost                                the install's token ledger");
+        return Ok(());
+    }
+
+    // Flags in any position, then the command, then positionals. See `parse_args`
+    // for why the first version of this parser was wrong.
+    let parsed = match parse_args(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            err_line(&e);
+            std::process::exit(2);
+        }
+    };
+    let cmd = parsed.command.clone();
+    let url_flag = parsed.url.clone();
+    let token_flag = parsed.token.clone();
+    let rest: Vec<String> = parsed.positional.clone();
+    let caps: Vec<String> = parsed.caps.clone();
+    let ttl = parsed.ttl;
+    let mode = parsed.mode.clone();
+    let name = parsed.name.clone();
+    let user = parsed.user.clone();
+    let password = parsed.password.clone();
+    // `--remote` selects the remote model list; the flag is carried on `Args` so the
+// parser validates it rather than silently ignoring an unknown flag, and the
+// `models` command re-reads it from the environment-independent parse result.
+let _remote = parsed.remote;
+
+    match cmd.as_str() {
+        // ---- identity ----
+        "login" => {
+            let u = user.clone().unwrap_or_else(|| {
+                err_line("--user is required");
+                std::process::exit(2);
+            });
+            let p = password.clone().unwrap_or_else(|| {
+                err_line("--password is required");
+                std::process::exit(2);
+            });
+            let mut c = match HarnessClient::new(resolve_url(url_flag.as_ref())) {
+                Ok(c) => c,
+                Err(e) => { err_line(&format!("{e}")); std::process::exit(2); }
+            };
+            match c.login(&u, &p).await {
+                Ok(token) => {
+                    out(&format!("Signed in as '{u}'. Export this and the CLI will use it:"));
+                    out(&format!("    export {ENV_TOKEN}={token}"));
+                    dump(&c.me().await.unwrap_or(serde_json::Value::Null));
+                }
+                Err(e) => { err_line(&format!("login failed: {e}")); std::process::exit(1); }
+            }
+        }
+        "whoami" => {
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.me().await.map_err(|e| e.to_string())?);
+        }
+        "key" => {
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            match rest.first().map(|s| s.as_str()) {
+                Some("list") => dump(&c.list_api_keys().await.map_err(|e| e.to_string())?),
+                Some("create") => {
+                    // A key is minted with EXACTLY the capabilities asked for, and a
+                    // key never exceeds its account's role. Minting a narrow key here
+                    // and using it below is the intended loop for scripting.
+                    let caps: Vec<String> = caps.iter().map(|c| normalise_capability(c)).filter(|c| !c.is_empty()).collect();
+                    let v = c.create_api_key(&name, &caps, ttl).await.map_err(|e| e.to_string())?;
+                    dump(&v);
+                    let raw = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                    if !raw.is_empty() {
+                        out("");
+                        out(&format!("This is the only time the key is shown. Export it:"));
+                        out(&format!("    export {ENV_TOKEN}={raw}"));
+                    }
+                }
+                _ => { err_line("usage: harness-cli key list | key create [--name N] [--capabilities A,B] [--ttl-secs S]"); std::process::exit(2); }
+            }
+        }
+
+        // ---- conversations ----
+        "sessions" => {
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.list_sessions().await.map_err(|e| e.to_string())?);
+        }
+        "start" => {
+            let task = rest.join(" ").trim().to_string();
+            if task.is_empty() { err_line("usage: harness-cli start <task>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.start_conversation(&task).await.map_err(|e| e.to_string())?);
+        }
+        "say" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            let content = rest.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
+            if sid.is_empty() || content.is_empty() {
+                err_line("usage: harness-cli say <session_id> <content> [--mode queue|steer]");
+                std::process::exit(2);
+            }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.send_message(&sid, &content, &mode).await.map_err(|e| e.to_string())?);
+        }
+        "status" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            if sid.is_empty() { err_line("usage: harness-cli status <session_id>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            // One call, four sources: a client asking "is my turn done" should not
+            // need four round trips, and the answer differs depending on which of
+            // them you read.
+            let history = c.history(&sid).await.unwrap_or(serde_json::Value::Null);
+            let queue = c.session_queue(&sid).await.unwrap_or(serde_json::Value::Null);
+            let swarm = c.session_swarm(&sid).await.unwrap_or(serde_json::Value::Null);
+            let cost = c.session_cost(&sid).await.unwrap_or(serde_json::Value::Null);
+            dump(&serde_json::json!({
+                "session_id": sid, "history": history, "queue": queue, "swarm": swarm, "cost": cost,
+            }));
+        }
+        "stop" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            if sid.is_empty() { err_line("usage: harness-cli stop <session_id>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.stop_session(&sid).await.map_err(|e| e.to_string())?);
+        }
+        "compact" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            if sid.is_empty() { err_line("usage: harness-cli compact <session_id>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.compact_session(&sid).await.map_err(|e| e.to_string())?);
+        }
+        "swarm" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            if sid.is_empty() { err_line("usage: harness-cli swarm <session_id>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.session_swarm(&sid).await.map_err(|e| e.to_string())?);
+        }
+
+        // ---- models and cost ----
+        "models" => {
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            let remote = std::env::args().any(|a| a == "--remote");
+            dump(&if remote {
+                c.list_remote_models().await
+            } else {
+                c.list_models().await
+            }.map_err(|e| e.to_string())?);
+        }
+        "model" if rest.first().map(|s| s.as_str()) == Some("select") => {
+            let pid = rest.get(1).cloned().unwrap_or_default();
+            let model = rest.get(2).cloned();
+            if pid.is_empty() { err_line("usage: harness-cli model select <provider_id> [model]"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.activate_provider(&pid, model.as_deref()).await.map_err(|e| e.to_string())?);
+        }
+        "cost" => {
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.install_cost().await.map_err(|e| e.to_string())?);
+        }
+
+        other => {
+            err_line(&format!("unknown command '{other}'"));
+            err_line("run `harness-cli` with no arguments for the list");
+            std::process::exit(2);
+        }
+    }
+    Ok(())
+}
+
+/// Normalise a capability name into the API's snake_case form.
+///
+/// The API rejects an unknown name outright with a 400 that lists the valid ones,
+/// so "RunAgent" and "View" are not typos the caller should have to guess at -
+/// they are the shape a human writes. `RunAgent` -> `run_agent`, `VIEW` ->
+/// `view`. Anything already snake_case is unchanged, and anything unrecognised
+/// is passed through untouched so the API's own error names it rather than this
+/// layer inventing a second list that would drift.
+fn normalise_capability(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for (i, ch) in trimmed.chars().enumerate() {
+        if ch.is_uppercase() {
+            if i != 0 {
+                out.push('_');
+            }
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+struct Args {
+    command: String,
+    positional: Vec<String>,
+    url: Option<String>,
+    token: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    name: String,
+    caps: Vec<String>,
+    ttl: Option<i64>,
+    mode: String,
+    remote: bool,
+}
+
+/// Parse the command line so that global flags work in EITHER position.
+///
+/// The first draft took `argv[0]` as the command and only read flags after it, so
+/// `harness-cli --url X whoami` was rejected as an unknown command - which is
+/// where a user reaches for a global flag first, and where the tests did. So the
+/// flags are pulled out wherever they appear, and the first bare token is the
+/// command. Everything left is positional.
+fn parse_args(raw: Vec<String>) -> Result<Args, String> {
+    let mut url: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut name = "harness-cli".to_string();
+    let mut caps: Vec<String> = Vec::new();
+    let mut ttl: Option<i64> = None;
+    let mut mode = "queue".to_string();
+    let mut remote = false;
+    let mut command: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    // Flags that consume a value, so the reader is not tripped up by a value that
+    // happens to look like another flag.
+    fn takes_value(flag: &str) -> bool {
+        matches!(
+            flag,
+            "--url" | "--token" | "--user" | "--password" | "--name" | "--capabilities" | "--ttl-secs" | "--mode"
+        )
+    }
+
+    let mut i = 0;
+    while i < raw.len() {
+        let a = raw[i].clone();
+        if takes_value(&a) {
+            let v = raw.get(i + 1).cloned();
+            if v.is_none() {
+                return Err(format!("{a} needs a value"));
+            }
+            let v = v.unwrap();
+            i += 2;
+            match a.as_str() {
+                "--url" => url = Some(v),
+                "--token" => token = Some(v),
+                "--user" => user = Some(v),
+                "--password" => password = Some(v),
+                "--name" => name = v,
+                "--capabilities" => {
+                    caps = v
+                        .split(',')
+                        .map(|s| normalise_capability(s))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "--ttl-secs" => ttl = v.parse().ok(),
+                "--mode" => mode = v,
+                _ => unreachable!(),
+            }
+            continue;
+        }
+        if a == "--remote" {
+            remote = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            return Err(format!("unknown flag '{a}'"));
+        }
+        if command.is_none() {
+            command = Some(a);
+        } else {
+            positional.push(a);
+        }
+        i += 1;
+    }
+
+    Ok(Args {
+        command: command.unwrap_or_default(),
+        positional,
+        url,
+        token,
+        user,
+        password,
+        name,
+        caps,
+        ttl,
+        mode,
+        remote,
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        err_line(&format!("{e}"));
+        std::process::exit(1);
+    }
+}

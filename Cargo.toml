@@ -18,6 +18,10 @@ path = "src/bin/harness_client.rs"
 name = "harness-server"
 path = "src/bin/harness_server.rs"
 
+[[bin]]
+name = "harness-cli"
+path = "src/bin/harness_cli.rs"
+
 [dependencies]
 axum = { version = "0.7", features = ["macros"] }
 tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "process", "signal"] }
