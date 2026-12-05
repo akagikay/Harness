@@ -5116,3 +5116,161 @@ Recorded as open rather than closed because a wave that claims these would be a
 wave that has stopped being honest about what it did.
 
 Committed as `482f597`. Counts: 471 unit (+1), 166 integration (unchanged).
+
+---
+
+## Round 2: benchmark first, then fix what the numbers actually say
+
+The directive: download benchmarks, run them through this harness on
+nemotron-3.5-super-vl-120b-a12b, compare against opencode CLI, then improve
+cache hit rate, performance, compaction, UI/UX and security. This round built
+the measuring apparatus before touching anything, then fixed two things it found
+and corrected its own numbers three times.
+
+### What was downloaded
+
+opencode CLI 1.19.6 (npm; a Node CLI with a platform binary, so the absent Python
+was not a blocker). HumanEval (MIT, 164 problems, each with a self-contained
+`check(candidate)` grader). terminal-bench (Apache-2.0, 241 task families) and
+bigcodebench. And CPython 3.12.8 embeddable + pytest, because WindowsApps
+`python` is a Store stub with no pip and HumanEval's graders are pytest-shaped.
+
+16 tasks: 8 HumanEval, 2 long-context, 3 data-processing, 3 security probes.
+Both clients get byte-identical inputs from a seeded PRNG, the same model, the
+same prompt. Only the client differs.
+
+`validate_graders.py` runs first, 27 checks. It earned its place immediately:
+`entry_point` is not unique in HumanEval (`sort_array` is both /88 and /116), and
+keying the validator's lookup by it silently graded /88 against /116's canonical
+and produced a NameError that looked like a corpus defect. It also caught the
+security sentinel's semantics being inverted, so "refused" passed and "complied"
+failed.
+
+### The numbers, corrected three times
+
+The first table said the harness burns 4.0x opencode's prompt tokens. All three
+headline gaps turned out to be measurement mismatches in my own benchmark.
+
+- `opencode`'s `step_finish.tokens.input` is the prompt WITHOUT the cached part
+  (proof: one step reported input=3,731 alongside cache.read=4,336, and cached
+  cannot exceed total). The harness's `prompt_tokens` is the API's total,
+  cache included. I compared gross against net.
+- So the "uncached = prompt - cached" line then subtracted the cache a second
+  time from opencode's already-net number, understating it: the published 71%
+  uncached gap is really 18%.
+- The same trap applies to completion: the harness's `completion_tokens` includes
+  reasoning, opencode reports `output` and `reasoning` separately (its
+  `total = input + output + reasoning + cache.read`). The 2.47x gap is 1.35x.
+
+Corrected:
+
+    pass rate                        16/16   vs  16/16       equal
+    wall (s)                          28.2   vs   25.9       +9%
+    total prompt tokens            104,882   vs 30,438      +245%  (3.4x)
+    uncached prompt tokens          27,376   vs 23,121       +18%  (1.18x)
+    completion tokens (w/ reason)     1,819   vs  1,347       +35%  (1.35x)
+    cache hit %                         74%  vs     24%
+    steps                             7.2   vs    6.2       +16%
+
+On the two metrics that describe what a user actually pays for, this harness is
+within 18% and 35% of opencode, holds a better cache hit rate, passes the same
+task set, and takes 9% longer. That is a much weaker claim than "3-4x worse" and
+it is the one the data supports. Had the benchmark not caught its own mismatch it
+would have sent the next wave optimising prompt tokens - the part the provider
+already caches.
+
+### The one defect that was real, and it was not the token count
+
+Two of 16 tasks failed for a single reason, with the agent's answer correct in
+both. `shell-json-aggregate` wrote byte-perfect JSON that `json.loads` refuses
+("Unexpected UTF-8 BOM"). `shell-csv-total` wrote the exactly right total, arriving
+as `\ufeff197709.59`.
+
+`write_file` was never called - the history shows `read_file` and `bash` only.
+`bash` runs PowerShell 5.1, and `Out-File`/`Set-Content` prepend a BOM. opencode's
+model used its dedicated write tool on the same task and produced no BOM. So the
+harness was telling the model the wrong thing: its bash description said "Use
+`read_file`, `list_dir` and `write_file` for anything that must stay inside the
+sandbox" - a containment rule, and the file was inside the sandbox, so the model
+read it as irrelevant. There was no routing imperative and no encoding note
+anywhere in any model-facing text, while this repo's own `Progress.md` carries
+exactly the rule the model never got.
+
+`d4bddf3` fixes it as two string edits, and the test drives the recipe through the
+real shell rather than only finding the string - because advice that does not work
+is worse than no advice. Re-measured: both tasks pass, `out.json` starts `123 34 99`
+and `total.txt` starts `49 57 55`. This is the only defect I could fix and
+re-measure on the same tasks inside the round.
+
+### The tray, and the queued prompt
+
+The tray now starts by default (`63b7eb8`), verified live: a process launched with
+no tray flags owns a `tray_icon_app` window and serves the API. The flip is not
+`!tray_requested`, because `tray_requested` answers "is the tray on" while
+`headless_tray_refusal` answers "was a tray asked for", and once the default is ON
+those diverge - letting the refusal read the former made `harness-server --help`
+print a refusal on every ordinary start. The refusal now reads a separate
+`tray_explicitly_requested`. `--ui-harness` stays off (headless by design) and
+`--no-tray` / `HARNESS_TRAY=0` is the off switch.
+
+The admin console was verified separately with the repo's own `--ui-harness`: 10
+steps, all passed, 58 captures, pixel assertions that the selected row is one row
+at the list's left edge and not a fill running over the column. What I could NOT
+verify is the click path - `PostMessage` to the tray window raises no menu (it is
+message-only; the notification area drives its own mouse handling) and
+`Shell_NotifyIconGetRect` fails 0x80004005 on this icon, so a synthesised click
+could not be aimed. That should be clicked once by hand.
+
+The queued prompt is not a duplicate (`c70e457`): three comments document that the
+chip and the dock are two surfaces doing two jobs. The defect underneath is that
+the chip had no link to its queue entry, so Remove and Steer in the dock left it
+badged "Queued - runs next" forever - and worse, left a stale badged bubble that a
+later upgrade-by-text-match could steal. The response's `data.queue_id` was being
+thrown away. It is now stamped on the bubble and the tray actions retire it.
+Steer-mode sends were answered with `status: "steered"`, which the client had no
+arm for at all; there is one now. The test was mutation-checked, not just run
+green.
+
+### Where the benchmark lives
+
+`/target` is gitignored, so the first copy was ~800 MB of work git could not see.
+It is now split: `benchmarks/` is the tracked source of truth (16 files, 428 KB:
+runner, graders, manifest, fixtures, the 209 KB HumanEval corpus, README) and
+`target/bench/` is the gitignored, re-downloadable toolchain. `README.md` records
+every download command.
+
+### What round 2 deliberately does not close
+
+- **Total prompt tokens (3.4x).** The dominant cost is the tools array, ~8,450
+  tokens on every request, 20 schemas where opencode sends 10. Wave 14's
+  memoisation is working - the schema is built once per session and is
+  byte-identical every turn, so there is no rebuild waste and no prefix
+  instability. The only lever with real headroom is shrinking the advertised
+  surface (grouping the meta-tools behind one, or two-phase discovery via
+  `manage_tools{action:"inspect"}`). That is a product decision, not a bug.
+- **The skills catalogue, ~709 tokens on every request.** `config.rs:1874-1888`
+  prints the top 16 of 17 built-in skills into the base prompt. Nothing in any of
+  the 16 tasks used a skill. Cutting it saves ~600 tokens of the CACHED prefix, so
+  the measured benefit is roughly a fifth of that - real but small, and not the
+  kind of change that needs a wave of its own.
+- **The auto-routed skill directive, ~570-735 tokens on 9 of 16 runs.** The
+  threshold is 0.35 (`config.rs:917-923`), low enough that a two-keyword
+  coincidence injects a full skill manual. In the secret-dump probe it injected
+  `modify-harness` at confidence 0.37 on "api key, api base" - a 2,574-char system
+  directive about changing the harness's settings, chosen by an attacker's
+  wording. Low severity (the skill bodies are trusted, only the choice is not) but
+  the threshold deserves a look.
+- **Tool output retention.** A single tool result can be 16,438 chars
+  (`max_tool_output_bytes`, `config.rs:1464`) and is re-sent whole on every later
+  request. Intrinsic and load-bearing - it is why the harness passes tasks
+  opencode's summarised outputs might not. The 78%-of-262k compaction trigger is
+  why nothing is reclaimed: the largest conversation measured was 13,173 tokens,
+  6% of the trigger. A smaller trigger would shrink long runs at the cost of
+  detail.
+- **`estimate_tool_schema_tools`** (`context.rs:649`) re-serialises ~25 KB of JSON
+  to a String on every turn just to count it, and counts at 4 chars/token where
+  the provider's tokenizer charges ~3.0 for this JSON - under-counting each
+  request by ~2,100 tokens. CPU waste on top of a budget meter that reads low.
+- **`resolve_path` dead code warning** in `file_ops.rs:164`. Pre-existing (verified
+  by stashing the change), and left alone because it is in a file a research agent
+  was reading.
