@@ -720,6 +720,15 @@ fn smart_prune_tool_output(raw: &str, prune_limit: usize) -> Option<String> {
         return None;
     }
 
+    // A STRUCTURED payload - a JSON object or array - is not a file dump, and the
+    // head+tail cut below is wrong for it: a tool result whose useful field sits
+    // in the middle (an `error`, a `summary`, a single `result` beside a long
+    // `items` list) had that field dropped on the floor. Rebuild it as a
+    // shape-preserving summary instead.
+    if let Some(json_pruned) = json_aware_prune(raw, prune_limit) {
+        return Some(json_pruned);
+    }
+
     let keep_budget = prune_limit.clamp(80, 900);
     let head_budget = keep_budget / 2;
     let tail_budget = keep_budget - head_budget;
@@ -812,6 +821,140 @@ fn smart_prune_tool_output(raw: &str, prune_limit: usize) -> Option<String> {
     (compacted.len() < raw.len()).then_some(compacted)
 }
 
+/// Detail ladder for the structured prune: how many characters a value may keep
+/// VERBATIM, and how many characters a longer value keeps before it collapses to
+/// a size marker. Walked most-detailed first; the first rung whose rebuilt
+/// payload fits the budget ships, so the summary that reaches the model is the
+/// richest one that fits - which is why a short `answer` sitting beside a long
+/// `items` survives the cut while the bulk does not.
+const JSON_LADDER: [(usize, usize); 6] = [
+    (192, 64),
+    (128, 48),
+    (96, 32),
+    (64, 24),
+    (48, 16),
+    (32, 0),
+];
+/// A JSON array longer than this keeps its head and tail and marks the middle.
+const JSON_ARRAY_HEAD_ITEMS: usize = 4;
+const JSON_ARRAY_TAIL_ITEMS: usize = 4;
+
+/// Structure-aware prune for a JSON tool result: keep the shape, drop the bulk.
+///
+/// The head+tail cut is right for a 10,000-line file read and wrong for
+/// structured output, where the field the agent needs (`error`, `summary`,
+/// `answer`) routinely sits between two long spans of bulk. Rebuild the payload
+/// instead: EVERY key survives, short values survive verbatim (which is where
+/// tool answers live), long values keep a prefix and a size marker, and long
+/// arrays keep their head and tail with a count marker between them.
+///
+/// Returns `None` when the payload is not JSON, or when the rebuilt summary is no
+/// smaller than the original - the caller then falls back to the head+tail cut,
+/// which stays correct for unstructured output.
+fn json_aware_prune(raw: &str, prune_limit: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let keep = prune_limit.clamp(80, 900);
+
+    let mut best: Option<String> = None;
+    for &(verbatim_up_to, prefix_chars) in JSON_LADDER.iter() {
+        let Ok(rebuilt) = serde_json::to_string(&shrink_json_value(&val, verbatim_up_to, prefix_chars))
+        else {
+            continue;
+        };
+        // Rungs get monotonically terser, so the last attempt is the shortest;
+        // track the minimum anyway rather than trust the ladder.
+        if best.as_ref().map(|b| rebuilt.len() < b.len()).unwrap_or(true) {
+            best = Some(rebuilt);
+        }
+        if best.as_ref().map(|b| b.len() <= keep).unwrap_or(false) {
+            break;
+        }
+    }
+
+    let summary = best?;
+    if summary.len() >= raw.len() {
+        return None;
+    }
+    Some(format!(
+        "{}\n[Tool output compacted: omitted {} bytes - JSON keys preserved, long values collapsed to a size marker]",
+        summary,
+        raw.len().saturating_sub(summary.len())
+    ))
+}
+
+/// Rebuild a JSON value as a bounded summary.
+///
+/// * objects keep every key (an agent needs to know what a result CONTAINS, not
+///   read a byte prefix of it);
+/// * string values up to `verbatim_up_to` characters are kept exactly - a tool's
+///   answer is nearly always a short string next to a long one;
+/// * longer values keep `prefix_chars` characters and the count of what followed;
+/// * arrays keep their head and tail and mark the omitted middle.
+fn shrink_json_value(val: &Value, verbatim_up_to: usize, prefix_chars: usize) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), shrink_json_value(v, verbatim_up_to, prefix_chars));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            let bulk_head = JSON_ARRAY_HEAD_ITEMS;
+            let bulk_tail = JSON_ARRAY_TAIL_ITEMS;
+            if arr.len() <= bulk_head + bulk_tail {
+                Value::Array(
+                    arr.iter()
+                        .map(|v| shrink_json_value(v, verbatim_up_to, prefix_chars))
+                        .collect(),
+                )
+            } else {
+                let mut out: Vec<Value> = arr
+                    .iter()
+                    .take(bulk_head)
+                    .map(|v| shrink_json_value(v, verbatim_up_to, prefix_chars))
+                    .collect();
+                out.push(Value::String(format!(
+                    "... {} more items omitted ...",
+                    arr.len() - bulk_head - bulk_tail
+                )));
+                out.extend(
+                    arr.iter()
+                        .skip(arr.len() - bulk_tail)
+                        .map(|v| shrink_json_value(v, verbatim_up_to, prefix_chars)),
+                );
+                Value::Array(out)
+            }
+        }
+        Value::String(s) => {
+            let n = char_len(s);
+            if n <= verbatim_up_to {
+                Value::String(s.clone())
+            } else {
+                Value::String(format!(
+                    "{}[+{} chars]",
+                    take_chars(s, prefix_chars.min(n)),
+                    n.saturating_sub(prefix_chars.min(n))
+                ))
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// First `n` characters of `s`, never splitting a char boundary.
+fn take_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
 fn snap_clean_end(s: &str, max_bytes: usize) -> usize {
     let limit = floor_char_boundary(s, max_bytes.min(s.len()));
     let window_start = floor_char_boundary(s, limit.saturating_sub(24));
@@ -876,6 +1019,31 @@ fn partition_atomic_group_ranges(items: &[usize], messages: &[ChatMessage]) -> V
     groups
 }
 
+/// The bookkeeping line every working-memory block carries: how many messages
+/// went into it. The block is the ONLY thing that survives a fold, so it has to
+/// say that it is a summary rather than the conversation, and say how much
+/// history it replaced. The old block reported the count only when every bucket
+/// came out empty, so an ordinary compaction emitted a block that read as if it
+/// were the live transcript.
+///
+/// The prefix is deliberately stable so `parse_existing_working_memory` can
+/// recognise this line on the next compaction and re-emit it instead of
+/// quietly re-filing it as `Open Context`.
+const WM_FOLD_LINE_PREFIX: &str = "Compacted ";
+
+/// Render the fold-accounting line.
+fn working_memory_fold_line(count: usize, summarize_turns: bool) -> String {
+    if summarize_turns {
+        format!(
+            "{WM_FOLD_LINE_PREFIX}{count} earlier messages into this summary; the folded turns are no longer live turns."
+        )
+    } else {
+        format!(
+            "{WM_FOLD_LINE_PREFIX}{count} earlier messages; turn summarisation is disabled, so their content was dropped."
+        )
+    }
+}
+
 fn build_working_memory_block(
     existing_wm: Option<&str>,
     folded: &[&ChatMessage],
@@ -883,14 +1051,12 @@ fn build_working_memory_block(
 ) -> String {
     let new_msg_count: usize = folded.len();
 
+    let mut out = String::from(WORKING_MEMORY_PREFIX);
+    out.push('\n');
+    out.push_str(&working_memory_fold_line(new_msg_count, summarize_turns));
+
     if !summarize_turns {
-        return cap_chars(
-            &format!(
-                "{}\nEarlier conversation turns compacted ({} messages folded).",
-                WORKING_MEMORY_PREFIX, new_msg_count
-            ),
-            WORKING_MEMORY_MAX_CHARS,
-        );
+        return cap_chars(&out, WORKING_MEMORY_MAX_CHARS);
     }
 
     let mut goals: Vec<String> = Vec::new();
@@ -949,13 +1115,20 @@ fn build_working_memory_block(
         }
     }
 
-    // Keep the most recent items in each bucket so summary stays focused and within budget
-    trim_vec_tail(&mut goals, 4);
-    trim_vec_tail(&mut files, 6);
-    trim_vec_tail(&mut tools, 8);
+    // Keep the origin plus the most recent items in each bucket.
+    //
+    // The old wholesale `trim_vec_tail` kept the last N and dropped the FIRST:
+    // for goals that was the user's original request - the statement of intent
+    // every folded turn was serving - and for files the first file opened,
+    // which is normally the file still open. Both identity buckets now keep
+    // their origin and spend the rest of the budget on the most recent state.
+    // `open_context` is a stream of observations rather than an identity, so it
+    // stays most-recent-only.
+    trim_bucket_keep_origin(&mut goals, 4);
+    trim_bucket_keep_origin(&mut files, 6);
+    trim_bucket_keep_origin(&mut tools, 8);
     trim_vec_tail(&mut open_context, 5);
 
-    let mut out = String::from(WORKING_MEMORY_PREFIX);
     if !goals.is_empty() {
         out.push_str("\nGoals: ");
         out.push_str(&goals.join(" | "));
@@ -973,7 +1146,10 @@ fn build_working_memory_block(
         out.push_str(&open_context.join(" | "));
     }
     if goals.is_empty() && files.is_empty() && tools.is_empty() && open_context.is_empty() {
-        out.push_str(&format!("\nFolded {} earlier messages.", new_msg_count));
+        // Nothing meaningful survived; the fold line already written at the top
+        // of the block is the whole summary, so the reader is not left with a
+        // bare header that says nothing happened.
+        out.push_str("\n(no goals, files, tools or results were captured from the folded turns)");
     }
 
     cap_chars(&out, WORKING_MEMORY_MAX_CHARS)
@@ -1008,6 +1184,14 @@ fn parse_existing_working_memory(
     for line in prev.lines() {
         let t = line.trim();
         if t.is_empty() || t == WORKING_MEMORY_PREFIX || t == ALT_WORKING_MEMORY_PREFIX {
+            continue;
+        }
+        // The block's own bookkeeping line: re-emitted by the builder with the
+        // new count, never re-parsed as conversation. It used to fall through
+        // to the catch-all below and get filed as `Open Context`, so a second
+        // compaction presented "Compacted 12 earlier messages..." as if it were
+        // a thing the user had said.
+        if t.starts_with(WM_FOLD_LINE_PREFIX) {
             continue;
         }
         if let Some(rest) = t.strip_prefix("Goals:") {
@@ -1070,6 +1254,23 @@ fn trim_vec_tail(vec: &mut Vec<String>, max_len: usize) {
     if vec.len() > max_len {
         let drop = vec.len() - max_len;
         vec.drain(0..drop);
+    }
+}
+
+/// Keep the FIRST entry of `vec` plus the `max_len - 1` most recent ones.
+///
+/// The first entry of a goals/files/tools bucket is its origin - the original
+/// user request, or the first file opened - and dropping it is the one loss the
+/// fold does not need: the recent tail shows where the work is now, the origin
+/// shows what the work is. Oldest-instead-of-first is dropped, never index 0.
+fn trim_bucket_keep_origin(vec: &mut Vec<String>, max_len: usize) {
+    if max_len == 0 {
+        vec.clear();
+        return;
+    }
+    if vec.len() > max_len {
+        let drop = vec.len() - max_len;
+        vec.drain(1..=drop);
     }
 }
 
@@ -1291,5 +1492,369 @@ mod tests {
 
         let report = ctx.compact_if_needed();
         assert!(report.is_some());
+    }
+
+    // ===================================================================
+    // Wave 8G: compaction QUALITY. Each test below was written to fail
+    // against the pre-wave-8G tree (or to document an invariant the old
+    // tree already held, in which case that is said in its comment), then
+    // the fix was made. Order follows the spec's priority list.
+    // ===================================================================
+
+    /// Deterministic pseudo-random generator: the stress test must be
+    /// reproducible, and the lib has no `rand` dependency to lean on.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn below(&mut self, n: usize) -> usize {
+            self.next_u32() as usize % n.max(1)
+        }
+    }
+
+    /// The API rejects a request when an assistant `tool_calls` entry has no
+    /// matching `tool` result, or a `tool` result has no matching call. Both
+    /// directions are checked, because compaction can break either.
+    fn assert_tool_pairs_intact(msgs: &[ChatMessage]) {
+        use std::collections::HashSet;
+        let calls: HashSet<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .flat_map(|m| m.tool_calls.iter().flatten())
+            .map(|t| t.id.as_str())
+            .collect();
+        let results: HashSet<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| {
+                m.tool_call_id
+                    .as_deref()
+                    .expect("a tool message must carry its call id")
+            })
+            .collect();
+        for r in &results {
+            assert!(
+                calls.contains(r),
+                "ORPHANED tool result {r} survived compaction"
+            );
+        }
+        for c in &calls {
+            assert!(
+                results.contains(c),
+                "tool call {c} lost its result in compaction"
+            );
+        }
+    }
+
+    /// Priority 1: the SYSTEM PROMPT is the first message and it defines the
+    /// agent. A fold that swallows it changes the agent and nothing else in
+    /// the tree would notice.
+    #[test]
+    fn system_prompt_survives_aggressive_fold() {
+        const SYSTEM: &str =
+            "You are Harness, an autonomous agent runtime. NEVER delete files without asking first.";
+        let mut msgs = vec![ChatMessage::system(SYSTEM)];
+        for i in 0..8 {
+            msgs.push(ChatMessage::user(format!("step {i}: keep going")));
+            msgs.push(ChatMessage::assistant(
+                None,
+                Some(format!("deliberating about step {i}")),
+                Some(vec![
+                    tc(&format!("call_{i}_a"), "read_file", r#"{"path":"a.rs"}"#),
+                    tc(&format!("call_{i}_b"), "grep_search", r#"{"pattern":"needle"}"#),
+                ]),
+            ));
+            msgs.push(ChatMessage::tool(
+                format!("call_{i}_a"),
+                "output a ".repeat(120),
+            ));
+            msgs.push(ChatMessage::tool(
+                format!("call_{i}_b"),
+                "output b ".repeat(120),
+            ));
+            msgs.push(ChatMessage::assistant(
+                Some(format!("finished step {i}")),
+                None,
+                None,
+            ));
+        }
+
+        let cfg = MemoryConfig {
+            max_context_tokens: 800,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 2,
+            prune_tool_outputs_over_bytes: 400,
+            summarize_compacted_turns: true,
+            enable_working_memory: true,
+            ..MemoryConfig::default()
+        };
+
+        // Four successive compactions: the second one folds a vector that
+        // ALREADY contains a working-memory block, which is the case that
+        // used to be least exercised.
+        let mut folded_total = 0usize;
+        for _ in 0..4 {
+            if let Some(rep) = compact_messages_with_config(&mut msgs, &cfg, false) {
+                folded_total += rep.messages_folded;
+            }
+            assert_eq!(msgs[0].role, "system");
+        }
+        assert!(folded_total > 0, "this conversation must actually fold");
+        assert_eq!(
+            msgs[0].content.as_deref(),
+            Some(SYSTEM),
+            "the system prompt must survive compaction byte-for-byte"
+        );
+    }
+
+    /// Priority 2: pair integrity under a spread of budgets, not one hand
+    /// picked case. 40 conversations x 5 compactions each, auto and forced.
+    #[test]
+    fn compaction_never_orphans_a_tool_result() {
+        let mut rng = Lcg(0x5eed_1234);
+        for trial in 0..40 {
+            let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("system prompt")];
+            let turns = 4 + rng.below(8);
+            let mut call_seq = 0usize;
+            for _ in 0..turns {
+                match rng.below(3) {
+                    0 => msgs.push(ChatMessage::user(format!("user turn {}", rng.below(1000)))),
+                    1 => msgs.push(ChatMessage::assistant(
+                        Some(format!("a note {}", rng.below(100))),
+                        None,
+                        None,
+                    )),
+                    _ => {
+                        let n = 1 + rng.below(3);
+                        let mut calls = Vec::new();
+                        let mut ids = Vec::new();
+                        for _ in 0..n {
+                            call_seq += 1;
+                            let id = format!("call_{trial}_{call_seq}");
+                            calls.push(tc(&id, "read_file", r#"{"path":"a.rs"}"#));
+                            ids.push(id);
+                        }
+                        msgs.push(ChatMessage::assistant(None, None, Some(calls)));
+                        for id in ids {
+                            msgs.push(ChatMessage::tool(
+                                id,
+                                "result payload ".repeat(5 + rng.below(200)),
+                            ));
+                        }
+                    }
+                }
+            }
+            assert_tool_pairs_intact(&msgs);
+
+            let cfg = MemoryConfig {
+                max_context_tokens: 60 + rng.below(400),
+                auto_compact_threshold_pct: (20 + rng.below(60)) as u8,
+                preserve_recent_messages: rng.below(6),
+                prune_tool_outputs_over_bytes: 80 + rng.below(600),
+                summarize_compacted_turns: rng.below(2) == 0,
+                enable_working_memory: true,
+                ..MemoryConfig::default()
+            };
+            for _ in 0..5 {
+                let _ = compact_messages_with_config(&mut msgs, &cfg, rng.below(3) == 0);
+                assert_tool_pairs_intact(&msgs);
+                assert_eq!(msgs[0].content.as_deref(), Some("system prompt"));
+            }
+        }
+    }
+
+    /// Priority 3: the fold throws away history it did not need to throw away.
+    /// The ORIGINAL user request is the statement of intent every folded turn
+    /// was serving, and a file opened early is usually the file still open;
+    /// a wholesale `trim_vec_tail` of each bucket dropped both.
+    #[test]
+    fn folded_memory_keeps_the_original_goal_and_open_file() {
+        const ORIGIN_GOAL: &str = "GOAL: migrate the database schema";
+        let mut msgs = vec![ChatMessage::system("system prompt")];
+        msgs.push(ChatMessage::user(ORIGIN_GOAL));
+        for i in 0..8 {
+            msgs.push(ChatMessage::user(format!("follow-up goal {i}")));
+            msgs.push(ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc(
+                    &format!("c{i}"),
+                    "read_file",
+                    &format!(r#"{{"path":"src/mod{i}.rs"}}"#),
+                )]),
+            ));
+            msgs.push(ChatMessage::tool(
+                format!("c{i}"),
+                format!("read result {i} ").repeat(30),
+            ));
+            msgs.push(ChatMessage::assistant(
+                Some(format!("inspected mod{i}")),
+                None,
+                None,
+            ));
+        }
+
+        let cfg = MemoryConfig {
+            max_context_tokens: 400,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 2,
+            prune_tool_outputs_over_bytes: 400,
+            summarize_compacted_turns: true,
+            enable_working_memory: true,
+            ..MemoryConfig::default()
+        };
+
+        let report = compact_messages_with_config(&mut msgs, &cfg, false)
+            .expect("this conversation must trigger compaction");
+        assert!(report.messages_folded > 6, "most turns should fold");
+
+        let wm = msgs[1]
+            .content
+            .as_deref()
+            .expect("the working memory block must sit right after the system prompt");
+        assert!(
+            wm.contains(ORIGIN_GOAL),
+            "the original goal must survive the fold, got:\n{wm}"
+        );
+        assert!(
+            wm.contains("src/mod0.rs"),
+            "a file opened first is usually still open; it must survive the fold, got:\n{wm}"
+        );
+        // Sanity: the summary does stay bounded.
+        assert!(wm.chars().count() <= WORKING_MEMORY_MAX_CHARS);
+    }
+
+    /// Priority 4: `smart_prune_tool_output` kept a head and a tail and dropped
+    /// the middle, which is right for a 10,000-line file read and wrong for a
+    /// structured result - a JSON blob, a diff, an error trace - where the
+    /// answer is a short value sitting in the middle.
+    #[test]
+    fn prune_structured_json_keeps_the_answer_in_the_middle() {
+        let mut lines: Vec<String> = vec!["{".to_string()];
+        for i in 0..18 {
+            lines.push(format!(
+                "  \"item_{i}\": \"{}\",",
+                "filler ".repeat(24)
+            ));
+        }
+        // The value an agent would actually ask for: short, in the MIDDLE.
+        lines.push("  \"answer\": \"the magic number is 4471\",".to_string());
+        for i in 0..18 {
+            lines.push(format!("  \"tail_{i}\": \"{}\",", "filler ".repeat(24)));
+        }
+        lines.push("  \"z_last\": \"end of payload\"".to_string());
+        lines.push("}".to_string());
+
+        let raw = lines.join("\n");
+        assert!(raw.len() > 900, "the payload must exceed the prune budget");
+
+        let pruned = smart_prune_tool_output(&raw, 900)
+            .expect("an oversized structured payload must be pruned");
+        assert!(
+            pruned.contains("\"answer\""),
+            "pruning a structured result dropped the key it was asked for, got:\n{pruned}"
+        );
+        assert!(
+            pruned.contains("4471"),
+            "pruning dropped the value behind the key, got:\n{pruned}"
+        );
+        assert!(pruned.len() < raw.len(), "pruning must shrink the payload");
+        assert!(
+            pruned.contains("omitted"),
+            "the agent must be told the payload was compacted"
+        );
+    }
+
+    /// A minified single-line JSON blob is the worst case for a head+tail cut:
+    /// the whole payload is ONE line, so keeping a head and a tail of lines keeps
+    /// only the first and last ~450 bytes of a single string and everything
+    /// between them - including the field the agent wanted - is gone.
+    #[test]
+    fn prune_minified_json_keeps_the_answer_in_the_middle() {
+        // Keys deliberately sorted the way `serde_json` serialises a Map, with
+        // the wanted field in the MIDDLE of the byte stream.
+        let mut json = String::from("{");
+        for i in 0..20 {
+            json.push_str(&format!("\"a_pad_{i:02}\":\"{}\",", "p".repeat(120)));
+        }
+        json.push_str("\"m_answer\":\"the magic number is 4471\",");
+        for i in 0..20 {
+            json.push_str(&format!("\"z_pad_{i:02}\":\"{}\"{}", "p".repeat(120), if i == 19 { "" } else { "," }));
+        }
+        json.push('}');
+        assert!(json.len() > 900);
+
+        let pruned = smart_prune_tool_output(&json, 900).expect("must prune");
+        assert!(
+            pruned.contains("4471"),
+            "minified JSON pruning lost the middle value, got:\n{pruned}"
+        );
+        assert!(pruned.contains("\"m_answer\""), "the key itself must survive, got:\n{pruned}");
+        // The shape a model needs to reason about the payload must survive.
+        assert!(
+            pruned.contains("\"a_pad_00\"") && pruned.contains("\"z_pad_19\""),
+            "the surviving summary should still show the payload's shape, got:\n{pruned}"
+        );
+        assert!(pruned.len() < json.len());
+    }
+
+    /// Priority 5: the working-memory block is the ONLY thing that survives a
+    /// fold, so it has to be readable as a summary rather than as a live turn:
+    /// it must say what it is and how many messages were folded. The old block
+    /// reported the fold count only when every bucket came out empty.
+    #[test]
+    fn working_memory_block_states_how_many_messages_were_folded() {
+        let folded: Vec<ChatMessage> = vec![
+            ChatMessage::user("do the thing"),
+            ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc("c1", "read_file", r#"{"path":"src/a.rs"}"#)]),
+            ),
+            ChatMessage::tool("c1", "contents of a.rs"),
+        ];
+        let folded_refs: Vec<&ChatMessage> = folded.iter().collect();
+
+        let block = build_working_memory_block(None, &folded_refs, true);
+        assert!(
+            block.starts_with(WORKING_MEMORY_PREFIX) || block.starts_with(ALT_WORKING_MEMORY_PREFIX),
+            "the block must be tagged as compacted memory, got:\n{block}"
+        );
+        assert!(
+            block.contains("3 earlier messages"),
+            "a summarized fold must still state how many messages went into it, got:\n{block}"
+        );
+        assert!(
+            block.contains("not live turns") || block.contains("no longer live"),
+            "the block must say the folded turns are gone, not merely older, got:\n{block}"
+        );
+
+        // The same for the do-not-summarize path.
+        let plain = build_working_memory_block(None, &folded_refs, false);
+        assert!(
+            plain.contains("3 earlier messages"),
+            "the un-summarised path must also state the fold count, got:\n{plain}"
+        );
+
+        // A block is re-parsed on the next compaction; its metadata line must
+        // not leak into the buckets (it used to land in Open Context).
+        let merged = build_working_memory_block(Some(&block), &[], true);
+        assert!(
+            merged.lines().filter(|l| l.trim_start().starts_with("Compacted ")).count() == 1,
+            "the fold-count line must be re-emitted once, not accumulate, got:\n{merged}"
+        );
+        let open_line = merged
+            .lines()
+            .find(|l| l.trim_start().starts_with("Open Context:"))
+            .expect("the earlier turn's own buckets should survive");
+        assert!(
+            !open_line.contains("earlier messages"),
+            "the metadata line must not be re-parsed as conversation, got:\n{open_line}"
+        );
     }
 }
