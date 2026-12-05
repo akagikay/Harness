@@ -9013,10 +9013,29 @@ async fn test_login_locks_out_after_repeated_failures() {
     let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
     let base = format!("http://{}", addr);
 
+    // THE FIX FOR A FLAKY TEST, and it is not a test-only trick.
+    //
+    // `login_throttle` is a PROCESS-GLOBAL counter keyed on the username, and
+    // every test in this binary shares one process. Two tests that both fail a
+    // login as `admin` therefore increment the SAME counter, so this one's first
+    // assertion - "attempt 1 must be 401, not a lockout this early" - is a
+    // measurement of how many failures the WHOLE SUITE happened to record before
+    // this test got to it. On a quiet run that is 0 and it passes; on a loaded
+    // run it is not and it fails, for a reason that has nothing to do with the
+    // lockout logic.
+    //
+    // A UNIQUE username per run gives this test its own counter, so what it
+    // asserts is the lockout's behaviour and not the suite's scheduling. This is
+    // the same shape the owner-code and reference-token throttle tests already
+    // use (`a_distinct_key_counts_failures_into_a_lockout`): a distinct key per
+    // test, because a shared global needs one.
+    let unique = format!("lockout-{}", std::process::id());
+    let password = "bootstrap-pass-1";
+
     // Bootstrap the first admin.
     let res = reqwest::Client::new()
         .post(format!("{base}/api/auth/setup"))
-        .json(&json!({"username": "admin", "password": "bootstrap-pass-1", "confirm": "bootstrap-pass-1"}))
+        .json(&json!({"username": unique, "password": password, "confirm": password}))
         .send()
         .await
         .unwrap();
@@ -9026,7 +9045,7 @@ async fn test_login_locks_out_after_repeated_failures() {
     for i in 0..3 {
         let res = reqwest::Client::new()
             .post(format!("{base}/api/auth/login"))
-            .json(&json!({"username": "admin", "password": "not-the-password"}))
+            .json(&json!({"username": unique, "password": "not-the-password"}))
             .send()
             .await
             .unwrap();
@@ -9043,7 +9062,7 @@ async fn test_login_locks_out_after_repeated_failures() {
     for _ in 0..10 {
         let res = reqwest::Client::new()
             .post(format!("{base}/api/auth/login"))
-            .json(&json!({"username": "admin", "password": "not-the-password"}))
+            .json(&json!({"username": unique, "password": "not-the-password"}))
             .send()
             .await
             .unwrap();
@@ -9056,7 +9075,7 @@ async fn test_login_locks_out_after_repeated_failures() {
 
     let res = reqwest::Client::new()
         .post(format!("{base}/api/auth/login"))
-        .json(&json!({"username": "admin", "password": "bootstrap-pass-1"}))
+        .json(&json!({"username": unique, "password": password}))
         .send()
         .await
         .unwrap();
@@ -9066,10 +9085,12 @@ async fn test_login_locks_out_after_repeated_failures() {
         "a locked-out account must refuse even the CORRECT password while it lasts"
     );
 
-    // An unknown username is counted too, so names cannot be swept for free.
+    // An unknown username is counted too, so names cannot be swept for free. It
+    // gets its own unique name for the same reason the real one did.
+    let unknown = format!("no-such-user-{}", std::process::id());
     let res = reqwest::Client::new()
         .post(format!("{base}/api/auth/login"))
-        .json(&json!({"username": "no-such-user", "password": "whatever"}))
+        .json(&json!({"username": unknown, "password": "whatever"}))
         .send()
         .await
         .unwrap();

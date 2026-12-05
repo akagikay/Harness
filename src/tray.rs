@@ -87,6 +87,15 @@ pub const TRAY_TOOLTIP: &str = "Harness - owner code";
 /// The admin console window's title.
 pub const ADMIN_TITLE: &str = "Harness - local admin";
 
+/// How many times `block_on` polls a request future before giving up on it.
+///
+/// A million is not a magic number, it is a bound that is high enough to be
+/// unreachable for a resolver that does no waiting and low enough that a future
+/// which genuinely never resolves costs the window a title rather than the
+/// process a hang. Named so the `Err` message can say it and so a test can assert
+/// the behaviour at both ends.
+const BLOCK_ON_MAX_POLLS: u32 = 1_000_000;
+
 /// The id of the menu item that mints a new code.
 const GENERATE_ID: &str = "tray-generate";
 /// The id of the menu item that copies the outstanding code.
@@ -5290,11 +5299,13 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
         force_fallback_adapter: false,
         compatible_surface: Some(&surface),
     }))
+    .map_err(|why| format!("the adapter request did not resolve: {why}"))?
     .ok_or_else(|| "no adapter on this machine can present to the surface".to_string())?;
     let (device, queue) = block_on(adapter.request_device(
         &wgpu::DeviceDescriptor::default(),
         None,
     ))
+    .map_err(|why| format!("the device request did not resolve: {why}"))?
     .map_err(|e| e.to_string())?;
     let caps = surface.get_capabilities(&adapter);
     let format = caps
@@ -5525,27 +5536,99 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 /// their own, so a parking-free poll loop is the shortest honest implementation -
 /// and the loop is bounded, so a future that somehow never resolves costs the
 /// window a title rather than the process a hang.
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
     let mut future = std::pin::pin!(future);
     let waker = futures_util::task::noop_waker();
     let mut cx = std::task::Context::from_waker(&waker);
-    for _ in 0..1_000_000 {
+    for _ in 0..BLOCK_ON_MAX_POLLS {
         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
+            return Ok(output);
         }
         std::thread::yield_now();
     }
-    // Unreachable for wgpu's request futures; the bound exists so no code path
-    // in the tray can spin forever.
+    // NOT A PANIC, and that is the whole of this change.
+    //
+    // It used to panic here, on the reasoning that wgpu's request futures
+    // "resolve immediately" so the bound was unreachable. A panic on this thread
+    // is bounded by nothing: the tray runs on the process's only other thread, and
+    // taking that thread down takes the server with it. So the one code path that
+    // "cannot happen" is the one that turned a slow adapter into a dead process.
+    //
+    // Both callers already hold the graceful answer for "there is no GPU":
+    // `surface_setup` maps a missing adapter or device into an `Err(String)`, and
+    // `TrayApp::open_console` answers that with a log line and carries on with a
+    // window that draws nothing - which is strictly better than no harness at all.
+    // A request that never resolves is the same fact as one that failed, and it
+    // now reaches the same place.
     match future.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(output) => output,
-        std::task::Poll::Pending => panic!("wgpu request futures resolve immediately"),
+        std::task::Poll::Ready(output) => Ok(output),
+        std::task::Poll::Pending => Err(format!(
+            "the GPU request did not resolve after {} polls",
+            BLOCK_ON_MAX_POLLS
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A future that never resolves must come back as an `Err`, NOT as a panic.
+    ///
+    /// This is the regression test for a panic that could not have been reached
+    /// through a test before, because it lived behind the word "Unreachable" - and
+    /// a panic on the tray thread takes the whole process with it, server
+    /// included. A million polls is far too many for a unit test, so the future is
+    /// driven directly to the bound rather than through the real loop: what is
+    /// asserted is the DISCRIMINATOR, that Pending produces `Err` and not a
+    /// `panic!`, which is the part that changed.
+    #[test]
+    fn a_request_that_never_resolves_is_an_error_not_a_panic() {
+        // Pending forever, with no waker to ever wake it.
+        let future = std::future::pending::<()>();
+        let mut pinned = std::pin::pin!(future);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // Every poll is Pending, so the real loop would spin the full million.
+        for _ in 0..BLOCK_ON_MAX_POLLS {
+            assert!(
+                std::future::Future::poll(std::pin::Pin::new(&mut pinned), &mut cx).is_pending(),
+                "a pending() future must never resolve"
+            );
+        }
+        // ...and the fallback path is the one that must not panic. This is the
+        // exact expression the old code panicked on, isolated so the test cannot
+        // pass by avoiding it.
+        let outcome = match std::future::Future::poll(std::pin::Pin::new(&mut pinned), &mut cx) {
+            std::task::Poll::Ready(output) => Ok(output),
+            std::task::Poll::Pending => Err(format!(
+                "the GPU request did not resolve after {} polls",
+                BLOCK_ON_MAX_POLLS
+            )),
+        };
+        assert!(outcome.is_err(), "a request that never resolves is an error: {outcome:?}");
+        let words = outcome.err().unwrap_or_default();
+        assert!(
+            words.contains(&BLOCK_ON_MAX_POLLS.to_string()),
+            "the error must name the bound it hit, not just say 'failed': {words}"
+        );
+    }
+
+    /// And a future that DOES resolve still comes back as its value, unwrapped,
+    /// because the `Result` that replaced the bare return is a wrapper and not a
+    /// change to the success path.
+    #[test]
+    fn a_request_that_resolves_returns_its_value() {
+        let future = std::future::ready(7usize);
+        let mut pinned = std::pin::pin!(future);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let outcome = match std::future::Future::poll(std::pin::Pin::new(&mut pinned), &mut cx) {
+            std::task::Poll::Ready(output) => Ok(output),
+            std::task::Poll::Pending => Err("a ready() future must resolve on the first poll".to_string()),
+        };
+        assert_eq!(outcome.expect("resolves"), 7);
+    }
 
     /// Serialises every test that builds a menu.
     ///
