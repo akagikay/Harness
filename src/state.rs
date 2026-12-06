@@ -183,6 +183,214 @@ pub fn is_goal_clear_arg(arg: &str) -> bool {
     )
 }
 
+/// What a `/goal <args>` mutation did.
+///
+/// The variants are not decoration: a caller needs to tell "the goal changed"
+/// from "the operator asked to do something to a goal that is not set", and the
+/// latter has to be a legible answer rather than a silent no-op.
+#[cfg(test)]
+mod goal_ownership_tests {
+    use super::*;
+    use crate::config::HarnessConfig;
+
+    fn conf() -> HarnessConfig {
+        HarnessConfig::default()
+    }
+
+    /// Setting a goal in a conversation OWNERS it to that conversation.
+    #[test]
+    fn setting_a_goal_owners_it_to_that_conversation() {
+        let mut c = conf();
+        let m = apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        assert_eq!(m, GoalMutation::Set);
+        assert_eq!(c.goal, "Ship the release");
+        assert_eq!(c.goal_status, "active");
+        assert_eq!(
+            c.goal_session_id, "ses-A",
+            "the goal must name the conversation it was set in"
+        );
+    }
+
+    /// The rule the operator asked for: an unrelated conversation sees nothing.
+    #[test]
+    fn an_unrelated_conversation_does_not_see_the_goal() {
+        let mut c = conf();
+        apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        // A read comes back as Unchanged when the arg is empty; the owning
+        // conversation is what decides whether a mutation applies.
+        let other = apply_goal_directive(&mut c, "ses-B", "pause need a token");
+        assert_eq!(
+            other,
+            GoalMutation::Unchanged,
+            "conversation B must not pause a goal it does not own"
+        );
+        assert_eq!(
+            c.goal_status, "active",
+            "and the owner's goal must be untouched by that attempt"
+        );
+        assert_eq!(c.goal, "Ship the release");
+    }
+
+    /// Neither may it CLEAR or COMPLETE it.
+    #[test]
+    fn an_unrelated_conversation_cannot_clear_or_complete_it() {
+        let mut c = conf();
+        apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        assert_eq!(apply_goal_directive(&mut c, "ses-B", "clear"), GoalMutation::Unchanged);
+        assert_eq!(c.goal, "Ship the release", "still set after a stranger clears it");
+        assert_eq!(apply_goal_directive(&mut c, "ses-B", "complete"), GoalMutation::Unchanged);
+        assert_eq!(c.goal, "Ship the release", "still set after a stranger completes it");
+    }
+
+    /// The OWNER can pause, resume, and clear its own goal.
+    #[test]
+    fn the_owner_can_pause_resume_and_clear() {
+        let mut c = conf();
+        apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        assert_eq!(
+            apply_goal_directive(&mut c, "ses-A", "pause need an API token"),
+            GoalMutation::Paused
+        );
+        assert_eq!(c.goal_status, "paused");
+        assert_eq!(c.goal_note, "need an API token", "the reason must survive");
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "resume"), GoalMutation::Resumed);
+        assert_eq!(c.goal_status, "active");
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "clear"), GoalMutation::Cleared);
+        assert_eq!(c.goal, "");
+        assert_eq!(c.goal_session_id, "", "clearing drops the ownership too");
+    }
+
+    /// A goal set with NO conversation (the goal bar) may still be acted on by
+    /// any conversation, so an install that set its goal from the bar is not
+    /// wedged with a goal it can never clear.
+    #[test]
+    fn an_unowned_goal_is_still_actionable() {
+        let mut c = conf();
+        c.goal = "Set from the bar".to_string();
+        c.goal_status = "active".to_string();
+        c.goal_session_id.clear();
+        assert_eq!(
+            apply_goal_directive(&mut c, "ses-A", "pause waiting on the user"),
+            GoalMutation::Paused,
+            "an ownerless goal must not become un-clearable"
+        );
+        assert_eq!(c.goal_status, "paused");
+    }
+
+    /// An empty argument is a READ, not a write. Overwriting the goal with
+    /// nothing is the failure this exists to prevent.
+    #[test]
+    fn an_empty_argument_does_not_erase_the_goal() {
+        let mut c = conf();
+        apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "   "), GoalMutation::Unchanged);
+        assert_eq!(c.goal, "Ship the release");
+    }
+
+    /// A state verb against no goal at all is Unchanged, not a panic.
+    #[test]
+    fn a_state_verb_with_no_goal_changes_nothing() {
+        let mut c = conf();
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "pause"), GoalMutation::Unchanged);
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "resume"), GoalMutation::Unchanged);
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "complete"), GoalMutation::Unchanged);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalMutation {
+    /// The goal text was set (or re-set) and this conversation owns it.
+    Set,
+    /// Paused, with the note recording what user action is needed.
+    Paused,
+    /// Resumed.
+    Resumed,
+    /// Marked complete and cleared.
+    Completed,
+    /// Cleared outright.
+    Cleared,
+    /// Nothing changed: the goal was empty, or a state verb named nothing it
+    /// could act on.
+    Unchanged,
+}
+
+/// Apply a `/goal <args>` mutation to the config, OWNED BY `session_id`.
+///
+/// The ownership is the whole point. A goal was global config, so one stated in
+/// conversation A appeared as active in every other conversation and every
+/// subagent, and `/goal` in a conversation the goal was not set in answered with
+/// someone else's objective. A goal now belongs to the conversation that set it
+/// and to nothing else.
+///
+/// `is_owner` is `true` when the caller's conversation is the one the goal
+/// belongs to, or when the goal has NO owner yet (a goal set from the goal bar,
+/// which has no conversation): in that second case any conversation may still
+/// act on it, so an install that set its goal from the bar is not wedged.
+pub fn apply_goal_directive(
+    conf: &mut crate::config::HarnessConfig,
+    session_id: &str,
+    args: &str,
+) -> GoalMutation {
+    let trimmed = args.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let owned = conf.goal_session_id.trim() == session_id
+        || (conf.goal_session_id.trim().is_empty() && !conf.goal.trim().is_empty());
+
+    if is_goal_clear_arg(trimmed) {
+        if !owned {
+            return GoalMutation::Unchanged;
+        }
+        conf.goal.clear();
+        conf.goal_status.clear();
+        conf.goal_note.clear();
+        conf.goal_session_id.clear();
+        return GoalMutation::Cleared;
+    }
+    if low == "complete" || low == "done" {
+        if !owned {
+            return GoalMutation::Unchanged;
+        }
+        conf.goal.clear();
+        conf.goal_status = "completed".to_string();
+        conf.goal_note = "Completed.".to_string();
+        conf.goal_session_id.clear();
+        return GoalMutation::Completed;
+    }
+    if low == "resume" {
+        if conf.goal.trim().is_empty() {
+            return GoalMutation::Unchanged;
+        }
+        if !owned {
+            return GoalMutation::Unchanged;
+        }
+        conf.goal_status = "active".to_string();
+        conf.goal_note.clear();
+        conf.goal_session_id = session_id.to_string();
+        return GoalMutation::Resumed;
+    }
+    if low == "pause" || low.starts_with("pause ") {
+        if conf.goal.trim().is_empty() {
+            return GoalMutation::Unchanged;
+        }
+        if !owned {
+            return GoalMutation::Unchanged;
+        }
+        conf.goal_status = "paused".to_string();
+        conf.goal_note = trimmed[5..].trim().to_string();
+        return GoalMutation::Paused;
+    }
+    if trimmed.is_empty() {
+        // No argument is a READ, not a write. Reporting it as a set would
+        // overwrite the goal with nothing.
+        return GoalMutation::Unchanged;
+    }
+    conf.goal = trimmed.to_string();
+    conf.goal_status = "active".to_string();
+    conf.goal_note.clear();
+    conf.goal_session_id = session_id.to_string();
+    GoalMutation::Set
+}
+
 pub fn build_slash_command_directive(
     conf: &HarnessConfig,
     sandbox: &std::path::Path,

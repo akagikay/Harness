@@ -592,9 +592,21 @@ impl ToolPlugin for GoalControlPlugin {
 
         if action == "status" {
             let conf = state.config.read().await;
-            let eff_status = if conf.goal.trim().is_empty() {
-                "none"
-            } else if conf.goal_status.trim().is_empty() {
+            // The goal this CONVERSATION owns, or nothing. A goal belongs to the
+            // conversation that set it, so a subagent working on an unrelated
+            // task no longer reports a stranger's objective as its own.
+            let owner = conf.goal_session_id.trim();
+            let mine = !conf.goal.trim().is_empty()
+                && (owner == ctx.session_id || (owner.is_empty()));
+            if !mine {
+                return serde_json::to_string(&json!({
+                    "goal": "",
+                    "status": "none",
+                    "note": "",
+                }))
+                .map_err(|e| e.to_string());
+            }
+            let eff_status = if conf.goal_status.trim().is_empty() {
                 "active"
             } else {
                 conf.goal_status.trim()
@@ -609,6 +621,20 @@ impl ToolPlugin for GoalControlPlugin {
 
         let (goal_after, status_after, note_after) = {
             let mut conf = state.config.write().await;
+            // Ownership gate for the WRITING actions too. A goal set in another
+            // conversation is not this conversation's to pause, complete or
+            // clear - and a model that could clear any goal on the install from
+            // any subagent had a capability nobody granted it.
+            let owner = conf.goal_session_id.trim();
+            let owned = conf.goal.trim().is_empty()
+                || owner == ctx.session_id
+                || owner.is_empty();
+            if !owned {
+                return Err(format!(
+                    "The standing goal belongs to another conversation ({owner}), not this one. \
+                     Set a goal here with /goal to have one of your own."
+                ));
+            }
             match action {
                 "pause" => {
                     if conf.goal.trim().is_empty() {

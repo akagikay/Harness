@@ -5620,46 +5620,40 @@ pub async fn send_session_message(
         lock.get(&id).map(|s| s.status == "running").unwrap_or(false)
     };
 
+    // A `/goal <args>` is a WRITE, and it used to only happen on the steer path.
+    //
+    // The block that mutated the config sat inside `if mode == "steer"`, which
+    // only runs while the session is ALREADY running. So `/goal Ship v2` sent to
+    // an idle conversation produced a directive telling the model to work toward
+    // it and persisted nothing - and the very next turn, and every turn after,
+    // answered "No goal is set." The goal survived only if the operator happened
+    // to send it while a turn was in flight.
+    //
+    // It now happens for both paths, through one helper that also stamps the
+    // OWNING conversation on the goal.
+    if slash_cmd.as_deref() == Some("goal") {
+        let args_str = slash_args.as_deref().unwrap_or("");
+        if !args_str.trim().is_empty() {
+            let mutation = {
+                let mut live = state.config.write().await;
+                crate::state::apply_goal_directive(&mut live, &id, args_str)
+            };
+            if mutation != crate::state::GoalMutation::Unchanged {
+                state.bump_config_revision().await;
+                state.persist_config().await;
+            }
+        }
+    }
+
     if is_running {
         if mode == "steer" {
             let base_steer = if let Some(ref cmd) = slash_cmd {
                 let args_str = slash_args.as_deref().unwrap_or("");
-                if cmd == "goal" && !args_str.trim().is_empty() {
-                    let trimmed = args_str.trim();
-                    let low = trimmed.to_ascii_lowercase();
-                    {
-                        let mut live = state.config.write().await;
-                        if crate::state::is_goal_clear_arg(trimmed) {
-                            live.goal.clear();
-                            live.goal_status.clear();
-                            live.goal_note.clear();
-                            live.goal_session_id.clear();
-                        } else if low == "complete" || low == "done" {
-                            live.goal.clear();
-                            live.goal_status = "completed".to_string();
-                            live.goal_note = "Completed.".to_string();
-                            live.goal_session_id.clear();
-                        } else if low == "resume" {
-                            if !live.goal.trim().is_empty() {
-                                live.goal_status = "active".to_string();
-                                live.goal_note.clear();
-                                live.goal_session_id = id.clone();
-                            }
-                        } else if low == "pause" || low.starts_with("pause ") {
-                            if !live.goal.trim().is_empty() {
-                                live.goal_status = "paused".to_string();
-                                live.goal_note = trimmed[5..].trim().to_string();
-                            }
-                        } else {
-                            live.goal = trimmed.to_string();
-                            live.goal_status = "active".to_string();
-                            live.goal_note.clear();
-                            live.goal_session_id = id.clone();
-                        }
-                    }
-                    state.bump_config_revision().await;
-                    state.persist_config().await;
-                }
+                // The goal was already applied by the shared block above, before
+                // the running/not-running split, so the directive is built from
+                // the config as it now stands rather than from what the operator
+                // typed. That is what makes a `/goal` on an idle turn report the
+                // goal it just set instead of "No goal is set".
                 let latest_conf = state.config.read().await.clone();
                 let (_, _, directive) = crate::state::build_slash_command_directive(
                     &latest_conf,
