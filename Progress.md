@@ -5804,3 +5804,71 @@ and independently verified, but cannot be scored until a telemetry event records
 which skills the router injected.
 
 Counts at release: 515 unit, 182 integration, 12 MCP.
+
+---
+
+## Release 1.5.8 - the updater relaunches into the operator's console
+
+### The fix, and why the flag became a decision
+
+`spawn_detached` set `creation_flags(CREATE_NO_WINDOW)` unconditionally, on the
+reasoning that a GUI-launched restart should not flash a console window. The
+effect was broader than the intent: EVERY update relaunched invisibly. An
+operator who launched the harness from a terminal watched the version bump, the
+process exit, and then saw nothing - no restart log, no port line, no evidence the
+new binary had started. The only way to tell an update had taken was to open the
+UI.
+
+It is now a decision. `console_flags(has_console)`: with a console, no flag at
+all, which is how a child INHERITS the console its parent is already writing to -
+cmd.exe owns that window, so it survives this process exiting and the relaunch
+keeps writing to the window the operator is reading. Without one, CREATE_NO_WINDOW
+unchanged, because a GUI launch has nothing to inherit and inventing a console
+for it is the empty black box flash the original flag was avoiding.
+
+`parent_has_console()` asks `GetConsoleWindow()`, declared inline against
+kernel32, so this cost no new dependency.
+
+### The dead end, and what it established
+
+The first test asserted `parent_has_console()` returns TRUE under `cargo test`. It
+returned null. Rather than weaken the test, a compiled probe asked three Windows
+APIs at once:
+
+    GetConsoleWindow()      -> 0x0
+    GetStdHandle(OUTPUT)    -> 0x7c0
+    GetConsoleMode(stdout)  -> 0
+    stdout is_terminal      -> false
+
+`cargo test` here runs with PIPED stdout, so there is genuinely no console and all
+three agree. A test asserting `true` would fail for a reason that says nothing
+about the code. So the assertion now cross-checks `GetConsoleWindow` against
+Rust's own equivalent of `IsTerminal` (`GetConsoleMode` on stdout) - two
+independent answers to the same question. They agree, which is what rules out the
+failure that matters: a broken FFI declaration returns null through an ERROR
+rather than through an answer, and null is indistinguishable from "GUI launch",
+which would relaunch invisibly exactly as before while every test passed.
+
+### The relaunch mechanism, proven rather than assumed
+
+`spawn_detached_launches_a_process_that_actually_runs` spawns a real cmd.exe
+through the real function and waits for the marker file it writes. A
+`spawn_detached` that returned a PID without the child having run would look
+exactly the same from the return value, which is the whole reason the test exists.
+
+### What is NOT verified, stated plainly
+
+The "window stays visible after an update" behaviour in a real terminal. Every
+command in this environment pipes stdout, so no console exists to inherit and the
+rule correctly resolves to CREATE_NO_WINDOW - measured, not assumed. The branch
+is covered by the pure tests; the end-to-end behaviour needs a human to launch the
+binary from cmd and confirm the window survives an update.
+
+### Gated twice, on two binaries
+
+PART B, 90 passed / 0 failed, against the local release build AND against the
+binary re-downloaded from GitHub. PART A, the served `app.js` parses and all four
+boot functions are present - checked on the downloaded binary too, not only on
+the source. Assets verified three ways with 0 mismatches against each.
+
+Counts at release: 526 unit, 182 integration, 12 MCP.
