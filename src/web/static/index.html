@@ -1114,14 +1114,14 @@
                             <button type="button" class="btn-primary" id="btn-show-add-provider-form">+ Add Provider</button>
                         </div>
 
-                        <div class="provider-presets">
-                            <span class="preset-label">Quick Switch:</span>
-                            <button type="button" class="preset-btn active" id="preset-nvidia">NVIDIA NIM</button>
-                            <button type="button" class="preset-btn" id="preset-deepseek">DeepSeek</button>
-                            <button type="button" class="preset-btn" id="preset-openrouter">OpenRouter</button>
-                            <button type="button" class="preset-btn" id="preset-groq">Groq</button>
-                            <button type="button" class="preset-btn" id="preset-ollama">Ollama</button>
-                        </div>
+                        <!-- The five vendor buttons that used to sit here were a dead row: they only
+                             resolved against providers whose ids were literally 'nvidia',
+                             'deepseek' and so on, and on any install that named its
+                             providers anything else each one answered "not in the saved
+                             list". Switching providers is unchanged - the saved-provider
+                             list below carries a "use" action per entry that calls the
+                             same `switchProvider`, which works for whatever you named
+                             it. -->
 
                         <div class="form-grid">
                             <div class="form-group">

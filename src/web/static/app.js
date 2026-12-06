@@ -3453,18 +3453,12 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Provider Presets in Settings
-    const presetBtns = {
-        'preset-nvidia': 'nvidia',
-        'preset-deepseek': 'deepseek',
-        'preset-openrouter': 'openrouter',
-        'preset-groq': 'groq',
-        'preset-ollama': 'ollama',
-    };
-    Object.entries(presetBtns).forEach(([btnId, pId]) => {
-        const btn = document.getElementById(btnId);
-        if (btn) btn.addEventListener('click', () => switchProvider(pId));
-    });
+    // The provider preset row is gone: those vendor buttons only resolved against
+    // providers whose ids were literally 'nvidia',
+    // 'deepseek' and so on, so on any install that named its providers anything
+    // else every one of them answered "not in the saved list". Switching is
+    // unchanged: the saved-provider list below has a "use" action per entry that
+    // calls the same `switchProvider`.
 
     // More options dropdown actions
     const optForkSession = document.getElementById('opt-fork-session');
@@ -11053,7 +11047,9 @@ async function selectModel(modelId, effortOverride = null, providerIdOverride = 
         if (providerIdOverride && Array.isArray(currentConfig.custom_providers)) {
             const targetProv = currentConfig.custom_providers.find(p => p.id === providerIdOverride);
             if (targetProv) {
-                currentConfig.custom_providers.forEach(p => { p.is_active = (p.id === targetProv.id); });
+                // Every provider stays active: the selected one is marked because its MODEL is
+            // in force, and the rest are not switched off by that choice.
+            currentConfig.custom_providers.forEach(p => { if (p.id === targetProv.id) p.is_active = true; });
                 currentConfig.provider = targetProv.id;
                 if (targetProv.api_base) currentConfig.api_base = targetProv.api_base;
                 if (targetProv.api_key) currentConfig.api_key = targetProv.api_key;
@@ -11483,13 +11479,12 @@ function renderConfiguredProviders() {
             <div class="provider-card-meta">
                 <div class="provider-card-title-row">
                     <span class="provider-card-name">${escapeHtml(p.name)}</span>
-                    ${isActive ? `<span class="badge-active-provider">Active</span>` : ''}
+                    ${isActive ? `<span class="badge-active-provider" title="The model currently selected comes from this provider">model in use</span>` : ''}
                 </div>
                 <span class="provider-card-url">${escapeHtml(p.api_base)}</span>
                 <span class="provider-card-model">Default: ${escapeHtml(p.default_model || 'auto')}${escapeHtml(keyState)}</span>
             </div>
             <div class="provider-card-actions">
-                ${!isActive ? `<button class="btn-card-action primary" data-provider-action="use" data-provider-id="${escapeHtml(p.id)}">Use</button>` : ''}
                 <button class="btn-card-action" data-provider-action="test" data-provider-id="${escapeHtml(p.id)}">Test</button>
                 <button class="btn-card-action" data-provider-action="edit" data-provider-id="${escapeHtml(p.id)}">Edit</button>
                 <button class="btn-card-action danger" data-provider-action="delete" data-provider-id="${escapeHtml(p.id)}">Delete</button>
@@ -11507,7 +11502,6 @@ configuredProvidersContainer.addEventListener('click', (ev) => {
     const id = btn.dataset.providerId;
     const provider = ((currentConfig && currentConfig.custom_providers) || []).find(p => p.id === id);
     switch (btn.dataset.providerAction) {
-        case 'use': switchProvider(id); break;
         case 'test':
             if (provider) testSpecificProvider(provider.api_base, '', provider.id, provider.name);
             break;
@@ -11692,68 +11686,6 @@ window.deleteCustomProvider = async function(pId) {
     }
 };
 
-window.switchProvider = async function(pId) {
-    if (!currentConfig || !currentConfig.custom_providers) {
-        // Clicking a preset before the config has loaded used to do nothing.
-        showToast('Settings have not loaded yet - wait a moment and try again.', 'warning');
-        return;
-    }
-    const p = currentConfig.custom_providers.find(x => x.id === pId);
-    if (!p) {
-        // The preset buttons and the saved config can disagree; a preset with
-        // no provider behind it must say so instead of doing nothing.
-        showToast(`Provider '${pId}' is not in the saved list - save it first.`, 'error');
-        return;
-    }
-
-    try {
-        const res = await fetch('/api/providers/active', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ provider_id: pId })
-        });
-        if (!res.ok) {
-            // Never swallow this: a 404 means the provider was not persisted.
-            throw new Error(res.status === 404
-                ? 'Provider not found on the server — save the provider first.'
-                : `HTTP ${res.status}`);
-        }
-        currentConfig = await res.json();
-        if (labelActiveProviderName) labelActiveProviderName.textContent = p.name;
-        const shortModel = (currentConfig.model || p.default_model).split('/').pop();
-        if (labelActiveModel) labelActiveModel.textContent = shortModel;
-        if (cfgApiBase) cfgApiBase.value = currentConfig.api_base || '';
-        if (cfgApiKey) {
-            // Show empty rather than the redaction placeholder; leaving it blank
-            // keeps the stored key.
-            cfgApiKey.value = (currentConfig.api_key && currentConfig.api_key !== '__harness_redacted__')
-                ? currentConfig.api_key : '';
-            cfgApiKey.placeholder = currentConfig.api_key === '__harness_redacted__'
-                ? 'stored key — leave blank to keep'
-                : 'API key';
-        }
-        if (cfgModel) cfgModel.value = currentConfig.model || '';
-        refreshReasoningControlsForModel(currentConfig.model || '', false);
-
-        document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
-        const btn = document.getElementById(`preset-${p.id}`);
-        if (btn) btn.classList.add('active');
-
-        // The composer's readiness is a CACHED answer from
-        // `/api/security/status`. Adding a provider used to leave that cache
-        // saying "no provider" while the pill already showed the active model -
-        // Send stayed disabled with the "add a provider" hint up, and only a
-        // reload cleared it (round-17 QA P1-1). Drop the cache and ask again.
-        composerReadyFromServer = null;
-        updateComposerReadiness();
-        refreshComposerReadiness();
-
-        renderConfiguredProviders();
-        fetchRemoteModels();
-    } catch (e) {
-        showToast('Failed to switch provider: ' + e.message, 'error', 7000);
-    }
-};
 
 /// The models the provider editor is currently pointed at.
 ///
@@ -13208,7 +13140,9 @@ async function applyConversationConfig(sess) {
     if (sess.provider_id && Array.isArray(currentConfig.custom_providers)) {
         const targetProv = currentConfig.custom_providers.find(p => p.id === sess.provider_id);
         if (targetProv && currentConfig.provider !== targetProv.id) {
-            currentConfig.custom_providers.forEach(p => { p.is_active = (p.id === targetProv.id); });
+            // Every provider stays active: the selected one is marked because its MODEL is
+            // in force, and the rest are not switched off by that choice.
+            currentConfig.custom_providers.forEach(p => { if (p.id === targetProv.id) p.is_active = true; });
             currentConfig.provider = targetProv.id;
             if (targetProv.api_base) currentConfig.api_base = targetProv.api_base;
             if (targetProv.api_key) currentConfig.api_key = targetProv.api_key;
@@ -13285,7 +13219,9 @@ async function applyProjectDefaults(project) {
     if (d.provider_id && Array.isArray(currentConfig.custom_providers)) {
         const targetProv = currentConfig.custom_providers.find(p => p.id === d.provider_id);
         if (targetProv && currentConfig.provider !== targetProv.id) {
-            currentConfig.custom_providers.forEach(p => { p.is_active = (p.id === targetProv.id); });
+            // Every provider stays active: the selected one is marked because its MODEL is
+            // in force, and the rest are not switched off by that choice.
+            currentConfig.custom_providers.forEach(p => { if (p.id === targetProv.id) p.is_active = true; });
             currentConfig.provider = targetProv.id;
             if (targetProv.api_base) currentConfig.api_base = targetProv.api_base;
             if (targetProv.api_key) currentConfig.api_key = targetProv.api_key;

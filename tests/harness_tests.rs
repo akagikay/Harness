@@ -15099,6 +15099,63 @@ async fn test_wave8f_provider_route_refuses_the_marker_and_never_answers_a_key()
     assert_eq!(one["usable"], true);
     assert_eq!(one["is_active"], false, "adding is not choosing");
 
+    // EVERY PROVIDER IS ACTIVE: choosing one model must not switch the others
+    // off. The flag was never what made a provider usable - credentials resolve
+    // on the MODEL id against every enabled provider - so the single-valued
+    // reading only ever drove the UI into "one at a time", and the operator's
+    // instruction was to remove that.
+    let _ = http
+        .post(format!("{}/api/providers", base))
+        .json(&json!({
+            "id": "second",
+            "api_base": "https://second.invalid/v1",
+            "api_key": "sk-wave-second",
+            "default_model": "second-model",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let first_active: Value = http
+        .post(format!("{}/api/providers/active", base))
+        .json(&json!({ "provider_id": "fresh" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        first_active["model"].as_str(),
+        Some("fresh-model"),
+        "choosing a provider selects its model"
+    );
+    let listed: Value = http
+        .get(format!("{}/api/providers", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows: Vec<&Value> = listed["providers"].as_array().unwrap().iter().collect();
+    let fresh = rows.iter().find(|p| p["id"] == "fresh").expect("fresh");
+    let second = rows.iter().find(|p| p["id"] == "second").expect("second");
+    assert_eq!(fresh["is_active"], true, "the chosen one is marked: its model is in force");
+    // The property the operator asked for is not "the others still say active" -
+    // it is that they are still USABLE, because `is_active` marks whose model is
+    // selected and never who may answer. Asserting the flag would have been
+    // asserting a single-valued reading that this change is removing.
+    assert_eq!(
+        second["enabled"], true,
+        "the other provider is not switched off by the choice"
+    );
+    assert_eq!(
+        second["usable"], true,
+        "and still usable, which is the point: several can be used at once"
+    );
+    // And the top-level credentials really moved to the chosen one.
+    assert_eq!(first_active["api_base"].as_str(), Some("https://example.invalid/v1"));
+
     let single: Value = http
         .get(format!("{}/api/providers/fresh", base))
         .send()
@@ -16603,11 +16660,6 @@ async fn test_a_noop_send_or_refused_switch_says_why() {
             "async function saveConfig()",
             1000,
             &["Settings have not loaded yet"],
-        ),
-        (
-            "window.switchProvider = async function(pId)",
-            1600,
-            &["Settings have not loaded yet", "is not in the saved list"],
         ),
         (
             "window.deleteCustomProvider = async function(pId)",

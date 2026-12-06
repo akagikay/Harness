@@ -3782,6 +3782,20 @@ pub async fn activate_provider(
     let mut conf = state.config.write().await;
     let mut selected_info: Option<(String, String, String, String)> = None;
 
+    // Every provider is active. Nothing here deactivates the others any more.
+    //
+    // The flag was never the thing that made a provider usable:
+    // `resolve_provider_credentials` matches on MODEL ID against `enabled`
+    // providers, so several could always be used at once - across main turns,
+    // the orchestrator and subagents. What `is_active` actually did was drive
+    // the UI into "one provider at a time", which produced an Active badge on
+    // one card and a dead `Use` button on every other - and a `Use` that
+    // answered "not in the saved list" for any provider not named exactly
+    // `nvidia`/`deepseek`/`groq`/`openrouter`/`ollama`.
+    //
+    // So this endpoint now SELECTS A MODEL, and the provider it names stays
+    // marked because its model is the one in force. The others stay active,
+    // because they are.
     for p in &mut conf.custom_providers {
         if p.id == payload.provider_id {
             p.is_active = true;
@@ -3789,8 +3803,6 @@ pub async fn activate_provider(
                 p.default_model = m.clone();
             }
             selected_info = Some((p.id.clone(), p.api_base.clone(), p.api_key.clone(), p.default_model.clone()));
-        } else {
-            p.is_active = false;
         }
     }
 
@@ -3968,9 +3980,9 @@ pub async fn add_provider(
         }
         let enabled = payload.enabled.unwrap_or(true);
         if activate_now && enabled {
-            for p in conf.custom_providers.iter_mut() {
-                p.is_active = false;
-            }
+            // Every provider stays active. Adding one and asking for it to be
+            // the model in force does NOT switch off the others: `is_active` marks
+            // whose model is selected, never who is allowed to answer.
             conf.provider = id.clone();
             conf.api_base = base.clone();
             conf.api_key = payload.api_key.trim().to_string();
@@ -4043,12 +4055,13 @@ pub async fn delete_provider(
         conf.custom_providers.retain(|p| !p.id.eq_ignore_ascii_case(&wanted));
         let removed = conf.custom_providers.len() != before;
         if removed && conf.provider.eq_ignore_ascii_case(&wanted) {
+            // The deleted provider was the one whose model was in force, so the
+            // flattened top-level credentials must go with it - otherwise a later
+            // turn would dial an endpoint that no longer has a row behind it. The
+            // remaining providers stay active; they are simply no longer selected.
             conf.provider.clear();
             conf.api_base.clear();
             conf.api_key.clear();
-            for p in conf.custom_providers.iter_mut() {
-                p.is_active = false;
-            }
         }
         removed
     };
@@ -4175,9 +4188,9 @@ pub async fn update_provider(
 
         let should_activate = payload.activate.unwrap_or(false) || next.is_active;
         if should_activate && next.enabled {
-            for p in conf.custom_providers.iter_mut() {
-                p.is_active = false;
-            }
+            // Marks this provider's model as the one in force. It does not switch
+            // the others off: several providers are usable at once, and the
+            // credential resolver picks by MODEL id anyway.
             next.is_active = true;
             conf.provider = next.id.clone();
             conf.api_base = next.api_base.clone();
