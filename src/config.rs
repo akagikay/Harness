@@ -311,11 +311,54 @@ pub fn is_redaction_marker(value: &str) -> bool {
 
 /// Endpoints that run on the local machine, where there is no credential to
 /// protect and a short placeholder key is normal (Ollama/vLLM accept anything).
+pub const REDACTED_SECRET_MARKER: &str = "__harness_redacted__";
+
 pub fn is_local_provider_endpoint(api_base: &str) -> bool {
     let b = api_base.trim().to_ascii_lowercase();
     b.contains("localhost") || b.contains("127.0.0.1") || b.contains("[::1]")
         || b.contains("0.0.0.0")
         || b.contains("host.docker.internal")
+}
+
+/// Normalize a user-entered provider base URL:
+/// - trims whitespace and trailing `/`
+/// - prepends `http://` for bare local hosts like `localhost:11434`
+/// - strips accidental `/chat/completions` or `/models` suffixes
+/// - appends `/v1` to bare Ollama default `http://localhost:11434`
+pub fn normalize_provider_base_url(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        if is_local_provider_endpoint(&s) {
+            s = format!("http://{}", s);
+        } else {
+            s = format!("https://{}", s);
+        }
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    for suffix in ["/chat/completions", "/models"] {
+        if s.to_ascii_lowercase().ends_with(suffix) {
+            let new_len = s.len() - suffix.len();
+            s.truncate(new_len);
+            while s.ends_with('/') {
+                s.pop();
+            }
+        }
+    }
+    let lower_after = s.to_ascii_lowercase();
+    if lower_after == "http://localhost:11434"
+        || lower_after == "http://127.0.0.1:11434"
+        || lower_after == "http://localhost:1234"
+        || lower_after == "http://127.0.0.1:1234"
+    {
+        s.push_str("/v1");
+    }
+    s
 }
 
 /// A provider owned by ONE account, decrypted.
@@ -1707,7 +1750,7 @@ impl HarnessConfig {
             if let Some(p) = self.custom_providers.iter().find(|p| {
                 p.enabled
                     && !p.api_base.trim().is_empty()
-                    && (!p.api_key.trim().is_empty() || p.api_base.contains("localhost") || p.api_base.contains("127.0.0.1"))
+                    && (!p.api_key.trim().is_empty() || is_local_provider_endpoint(&p.api_base))
                     && p.default_model.eq_ignore_ascii_case(trimmed_model)
             }) {
                 return (p.id.clone(), p.api_base.clone(), p.api_key.clone());
@@ -1913,7 +1956,7 @@ impl HarnessConfig {
             return String::new();
         }
         let mut out = String::from("\nAvailable Workspace Skills (invoke via /name):\n");
-        for s in enabled.iter().take(18) {
+        for s in enabled.iter().take(40) {
             let desc: String = if s.description.chars().count() > 78 {
                 let mut d: String = s.description.chars().take(75).collect();
                 d.push_str("...");

@@ -148,6 +148,8 @@ pub fn build_router(state: AppState) -> Router {
         // put it, and the handler owns the host policy (see `link_preview`).
         .route("/api/link/preview", get(handlers::get_link_preview))
         .route("/api/skills", get(handlers::list_skills).post(handlers::save_skill))
+        .route("/api/skills/route", post(handlers::route_skills_dry_run))
+        .route("/api/skills/:name/toggle", post(handlers::toggle_skill))
         .route("/api/skills/:name", delete(handlers::delete_skill))
         .route("/api/filesystem/browse", get(handlers::browse_filesystem))
         .route("/api/filesystem/mkdir", post(handlers::create_directory))
@@ -208,26 +210,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mcp/:id/test", post(handlers::test_mcp_server_endpoint))
         .route("/api/search/test", post(handlers::test_search))
         .route("/api/providers/active", post(handlers::activate_provider))
-        // The install-wide provider surface the model needs (wave 8F).
-        //
-        // `GET` answers NO KEY FIELD AT ALL - not a redacted one - and `POST`
-        // requires a fresh key and refuses the redaction marker BY NAME with a
-        // 400. That is the shape the three `/api/accounts/:id/provider` routes
-        // already proved, and it is the only shape that cannot spring the
-        // read-modify-write trap: a redacted value is a value, and to a client
-        // that round-trips it there is no way to tell it from a real one.
-        //
-        // `/api/providers/active` stays where it is and keeps its own arm in
-        // `route_capability`: activating a provider is a different act from
-        // adding one, and the choice of which provider serves a turn stays an
-        // explicit, separately-gated operation.
+        .route("/api/providers/presets", get(handlers::list_provider_presets))
+        .route("/api/providers/test", post(handlers::test_provider_connection))
         .route(
             "/api/providers",
             get(handlers::list_providers).post(handlers::add_provider),
         )
         .route(
             "/api/providers/:id",
-            get(handlers::get_provider).delete(handlers::delete_provider),
+            get(handlers::get_provider)
+                .patch(handlers::update_provider)
+                .delete(handlers::delete_provider),
         )
         // The standing objective, read and written on its own (wave 12).
         //

@@ -5078,8 +5078,13 @@ impl TrayApp {
         };
         let ws = &mut self.workspace;
         match surface.draw_custom(&window, force_present, |painter| ws.paint(painter)) {
-            Ok(true) => self.workspace_presented.mark(),
-            Ok(false) => {}
+            Ok(true) => {
+                ws.dirty = false;
+                self.workspace_presented.mark();
+            }
+            Ok(false) => {
+                ws.dirty = false;
+            }
             Err(e) => eprintln!("[tray] workspace redraw error: {e}"),
         }
     }
@@ -5129,6 +5134,9 @@ impl TrayApp {
                 let pt = self.workspace_to_logical(position);
                 self.workspace.size = self.workspace_logical_size();
                 if self.workspace.update_hover(pt.0, pt.1) {
+                    if let Some(win) = self.workspace_window.as_ref() {
+                        win.set_cursor(self.workspace.cursor_icon());
+                    }
                     self.redraw_workspace_now();
                 }
             }
@@ -6766,6 +6774,178 @@ impl Painter {
                 self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgb[2]) * cov + bb * inv) / 255) as u8;
                 self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
             }
+        }
+    }
+
+    /// Subtle elliptical radial glow matching Web `style.css` top ambient canvas gradient.
+    pub(crate) fn draw_radial_glow_pub(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        rgb: [u8; 3],
+        max_alpha: f32,
+        clip: Option<Rect>,
+    ) {
+        if rx <= 1.0 || ry <= 1.0 || max_alpha <= 0.0 {
+            return;
+        }
+        let scale = self.scale;
+        let scx = cx * scale;
+        let scy = cy * scale;
+        let srx = rx * scale;
+        let sry = ry * scale;
+        let (c_left, c_top, c_right, c_bottom) = match clip {
+            Some(c) => (
+                (c.x * scale).floor() as i32,
+                (c.y * scale).floor() as i32,
+                ((c.x + c.w) * scale).ceil() as i32,
+                ((c.y + c.h) * scale).ceil() as i32,
+            ),
+            None => (0, 0, self.width as i32, self.height as i32),
+        };
+        let left = ((scx - srx).floor() as i32).max(c_left).max(0);
+        let top = ((scy - sry).floor() as i32).max(c_top).max(0);
+        let right = ((scx + srx).ceil() as i32).min(c_right).min(self.width as i32);
+        let bottom = ((scy + sry).ceil() as i32).min(c_bottom).min(self.height as i32);
+        let stride_u = self.width as usize;
+        for py in top..bottom {
+            let dy = (py as f32 + 0.5 - scy) / sry;
+            let dy2 = dy * dy;
+            if dy2 >= 1.0 {
+                continue;
+            }
+            for px in left..right {
+                let dx = (px as f32 + 0.5 - scx) / srx;
+                let d2 = dx * dx + dy2;
+                if d2 >= 1.0 {
+                    continue;
+                }
+                let falloff = (1.0 - d2.sqrt()).powi(2);
+                let cov = (falloff * max_alpha * 255.0).round() as u32;
+                if cov == 0 {
+                    continue;
+                }
+                let inv = 255 - cov.min(255);
+                let at = ((py as usize) * stride_u + (px as usize)) * 4;
+                let br = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                let bg = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                let bb = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                self.pixels[at + RGBA_CHANNELS.red] = ((u32::from(rgb[0]) * cov + br * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.green] = ((u32::from(rgb[1]) * cov + bg * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgb[2]) * cov + bb * inv) / 255) as u8;
+            }
+        }
+    }
+
+    /// Anti-aliased line segment for crisp vector UI icons.
+    pub(crate) fn draw_line_aa_pub(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        rgb: [u8; 3],
+    ) {
+        let scale = self.scale;
+        let ax = x0 * scale;
+        let ay = y0 * scale;
+        let bx = x1 * scale;
+        let by = y1 * scale;
+        let half_w = (thickness * scale * 0.5).max(0.5);
+        let pad = half_w + 1.5;
+        let left = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let top = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let right = (ax.max(bx) + pad).ceil().min(self.width as f32) as i32;
+        let bottom = (ay.max(by) + pad).ceil().min(self.height as f32) as i32;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let stride_u = self.width as usize;
+        for py in top..bottom {
+            for px in left..right {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let t = if len_sq > 1e-4 {
+                    (((fx - ax) * dx + (fy - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = ax + t * dx;
+                let cy = ay + t * dy;
+                let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                let cov_f = (half_w + 0.6 - dist).clamp(0.0, 1.0);
+                if cov_f <= 0.01 {
+                    continue;
+                }
+                let cov = (cov_f * 255.0).round() as u32;
+                let inv = 255 - cov;
+                let at = ((py as usize) * stride_u + (px as usize)) * 4;
+                let br = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                let bg = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                let bb = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                self.pixels[at + RGBA_CHANNELS.red] = ((u32::from(rgb[0]) * cov + br * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.green] = ((u32::from(rgb[1]) * cov + bg * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgb[2]) * cov + bb * inv) / 255) as u8;
+            }
+        }
+    }
+
+    /// Crisp search magnifying-glass vector icon.
+    pub(crate) fn draw_icon_search_pub(&mut self, r: Rect, rgb: [u8; 3]) {
+        let cx = r.x + r.w * 0.45;
+        let cy = r.y + r.h * 0.45;
+        let rad = 4.2f32;
+        self.stroke_round_rect_rgba_pub(
+            Rect { x: cx - rad, y: cy - rad, w: rad * 2.0, h: rad * 2.0 },
+            rad,
+            [rgb[0], rgb[1], rgb[2], 230],
+            None,
+        );
+        self.draw_line_aa_pub(cx + 3.0, cy + 3.0, cx + 6.5, cy + 6.5, 1.5, rgb);
+    }
+
+    /// Crisp split-pane sidebar/inspector toggle icon.
+    pub(crate) fn draw_icon_pane_pub(&mut self, r: Rect, rgb: [u8; 3], right_pane: bool) {
+        let box_r = Rect {
+            x: r.x + (r.w - 13.0) * 0.5,
+            y: r.y + (r.h - 11.0) * 0.5,
+            w: 13.0,
+            h: 11.0,
+        };
+        self.stroke_round_rect_rgba_pub(box_r, 2.5, [rgb[0], rgb[1], rgb[2], 220], None);
+        let div_x = if right_pane { box_r.x + 8.5 } else { box_r.x + 4.5 };
+        self.draw_line_aa_pub(div_x, box_r.y + 1.0, div_x, box_r.y + box_r.h - 1.0, 1.2, rgb);
+    }
+
+    /// Crisp upward send arrow icon inside the circular Send button.
+    pub(crate) fn draw_icon_send_arrow_pub(&mut self, r: Rect, rgb: [u8; 3]) {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        self.draw_line_aa_pub(cx, cy - 4.5, cx, cy + 5.0, 1.8, rgb);
+        self.draw_line_aa_pub(cx - 4.2, cy - 0.5, cx, cy - 4.8, 1.8, rgb);
+        self.draw_line_aa_pub(cx + 4.2, cy - 0.5, cx, cy - 4.8, 1.8, rgb);
+    }
+
+    /// Crisp settings gear icon.
+    pub(crate) fn draw_icon_gear_pub(&mut self, r: Rect, rgb: [u8; 3]) {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let outer = 4.6f32;
+        self.stroke_round_rect_rgba_pub(
+            Rect { x: cx - outer, y: cy - outer, w: outer * 2.0, h: outer * 2.0 },
+            outer,
+            [rgb[0], rgb[1], rgb[2], 230],
+            None,
+        );
+        self.fill_circle_aa_pub(cx, cy, 1.8, [rgb[0], rgb[1], rgb[2], 230]);
+        for &(dx, dy) in &[
+            (0.0f32, -6.2f32), (0.0, 6.2), (-6.2, 0.0), (6.2, 0.0),
+            (-4.4, -4.4), (4.4, -4.4), (-4.4, 4.4), (4.4, 4.4),
+        ] {
+            self.fill_circle_aa_pub(cx + dx, cy + dy, 1.1, [rgb[0], rgb[1], rgb[2], 220]);
         }
     }
 

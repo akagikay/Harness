@@ -865,9 +865,12 @@ impl AgentLoopRunner {
         let mut session_cached_tokens = 0usize;
         let mut board_inbox_seq = swarm.as_ref().map(|s| s.latest_seq()).unwrap_or(0usize);
 
-        // System monitor for live lightweight metrics
+        // System monitor for live lightweight metrics (throttled so Windows process queries
+        // don't add multi-ms syscall overhead on every rapid tool-call step).
         let mut sys = System::new();
         let pid = Pid::from_u32(std::process::id());
+        let mut last_rss_refresh: Option<Instant> = None;
+        let mut cached_rss_mb: f64 = 0.0;
         let mut step = 0usize;
 
         loop {
@@ -918,18 +921,11 @@ impl AgentLoopRunner {
             } else {
                 self.registry.clone()
             };
-            let tools_schema = active_registry.get_tools_schema_for_mode(
-                self.depth < self.max_depth,
-                self.config.knowledge_only,
-            );
-            // The tool schemas ride along with EVERY request and are not
-            // conversation anyone can compact away, so the budget has to be
-            // measured over them too (round-17 critic P2: a 2000-token window
-            // shipped ~10,900-token requests, and compaction could never get
-            // the estimate below the limit because the uncounted part was the
-            // part compaction cannot shrink).
-            let tools_schema_tokens =
-                crate::engine::context::estimate_tool_schema_tools(&tools_schema);
+            let (tools_schema, tools_schema_tokens) = active_registry
+                .get_tools_schema_for_mode_cached(
+                    self.depth < self.max_depth,
+                    self.config.knowledge_only,
+                );
 
             // Auto-compact conversation memory before each model call when threshold is exceeded.
             //
@@ -1077,26 +1073,42 @@ impl AgentLoopRunner {
 
             total_tokens += turn_result.estimated_tokens;
 
+            // Calibrate token estimator against actual provider prompt_tokens before pushing the
+            // new assistant message (so the ratio reflects the exact prompt just sent).
+            if turn_result.prompt_tokens > 0 {
+                context.record_provider_prompt_tokens(
+                    turn_result.prompt_tokens,
+                    tools_schema_tokens,
+                );
+            }
+
             // Push assistant message into context
             context.messages.push(ChatMessage::assistant(
                 turn_result.content.clone(),
                 turn_result.reasoning_content.clone(),
                 if turn_result.tool_calls.is_empty() { None } else { Some(turn_result.tool_calls.clone()) },
             ));
-            // Snapshot the turn so far. A stream error 40 lines below used to
-            // throw all of this away: the follow-up "continue" then started with
-            // an empty history and the agent forgot its own tool calls.
-            self.checkpoint_context(&context);
+            // Snapshot the turn so far when there are no pending tool calls; when tool calls are
+            // present, `sanitize_checkpoint_messages` would strip the unanswered assistant call
+            // anyway, and the post-tool checkpoint at the end of the round saves the complete pair.
+            if turn_result.tool_calls.is_empty() {
+                self.checkpoint_context(&context);
+            }
 
             if let Some(ref c) = turn_result.content {
                 final_answer = c.clone();
             }
 
-            // Emit live metrics
-            sys.refresh_process(pid);
-            let rss_mb = sys.process(pid)
-                .map(|p| p.memory() as f64 / 1024.0 / 1024.0)
-                .unwrap_or(0.0);
+            // Emit live metrics (refresh OS process RSS at most once every 3s)
+            if last_rss_refresh.map_or(true, |t| t.elapsed() >= Duration::from_secs(3)) {
+                sys.refresh_process(pid);
+                cached_rss_mb = sys
+                    .process(pid)
+                    .map(|p| p.memory() as f64 / 1024.0 / 1024.0)
+                    .unwrap_or(cached_rss_mb);
+                last_rss_refresh = Some(Instant::now());
+            }
+            let rss_mb = cached_rss_mb;
 
             let _ = event_tx.send(HarnessEvent::MetricsUpdate {
                 rss_memory_mb: rss_mb,
@@ -1838,10 +1850,11 @@ impl AgentLoopRunner {
                     .map(|mut q| q.drain(..).collect())
                     .unwrap_or_default();
                 if !reqs.is_empty() {
-                    let (evicted, freed) = context.apply_evictions(&reqs);
+                    let before_evict_tokens = context.estimate_tokens();
+                    let (evicted, _freed) = context.apply_evictions(&reqs);
                     if evicted > 0 {
                         let _ = event_tx.send(HarnessEvent::MemoryCompacted {
-                            before_tokens: freed / 4,
+                            before_tokens: before_evict_tokens,
                             after_tokens: context.estimate_tokens(),
                             messages_folded: evicted,
                             reason: "undo_read".into(),

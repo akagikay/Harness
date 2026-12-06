@@ -275,9 +275,9 @@ Modify live Harness runtime config (providers, tools, permissions) persistently 
         name: "visual-delivery",
         description: "Deliver generated images inline via send_image and cite exact GitHub permalinks via github_link.",
         triggers: &[
-            "image", "chart", "plot", "graph", "diagram", "mockup", "screenshot", "render",
+            "image", "chart", "plot", "graph", "diagram", "mockup",
             "visualize", "png", "jpg", "jpeg", "gif", "webp", "picture", "figure", "show me",
-            "github", "pull request", "repository", "commit link", "link to", "where is",
+            "send_image", "github permalink", "commit link", "github_link",
         ],
         content: r#"# Visual Delivery
 Hand visual artifacts and code links directly to the user rather than burying paths in tool text.
@@ -424,6 +424,90 @@ Synthesize accurate reports/JSON across conflicting specs, addendums, chat logs,
 
 ## Tools
 `read_file`, `list_dir`, `undo_read`, `write_file`, `bash`."#,
+        privileged: false,
+    },
+    BuiltinSkill {
+        name: "debugging",
+        description: "Systematic root-cause debugging: reproduce reliably, isolate variables, inspect stack traces, and verify with a regression test.",
+        triggers: &[
+            "debug", "stack trace", "traceback", "panic", "crash", "segfault",
+            "exception", "root cause", "reproduce", "flaky", "intermittent",
+            "deadlock", "hang", "regression", "broken behavior",
+        ],
+        content: r#"# Debugging & Root-Cause Analysis
+Isolate and eliminate the true root cause of a failure rather than patching symptoms. Use `/code` for straightforward feature work and `/security-remediation` for trust-boundary vulnerabilities.
+
+## Procedure
+1. **Reproduce deterministically.** Capture the exact failing command, input payload, environment, and full error or stack trace via `bash` or `read_file`. If intermittent, narrow down concurrency, timing, or state ordering until it reproduces on demand.
+2. **Form falsifiable hypotheses.** Trace execution backward from the failure site using `grep_search` and `read_file`. Inspect actual runtime state (logs, test assertions, minimal targeted instrumentation) instead of guessing.
+3. **Verify the root cause.** Confirm why the failure happens and why adjacent paths succeed. Rule out secondary symptoms, stale caches, or mismatched schemas before editing.
+4. **Minimal fix + regression test.** Apply the smallest surgical change via `edit_file` that fixes the invariant, add a focused regression test that fails without the fix and passes with it, and run the full relevant test suite via `bash` to confirm zero regressions.
+
+## Tools
+`read_file`, `grep_search`, `edit_file`, `bash`, `undo_read`."#,
+        privileged: false,
+    },
+    BuiltinSkill {
+        name: "qa-suite",
+        description: "Design deterministic unit, integration, and edge-case tests that prove invariants and prevent regressions.",
+        triggers: &[
+            "unit test", "integration test", "test suite", "test coverage",
+            "regression test", "edge cases", "property test", "snapshot test",
+            "mocking", "assertions", "test harness", "pytest", "jest",
+        ],
+        content: r#"# Test Authoring
+Write fast, deterministic, high-signal tests that guard real invariants instead of mirroring implementation details. Use `/debugging` when hunting an unknown failure and `/benchmark-loop` for performance measurements.
+
+## Procedure
+1. **Inspect existing test conventions.** Locate nearby test modules with `list_dir` and `grep_search`, and read one representative test file via `read_file` to match fixtures, helpers, and assertions.
+2. **Enumerate behavior boundaries.** Cover the happy path, empty/zero/max inputs, malformed data, error propagation, concurrency or ordering edge cases, and the exact bug condition being guarded.
+3. **Keep tests hermetic and fast.** Avoid wall-clock sleeps, external network calls, or shared mutable temp files; use isolated temp directories, deterministic clocks/seeds, and focused mocks at system boundaries.
+4. **Verify failure-then-pass.** Run the new tests via `bash`, confirm clear failure messages when an assertion breaks, and ensure the full suite remains green with zero warnings or flakiness.
+
+## Tools
+`read_file`, `grep_search`, `list_dir`, `edit_file`, `write_file`, `bash`."#,
+        privileged: false,
+    },
+    BuiltinSkill {
+        name: "git-workflow",
+        description: "Clean git history, branch management, conflict resolution, git bisect, and clear PR or changelog drafting.",
+        triggers: &[
+            "git", "commit", "rebase", "merge conflict", "cherry-pick",
+            "git bisect", "branch", "changelog", "release notes", "stash",
+            "squash", "pull request description",
+        ],
+        content: r#"# Git Workflow & Release Hygiene
+Execute repository history, branching, conflict resolution, and release preparation safely without losing work. Use `/reviewer` for read-only code review of a diff.
+
+## Procedure
+1. **Inspect state first.** Run `git status`, `git branch -vv`, and `git log -n 10 --oneline` via `bash` before mutating refs or the working tree. Never run destructive history rewrites (`reset --hard`, force-push) unless explicitly requested.
+2. **Resolve conflicts with intent.** For merges or rebases, inspect both sides of every conflict marker with `read_file`, preserve both intents cleanly, and verify with tests before `git rebase --continue` or committing.
+3. **Bisect regressions cleanly.** Use `git bisect start <bad> <good>` with an automated test command to pinpoint the exact introducing commit in O(log N) steps.
+4. **Craft atomic commits & PR notes.** Group related hunks logically, write concise imperative commit subjects explaining *why*, and summarize user-visible changes, testing performed, and migration notes cleanly.
+
+## Tools
+`bash`, `read_file`, `edit_file`, `grep_search`, `github_link`."#,
+        privileged: false,
+    },
+    BuiltinSkill {
+        name: "data-analysis",
+        description: "Analyze CSV, JSON, Parquet, or log datasets using reproducible Python scripts, summary statistics, and clear visuals.",
+        triggers: &[
+            "csv", "parquet", "dataset", "spreadsheet", "dataframe", "pandas",
+            "statistics", "correlation", "anomaly", "distribution", "percentile",
+            "log analysis", "aggregate", "eda",
+        ],
+        content: r#"# Data Analysis & Exploratory Statistics
+Turn raw tabular files, JSON streams, or structured logs into verified metrics, anomaly findings, and crisp visualizations. Use `/sql-tuning` for database query optimization and `/doc-reconciliation` for policy/ledger reconciliation.
+
+## Procedure
+1. **Profile the schema first.** Inspect file sizes, column names, types, null rates, and sample rows using a quick Python one-liner via `bash` or `read_file` before writing full analysis code.
+2. **Compute deterministically in code.** Never eyeball sums, averages, or percentiles from truncated text. Write a reproducible Python script via `bash` (standard library `csv`/`json`/`statistics` or `pandas`/`numpy` if installed) that outputs exact counts, medians, p95/p99, and outlier breakdowns.
+3. **Validate data hygiene.** Check for duplicate keys, timezone mismatches, missing values, and unit inconsistencies; report any rows excluded or normalized.
+4. **Present clear takeaways.** Lead with the key quantitative findings in a compact Markdown table, and if a chart clarifies trends or distributions, render a clean PNG and deliver it inline via `send_image`.
+
+## Tools
+`bash`, `read_file`, `write_file`, `list_dir`, `send_image`."#,
         privileged: false,
     },
 ];

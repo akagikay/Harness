@@ -510,6 +510,7 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/tools" if read => Some(View),
         "/api/mcp" if read => Some(View),
         "/api/skills" if read => Some(View),
+        "/api/skills/route" => Some(View),
         "/api/permissions" => Some(View),
         "/api/accounts" if read => Some(ManageAccounts),
         "/api/search/test" => Some(ManageTools),
@@ -548,6 +549,8 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/update/status" => Some(View),
         "/api/update/apply" => Some(ManageSettings),
         "/api/providers/active" => Some(ManageSettings),
+        "/api/providers/presets" => Some(View),
+        "/api/providers/test" => Some(ManageSettings),
         // The install-wide provider surface (wave 8F).
         //
         // READING is `View`, not `ReadSecrets`: `GET /api/providers` answers no

@@ -163,10 +163,16 @@ impl RoutableSkill {
     /// keywords act as signals.
     pub fn from_definition(def: &SkillDefinition) -> Self {
         let mut raw_triggers = name_parts(&def.name);
-        for t in &def.triggers {
-            let clean = t.trim().to_ascii_lowercase();
-            if !clean.is_empty() {
-                raw_triggers.push(clean);
+        if def.triggers.is_empty() && !def.path.starts_with("builtin://") {
+            // Workspace skills without explicit frontmatter `triggers:` still auto-route
+            // cleanly by promoting up to 4 distinctive description keywords.
+            raw_triggers.extend(keywords(&def.description, 4));
+        } else {
+            for t in &def.triggers {
+                let clean = t.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    raw_triggers.push(clean);
+                }
             }
         }
         Self {
@@ -185,19 +191,19 @@ impl RoutableSkill {
     }
 
     /// Build a routable view of a discovered definition, merging in the matching
-    /// built-in's curated `triggers` when one shares its name. Discovered
-    /// built-ins carry no trigger list of their own, so this keeps routed
-    /// built-in skills as precise as skills routed straight from
-    /// [`BUILTIN_SKILLS`](crate::builtin_skills::BUILTIN_SKILLS).
+    /// built-in's curated `triggers` when one shares its name and the definition
+    /// does not already specify custom triggers.
     pub fn from_definition_merged(
         def: &SkillDefinition,
         builtins: &[crate::builtin_skills::BuiltinSkill],
     ) -> Self {
         let mut merged = Self::from_definition(def);
-        if let Some(builtin) = builtins.iter().find(|b| b.name == def.name) {
-            let mut triggers = name_parts(&def.name);
-            triggers.extend(builtin.triggers.iter().map(|s| s.to_string()));
-            merged.triggers = expand_keywords(triggers);
+        if def.triggers.is_empty() {
+            if let Some(builtin) = builtins.iter().find(|b| b.name == def.name) {
+                let mut triggers = name_parts(&def.name);
+                triggers.extend(builtin.triggers.iter().map(|s| s.to_string()));
+                merged.triggers = expand_keywords(triggers);
+            }
         }
         merged
     }
@@ -229,19 +235,56 @@ pub struct MessageFeatures {
     pub tool_mentions: Vec<String>,
 }
 
+/// Strip fenced code blocks (```...```) so pasted logs, HTML, or JSON payloads
+/// do not pollute natural-language intent routing.
+fn strip_fenced_code_blocks(message: &str) -> String {
+    if !message.contains("```") {
+        return message.to_string();
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut in_fence = false;
+    for line in message.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push(' ');
+        }
+    }
+    if out.trim().is_empty() {
+        // If the entire prompt was a fenced block, fall back to the raw text.
+        message.to_string()
+    } else {
+        out
+    }
+}
+
 /// Tokenize a message into stems plus `@tool` mentions.
 pub fn analyze_message(message: &str) -> MessageFeatures {
     const TRIM: &[char] = &[
         '.', ',', ';', ':', '!', '?', '(', ')', '[', ']', '{', '}', '"', '\'', '`', '*', '<',
         '>', '=', '|', '\\', '/', '~', '#', '$', '%', '^', '&', '+',
     ];
+    const NEGATORS: &[&str] = &[
+        "dont", "don't", "not", "without", "skip", "never", "avoid", "no",
+    ];
+    let prose = strip_fenced_code_blocks(message);
     let mut stems: Vec<String> = Vec::new();
     let mut tool_mentions: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut negate_window: usize = 0;
 
-    for raw in message.split_whitespace() {
+    for raw in prose.split_whitespace() {
         let cleaned = raw.trim_matches(|c| TRIM.contains(&c));
         if cleaned.is_empty() {
+            continue;
+        }
+        let lower_raw = cleaned.to_ascii_lowercase();
+        if NEGATORS.contains(&lower_raw.as_str()) {
+            negate_window = 2;
             continue;
         }
         if let Some(rest) = cleaned.strip_prefix('@') {
@@ -251,6 +294,15 @@ pub fn analyze_message(message: &str) -> MessageFeatures {
                 && !name.is_empty()
             {
                 push_unique(&mut tool_mentions, &mut seen, &name.to_ascii_lowercase());
+            }
+            negate_window = 0;
+            continue;
+        }
+        if negate_window > 0 {
+            negate_window -= 1;
+            // Skip the directly negated token unless it ends a clause.
+            if raw.ends_with('.') || raw.ends_with(',') || raw.ends_with(';') {
+                negate_window = 0;
             }
             continue;
         }
@@ -537,18 +589,41 @@ pub fn route_skills(
     skills: &[RoutableSkill],
     settings: RouterSettings,
 ) -> Vec<SkillMatch> {
+    route_skills_detailed(message, skills, settings).0
+}
+
+/// Score every skill and return `(selected, all_scored_candidates)` for both
+/// live routing and the dry-run `/api/skills/route` inspection endpoint.
+pub fn route_skills_detailed(
+    message: &str,
+    skills: &[RoutableSkill],
+    settings: RouterSettings,
+) -> (Vec<SkillMatch>, Vec<SkillMatch>) {
     let settings = settings.clamped();
-    if settings.max_skills == 0 {
-        return Vec::new();
-    }
     let features = analyze_message(message);
     if features.stems.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
+    }
+
+    // Compute corpus document frequency (how many skills claim each trigger stem)
+    // so unambiguous, unique specialist triggers (e.g. "ssrf", "sqlite", "parquet")
+    // receive a specificity boost over shared words.
+    let mut trigger_df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for skill in skills {
+        let mut skill_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for kw in &skill.triggers {
+            if !kw.contains(char::is_whitespace) {
+                let st = stem(kw);
+                if skill_stems.insert(st.clone()) {
+                    *trigger_df.entry(st).or_insert(0) += 1;
+                }
+            }
+        }
     }
 
     let mut scored: Vec<SkillMatch> = skills
         .iter()
-        .filter_map(|skill| score_skill(&features, skill))
+        .filter_map(|skill| score_skill(&features, skill, &trigger_df, skills.len()))
         .collect();
     // Rank by confidence, then by name so equal scores are stable.
     scored.sort_by(|a, b| {
@@ -558,12 +633,16 @@ pub fn route_skills(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    if settings.max_skills == 0 {
+        return (Vec::new(), scored);
+    }
+
     let Some(leader) = scored.first() else {
-        return Vec::new();
+        return (Vec::new(), scored);
     };
     // Absolute gate: a low-signal message never injects anything.
     if leader.confidence < settings.min_confidence {
-        return Vec::new();
+        return (Vec::new(), scored);
     }
     // Relative gate: only a clear leader is a single intent. A near-tie means the
     // message carries several intents, so the top candidates are injected together.
@@ -572,26 +651,39 @@ pub fn route_skills(
         .map(|runner_up| leader.confidence - runner_up.confidence >= settings.min_margin)
         .unwrap_or(true);
     if dominant {
-        return vec![leader.clone()];
+        return (vec![leader.clone()], scored);
     }
 
-    scored
-        .into_iter()
+    let selected = scored
+        .iter()
         .filter(|m| m.confidence >= settings.min_confidence)
         .take(settings.max_skills)
-        .collect()
+        .cloned()
+        .collect();
+    (selected, scored)
 }
 
 /// Weighted scoring of one skill; `None` when nothing matched.
-fn score_skill(features: &MessageFeatures, skill: &RoutableSkill) -> Option<SkillMatch> {
+fn score_skill(
+    features: &MessageFeatures,
+    skill: &RoutableSkill,
+    trigger_df: &std::collections::HashMap<String, usize>,
+    corpus_size: usize,
+) -> Option<SkillMatch> {
     let mut matched: Vec<String> = Vec::new();
     // Count each distinct keyword once: a keyword repeated in the trigger list
     // (the name and an explicit trigger often coincide) must not score twice.
     let mut seen_triggers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut trigger_hits = 0usize;
+    let mut unique_trigger_bonus = 0.0f32;
     // A fragment of a phrase trigger is only a hint, so it shares the hint
     // budget with the description/body keywords.
     let mut hint_hits = 0usize;
+    let name_part_stems: std::collections::HashSet<String> = skill
+        .name
+        .split(|c| c == '-' || c == '_')
+        .map(stem)
+        .collect();
     for keyword in &skill.triggers {
         let stemmed = stem(keyword);
         if STOPWORDS.contains(&stemmed.as_str()) || !seen_triggers.insert(stemmed.clone()) {
@@ -609,6 +701,25 @@ fn score_skill(features: &MessageFeatures, skill: &RoutableSkill) -> Option<Skil
         }
         if keyword_matches(keyword, &features.stems) {
             trigger_hits += 1;
+            // Corpus-unique specialist technical trigger (e.g. "sqlite", "parquet",
+            // "segfault", "postmortem", "ssrf", "sqli") earns a modest specificity bonus
+            // so a single unambiguous technical signal clears the 0.35 gate, while
+            // ordinary verbs on generalist skills ("write", "read", "fix") never get boosted.
+            let is_generalist = matches!(skill.name.as_str(), "code" | "reviewer" | "web-research");
+            let is_technical_term = matches!(
+                keyword.as_str(),
+                "ssrf" | "sqli" | "csrf" | "xxe" | "idor" | "rbac" | "jwt" | "csv" | "eda"
+                    | "sqlite" | "pytest" | "rebase" | "bisect" | "pandas" | "parquet"
+                    | "segfault" | "deadlock"
+            );
+            if !is_generalist
+                && corpus_size >= 4
+                && is_technical_term
+                && !name_part_stems.contains(&stemmed)
+                && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1
+            {
+                unique_trigger_bonus = (unique_trigger_bonus + 0.28).min(0.45);
+            }
             matched.push(keyword.clone());
         }
     }
@@ -672,6 +783,7 @@ fn score_skill(features: &MessageFeatures, skill: &RoutableSkill) -> Option<Skil
         0.0
     };
     let score = TRIGGER_HIT_WEIGHT * trigger_hits.min(MAX_TRIGGER_HITS) as f32
+        + unique_trigger_bonus
         + name_score
         + HINT_HIT_WEIGHT * hint_hits.min(MAX_HINT_HITS) as f32
         + TOOL_HINT_WEIGHT * tool_hints.len().min(MAX_TOOL_HINTS) as f32;
@@ -1076,7 +1188,7 @@ mod tests {
             .iter()
             .find(|s| s.name == "browser-ui-audit")
             .expect("skill present");
-        let matched = score_skill(&features, browser)
+        let matched = score_skill(&features, browser, &std::collections::HashMap::new(), 0)
             .expect("the browsing trigger still fires on its own");
         assert_eq!(
             matched.score, TRIGGER_HIT_WEIGHT,

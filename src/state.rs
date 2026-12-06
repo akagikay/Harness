@@ -899,6 +899,9 @@ pub struct AppState {
     pub auto_continue_attempts: Arc<RwLock<HashMap<String, u32>>>,
     /// Session IDs that were `running` before shutdown/restart and recovered on boot.
     pub interrupted_on_boot: Arc<RwLock<Vec<String>>>,
+    /// Per-session persist serialization locks so `persist_session_record` never holds the
+    /// global `sessions` write lock across synchronous SQLite disk I/O.
+    pub persist_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -925,6 +928,7 @@ impl AppState {
             update_status: Arc::new(RwLock::new(crate::updater::UpdateStatus::default())),
             auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
             interrupted_on_boot: Arc::new(RwLock::new(Vec::new())),
+            persist_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -1093,6 +1097,7 @@ if !saved_conf.onboarded {
             update_status: Arc::new(RwLock::new(crate::updater::UpdateStatus::default())),
             auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
             interrupted_on_boot: Arc::new(RwLock::new(interrupted_ids)),
+            persist_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -1267,36 +1272,63 @@ if !saved_conf.onboarded {
 
     pub async fn persist_session_record(&self, session_id: &str) {
         let Some(ref db) = self.db else { return };
-        // Hold the sessions write lock across snapshot + write, and write everything in ONE db
-        // transaction, so concurrent persists cannot tear the record or revert each other.
-        let guard = self.sessions.write().await;
-        let Some(session) = guard.get(session_id) else { return };
-        let rec = DbConversationRecord {
-            id: session.id.clone(),
-            project_id: session.project_id.clone(),
-            title: session.task.clone(),
-            status: session.status.clone(),
-            model: session.model.clone(),
-            provider_id: session.provider_id.clone(),
-            reasoning_effort: session.reasoning_effort.clone(),
-            server_id: session.server_id.clone(),
-            orchestrator_mode: session.orchestrator_mode,
-            created_at: session.created_at.clone(),
-            updated_at: session.updated_at.clone(),
+        // Serialize concurrent persists for the SAME session without holding the global
+        // `sessions` write lock across synchronous SQLite disk I/O.
+        let session_lock = {
+            let mut map = self.persist_locks.lock().await;
+            if map.len() > 256 {
+                map.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            map.entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
         };
-        let (history, msgs, cps, turn_id) = (
-            session.history.clone(),
-            session.llm_messages.clone(),
-            session.checkpoints.clone(),
-            session.next_turn_id,
-        );
-        // Keep holding the write lock across the DB write so a concurrent persist cannot
-        // interleave and write an older snapshot over this one.
-        if let Err(e) = db.persist_session_snapshot(&rec, &history, &msgs, &cps, turn_id) {
-            eprintln!(
+        let _persist_guard = session_lock.lock().await;
+
+        let snapshot = {
+            let guard = self.sessions.read().await;
+            let Some(session) = guard.get(session_id) else {
+                return;
+            };
+            let rec = DbConversationRecord {
+                id: session.id.clone(),
+                project_id: session.project_id.clone(),
+                title: session.task.clone(),
+                status: session.status.clone(),
+                model: session.model.clone(),
+                provider_id: session.provider_id.clone(),
+                reasoning_effort: session.reasoning_effort.clone(),
+                server_id: session.server_id.clone(),
+                orchestrator_mode: session.orchestrator_mode,
+                created_at: session.created_at.clone(),
+                updated_at: session.updated_at.clone(),
+            };
+            (
+                rec,
+                session.history.clone(),
+                session.llm_messages.clone(),
+                session.checkpoints.clone(),
+                session.next_turn_id,
+            )
+        };
+
+        let db_clone = db.clone();
+        let sid = session_id.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            let (rec, history, msgs, cps, turn_id) = snapshot;
+            db_clone.persist_session_snapshot(&rec, &history, &msgs, &cps, turn_id)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!(
                 "[harness-db] failed to persist session snapshot for '{}': {}",
-                session_id, e
-            );
+                sid, e
+            ),
+            Err(e) => eprintln!(
+                "[harness-db] persist_session_record task join error for '{}': {}",
+                sid, e
+            ),
         }
     }
 
@@ -1663,12 +1695,33 @@ if !saved_conf.onboarded {
         }
     }
 
-    /// Append an event to the session history and broadcast it to live SSE listeners.
+    /// Append an event to the session history and broadcast it to live SSE listeners in one lock.
     pub async fn emit_session_event(&self, id: &str, event: HarnessEvent) {
-        self.append_session_event(id, event.clone()).await;
-        let lock = self.sessions.read().await;
-        if let Some(session) = lock.get(id) {
-            let _ = session.event_tx.send(event);
+        let mut lock = self.sessions.write().await;
+        if let Some(session) = lock.get_mut(id) {
+            let _ = session.event_tx.send(event.clone());
+            match (&event, session.history.last_mut()) {
+                (
+                    HarnessEvent::ThoughtDelta { delta: new_d },
+                    Some(HarnessEvent::ThoughtDelta { delta: ref mut last_d }),
+                ) => {
+                    last_d.push_str(new_d);
+                    return;
+                }
+                (
+                    HarnessEvent::MessageDelta { delta: new_d },
+                    Some(HarnessEvent::MessageDelta { delta: ref mut last_d }),
+                ) => {
+                    last_d.push_str(new_d);
+                    return;
+                }
+                _ => {}
+            }
+            const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
+            if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
+                session.history.remove(0);
+            }
+            session.history.push(event);
         }
     }
 
@@ -2389,10 +2442,22 @@ if !saved_conf.onboarded {
             if already_present {
                 continue;
             }
+            let auto_meta = directive
+                .lines()
+                .next()
+                .and_then(|line| {
+                    let pct = line
+                        .split("confidence ")
+                        .nth(1)
+                        .and_then(|s| s.trim_end_matches('.').parse::<f32>().ok())
+                        .map(|c| format!("auto · {}%", (c * 100.0).round() as u32));
+                    pct
+                })
+                .unwrap_or_else(|| "auto".to_string());
             let sys_evt = HarnessEvent::SystemCommand {
                 turn_id,
                 command,
-                args: String::new(),
+                args: auto_meta,
                 icon: "skill".to_string(),
                 label,
                 timestamp: timestamp.clone(),
@@ -2991,95 +3056,103 @@ if !saved_conf.onboarded {
             mem_cfg.auto_detect_context,
             None,
         );
-        let mut lock = self.sessions.write().await;
-        let session = lock.get_mut(session_id)?;
+        let (_, tools_schema_tokens) = self
+            .get_registry_snapshot()
+            .await
+            .get_tools_schema_for_mode_cached(true, conf.knowledge_only);
+        let result = {
+            let mut lock = self.sessions.write().await;
+            let session = lock.get_mut(session_id)?;
 
-        let mut ctx = ConversationContext::from_messages(
-            session.llm_messages.clone(),
-            conf.max_tool_output_bytes,
-        )
-        .with_memory_config(mem_cfg.clone());
+            let mut ctx = ConversationContext::from_messages(
+                session.llm_messages.clone(),
+                conf.max_tool_output_bytes,
+            )
+            .with_memory_config(mem_cfg.clone());
 
-        let before_tokens = ctx.estimate_tokens();
-        let report = ctx.force_compact();
-        let after_tokens = ctx.estimate_tokens();
-        let messages_folded = report.as_ref().map(|r| r.messages_folded).unwrap_or(0);
+            let before_tokens = ctx.estimate_tokens();
+            let report = ctx.force_compact_with_extra_tokens(tools_schema_tokens);
+            let after_tokens = ctx.estimate_tokens();
+            let messages_folded = report.as_ref().map(|r| r.messages_folded).unwrap_or(0);
 
-        if report.is_some() {
-            let orig_llm_len = session.llm_messages.len();
-            session.llm_messages = ctx.messages;
-            let new_llm_len = session.llm_messages.len();
-            let llm_delta = orig_llm_len.saturating_sub(new_llm_len);
+            if report.is_some() {
+                let orig_llm_len = session.llm_messages.len();
+                session.llm_messages = ctx.messages;
+                let new_llm_len = session.llm_messages.len();
+                let llm_delta = orig_llm_len.saturating_sub(new_llm_len);
 
-            let has_sys = session
-                .llm_messages
-                .first()
-                .is_some_and(|m| m.role == "system");
-            let has_wm = session
-                .llm_messages
-                .get(usize::from(has_sys))
-                .is_some_and(|m| {
-                    m.content.as_deref().is_some_and(|c| {
-                        c.starts_with("[COMPRESSED WORKING MEMORY]")
-                            || c.starts_with("[COMPACTED WORKING MEMORY]")
-                    })
-                });
-            let min_llm_idx = (usize::from(has_sys) + usize::from(has_wm)).min(new_llm_len);
+                let has_sys = session
+                    .llm_messages
+                    .first()
+                    .is_some_and(|m| m.role == "system");
+                let has_wm = session
+                    .llm_messages
+                    .get(usize::from(has_sys))
+                    .is_some_and(|m| {
+                        m.content.as_deref().is_some_and(|c| {
+                            c.starts_with("[COMPRESSED WORKING MEMORY]")
+                                || c.starts_with("[COMPACTED WORKING MEMORY]")
+                        })
+                    });
+                let min_llm_idx = (usize::from(has_sys) + usize::from(has_wm)).min(new_llm_len);
 
-            for cp in &mut session.checkpoints {
-                if cp.llm_msg_start_idx == 0 {
-                    continue;
+                for cp in &mut session.checkpoints {
+                    if cp.llm_msg_start_idx == 0 {
+                        continue;
+                    }
+                    if cp.llm_msg_start_idx >= llm_delta + min_llm_idx {
+                        cp.llm_msg_start_idx -= llm_delta;
+                    } else {
+                        cp.llm_msg_start_idx = min_llm_idx;
+                    }
+                    cp.llm_msg_start_idx = cp.llm_msg_start_idx.min(new_llm_len);
                 }
-                if cp.llm_msg_start_idx >= llm_delta + min_llm_idx {
-                    cp.llm_msg_start_idx -= llm_delta;
-                } else {
-                    cp.llm_msg_start_idx = min_llm_idx;
-                }
-                cp.llm_msg_start_idx = cp.llm_msg_start_idx.min(new_llm_len);
             }
-        }
 
-        let orig_hist_len = session.history.len();
-        let keep_recent = conf.memory.preserve_recent_messages.max(6);
-        let mut events_compacted = 0usize;
+            let orig_hist_len = session.history.len();
+            let keep_recent = conf.memory.preserve_recent_messages.max(6);
+            let mut events_compacted = 0usize;
 
-        let compact_evt = HarnessEvent::MemoryCompacted {
-            before_tokens,
-            after_tokens,
-            messages_folded,
-            reason: "manual_compact".to_string(),
+            let compact_evt = HarnessEvent::MemoryCompacted {
+                before_tokens,
+                after_tokens,
+                messages_folded,
+                reason: "manual_compact".to_string(),
+            };
+
+            if orig_hist_len > keep_recent + 2 {
+                let end_idx = orig_hist_len.saturating_sub(keep_recent);
+                session.history.drain(1..end_idx);
+                session.history.insert(1, compact_evt.clone());
+
+                let new_hist_len = session.history.len();
+                events_compacted = orig_hist_len.saturating_sub(new_hist_len);
+                let min_hist_idx = 2usize.min(new_hist_len);
+
+                for cp in &mut session.checkpoints {
+                    if cp.history_index == 0 {
+                        continue;
+                    }
+                    if cp.history_index >= end_idx {
+                        cp.history_index = cp.history_index.saturating_sub(events_compacted);
+                    } else {
+                        cp.history_index = min_hist_idx;
+                    }
+                    cp.history_index = cp.history_index.min(new_hist_len);
+                }
+
+                let _ = session.event_tx.send(compact_evt);
+            } else if report.is_some() {
+                if session.history.len() < 1000 {
+                    session.history.push(compact_evt.clone());
+                }
+                let _ = session.event_tx.send(compact_evt);
+            }
+
+            (events_compacted, before_tokens, after_tokens, messages_folded)
         };
-
-        if orig_hist_len > keep_recent + 2 {
-            let end_idx = orig_hist_len.saturating_sub(keep_recent);
-            session.history.drain(1..end_idx);
-            session.history.insert(1, compact_evt.clone());
-
-            let new_hist_len = session.history.len();
-            events_compacted = orig_hist_len.saturating_sub(new_hist_len);
-            let min_hist_idx = 2usize.min(new_hist_len);
-
-            for cp in &mut session.checkpoints {
-                if cp.history_index == 0 {
-                    continue;
-                }
-                if cp.history_index >= end_idx {
-                    cp.history_index = cp.history_index.saturating_sub(events_compacted);
-                } else {
-                    cp.history_index = min_hist_idx;
-                }
-                cp.history_index = cp.history_index.min(new_hist_len);
-            }
-
-            let _ = session.event_tx.send(compact_evt);
-        } else if report.is_some() {
-            if session.history.len() < 1000 {
-                session.history.push(compact_evt.clone());
-            }
-            let _ = session.event_tx.send(compact_evt);
-        }
-
-        Some((events_compacted, before_tokens, after_tokens, messages_folded))
+        self.persist_session_record(session_id).await;
+        Some(result)
     }
 
     /// Reassign all sessions owned by a deleted project to a fallback project so conversations are preserved.

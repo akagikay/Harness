@@ -643,7 +643,14 @@ async fn run_worker(
                 let cfg_url = format!("{base}/api/config");
                 if let Ok(resp) = client.get(&cfg_url).send().await {
                     if let Ok(mut cfg) = resp.json::<serde_json::Value>().await {
-                        cfg[key] = value;
+                        if key == "permissions_mode" {
+                            if !cfg.get("permissions").is_some_and(|p| p.is_object()) {
+                                cfg["permissions"] = serde_json::json!({});
+                            }
+                            cfg["permissions"]["mode"] = value;
+                        } else {
+                            cfg[key] = value;
+                        }
                         let _ = client.post(&cfg_url).json(&cfg).send().await;
                     }
                 }
@@ -656,8 +663,8 @@ async fn run_worker(
                 default_model,
             } => {
                 let add_url = format!("{base}/api/providers");
-                let act_url = format!("{base}/api/providers/active");
-                match client
+                let patch_url = format!("{base}/api/providers/{id}");
+                let res = client
                     .post(&add_url)
                     .json(&serde_json::json!({
                         "id": id,
@@ -665,16 +672,28 @@ async fn run_worker(
                         "api_base": api_base,
                         "api_key": api_key,
                         "default_model": default_model,
+                        "enabled": true,
+                        "activate": true,
                     }))
                     .send()
-                    .await
-                {
+                    .await;
+                let final_res = if matches!(&res, Ok(r) if r.status().as_u16() == 409) {
+                    let mut body = serde_json::json!({
+                        "name": name,
+                        "api_base": api_base,
+                        "default_model": default_model,
+                        "enabled": true,
+                        "activate": true,
+                    });
+                    if !api_key.trim().is_empty() {
+                        body["api_key"] = serde_json::json!(api_key);
+                    }
+                    client.patch(&patch_url).json(&body).send().await
+                } else {
+                    res
+                };
+                match final_res {
                     Ok(resp) if resp.status().is_success() => {
-                        let _ = client
-                            .post(&act_url)
-                            .json(&serde_json::json!({ "provider_id": id }))
-                            .send()
-                            .await;
                         fetch_config_and_goal(&client, &base, &emit).await;
                         emit(WorkspaceUpdate::StatusNote(format!("Activated {name}")));
                     }
@@ -1537,6 +1556,16 @@ impl WorkspaceApp {
         self.dirty = true;
     }
 
+    pub fn cursor_icon(&self) -> winit::window::CursorIcon {
+        match &self.hover {
+            Some(WsHit::ComposerBox | WsHit::FocusProviderField(_)) => {
+                winit::window::CursorIcon::Text
+            }
+            Some(_) => winit::window::CursorIcon::Pointer,
+            None => winit::window::CursorIcon::Default,
+        }
+    }
+
     pub fn handle_key(&mut self, text: Option<&str>, key: Option<NamedKey>) {
         let ctrl = self.modifiers.state().control_key();
         let shift = self.modifiers.state().shift_key();
@@ -1546,7 +1575,21 @@ impl WorkspaceApp {
                 match t {
                     "\u{16}" | "v" | "V" => {
                         if let Ok(clip) = paste_from_clip() {
-                            self.insert_str(&clip);
+                            let clean = clip.trim_end_matches(&['\r', '\n'][..]);
+                            match self.overlay {
+                                OverlayKind::CommandPalette => {
+                                    self.palette_query.push_str(clean);
+                                }
+                                OverlayKind::Providers => match self.provider_edit_field {
+                                    1 => self.provider_edit_base.push_str(clean.trim()),
+                                    2 => self.provider_edit_key.push_str(clean.trim()),
+                                    3 => self.provider_edit_model.push_str(clean.trim()),
+                                    _ => self.provider_search.push_str(clean.trim()),
+                                },
+                                _ => {
+                                    self.insert_str(&clip);
+                                }
+                            }
                         }
                         self.dirty = true;
                         return;
@@ -1990,14 +2033,15 @@ impl WorkspaceApp {
                 });
             }
             WsHit::TogglePermMode => {
-                self.permission_mode = if self.permission_mode.eq_ignore_ascii_case("auto") {
-                    "safe".into()
-                } else {
-                    "auto".into()
+                let cur = self.permission_mode.to_ascii_lowercase();
+                self.permission_mode = match cur.as_str() {
+                    "safe" => "autonomous".into(),
+                    "autonomous" | "auto" => "read_only".into(),
+                    _ => "safe".into(),
                 };
                 self.send_cmd(WorkspaceCmd::SaveConfigField {
-                    key: "permissions",
-                    value: serde_json::json!({ "mode": self.permission_mode }),
+                    key: "permissions_mode",
+                    value: serde_json::json!(self.permission_mode),
                 });
             }
             WsHit::CompactContext => {
@@ -2142,6 +2186,17 @@ impl WorkspaceApp {
             h: (composer_y - body_y - 8.0).max(60.0),
         };
 
+        // Subtle top-center ambient blue radial glow matching Web `style.css`
+        painter.draw_radial_glow_pub(
+            shell_x + center_w * 0.5,
+            L.top_nav_h,
+            (center_w * 0.48).max(180.0),
+            210.0,
+            T.accent_blue,
+            0.045,
+            Some(stream_rect),
+        );
+
         if self.items.is_empty() {
             self.paint_welcome_canvas(painter, &mut texts, stream_rect, &is_hovered);
         } else {
@@ -2240,20 +2295,7 @@ impl WorkspaceApp {
             None,
         );
         painter.stroke_round_rect_rgba_pub(cmdk_rect, 6.0, T.border_subtle, None);
-        texts.push(StyledTextDraw {
-            rect: cmdk_rect,
-            text: "K".into(),
-            rgb: T.text_secondary,
-            centred: true,
-            left_pad: 0.0,
-            caret_chars: None,
-            font: FontKind::Mono,
-            size_px: 11.5,
-            bold: true,
-            italic: false,
-            wrap: false,
-            clip: None,
-        });
+        painter.draw_icon_search_pub(cmdk_rect, T.text_secondary);
         self.hits.push((cmdk_rect, WsHit::OpenOverlay(OverlayKind::CommandPalette)));
 
         let col_rect = Rect { x: L.sidebar_w - 34.0, y: 11.0, w: 26.0, h: 26.0 };
@@ -2268,69 +2310,11 @@ impl WorkspaceApp {
             None,
         );
         painter.stroke_round_rect_rgba_pub(col_rect, 6.0, T.border_subtle, None);
-        texts.push(StyledTextDraw {
-            rect: col_rect,
-            text: "<<".into(),
-            rgb: T.text_secondary,
-            centred: true,
-            left_pad: 0.0,
-            caret_chars: None,
-            font: FontKind::Mono,
-            size_px: 11.0,
-            bold: false,
-            italic: false,
-            wrap: false,
-            clip: None,
-        });
+        painter.draw_icon_pane_pub(col_rect, T.text_secondary, false);
         self.hits.push((col_rect, WsHit::ToggleSidebar));
 
-        // Primary CTA: "+ New Conversation  ^N"
-        let new_rect = Rect { x: 12.0, y: 50.0, w: L.sidebar_w - 24.0, h: 36.0 };
-        painter.fill_round_rect_rgba_pub(
-            new_rect,
-            L.radius_md,
-            if is_hovered(&WsHit::NewSession) {
-                ThemeTokens::rgba(T.bg_card_hover, 255)
-            } else {
-                ThemeTokens::rgba(T.bg_elevated, 255)
-            },
-            None,
-        );
-        painter.stroke_round_rect_rgba_pub(new_rect, L.radius_md, T.border_card, None);
-        texts.push(StyledTextDraw {
-            rect: Rect { x: new_rect.x, y: new_rect.y + 8.0, w: new_rect.w - 42.0, h: 20.0 },
-            text: "+  New Conversation".into(),
-            rgb: T.text_primary,
-            centred: false,
-            left_pad: 12.0,
-            caret_chars: None,
-            font: FontKind::Sans,
-            size_px: 13.0,
-            bold: true,
-            italic: false,
-            wrap: false,
-            clip: None,
-        });
-        let kbd_rect = Rect { x: new_rect.x + new_rect.w - 36.0, y: new_rect.y + 8.0, w: 28.0, h: 20.0 };
-        painter.fill_round_rect_rgba_pub(kbd_rect, 5.0, ThemeTokens::rgba(T.bg_card, 255), None);
-        texts.push(StyledTextDraw {
-            rect: kbd_rect,
-            text: "^N".into(),
-            rgb: T.text_muted,
-            centred: true,
-            left_pad: 0.0,
-            caret_chars: None,
-            font: FontKind::Mono,
-            size_px: 10.5,
-            bold: false,
-            italic: false,
-            wrap: false,
-            clip: None,
-        });
-        self.hits.push((new_rect, WsHit::NewSession));
-
-        // Nav link: Automations
-        let auto_rect = Rect { x: 12.0, y: 94.0, w: L.sidebar_w - 24.0, h: 30.0 };
+        // Nav link: Automations (redundant full-width New Conversation CTA removed for Web parity)
+        let auto_rect = Rect { x: 12.0, y: 50.0, w: L.sidebar_w - 24.0, h: 30.0 };
         if is_hovered(&WsHit::OpenOverlay(OverlayKind::Automations)) {
             painter.fill_round_rect_rgba_pub(auto_rect, 8.0, ThemeTokens::rgba(T.bg_card_hover, 255), None);
         }
@@ -2352,7 +2336,7 @@ impl WorkspaceApp {
 
         // Projects header + active workspace card
         texts.push(StyledTextDraw {
-            rect: Rect { x: 14.0, y: 136.0, w: 120.0, h: 18.0 },
+            rect: Rect { x: 14.0, y: 92.0, w: 120.0, h: 18.0 },
             text: "PROJECTS".into(),
             rgb: T.text_dim,
             centred: false,
@@ -2365,7 +2349,7 @@ impl WorkspaceApp {
             wrap: false,
             clip: None,
         });
-        let proj_card = Rect { x: 12.0, y: 158.0, w: L.sidebar_w - 24.0, h: 32.0 };
+        let proj_card = Rect { x: 12.0, y: 114.0, w: L.sidebar_w - 24.0, h: 32.0 };
         painter.fill_round_rect_rgba_pub(proj_card, 8.0, ThemeTokens::rgba(T.bg_card, 255), None);
         painter.stroke_round_rect_rgba_pub(proj_card, 8.0, T.border_subtle, None);
         painter.fill_circle_aa_pub(proj_card.x + 14.0, proj_card.y + 16.0, 3.5, ThemeTokens::rgba(T.accent_blue, 255));
@@ -2384,9 +2368,9 @@ impl WorkspaceApp {
             clip: None,
         });
 
-        // Conversations header + Knowledge chip
+        // Conversations header + new conversation `+` button (Knowledge chip removed for Web parity)
         texts.push(StyledTextDraw {
-            rect: Rect { x: 14.0, y: 204.0, w: 118.0, h: 18.0 },
+            rect: Rect { x: 14.0, y: 160.0, w: 150.0, h: 18.0 },
             text: "CONVERSATIONS".into(),
             rgb: T.text_dim,
             centred: false,
@@ -2399,23 +2383,7 @@ impl WorkspaceApp {
             wrap: false,
             clip: None,
         });
-        let kn_pill = Rect { x: L.sidebar_w - 98.0, y: 201.0, w: 66.0, h: 20.0 };
-        painter.fill_round_rect_rgba_pub(kn_pill, 6.0, ThemeTokens::rgba(T.accent_cyan, 36), None);
-        texts.push(StyledTextDraw {
-            rect: kn_pill,
-            text: "Knowledge".into(),
-            rgb: T.accent_cyan,
-            centred: true,
-            left_pad: 0.0,
-            caret_chars: None,
-            font: FontKind::Sans,
-            size_px: 10.0,
-            bold: true,
-            italic: false,
-            wrap: false,
-            clip: None,
-        });
-        let add_conv = Rect { x: L.sidebar_w - 28.0, y: 201.0, w: 20.0, h: 20.0 };
+        let add_conv = Rect { x: L.sidebar_w - 28.0, y: 157.0, w: 20.0, h: 20.0 };
         painter.fill_round_rect_rgba_pub(
             add_conv,
             5.0,
@@ -2443,7 +2411,7 @@ impl WorkspaceApp {
         self.hits.push((add_conv, WsHit::NewKnowledgeSession));
 
         // Scrollable Sessions list
-        let list_top = 228.0;
+        let list_top = 186.0;
         let footer_h = 46.0;
         let list_clip = Rect {
             x: 8.0,
@@ -2575,20 +2543,7 @@ impl WorkspaceApp {
                 None,
             );
             painter.stroke_round_rect_rgba_pub(exp_rect, 6.0, T.border_subtle, None);
-            texts.push(StyledTextDraw {
-                rect: exp_rect,
-                text: ">>".into(),
-                rgb: T.text_secondary,
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-                font: FontKind::Mono,
-                size_px: 11.0,
-                bold: false,
-                italic: false,
-                wrap: false,
-                clip: None,
-            });
+            painter.draw_icon_pane_pub(exp_rect, T.text_secondary, false);
             self.hits.push((exp_rect, WsHit::ToggleSidebar));
             lx += 36.0;
         }
@@ -2596,7 +2551,7 @@ impl WorkspaceApp {
         // Right-side pill clusters matching index.html `.top-nav-right`
         let mut rx = shell_x + shell_w - 12.0;
 
-        // 1. Inspector toggle button
+        // 1. Inspector toggle button (with blue activity dot when active)
         let insp_btn = Rect { x: rx - 30.0, y: 10.0, w: 30.0, h: 28.0 };
         painter.fill_round_rect_rgba_pub(
             insp_btn,
@@ -2616,22 +2571,79 @@ impl WorkspaceApp {
             if self.inspector_open { T.border_focus } else { T.border_subtle },
             None,
         );
-        texts.push(StyledTextDraw {
-            rect: insp_btn,
-            text: "[]".into(),
-            rgb: if self.inspector_open { T.accent_blue } else { T.text_secondary },
-            centred: true,
-            left_pad: 0.0,
-            caret_chars: None,
-            font: FontKind::Mono,
-            size_px: 11.5,
-            bold: true,
-            italic: false,
-            wrap: false,
-            clip: None,
-        });
+        painter.draw_icon_pane_pub(
+            insp_btn,
+            if self.inspector_open { T.accent_blue } else { T.text_secondary },
+            true,
+        );
+        if self.session_running {
+            painter.fill_circle_aa_pub(
+                insp_btn.x + insp_btn.w - 5.0,
+                insp_btn.y + 5.0,
+                2.5,
+                ThemeTokens::rgba(T.accent_blue, 255),
+            );
+        }
         self.hits.push((insp_btn, WsHit::ToggleInspector));
         rx = insp_btn.x - 8.0;
+
+        // 1b. Settings gear button matching Web top-nav-right
+        let gear_btn = Rect { x: rx - 30.0, y: 10.0, w: 30.0, h: 28.0 };
+        painter.fill_round_rect_rgba_pub(
+            gear_btn,
+            7.0,
+            if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
+            } else {
+                ThemeTokens::rgba(T.bg_card, 255)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(gear_btn, 7.0, T.border_subtle, None);
+        painter.draw_icon_gear_pub(gear_btn, T.text_secondary);
+        self.hits.push((gear_btn, WsHit::OpenOverlay(OverlayKind::Settings)));
+        rx = gear_btn.x - 8.0;
+
+        // 1c. Active task pill when session is running (matches Web `.top-running-pill`)
+        if self.session_running {
+            let run_w = 112.0;
+            let run_r = Rect { x: rx - run_w, y: 10.0, w: run_w, h: 28.0 };
+            painter.fill_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(T.accent_amber, 26), None);
+            painter.stroke_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(T.accent_amber, 90), None);
+            painter.fill_circle_aa_pub(run_r.x + 12.0, run_r.y + 14.0, 3.5, ThemeTokens::rgba(T.accent_amber, 255));
+            texts.push(StyledTextDraw {
+                rect: Rect { x: run_r.x + 20.0, y: run_r.y + 5.0, w: 50.0, h: 18.0 },
+                text: "Running".into(),
+                rgb: T.accent_amber,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            let stop_r = Rect { x: run_r.x + run_w - 38.0, y: run_r.y + 4.0, w: 34.0, h: 20.0 };
+            painter.fill_round_rect_rgba_pub(stop_r, 10.0, ThemeTokens::rgba(T.accent_red, 210), None);
+            texts.push(StyledTextDraw {
+                rect: stop_r,
+                text: "Stop".into(),
+                rgb: T.text_primary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 10.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((stop_r, WsHit::StopOrContinue));
+            rx = run_r.x - 8.0;
+        }
 
         // 2. Context & Cache telemetry pill
         let pct = if self.max_ctx_tokens > 0 {
@@ -2885,16 +2897,19 @@ impl WorkspaceApp {
             clip: Some(area),
         });
 
-        // 2x2 starter prompt cards matching index.html
-        let gap = 12.0;
-        let card_w = (col_w - gap) * 0.5;
-        let card_h = 74.0;
-        let grid_y = top_y + 104.0;
+        // 2x2 pill-shaped starter chips matching Web `.starter-chip` (`max-width: 580px`, `border-radius: 999px`)
+        let chip_col_w = col_w.min(580.0);
+        let chip_col_x = area.x + (area.w - chip_col_w) * 0.5;
+        let gap = 10.0;
+        let card_w = (chip_col_w - gap) * 0.5;
+        let card_h = 46.0;
+        let grid_y = top_y + 102.0;
+        let chip_accents = [T.accent_blue, T.accent_purple, T.accent_cyan, T.accent_green];
         for (i, spec) in STARTER_PROMPTS.iter().enumerate() {
             let row = i / 2;
             let col = i % 2;
             let cr = Rect {
-                x: col_x + col as f32 * (card_w + gap),
+                x: chip_col_x + col as f32 * (card_w + gap),
                 y: grid_y + row as f32 * (card_h + gap),
                 w: card_w,
                 h: card_h,
@@ -2904,36 +2919,23 @@ impl WorkspaceApp {
             }
             let hit = WsHit::StarterPrompt(i);
             let hov = is_hovered(&hit);
+            let pill_r = card_h * 0.5;
             painter.fill_round_rect_rgba_pub(
                 cr,
-                L.radius_md,
+                pill_r,
                 ThemeTokens::rgba(if hov { T.bg_card_hover } else { T.bg_card }, 255),
                 Some(area),
             );
             painter.stroke_round_rect_rgba_pub(
                 cr,
-                L.radius_md,
-                if hov { T.border_hover } else { T.border_subtle },
+                pill_r,
+                if hov { T.border_hover } else { T.border_card },
                 Some(area),
             );
-            let tag_r = Rect { x: cr.x + 14.0, y: cr.y + 13.0, w: 36.0, h: 18.0 };
-            painter.fill_round_rect_rgba_pub(tag_r, 5.0, ThemeTokens::rgba(T.accent_blue, 36), Some(area));
+            let accent = chip_accents[i % chip_accents.len()];
+            painter.fill_circle_aa_pub(cr.x + 20.0, cr.y + cr.h * 0.5, 4.0, ThemeTokens::rgba(accent, 230));
             texts.push(StyledTextDraw {
-                rect: tag_r,
-                text: spec.tag.into(),
-                rgb: T.accent_blue,
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-                font: FontKind::Mono,
-                size_px: 10.0,
-                bold: true,
-                italic: false,
-                wrap: false,
-                clip: Some(area),
-            });
-            texts.push(StyledTextDraw {
-                rect: Rect { x: cr.x + 58.0, y: cr.y + 11.0, w: cr.w - 70.0, h: 22.0 },
+                rect: Rect { x: cr.x + 32.0, y: cr.y + 12.0, w: cr.w - 46.0, h: 22.0 },
                 text: spec.title.into(),
                 rgb: T.text_primary,
                 centred: false,
@@ -2941,20 +2943,6 @@ impl WorkspaceApp {
                 caret_chars: None,
                 font: FontKind::Sans,
                 size_px: 13.0,
-                bold: true,
-                italic: false,
-                wrap: false,
-                clip: Some(area),
-            });
-            texts.push(StyledTextDraw {
-                rect: Rect { x: cr.x + 14.0, y: cr.y + 38.0, w: cr.w - 28.0, h: 24.0 },
-                text: spec.subtitle.into(),
-                rgb: T.text_muted,
-                centred: false,
-                left_pad: 0.0,
-                caret_chars: None,
-                font: FontKind::Sans,
-                size_px: 11.5,
                 bold: false,
                 italic: false,
                 wrap: false,
@@ -3080,10 +3068,19 @@ impl WorkspaceApp {
             let card_r = Rect { x: col_x, y: cy, w: col_w, h: card.h };
             match item {
                 TranscriptItem::User { text, .. } => {
-                    painter.fill_round_rect_rgba_pub(card_r, L.radius_lg, ThemeTokens::rgba(T.bg_elevated, 255), Some(area));
-                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_lg, T.border_card, Some(area));
+                    // Right-aligned user bubble matching Web `.user-message` (`max-width: 82%`, `#191b25`)
+                    let max_bw = (col_w * 0.82).max(180.0);
+                    let est_w = (text.chars().count() as f32 * 7.8 + 38.0).clamp(110.0, max_bw);
+                    let bubble_r = Rect {
+                        x: card_r.x + col_w - est_w,
+                        y: card_r.y,
+                        w: est_w,
+                        h: card.h,
+                    };
+                    painter.fill_round_rect_rgba_pub(bubble_r, L.radius_lg, ThemeTokens::rgba(T.bg_elevated, 255), Some(area));
+                    painter.stroke_round_rect_rgba_pub(bubble_r, L.radius_lg, T.border_card, Some(area));
                     texts.push(StyledTextDraw {
-                        rect: Rect { x: card_r.x + 16.0, y: card_r.y + 10.0, w: card_r.w - 32.0, h: card.h - 16.0 },
+                        rect: Rect { x: bubble_r.x + 16.0, y: bubble_r.y + 10.0, w: bubble_r.w - 32.0, h: card.h - 16.0 },
                         text: text.clone(),
                         rgb: T.text_primary,
                         centred: false,
@@ -3696,55 +3693,39 @@ impl WorkspaceApp {
             let can_send = !self.composer.trim().is_empty();
             let circle_c = if can_send { T.text_primary } else { T.bg_elevated };
             painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(circle_c, 255));
-            texts.push(StyledTextDraw {
-                rect: send_r,
-                text: "^".into(),
-                rgb: if can_send { T.text_dark } else { T.text_muted },
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-                font: FontKind::Mono,
-                size_px: 14.0,
-                bold: true,
-                italic: false,
-                wrap: false,
-                clip: None,
-            });
+            painter.draw_icon_send_arrow_pub(send_r, if can_send { T.text_dark } else { T.text_muted });
             self.hits.push((send_r, WsHit::SendPrompt));
         }
 
-        let perm_txt = if self.permission_mode.eq_ignore_ascii_case("auto") {
-            "Auto Approve"
-        } else {
-            "Safe (Ask)"
+        let mode_lc = self.permission_mode.to_ascii_lowercase();
+        let (perm_txt, perm_rgb) = match mode_lc.as_str() {
+            "autonomous" | "auto" => ("Autonomous", T.accent_green),
+            "read_only" => ("Read Only", T.accent_red),
+            _ => ("Safe (Ask)", T.accent_amber),
         };
-        let perm_r = Rect { x: send_r.x - 104.0, y: tb_y, w: 96.0, h: 26.0 };
+        let perm_r = Rect { x: send_r.x - 108.0, y: tb_y, w: 100.0, h: 26.0 };
         if perm_r.x > model_pill.x + model_pill.w + 8.0 {
             painter.fill_round_rect_rgba_pub(
                 perm_r,
                 13.0,
                 if is_hovered(&WsHit::TogglePermMode) {
-                    ThemeTokens::rgba(T.bg_elevated, 255)
+                    ThemeTokens::rgba(perm_rgb, 36)
                 } else {
-                    ThemeTokens::rgba(T.bg_card, 255)
+                    ThemeTokens::rgba(perm_rgb, 20)
                 },
                 None,
             );
-            painter.stroke_round_rect_rgba_pub(perm_r, 13.0, T.border_subtle, None);
+            painter.stroke_round_rect_rgba_pub(perm_r, 13.0, ThemeTokens::rgba(perm_rgb, 80), None);
             texts.push(StyledTextDraw {
                 rect: perm_r,
                 text: perm_txt.into(),
-                rgb: if self.permission_mode.eq_ignore_ascii_case("auto") {
-                    T.accent_amber
-                } else {
-                    T.text_secondary
-                },
+                rgb: perm_rgb,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
                 font: FontKind::Sans,
                 size_px: 11.5,
-                bold: false,
+                bold: true,
                 italic: false,
                 wrap: false,
                 clip: None,
@@ -4258,12 +4239,22 @@ impl WorkspaceApp {
                     }
                 }
 
-                // Custom OpenAI Compatible at the top, followed by Popular
-                for (section_title, cat) in [("Custom", "custom"), ("Popular", "popular")] {
+                // Popular Cloud, Local (No Key Needed), and Custom OpenAI Compatible
+                for (section_title, cat) in [
+                    ("Popular Cloud", "popular"),
+                    ("Local (No Key Needed)", "local"),
+                    ("Custom", "custom"),
+                ] {
                     let entries: Vec<_> = PROVIDER_CATALOG
                         .iter()
                         .enumerate()
-                        .filter(|(_, p)| p.category == cat && (q.is_empty() || p.name.to_ascii_lowercase().contains(&q)))
+                        .filter(|(_, p)| {
+                            p.category == cat
+                                && (q.is_empty()
+                                    || p.name.to_ascii_lowercase().contains(&q)
+                                    || p.badge.to_ascii_lowercase().contains(&q)
+                                    || p.id.to_ascii_lowercase().contains(&q))
+                        })
                         .collect();
                     if entries.is_empty() || iy + 22.0 > list_bottom {
                         continue;
@@ -4436,7 +4427,7 @@ impl WorkspaceApp {
                     iy += 26.0;
                 }
             }
-            OverlayKind::None => {}
+            OverlayKind::ModelPicker | OverlayKind::Skills | OverlayKind::None => {}
         }
     }
 }

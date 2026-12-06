@@ -188,7 +188,9 @@ pub struct PluginRegistry {
     /// address and the cache misses by itself. No invalidation to forget, and no
     /// way for the cache to go stale - a stale tool schema would send the model a
     /// tool list that no longer matches what it can call.
-    schema_cache: std::sync::Arc<std::sync::Mutex<Option<(usize, bool, bool, serde_json::Value)>>>,
+    schema_cache: std::sync::Arc<
+        std::sync::Mutex<Option<(usize, bool, bool, Arc<serde_json::Value>, usize)>>,
+    >,
 }
 
 impl PluginRegistry {
@@ -340,6 +342,17 @@ impl PluginRegistry {
     }
 
     pub fn get_tools_schema_for_mode(&self, allow_subagents: bool, knowledge_only: bool) -> Value {
+        let (arc_val, _) = self.get_tools_schema_for_mode_cached(allow_subagents, knowledge_only);
+        (*arc_val).clone()
+    }
+
+    /// Returns `(Arc<tools_schema>, estimated_schema_tokens)` from the memoised cache
+    /// without deep-cloning the ~35 KB JSON value or re-serialising it on every turn.
+    pub fn get_tools_schema_for_mode_cached(
+        &self,
+        allow_subagents: bool,
+        knowledge_only: bool,
+    ) -> (Arc<Value>, usize) {
         // The memoisation, and why the key is an ADDRESS rather than a counter: see
         // the doc comment on `schema_cache`. Every mutation installs a new `Arc`, so
         // a changed registry has a different address and the cache misses on its
@@ -348,20 +361,35 @@ impl PluginRegistry {
         // is not a state this can reach.
         let address = Arc::as_ptr(&self.tools) as usize;
         if let Ok(guard) = self.schema_cache.lock() {
-            if let Some((cached_address, cached_subagents, cached_knowledge, ref cached)) = *guard {
+            if let Some((
+                cached_address,
+                cached_subagents,
+                cached_knowledge,
+                ref cached,
+                cached_tokens,
+            )) = *guard
+            {
                 if cached_address == address
                     && cached_subagents == allow_subagents
                     && cached_knowledge == knowledge_only
                 {
-                    return cached.clone();
+                    return (Arc::clone(cached), cached_tokens);
                 }
             }
         }
         let built = self.build_tools_schema_for_mode(allow_subagents, knowledge_only);
+        let tokens = crate::engine::context::estimate_tool_schema_tools(&built);
+        let arc_built = Arc::new(built);
         if let Ok(mut guard) = self.schema_cache.lock() {
-            *guard = Some((address, allow_subagents, knowledge_only, built.clone()));
+            *guard = Some((
+                address,
+                allow_subagents,
+                knowledge_only,
+                Arc::clone(&arc_built),
+                tokens,
+            ));
         }
-        built
+        (arc_built, tokens)
     }
 
     /// The actual build, separated out so the memoising wrapper above stays short

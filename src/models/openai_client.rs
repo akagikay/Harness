@@ -130,6 +130,21 @@ pub fn build_openai_api_messages(model_id: &str, messages: &[ChatMessage]) -> Ve
     out
 }
 
+fn shared_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(120))
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(60))
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
 pub struct OpenAiClient {
     client: reqwest::Client,
     config: HarnessConfig,
@@ -137,15 +152,10 @@ pub struct OpenAiClient {
 
 impl OpenAiClient {
     pub fn new(config: HarnessConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(120))
-            .pool_max_idle_per_host(4)
-            .tcp_keepalive(Duration::from_secs(60))
-            .build()
-            .unwrap_or_default();
-
-        Self { client, config }
+        Self {
+            client: shared_http_client(),
+            config,
+        }
     }
 
     fn endpoint_url(&self) -> String {
@@ -169,9 +179,7 @@ impl ModelAdapter for OpenAiClient {
         // Fail with an actionable message instead of sending an unauthenticated
         // request that comes back as a bare upstream 401.
         let base = self.config.api_base.trim();
-        let is_local = base.contains("localhost")
-            || base.contains("127.0.0.1")
-            || base.contains("[::1]");
+        let is_local = crate::config::is_local_provider_endpoint(base);
         let key = self.config.api_key.trim();
         if base.is_empty() {
             return Err(
@@ -369,9 +377,11 @@ impl ModelAdapter for OpenAiClient {
                 };
                 raw_buffer.extend_from_slice(&chunk);
 
-                while let Some(pos) = raw_buffer.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = raw_buffer.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line_bytes);
+                let mut line_start = 0usize;
+                while let Some(rel_pos) = raw_buffer[line_start..].iter().position(|&b| b == b'\n') {
+                    let line_end = line_start + rel_pos;
+                    let line = String::from_utf8_lossy(&raw_buffer[line_start..line_end]);
+                    line_start = line_end + 1;
                     let trimmed = line.trim();
 
                     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -536,6 +546,9 @@ impl ModelAdapter for OpenAiClient {
                             }
                         }
                     }
+                }
+                if line_start > 0 {
+                    raw_buffer.drain(..line_start);
                 }
 
                 if is_done {

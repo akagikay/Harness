@@ -4447,6 +4447,16 @@ button:disabled {
     outline: none;
     font-family: inherit;
 }
+select.form-input {
+    color-scheme: dark;
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+}
+select.form-input option {
+    background-color: var(--bg-card);
+    color: var(--text-primary);
+}
+
 .form-input:focus { border-color: var(--border-focus); }
 
 /* Show-password toggle. The field keeps its full width and the eye sits inside

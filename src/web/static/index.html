@@ -1667,6 +1667,10 @@
                                 </div>
                             </div>
                             <div class="form-group">
+                                <label for="edit-skill-triggers">Auto-Apply Triggers (comma-separated keywords or phrases)</label>
+                                <input type="text" id="edit-skill-triggers" class="form-input" placeholder="e.g. sql, query plan, slow query, sqlite">
+                            </div>
+                            <div class="form-group">
                                 <label for="edit-skill-content">Skill Instructions (Markdown)</label>
                                 <textarea id="edit-skill-content" class="form-input skill-textarea" rows="5" placeholder="# Instructions&#10;Describe steps, constraints, and verification expectations..."></textarea>
                             </div>
@@ -1683,6 +1687,14 @@
                                     <button type="button" class="btn-primary" id="btn-save-skill">Save Skill</button>
                                 </div>
                             </div>
+                        </div>
+
+                        <div class="provider-editor-card" style="margin-bottom:12px;padding:10px 12px;">
+                            <div style="display:flex;gap:8px;align-items:center;">
+                                <input type="text" id="skill-route-test-input" class="form-input" placeholder="Test skill auto-apply: type a sample prompt (e.g. 'debug a segfault in parser.rs')..." style="flex:1;">
+                                <button type="button" class="btn-secondary" id="btn-test-skill-route">Test Auto-Apply</button>
+                            </div>
+                            <div id="skill-route-test-result" class="form-hint hidden" style="margin-top:8px;"></div>
                         </div>
 
                         <div class="skills-list-container" id="skills-list-container">

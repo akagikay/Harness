@@ -5347,44 +5347,63 @@ function renderSkillsList() {
         const card = document.createElement('div');
         card.className = 'skill-card';
         const isEnabled = skill.enabled !== false;
+        const isBuiltin = String(skill.path || '').startsWith('builtin://');
+        const triggers = Array.isArray(skill.triggers) ? skill.triggers : [];
+        const triggerPreview = triggers.length > 0
+            ? `<div class="skill-card-path">Triggers: ${escapeHtml(triggers.slice(0, 6).join(', '))}${triggers.length > 6 ? ` +${triggers.length - 6}` : ''}</div>`
+            : '';
         card.innerHTML = `
             <div class="skill-card-meta">
                 <div class="skill-card-title-row">
                     <span class="skill-slash-badge"><span class="skill-slash-icon">${getCommandSvgIcon('skill', 13)}</span><span>/${escapeHtml(skill.name)}</span></span>
                     <span class="${isEnabled ? 'badge-active' : 'badge-idle'}">${isEnabled ? 'Enabled' : 'Disabled'}</span>
+                    <span class="badge-idle">${isBuiltin ? 'Built-in' : 'Workspace'}</span>
+                    ${skill.privileged ? '<span class="badge-idle">Explicit only</span>' : ''}
                 </div>
                 <div class="skill-card-desc">${escapeHtml(skill.description || 'Custom workspace skill')}</div>
                 <div class="skill-card-path">${escapeHtml(skill.path || '')}</div>
+                ${triggerPreview}
             </div>
             <div class="skill-card-actions">
                 <button type="button" class="btn-card-action" data-toggle-skill="${escapeHtml(skill.name)}">${isEnabled ? 'Disable' : 'Enable'}</button>
                 <button type="button" class="btn-card-action primary" data-edit-skill="${escapeHtml(skill.name)}">Edit</button>
-                <button type="button" class="btn-card-action danger" data-del-skill="${escapeHtml(skill.name)}">Delete</button>
+                ${!isBuiltin ? `<button type="button" class="btn-card-action danger" data-del-skill="${escapeHtml(skill.name)}">Delete</button>` : ''}
             </div>
         `;
 
         card.querySelector('[data-toggle-skill]').addEventListener('click', () => toggleSkillEnabled(skill));
         card.querySelector('[data-edit-skill]').addEventListener('click', () => showSkillEditor(skill));
-        card.querySelector('[data-del-skill]').addEventListener('click', () => deleteSkill(skill.name));
+        const delBtn = card.querySelector('[data-del-skill]');
+        if (delBtn) delBtn.addEventListener('click', () => deleteSkill(skill.name));
         skillsListContainer.appendChild(card);
     });
 }
 
+let editingSkillTriggers = [];
+let editingSkillPrivileged = null;
+
 function showSkillEditor(skill = null) {
     if (!skillEditorCard) return;
     skillEditorCard.classList.remove('hidden');
+    const triggersInput = document.getElementById('edit-skill-triggers');
     if (skill) {
         if (skillEditorTitle) skillEditorTitle.textContent = `Edit Skill: /${skill.name}`;
         if (editSkillName) editSkillName.value = skill.name || '';
         if (editSkillDesc) editSkillDesc.value = skill.description || '';
         if (editSkillContent) editSkillContent.value = skill.content || '';
         if (editSkillEnabled) editSkillEnabled.checked = skill.enabled !== false;
+        editingSkillTriggers = Array.isArray(skill.triggers) ? skill.triggers : [];
+        editingSkillPrivileged = typeof skill.privileged === 'boolean' ? skill.privileged : null;
+        if (triggersInput) triggersInput.value = editingSkillTriggers.join(', ');
     } else {
         if (skillEditorTitle) skillEditorTitle.textContent = 'Create Skill';
         if (editSkillName) editSkillName.value = '';
         if (editSkillDesc) editSkillDesc.value = '';
         if (editSkillContent) editSkillContent.value = '';
         if (editSkillEnabled) editSkillEnabled.checked = true;
+        editingSkillTriggers = [];
+        editingSkillPrivileged = false;
+        if (triggersInput) triggersInput.value = '';
         if (editSkillName) editSkillName.focus();
     }
 }
@@ -5398,6 +5417,10 @@ async function saveSkill() {
     const description = editSkillDesc ? editSkillDesc.value.trim() : '';
     const content = editSkillContent ? editSkillContent.value : '';
     const enabled = editSkillEnabled ? editSkillEnabled.checked : true;
+    const triggersInput = document.getElementById('edit-skill-triggers');
+    const triggers = triggersInput
+        ? triggersInput.value.split(',').map(s => s.trim()).filter(Boolean)
+        : editingSkillTriggers;
 
     if (!name) {
         showToast('Skill name is required.', 'warning');
@@ -5409,7 +5432,14 @@ async function saveSkill() {
         const res = await fetch(sessionScopedUrl('/api/skills'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, description, content, enabled })
+            body: JSON.stringify({
+                name,
+                description,
+                content,
+                enabled,
+                triggers,
+                privileged: editingSkillPrivileged
+            })
         });
         if (!res.ok) {
             const err = await res.json().catch(() => ({}));
@@ -5425,21 +5455,16 @@ async function saveSkill() {
 
 async function toggleSkillEnabled(skill) {
     try {
-        const res = await fetch(sessionScopedUrl('/api/skills'), {
+        const res = await fetch(`/api/skills/${encodeURIComponent(skill.name)}/toggle`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                name: skill.name,
-                description: skill.description || '',
-                content: skill.content || '',
                 enabled: skill.enabled === false
             })
         });
         if (res.ok) {
             await fetchSkills();
         } else {
-            // The toggle snapped back to its old state with no explanation:
-            // the skill list still said Enabled/Disabled exactly as before.
             showToast(`Could not change the skill "${skill.name}" - ${await serverErrorText(res, 'the server refused')}`, 'error');
         }
     } catch (e) {
@@ -5462,6 +5487,51 @@ async function deleteSkill(name) {
     } catch (e) {
         showToast('Failed to delete skill: ' + e.message, 'error');
     }
+}
+
+const btnTestSkillRoute = document.getElementById('btn-test-skill-route');
+const skillRouteTestInput = document.getElementById('skill-route-test-input');
+const skillRouteTestResult = document.getElementById('skill-route-test-result');
+async function runSkillRouteDryRun() {
+    if (!skillRouteTestInput || !skillRouteTestResult) return;
+    const prompt = skillRouteTestInput.value.trim();
+    if (!prompt) {
+        skillRouteTestResult.classList.remove('hidden');
+        skillRouteTestResult.textContent = 'Enter a sample prompt to see which skills would auto-apply.';
+        return;
+    }
+    try {
+        const res = await fetch('/api/skills/route', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt, session_id: activeSessionId || undefined })
+        });
+        const data = await res.json();
+        skillRouteTestResult.classList.remove('hidden');
+        const sel = Array.isArray(data.selected) ? data.selected : [];
+        const cands = Array.isArray(data.candidates) ? data.candidates : [];
+        if (sel.length > 0) {
+            const parts = sel.map(m => `/${m.name} (${m.confidence_pct}% · ${(m.matched_terms || []).slice(0, 4).join(', ')})`);
+            skillRouteTestResult.innerHTML = `<strong style="color:var(--accent-green);">Will auto-apply:</strong> ${escapeHtml(parts.join(' + '))}`;
+        } else if (cands.length > 0) {
+            const top = cands[0];
+            skillRouteTestResult.innerHTML = `<span style="color:var(--text-muted);">No skill clears ${Math.round((data.min_confidence || 0.35) * 100)}% threshold. Closest: /${escapeHtml(top.name)} (${top.confidence_pct}%).</span>`;
+        } else {
+            skillRouteTestResult.textContent = 'No skills matched this prompt.';
+        }
+    } catch (e) {
+        skillRouteTestResult.classList.remove('hidden');
+        skillRouteTestResult.textContent = `Routing check failed: ${e.message}`;
+    }
+}
+if (btnTestSkillRoute) btnTestSkillRoute.addEventListener('click', runSkillRouteDryRun);
+if (skillRouteTestInput) {
+    skillRouteTestInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            runSkillRouteDryRun();
+        }
+    });
 }
 
 // ==========================================================================
@@ -8727,19 +8797,23 @@ function scrollToBottom(force = false) {
 function renderSystemCommandBanner(data) {
     if (!streamContainer || !data) return;
     const turnId = Number(data.turn_id);
+    const cmd = String(data.command || '').replace(/^\/+/, '').trim();
     if (turnId) {
-        const existing = streamContainer.querySelector(`.system-command-banner[data-turn-id="${turnId}"]`);
+        const existing = Array.from(
+            streamContainer.querySelectorAll(`.system-command-banner[data-turn-id="${turnId}"]`)
+        ).find(el => (el.dataset.command || '') === cmd);
         if (existing) return existing;
     }
 
-    const cmd = String(data.command || '').replace(/^\/+/, '').trim();
     const args = String(data.args || '').trim();
     const label = String(data.label || (cmd ? `/${cmd}` : 'System Directive')).trim();
     const iconKey = data.icon || cmd || 'skill';
+    const isAuto = args.startsWith('auto');
 
     const banner = document.createElement('div');
     banner.className = 'system-command-banner';
     if (turnId) banner.dataset.turnId = String(turnId);
+    banner.dataset.command = cmd;
     banner.innerHTML = `
         <div class="system-command-left">
             <span class="system-command-icon">${getCommandSvgIcon(iconKey, 15)}</span>
@@ -8749,7 +8823,7 @@ function renderSystemCommandBanner(data) {
                 ${args ? `<span class="system-command-args">${escapeHtml(args)}</span>` : ''}
             </div>
         </div>
-        <span class="system-command-tag">Directive</span>
+        <span class="system-command-tag">${isAuto ? 'Auto-applied' : 'Directive'}</span>
     `;
     streamContainer.appendChild(banner);
     return banner;
@@ -11393,12 +11467,17 @@ function renderConfiguredProviders() {
     }
 
     const currentBase = (currentConfig && currentConfig.api_base) || '';
+    const isLocalUrl = (u) => {
+        const s = String(u || '').toLowerCase();
+        return s.includes('localhost') || s.includes('127.0.0.1') || s.includes('[::1]') || s.includes('0.0.0.0') || s.includes('host.docker.internal');
+    };
     providers.forEach(p => {
         const card = document.createElement('div');
         const isActive = (currentConfig && currentConfig.provider === p.id)
             || (p.api_base === currentBase && currentConfig.provider === p.id);
         card.className = `provider-card-item ${isActive ? 'active' : ''}`;
-        const keyState = p.api_key ? '' : ' · no API key';
+        const local = isLocalUrl(p.api_base);
+        const keyState = local ? ' · local' : (p.api_key ? '' : ' · no API key');
 
         card.innerHTML = `
             <div class="provider-card-meta">
@@ -11413,7 +11492,7 @@ function renderConfiguredProviders() {
                 ${!isActive ? `<button class="btn-card-action primary" data-provider-action="use" data-provider-id="${escapeHtml(p.id)}">Use</button>` : ''}
                 <button class="btn-card-action" data-provider-action="test" data-provider-id="${escapeHtml(p.id)}">Test</button>
                 <button class="btn-card-action" data-provider-action="edit" data-provider-id="${escapeHtml(p.id)}">Edit</button>
-                ${p.id !== 'nvidia' ? `<button class="btn-card-action danger" data-provider-action="delete" data-provider-id="${escapeHtml(p.id)}">Delete</button>` : ''}
+                <button class="btn-card-action danger" data-provider-action="delete" data-provider-id="${escapeHtml(p.id)}">Delete</button>
             </div>
         `;
         configuredProvidersContainer.appendChild(card);
@@ -11430,7 +11509,7 @@ configuredProvidersContainer.addEventListener('click', (ev) => {
     switch (btn.dataset.providerAction) {
         case 'use': switchProvider(id); break;
         case 'test':
-            if (provider) testSpecificProvider(provider.api_base, provider.api_key);
+            if (provider) testSpecificProvider(provider.api_base, '', provider.id, provider.name);
             break;
         case 'edit': editCustomProvider(id); break;
         case 'delete': deleteCustomProvider(id); break;
@@ -11438,16 +11517,26 @@ configuredProvidersContainer.addEventListener('click', (ev) => {
 });
 
 const PROVIDER_INTEGRATION_CATALOG = [
-    { id: 'custom-openai', name: 'Custom OpenAI Compatible', category: 'custom', badge: 'Custom', api_base: 'https://api.example.com/v1', default_model: '' },
-    { id: 'anthropic', name: 'Anthropic', category: 'popular', badge: 'Claude', api_base: 'https://api.anthropic.com/v1', default_model: 'claude-sonnet-4-20250514' },
-    { id: 'openai', name: 'OpenAI', category: 'popular', badge: 'OpenAI', api_base: 'https://api.openai.com/v1', default_model: 'gpt-4o' },
-    { id: 'google', name: 'Google', category: 'popular', badge: 'Gemini', api_base: 'https://generativelanguage.googleapis.com/v1beta/openai', default_model: 'gemini-2.5-flash' },
-    { id: 'openrouter', name: 'OpenRouter', category: 'popular', badge: 'Router', api_base: 'https://openrouter.ai/api/v1', default_model: 'deepseek/deepseek-r1' },
-    { id: 'deepseek', name: 'DeepSeek', category: 'popular', badge: 'DeepSeek', api_base: 'https://api.deepseek.com/v1', default_model: 'deepseek-chat' },
-    { id: 'nvidia', name: 'Nvidia', category: 'popular', badge: 'Nvidia', api_base: 'https://integrate.api.nvidia.com/v1', default_model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' },
-    { id: 'github-copilot', name: 'GitHub Copilot', category: 'popular', badge: 'Copilot', api_base: 'https://models.inference.ai.azure.com', default_model: 'gpt-4o' },
-    { id: 'vercel-ai-gateway', name: 'Vercel AI Gateway', category: 'popular', badge: 'Vercel', api_base: 'https://ai-gateway.vercel.sh/v1', default_model: 'openai/gpt-4o' }
+    { id: 'openai', name: 'OpenAI', category: 'popular', badge: 'OpenAI', api_base: 'https://api.openai.com/v1', default_model: 'gpt-4o', requires_key: true, key_placeholder: 'sk-...' },
+    { id: 'anthropic', name: 'Anthropic', category: 'popular', badge: 'Claude', api_base: 'https://api.anthropic.com/v1', default_model: 'claude-sonnet-4-20250514', requires_key: true, key_placeholder: 'sk-ant-...' },
+    { id: 'google', name: 'Google Gemini', category: 'popular', badge: 'Gemini', api_base: 'https://generativelanguage.googleapis.com/v1beta/openai', default_model: 'gemini-2.5-flash', requires_key: true, key_placeholder: 'AIza...' },
+    { id: 'deepseek', name: 'DeepSeek', category: 'popular', badge: 'DeepSeek', api_base: 'https://api.deepseek.com/v1', default_model: 'deepseek-chat', requires_key: true, key_placeholder: 'sk-...' },
+    { id: 'openrouter', name: 'OpenRouter', category: 'popular', badge: 'Router', api_base: 'https://openrouter.ai/api/v1', default_model: 'deepseek/deepseek-r1', requires_key: true, key_placeholder: 'sk-or-v1-...' },
+    { id: 'groq', name: 'Groq', category: 'popular', badge: 'Groq', api_base: 'https://api.groq.com/openai/v1', default_model: 'llama-3.3-70b-versatile', requires_key: true, key_placeholder: 'gsk_...' },
+    { id: 'mistral', name: 'Mistral AI', category: 'popular', badge: 'Mistral', api_base: 'https://api.mistral.ai/v1', default_model: 'mistral-large-latest', requires_key: true, key_placeholder: 'API key...' },
+    { id: 'xai', name: 'xAI (Grok)', category: 'popular', badge: 'xAI', api_base: 'https://api.x.ai/v1', default_model: 'grok-3', requires_key: true, key_placeholder: 'xai-...' },
+    { id: 'nvidia', name: 'NVIDIA NIM', category: 'popular', badge: 'Nvidia', api_base: 'https://integrate.api.nvidia.com/v1', default_model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', requires_key: true, key_placeholder: 'nvapi-...' },
+    { id: 'together', name: 'Together AI', category: 'popular', badge: 'Together', api_base: 'https://api.together.xyz/v1', default_model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', requires_key: true, key_placeholder: 'API key...' },
+    { id: 'fireworks', name: 'Fireworks AI', category: 'popular', badge: 'Fireworks', api_base: 'https://api.fireworks.ai/inference/v1', default_model: 'accounts/fireworks/models/deepseek-v3', requires_key: true, key_placeholder: 'fw_...' },
+    { id: 'github-copilot', name: 'GitHub Models', category: 'popular', badge: 'GitHub', api_base: 'https://models.inference.ai.azure.com', default_model: 'gpt-4o', requires_key: true, key_placeholder: 'ghp_...' },
+    { id: 'ollama', name: 'Ollama (Local)', category: 'local', badge: 'Local', api_base: 'http://localhost:11434/v1', default_model: 'qwen2.5-coder:14b', requires_key: false, key_placeholder: 'Optional for local Ollama' },
+    { id: 'lm-studio', name: 'LM Studio (Local)', category: 'local', badge: 'Local', api_base: 'http://localhost:1234/v1', default_model: 'local-model', requires_key: false, key_placeholder: 'Optional for LM Studio' },
+    { id: 'vllm', name: 'vLLM / SGLang (Local)', category: 'local', badge: 'Local', api_base: 'http://localhost:8000/v1', default_model: 'default', requires_key: false, key_placeholder: 'Optional for local server' },
+    { id: 'custom-openai', name: 'Custom OpenAI Compatible', category: 'custom', badge: 'Custom', api_base: 'https://api.example.com/v1', default_model: '', requires_key: true, key_placeholder: 'sk-... (optional for localhost)' }
 ];
+
+let editingProviderId = null;
+let providerAutoProbeTimer = null;
 
 function renderProviderCatalogPicker(filterText = '') {
     const listEl = document.getElementById('provider-catalog-list');
@@ -11466,8 +11555,40 @@ function renderProviderCatalogPicker(filterText = '') {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'provider-pick-row';
-            btn.innerHTML = `<span class="provider-pick-left"><span>●</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.name)}</span>`;
+            btn.innerHTML = `<span class="provider-pick-left"><span>●</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.id)}</span>`;
             btn.addEventListener('click', () => editCustomProvider(p.id));
+            listEl.appendChild(btn);
+        });
+    }
+
+    const popularItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'popular' && (!q || p.name.toLowerCase().includes(q) || p.badge.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
+    if (popularItems.length > 0) {
+        const lbl = document.createElement('div');
+        lbl.className = 'provider-section-label';
+        lbl.textContent = 'Popular Cloud';
+        listEl.appendChild(lbl);
+        popularItems.forEach(p => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'provider-pick-row';
+            btn.dataset.preset = p.id;
+            btn.innerHTML = `<span class="provider-pick-left"><span>◇</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.badge)}</span>`;
+            listEl.appendChild(btn);
+        });
+    }
+
+    const localItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'local' && (!q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || 'local'.includes(q)));
+    if (localItems.length > 0) {
+        const lbl = document.createElement('div');
+        lbl.className = 'provider-section-label';
+        lbl.textContent = 'Local (No Key Needed)';
+        listEl.appendChild(lbl);
+        localItems.forEach(p => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'provider-pick-row';
+            btn.dataset.preset = p.id;
+            btn.innerHTML = `<span class="provider-pick-left"><span>⬡</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">Local</span>`;
             listEl.appendChild(btn);
         });
     }
@@ -11487,22 +11608,6 @@ function renderProviderCatalogPicker(filterText = '') {
             listEl.appendChild(btn);
         });
     }
-
-    const popularItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'popular' && (!q || p.name.toLowerCase().includes(q) || p.badge.toLowerCase().includes(q)));
-    if (popularItems.length > 0) {
-        const lbl = document.createElement('div');
-        lbl.className = 'provider-section-label';
-        lbl.textContent = 'Popular';
-        listEl.appendChild(lbl);
-        popularItems.forEach(p => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'provider-pick-row';
-            btn.dataset.preset = p.id;
-            btn.innerHTML = `<span class="provider-pick-left"><span>◇</span><span>${escapeHtml(p.name)}</span></span>`;
-            listEl.appendChild(btn);
-        });
-    }
 }
 
 const providerCatalogSearchInput = document.getElementById('provider-catalog-search');
@@ -11512,15 +11617,30 @@ if (providerCatalogSearchInput) {
     });
 }
 
+if (editProviderKey) {
+    editProviderKey.addEventListener('input', () => {
+        if (providerAutoProbeTimer) clearTimeout(providerAutoProbeTimer);
+        const keyVal = editProviderKey.value.trim();
+        const baseVal = (editProviderBase && editProviderBase.value || '').trim();
+        if (baseVal && keyVal.length >= 16) {
+            providerAutoProbeTimer = setTimeout(() => {
+                testProviderConnection();
+            }, 600);
+        }
+    });
+}
+
 function showAddProviderForm() {
+    editingProviderId = null;
     providerEditorCard.classList.remove('hidden');
     editProviderName.value = '';
     editProviderId.value = '';
     editProviderBase.value = '';
     editProviderKey.value = '';
+    editProviderKey.placeholder = 'sk-... (optional for localhost)';
     editProviderModel.value = '';
     providerTestStatus.classList.add('hidden');
-    document.getElementById('provider-editor-title').textContent = 'Providers';
+    document.getElementById('provider-editor-title').textContent = 'Add AI Provider';
     if (providerCatalogSearchInput) providerCatalogSearchInput.value = '';
     renderProviderCatalogPicker('');
     if (providerCatalogSearchInput) providerCatalogSearchInput.focus();
@@ -11528,6 +11648,7 @@ function showAddProviderForm() {
 }
 
 function hideAddProviderForm() {
+    editingProviderId = null;
     providerEditorCard.classList.add('hidden');
 }
 
@@ -11536,18 +11657,19 @@ window.editCustomProvider = function(pId) {
     const p = currentConfig.custom_providers.find(x => x.id === pId);
     if (!p) return;
     showAddProviderForm();
+    editingProviderId = p.id;
     document.getElementById('provider-editor-title').textContent = `Edit Provider: ${p.name}`;
     editProviderName.value = p.name;
     editProviderId.value = p.id;
     editProviderBase.value = p.api_base;
-    editProviderKey.value = p.api_key;
+    // Never pre-fill `__harness_redacted__` into the password box; blank keeps stored key.
+    editProviderKey.value = '';
+    editProviderKey.placeholder = 'Stored key — leave blank to keep (required if changing Base URL)';
     editProviderModel.value = p.default_model;
 };
 
 window.deleteCustomProvider = async function(pId) {
     if (!currentConfig || !currentConfig.custom_providers) {
-        // Same silent no-op as the switch-preset guard above: a delete clicked
-        // before the config has loaded did nothing and said nothing.
         showToast('Settings have not loaded yet - wait a moment and try again.', 'warning');
         return;
     }
@@ -11556,11 +11678,17 @@ window.deleteCustomProvider = async function(pId) {
         confirmText: 'Delete Provider',
         danger: true
     });
-    if (ok) {
-        currentConfig.custom_providers = currentConfig.custom_providers.filter(x => x.id !== pId);
-        saveConfig();
+    if (!ok) return;
+    try {
+        const res = await fetch(`/api/providers/${encodeURIComponent(pId)}`, { method: 'DELETE' });
+        if (!res.ok) {
+            throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
+        }
+        await loadConfig();
         renderConfiguredProviders();
         showToast(`Deleted provider '${pId}'.`, 'info');
+    } catch (e) {
+        showToast('Failed to delete provider: ' + e.message, 'error');
     }
 };
 
@@ -11736,24 +11864,36 @@ async function testProviderConnection() {
     btnTestProviderConnection.textContent = "Testing...";
     providerTestStatus.classList.remove('hidden');
     providerTestStatus.className = 'provider-test-status';
-    providerTestStatus.textContent = `Connecting to ${apiBase}/models...`;
+    providerTestStatus.textContent = `Probing ${apiBase}...`;
 
     try {
-        // POST body keeps the key out of URLs, logs and browser history.
-        const res = await fetch('/api/models/remote', {
+        const res = await fetch('/api/providers/test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ api_base: apiBase, api_key: apiKey })
+            body: JSON.stringify({
+                api_base: apiBase,
+                api_key: apiKey,
+                provider_id: editingProviderId || editProviderId.value.trim() || undefined,
+                provider_name: editProviderName.value.trim() || undefined
+            })
         });
-        if (!res.ok) throw new Error((await res.text()) || `Status ${res.status}`);
-        const models = await res.json();
-        providerTestStatus.className = 'provider-test-status success';
-        providerTestStatus.textContent = `✓ Connected successfully! Found ${models.length} remote models.`;
-        btnTestProviderConnection.textContent = `✓ ${models.length} Models`;
-        if (!editProviderModel.value && models.length > 0) editProviderModel.value = models[0].id;
-        // The same list fills the model combobox.
-        providerEditorModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
-        refreshProviderEditorReasoningUi();
+        const data = await res.json();
+        if (data.normalized_base && data.normalized_base !== apiBase) {
+            editProviderBase.value = data.normalized_base;
+        }
+        if (data.ok) {
+            const models = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            providerTestStatus.className = 'provider-test-status success';
+            providerTestStatus.textContent = `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${models.length} models)`}`;
+            btnTestProviderConnection.textContent = `✓ ${data.latency_ms}ms · ${models.length} Models`;
+            if (!editProviderModel.value && models.length > 0) editProviderModel.value = models[0].id;
+            providerEditorModelChoices = models;
+            refreshProviderEditorReasoningUi();
+        } else {
+            providerTestStatus.className = 'provider-test-status error';
+            providerTestStatus.textContent = `✕ ${data.hint || 'Connection failed'}`;
+            btnTestProviderConnection.textContent = "Test Failed";
+        }
     } catch (e) {
         providerTestStatus.className = 'provider-test-status error';
         providerTestStatus.textContent = `✕ Connection failed: ${e.message}`;
@@ -11762,49 +11902,43 @@ async function testProviderConnection() {
 }
 
 window.applyProviderPreset = function(type) {
+    editingProviderId = null;
     const match = PROVIDER_INTEGRATION_CATALOG.find(p => p.id === type);
     if (match) {
         editProviderName.value = match.name;
         editProviderId.value = match.id;
         editProviderBase.value = match.api_base;
-        editProviderKey.value = match.id === 'nvidia' ? DEFAULT_NVIDIA_KEY : '';
+        editProviderKey.value = '';
+        editProviderKey.placeholder = match.key_placeholder || 'sk-...';
         editProviderModel.value = match.default_model;
-        if (editProviderKey) editProviderKey.focus();
+        if (!match.requires_key) {
+            // Auto-probe local servers (Ollama / LM Studio / vLLM) immediately!
+            testProviderConnection();
+        } else if (editProviderKey) {
+            editProviderKey.focus();
+        }
         return;
-    }
-    if (type === 'groq') {
-        editProviderName.value = 'Groq Cloud';
-        editProviderId.value = 'groq';
-        editProviderBase.value = 'https://api.groq.com/openai/v1';
-        editProviderKey.value = '';
-        editProviderModel.value = 'deepseek-r1-distill-llama-70b';
-    } else if (type === 'ollama') {
-        editProviderName.value = 'Local Ollama';
-        editProviderId.value = 'ollama';
-        editProviderBase.value = 'http://localhost:11434/v1';
-        editProviderKey.value = 'ollama';
-        editProviderModel.value = 'llama3.3';
-    } else if (type === 'vllm') {
-        editProviderName.value = 'Local vLLM / SGLang';
-        editProviderId.value = 'vllm';
-        editProviderBase.value = 'http://localhost:8000/v1';
-        editProviderKey.value = '';
-        editProviderModel.value = 'default';
     }
 };
 
-window.testSpecificProvider = async function(base, key) {
-    const start = performance.now();
+window.testSpecificProvider = async function(base, key, providerId, providerName) {
     try {
-        const res = await fetch('/api/models/remote', {
+        const res = await fetch('/api/providers/test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ api_base: base, api_key: key })
+            body: JSON.stringify({
+                api_base: base,
+                api_key: key || '',
+                provider_id: providerId || undefined,
+                provider_name: providerName || undefined
+            })
         });
-        const lat = Math.round(performance.now() - start);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const models = await res.json();
-        showToast(`Provider online (${lat}ms · ${models.length} models)`, 'success', 5000);
+        const data = await res.json();
+        if (data.ok) {
+            showToast(data.hint || `Provider online (${data.latency_ms}ms · ${data.model_count} models)`, 'success', 5000);
+        } else {
+            showToast(data.hint || 'Provider unreachable', 'error', 6000);
+        }
     } catch (e) {
         showToast(`Provider unreachable: ${e.message}`, 'error');
     }
@@ -11812,7 +11946,7 @@ window.testSpecificProvider = async function(base, key) {
 
 async function saveCustomProvider() {
     const name = editProviderName.value.trim();
-    const id = (editProviderId.value.trim() || name.toLowerCase().replace(/[^a-z0-9]/g, '-'));
+    const id = (editProviderId.value.trim() || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''));
     const base = editProviderBase.value.trim();
     const key = editProviderKey.value.trim();
     const defaultModel = editProviderModel.value.trim() || 'default';
@@ -11821,41 +11955,55 @@ async function saveCustomProvider() {
         showToast('Provider Name and API Base URL are required.', 'warning');
         return;
     }
-    if (!currentConfig) return;
-    if (!currentConfig.custom_providers) currentConfig.custom_providers = [];
-    // The thinking level chosen beside the model travels with the provider: this
-    // provider is about to become the active one, so its effort is what the next
-    // prompt will use.
-    const editorEffort = document.getElementById('edit-provider-effort');
-    if (editorEffort && editorEffort.value) currentConfig.reasoning_effort = editorEffort.value;
 
-    const existingIdx = currentConfig.custom_providers.findIndex(x => x.id === id);
-    const newProv = { id, name, api_base: base, api_key: key, default_model: defaultModel, is_active: true };
-    if (existingIdx >= 0) currentConfig.custom_providers[existingIdx] = newProv;
-    else currentConfig.custom_providers.push(newProv);
-
-    // Persist the provider BEFORE activating it: `POST /api/providers/active`
-    // only knows about providers already stored on the server, so activating
-    // first returned 404 and the new provider was silently dropped.
     btnSaveCustomProvider.disabled = true;
     const originalLabel = btnSaveCustomProvider.textContent;
     btnSaveCustomProvider.textContent = 'Saving...';
     try {
-        const result = await saveCurrentConfig();
-        if (result.ok) {
-            renderConfiguredProviders();
-            await switchProvider(id);
-            showToast(`Provider '${name}' saved.`, 'success');
-        } else if (result.status !== 409) {
-            throw new Error('HTTP ' + result.status);
+        const isEditing = Boolean(editingProviderId) || ((currentConfig && currentConfig.custom_providers) || []).some(x => x.id === id);
+        let res;
+        if (isEditing) {
+            const targetId = editingProviderId || id;
+            const body = { name, api_base: base, default_model: defaultModel, activate: true };
+            if (key) body.api_key = key;
+            res = await fetch(`/api/providers/${encodeURIComponent(targetId)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+        } else {
+            res = await fetch('/api/providers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id,
+                    name,
+                    api_base: base,
+                    api_key: key,
+                    default_model: defaultModel,
+                    enabled: true,
+                    activate: true
+                })
+            });
         }
+        if (!res.ok) {
+            throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
+        }
+        const editorEffort = document.getElementById('edit-provider-effort');
+        await loadConfig();
+        if (editorEffort && editorEffort.value && currentConfig) {
+            setReasoningEffort(editorEffort.value, false, true, defaultModel);
+        }
+        renderConfiguredProviders();
+        if (typeof refreshRemoteModels === 'function') refreshRemoteModels();
+        showToast(`Provider '${name}' saved and activated.`, 'success');
+        hideAddProviderForm();
     } catch (e) {
         showToast('Failed to save provider: ' + e.message, 'error', 7000);
     } finally {
         btnSaveCustomProvider.disabled = false;
         btnSaveCustomProvider.textContent = originalLabel;
     }
-    hideAddProviderForm();
 }
 
 // Reasoning Effort & Permission Mode

@@ -3853,11 +3853,15 @@ pub struct AddProviderRequest {
     #[serde(default)]
     pub name: String,
     pub api_base: String,
+    #[serde(default)]
     pub api_key: String,
     pub default_model: String,
     /// Defaults to true. A disabled row is stored but never selected.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Optional one-step activation (defaults to false to keep additive behavior).
+    #[serde(default)]
+    pub activate: Option<bool>,
 }
 
 /// The key-free JSON view of a provider. One field, written by hand, and the
@@ -3929,13 +3933,14 @@ pub async fn add_provider(
     Json(payload): Json<AddProviderRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let id = payload.id.trim().to_string();
-    let base = payload.api_base.trim().to_string();
+    let base = crate::config::normalize_provider_base_url(&payload.api_base);
     let model = payload.default_model.trim().to_string();
     let name = if payload.name.trim().is_empty() {
         id.clone()
     } else {
         payload.name.trim().to_string()
     };
+    let activate_now = payload.activate.unwrap_or(false);
 
     // Validation runs BEFORE anything is written, and the marker refusal names
     // the marker: the caller learns what they did instead of meeting a 401
@@ -3961,17 +3966,33 @@ pub async fn add_provider(
                 ),
             )));
         }
+        let enabled = payload.enabled.unwrap_or(true);
+        if activate_now && enabled {
+            for p in conf.custom_providers.iter_mut() {
+                p.is_active = false;
+            }
+            conf.provider = id.clone();
+            conf.api_base = base.clone();
+            conf.api_key = payload.api_key.trim().to_string();
+            conf.model = model.clone();
+            if conf.memory.auto_detect_context {
+                conf.memory.max_context_tokens =
+                    crate::models::capabilities::effective_max_context_tokens(
+                        &model,
+                        conf.memory.max_context_tokens,
+                        true,
+                        None,
+                    );
+            }
+        }
         conf.custom_providers.push(CustomProvider {
             id: id.clone(),
             name: name.clone(),
             api_base: base.clone(),
             api_key: payload.api_key.trim().to_string(),
             default_model: model.clone(),
-            // Never active on arrival: adding a provider is not the same act as
-            // choosing it, and the choice stays an explicit `POST
-            // /api/providers/active`.
-            is_active: false,
-            enabled: payload.enabled.unwrap_or(true),
+            is_active: activate_now && enabled,
+            enabled,
         });
     }
     state.bump_config_revision().await;
@@ -4047,6 +4068,258 @@ pub async fn delete_provider(
         "",
     );
     Ok(Json(serde_json::json!({ "status": "deleted", "id": wanted })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateProviderRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub activate: Option<bool>,
+}
+
+/// `PATCH /api/providers/:id` — edit an existing provider safely.
+///
+/// Security invariant (H2): changing `api_base` on a non-local provider requires
+/// a fresh, non-redacted `api_key` so an attacker cannot re-point an existing
+/// stored bearer token at an untrusted host.
+pub async fn update_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<UpdateProviderRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let wanted = id.trim().to_string();
+    let updated_json = {
+        let mut conf = state.config.write().await;
+        let idx = conf
+            .custom_providers
+            .iter()
+            .position(|p| p.id.eq_ignore_ascii_case(&wanted))
+            .ok_or_else(|| {
+                ApiError::from((
+                    StatusCode::NOT_FOUND,
+                    format!("No such provider '{}'.", wanted),
+                ))
+            })?;
+
+        let cur = conf.custom_providers[idx].clone();
+        let next_name = payload
+            .name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| cur.name.clone());
+        let next_base = payload
+            .api_base
+            .as_deref()
+            .map(crate::config::normalize_provider_base_url)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cur.api_base.clone());
+        let next_model = payload
+            .default_model
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| cur.default_model.clone());
+        let next_enabled = payload.enabled.unwrap_or(cur.enabled);
+
+        let base_changed = !next_base.eq_ignore_ascii_case(&cur.api_base);
+        let supplied_key = payload
+            .api_key
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        if let Some(k) = supplied_key {
+            if k == crate::config::REDACTED_SECRET_MARKER {
+                return Err(ApiError::from((
+                    StatusCode::BAD_REQUEST,
+                    "Do not send the redaction placeholder; leave api_key blank to keep the stored key.".to_string(),
+                )));
+            }
+        }
+        if base_changed
+            && !crate::config::is_local_provider_endpoint(&next_base)
+            && supplied_key.is_none()
+        {
+            return Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                "Changing api_base requires supplying a fresh api_key for security.".to_string(),
+            )));
+        }
+
+        let next_key = supplied_key
+            .map(|k| k.to_string())
+            .unwrap_or_else(|| cur.api_key.clone());
+
+        crate::config::validate_provider_input(&cur.id, &next_base, &next_key, &next_model)
+            .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+
+        let mut next = cur.clone();
+        next.name = next_name;
+        next.api_base = next_base;
+        next.api_key = next_key;
+        next.default_model = next_model;
+        next.enabled = next_enabled;
+
+        let should_activate = payload.activate.unwrap_or(false) || next.is_active;
+        if should_activate && next.enabled {
+            for p in conf.custom_providers.iter_mut() {
+                p.is_active = false;
+            }
+            next.is_active = true;
+            conf.provider = next.id.clone();
+            conf.api_base = next.api_base.clone();
+            conf.api_key = next.api_key.clone();
+            conf.model = next.default_model.clone();
+            if conf.memory.auto_detect_context {
+                conf.memory.max_context_tokens =
+                    crate::models::capabilities::effective_max_context_tokens(
+                        &next.default_model,
+                        conf.memory.max_context_tokens,
+                        true,
+                        None,
+                    );
+            }
+        } else if !next.enabled && next.is_active {
+            next.is_active = false;
+        }
+
+        let summary = provider_json(&next);
+        conf.custom_providers[idx] = next;
+        summary
+    };
+
+    state.bump_config_revision().await;
+    state.persist_config().await;
+    audit(
+        &state,
+        &audit_actor(&state, &headers),
+        "provider_updated",
+        &wanted,
+        "updated provider settings",
+    );
+
+    Ok(Json(serde_json::json!({
+        "status": "updated",
+        "provider": updated_json,
+    })))
+}
+
+/// `GET /api/providers/presets` — single source of truth for provider presets.
+pub async fn list_provider_presets() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "presets": crate::ui_infra::PROVIDER_CATALOG,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct TestProviderRequest {
+    pub api_base: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+}
+
+/// `POST /api/providers/test` — probe an endpoint, measure latency, list models, and return actionable hints.
+pub async fn test_provider_connection(
+    State(state): State<AppState>,
+    Json(payload): Json<TestProviderRequest>,
+) -> Json<serde_json::Value> {
+    let normalized_base = crate::config::normalize_provider_base_url(&payload.api_base);
+    if normalized_base.is_empty() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "latency_ms": 0,
+            "status_code": 400,
+            "model_count": 0,
+            "models": [],
+            "normalized_base": "",
+            "hint": "Enter an API Base URL first (for example https://api.openai.com/v1 or http://localhost:11434/v1).",
+        }));
+    }
+
+    let supplied_key = payload.api_key.trim().to_string();
+    let effective_key = if !supplied_key.is_empty()
+        && supplied_key != crate::config::REDACTED_SECRET_MARKER
+    {
+        supplied_key
+    } else {
+        let conf = state.config.read().await;
+        conf.custom_providers
+            .iter()
+            .find(|p| {
+                payload
+                    .provider_id
+                    .as_deref()
+                    .is_some_and(|pid| p.id.eq_ignore_ascii_case(pid.trim()))
+                    || crate::config::normalize_provider_base_url(&p.api_base)
+                        .eq_ignore_ascii_case(&normalized_base)
+            })
+            .map(|p| p.api_key.clone())
+            .unwrap_or_default()
+    };
+
+    let pid = payload
+        .provider_id
+        .unwrap_or_else(|| "probe".to_string());
+    let pname = payload
+        .provider_name
+        .unwrap_or_else(|| "Provider".to_string());
+
+    let started = std::time::Instant::now();
+    match fetch_models_for_provider(pid, pname, normalized_base.clone(), effective_key).await {
+        Ok(models) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let count = models.len();
+            Json(serde_json::json!({
+                "ok": true,
+                "latency_ms": latency_ms,
+                "status_code": 200,
+                "model_count": count,
+                "models": models,
+                "normalized_base": normalized_base,
+                "hint": format!("Connected in {}ms · {} model{} available", latency_ms, count, if count == 1 { "" } else { "s" }),
+            }))
+        }
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let msg = format!("{:?}", err);
+            let is_local = crate::config::is_local_provider_endpoint(&normalized_base);
+            let hint = if msg.contains("401") || msg.contains("403") || msg.to_ascii_lowercase().contains("unauthorized") {
+                "Authentication rejected (401/403) — verify your API key and account permissions.".to_string()
+            } else if msg.contains("404") {
+                "Endpoint returned 404 — check if the base URL needs `/v1` appended.".to_string()
+            } else if is_local && (msg.to_ascii_lowercase().contains("connect") || msg.to_ascii_lowercase().contains("refused")) {
+                format!("Could not reach local server at {} — make sure Ollama / LM Studio / vLLM is running.", normalized_base)
+            } else {
+                format!("Connection failed ({}ms): check Base URL and network access.", latency_ms)
+            };
+            Json(serde_json::json!({
+                "ok": false,
+                "latency_ms": latency_ms,
+                "status_code": 502,
+                "model_count": 0,
+                "models": [],
+                "normalized_base": normalized_base,
+                "hint": hint,
+            }))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4628,7 +4901,8 @@ async fn fetch_models_for_provider(
     api_base: String,
     api_key: String,
 ) -> Result<Vec<RemoteModelItem>, ApiError> {
-    let base = api_base.trim().trim_end_matches('/');
+    let normalized = crate::config::normalize_provider_base_url(&api_base);
+    let base = normalized.as_str();
     if base.is_empty() {
         return Ok(Vec::new());
     }
@@ -4646,7 +4920,13 @@ async fn fetch_models_for_provider(
 
     let mut req = client.get(&url);
     if !api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", api_key));
+        if base.to_ascii_lowercase().contains("api.anthropic.com") {
+            req = req
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.header("Authorization", format!("Bearer {}", api_key));
+        }
     }
 
     let resp = req
@@ -8391,6 +8671,10 @@ pub struct SaveSkillRequest {
     #[serde(default)]
     pub content: String,
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub privileged: Option<bool>,
 }
 
 pub async fn save_skill(
@@ -8402,6 +8686,19 @@ pub async fn save_skill(
     let slug = slugify_skill_name(&name)?;
     let description = payload.description.trim().to_string();
     let body = payload.content.replace("\r\n", "\n");
+    let clean_triggers: Vec<String> = payload
+        .triggers
+        .into_iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let privileged = payload.privileged.unwrap_or_else(|| {
+        crate::builtin_skills::BUILTIN_SKILLS
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(&slug))
+            .map(|b| b.privileged)
+            .unwrap_or(false)
+    });
 
     // Write to the session's workspace (active project) when known, else sandbox_root,
     // matching `list_skills` discovery.
@@ -8415,10 +8712,16 @@ pub async fn save_skill(
     let markdown = if body.trim_start().starts_with("---\n") {
         body.clone()
     } else {
-        format!(
-            "---\nname: {}\ndescription: {}\n---\n\n{}",
-            name, description, body
-        )
+        let mut fm = format!("---\nname: {}\ndescription: {}\n", name, description);
+        if !clean_triggers.is_empty() {
+            fm.push_str(&format!("triggers: [{}]\n", clean_triggers.join(", ")));
+        }
+        if privileged {
+            fm.push_str("privileged: true\n");
+        }
+        fm.push_str("---\n\n");
+        fm.push_str(&body);
+        fm
     };
 
     tokio::fs::write(&file_path, markdown)
@@ -8450,12 +8753,90 @@ pub async fn save_skill(
         content: body,
         path: format!(".harness/skills/{}.md", slug),
         enabled,
-        // A skill written through the UI is authored by the operator, and this
-        // route does not parse the `privileged:` frontmatter. Defaulting it to
-        // false is the permissive choice: the skill is routable by keywords,
-        // exactly as a workspace skill on disk would be unless it says otherwise.
-        privileged: false,
-        triggers: Vec::new(),
+        privileged,
+        triggers: clean_triggers,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct ToggleSkillRequest {
+    pub enabled: bool,
+}
+
+/// `POST /api/skills/:name/toggle` — toggle a skill's enabled state in config
+/// without creating a shadow `.harness/skills/<slug>.md` file for built-ins.
+pub async fn toggle_skill(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(payload): Json<ToggleSkillRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::from((StatusCode::BAD_REQUEST, "Skill name cannot be empty".to_string())));
+    }
+    let norm = trimmed.to_lowercase();
+    {
+        let mut conf = state.config.write().await;
+        conf.disabled_skills.retain(|s| s.to_lowercase() != norm);
+        if !payload.enabled {
+            conf.disabled_skills.push(trimmed.to_string());
+        }
+    }
+    state.bump_config_revision().await;
+    state.persist_config().await;
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "name": trimmed,
+        "enabled": payload.enabled,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct RouteSkillsRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// `POST /api/skills/route` — dry-run skill auto-apply router for UI transparency and testing.
+pub async fn route_skills_dry_run(
+    State(state): State<AppState>,
+    Json(payload): Json<RouteSkillsRequest>,
+) -> Json<serde_json::Value> {
+    let sandbox = resolve_sandbox(&state, payload.session_id.as_deref()).await;
+    let conf = state.config.read().await.clone();
+    let settings = conf.skill_router_settings();
+    let routable: Vec<crate::skill_router::RoutableSkill> = conf
+        .discover_skills_in(&sandbox)
+        .into_iter()
+        .filter(|s| s.enabled && !s.privileged)
+        .map(|s| {
+            crate::skill_router::RoutableSkill::from_definition_merged(
+                &s,
+                crate::builtin_skills::BUILTIN_SKILLS,
+            )
+        })
+        .collect();
+    let (selected, candidates) =
+        crate::skill_router::route_skills_detailed(&payload.prompt, &routable, settings);
+    let to_json = |m: &crate::skill_router::SkillMatch| {
+        serde_json::json!({
+            "name": m.name,
+            "path": m.path,
+            "description": m.description,
+            "confidence": m.confidence,
+            "confidence_pct": (m.confidence * 100.0).round() as u32,
+            "score": m.score,
+            "matched_terms": m.matched_terms,
+            "tool_hints": m.tool_hints,
+        })
+    };
+    Json(serde_json::json!({
+        "auto_skill_router": conf.auto_skill_router,
+        "min_confidence": settings.min_confidence,
+        "max_skills": settings.max_skills,
+        "selected": selected.iter().map(to_json).collect::<Vec<_>>(),
+        "candidates": candidates.iter().take(6).map(to_json).collect::<Vec<_>>(),
     }))
 }
 

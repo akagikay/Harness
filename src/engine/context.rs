@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 const WORKING_MEMORY_PREFIX: &str = "[COMPRESSED WORKING MEMORY]";
 const ALT_WORKING_MEMORY_PREFIX: &str = "[COMPACTED WORKING MEMORY]";
-const WORKING_MEMORY_MAX_CHARS: usize = 2400;
+const WORKING_MEMORY_MAX_CHARS: usize = 3600;
 const SUPERSEDED_TOMBSTONE: &str = "[Superseded by later identical call]";
 const MODIFIED_READ_TOMBSTONE: &str = "[Superseded read: file subsequently modified cleanly]";
 const EVICTED_READ_PREFIX: &str = "[EVICTED via undo_read:";
@@ -173,6 +173,9 @@ pub struct ConversationContext {
     /// and it is the one the API counts against.
     pub memory_config: MemoryConfig,
     pub compactions_count: usize,
+    /// EWMA calibration factor (`actual_prompt_tokens / estimated_tokens`) learned
+    /// from real provider SSE usage reports, clamped to `[0.75, 1.60]`.
+    pub token_calibration: f32,
 }
 
 impl ConversationContext {
@@ -182,6 +185,7 @@ impl ConversationContext {
             max_tool_output_bytes,
             memory_config: MemoryConfig::default(),
             compactions_count: 0,
+            token_calibration: 1.0,
         }
     }
 
@@ -192,6 +196,7 @@ impl ConversationContext {
             max_tool_output_bytes,
             memory_config: MemoryConfig::default(),
             compactions_count: 0,
+            token_calibration: 1.0,
         }
     }
 
@@ -248,18 +253,60 @@ impl ConversationContext {
         self.run_compaction(true, 0)
     }
 
+    /// Force two-tier compaction while accounting for non-conversation payload tokens (tool schemas).
+    pub fn force_compact_with_extra_tokens(
+        &mut self,
+        extra_tokens: usize,
+    ) -> Option<CompactionReport> {
+        self.run_compaction(true, extra_tokens)
+    }
+
+    /// Update the token estimator calibration factor from an observed provider `prompt_tokens`
+    /// count so code/JSON-heavy contexts trigger compaction accurately before hitting 400 limits.
+    pub fn record_provider_prompt_tokens(&mut self, actual_prompt_tokens: usize, extra_tokens: usize) {
+        if actual_prompt_tokens < 200 {
+            return;
+        }
+        let raw_est = estimate_messages_tokens(&self.messages).saturating_add(extra_tokens);
+        if raw_est < 200 {
+            return;
+        }
+        let observed = (actual_prompt_tokens as f32 / raw_est as f32).clamp(0.75, 1.60);
+        self.token_calibration = (self.token_calibration * 0.70 + observed * 0.30).clamp(0.75, 1.60);
+    }
+
     fn run_compaction(&mut self, force: bool, extra_tokens: usize) -> Option<CompactionReport> {
-        let report =
-            compact_messages_with_extra(&mut self.messages, &self.memory_config, force, extra_tokens);
+        // Scale extra_tokens and budget check using our calibrated ratio when > 1.0
+        // so code-heavy conversations don't under-estimate and overshoot the provider window.
+        let scale = self.token_calibration.clamp(0.75, 1.60);
+        let effective_extra = if (scale - 1.0).abs() > 0.02 {
+            let raw_conv = estimate_messages_tokens(&self.messages);
+            let calibrated_total = ((raw_conv.saturating_add(extra_tokens)) as f32 * scale).round() as usize;
+            calibrated_total.saturating_sub(raw_conv)
+        } else {
+            extra_tokens
+        };
+        let report = compact_messages_with_extra(
+            &mut self.messages,
+            &self.memory_config,
+            force,
+            effective_extra,
+        );
         if report.is_some() {
             self.compactions_count += 1;
         }
         report
     }
 
-    /// Estimate token usage across all messages using char/byte-aware weighting (~3.5 chars/token + overhead).
+    /// Estimate token usage across all messages using char/byte-aware weighting (~3.5 chars/token + overhead),
+    /// calibrated against observed provider prompt token counts.
     pub fn estimate_tokens(&self) -> usize {
-        estimate_messages_tokens(&self.messages)
+        let raw = estimate_messages_tokens(&self.messages);
+        if (self.token_calibration - 1.0).abs() > 0.02 {
+            ((raw as f32) * self.token_calibration).round() as usize
+        } else {
+            raw
+        }
     }
 
     /// Reclaim context immediately by replacing matching read-only `tool` message
@@ -437,6 +484,26 @@ pub fn compact_messages_with_extra(
         && messages[recent_start].role == "tool"
     {
         recent_start -= 1;
+    }
+    // Never leave `recent_start` pointing at a `tool` message (which would orphan tool results
+    // if the owning `assistant` message sits in the foldable middle). If the rewind hit
+    // `pair_safe_floor` on a `tool` message, either include its immediately preceding `assistant`
+    // if that doesn't swallow `start_idx`, or advance past the dangling `tool` run so the entire
+    // atomic tool-call group stays together in `middle_idx`.
+    if recent_start < messages.len() && messages[recent_start].role == "tool" {
+        if recent_start > start_idx
+            && messages[recent_start - 1].role == "assistant"
+            && messages[recent_start - 1]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|t| !t.is_empty())
+        {
+            recent_start -= 1;
+        } else {
+            while recent_start < messages.len() && messages[recent_start].role == "tool" {
+                recent_start += 1;
+            }
+        }
     }
 
     // The USER'S ORIGINAL REQUEST is never foldable.
@@ -798,7 +865,7 @@ pub fn compact_messages_with_extra(
     // land over the trigger: no way back under the window. Give it one: prune
     // oversized tool outputs inside the recent window too. Only `content` is
     // touched, never message structure, so tool-call pairs stay intact.
-    if !force && suffix_len > 0 && after_tokens.saturating_add(extra_tokens) > trigger_tokens {
+    if suffix_len > 0 && after_tokens.saturating_add(extra_tokens) > trigger_tokens {
         let recent_from = messages.len().saturating_sub(suffix_len);
         let mut recent_pruned = 0usize;
         for msg in &mut messages[recent_from..] {
@@ -884,9 +951,9 @@ fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
 /// being left out was the part that could not be compacted (round-17 critic P2:
 /// a 2000-token window shipped ~10,900-token requests forever).
 pub fn estimate_tool_schema_tools(tools_schema: &serde_json::Value) -> usize {
-    // Serialize to the shape actually sent, then weight the text.
+    // Serialize to the shape actually sent, then weight the text with the same ratio as messages.
     let text = tools_schema.to_string();
-    weighted_text_units(&text).div_ceil(4)
+    weighted_text_units(&text).saturating_mul(2).div_ceil(7)
 }
 
 fn weighted_text_units(s: &str) -> usize {
@@ -1427,6 +1494,17 @@ fn build_working_memory_block(
                             } else {
                                 push_unique(&mut open_context, cap_chars(&clean, 180));
                             }
+                        }
+                    }
+                }
+                "system" => {
+                    if let Some(ref c) = msg.content {
+                        let clean = collapse_ws(c);
+                        if clean.starts_with("[STANDING GOAL]") {
+                            push_unique(&mut goals, cap_chars(&clean, 240));
+                        } else if clean.starts_with("[SYSTEM COMMAND DIRECTIVE") {
+                            let header = clean.split(']').next().unwrap_or(&clean);
+                            push_unique(&mut decisions, format!("{}]", cap_chars(header, 120)));
                         }
                     }
                 }
