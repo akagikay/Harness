@@ -5407,3 +5407,43 @@ compacted request itself and about -9.5 pp for the three turns after, against
 the number I published did not.
 
 Counts: 485 unit, 182 integration, 12 in the MCP binary.
+
+---
+
+## Release 1.5.6
+
+The MCP server and the CLI, the shell scripted automation with a directed edge to
+another automation, the console whose buttons refused to admit they had failed,
+and the compaction fold that would eat the statement of intent.
+
+### The gate, run twice
+
+PART B, 90 passed / 0 failed - once against the local release build, and once
+against the binary re-downloaded from GitHub. The second run is the one that
+matters: it exercises what an install would actually receive rather than the tree
+it was built from.
+
+PART A, the manual browser boot check that exists because v1.1.6 shipped a
+JavaScript SyntaxError that left every function undefined while every HTTP
+assertion passed anyway. The served `/static/app.js` from the downloaded binary
+parses, and all four boot functions are present.
+
+### Assets, verified three ways
+
+Each asset was downloaded from the release, re-hashed locally, and compared
+against the digest GitHub itself reports. Three independent layers: what
+SHA256SUMS claims, what the file actually hashes to, and what GitHub recorded on
+upload. All four match.
+
+### What the bump nearly got wrong
+
+The version sweep was applied to Cargo.lock as a string replace, which also hit
+`crc32fast v1.5.5` - a dependency that happens to share the number. The release
+build caught it immediately, and reverted that one line. The bump is one line in
+Cargo.toml and one in Cargo.lock, and `git diff` confirms it.
+
+A blanket string replace across a lockfile is not a version bump; it is a rewrite
+of someone else's pin. The failure mode here was a build that refuses to start,
+which is the good kind.
+
+Counts: 486 unit, 182 integration, 12 in the MCP binary.
