@@ -1636,10 +1636,18 @@ fn test_memory_config_defaults_and_pair_safe_compaction() {
     assert!(report.messages_folded > 0);
     assert_eq!(ctx.compactions_count, 1);
 
-    // Working memory block must be present right after system message
+    // Working memory block must be present. It is no longer at a fixed index: the
+    // operator's original request is now held out LIVE ahead of it (see the
+    // compaction fix that stops a fold from truncating the statement of intent),
+    // so it is found by kind rather than by position.
     assert_eq!(ctx.messages[0].role, "system");
-    let wm_text = ctx.messages[1].content.as_deref().unwrap_or("");
-    assert!(wm_text.starts_with("[COMPRESSED WORKING MEMORY]"));
+    let wm_text = ctx
+        .messages
+        .iter()
+        .find(|m| m.content.as_deref().is_some_and(|c| c.starts_with("[COMPACTED WORKING MEMORY]") || c.starts_with("[COMPRESSED WORKING MEMORY]")))
+        .and_then(|m| m.content.clone())
+        .unwrap_or_default();
+    assert!(wm_text.starts_with("[COMPRESSED WORKING MEMORY]") || wm_text.starts_with("[COMPACTED WORKING MEMORY]"));
     assert!(wm_text.contains("Goals:"));
     assert!(wm_text.contains("Tools:"));
 
@@ -10548,7 +10556,12 @@ async fn test_a_queued_prompt_s_chip_is_linked_to_its_queue_entry() {
         let at = js
             .find(&format!("async function {name}(queueId)"))
             .expect(name);
-        let action_body = &js[at..(at + 900).min(js.len())];
+        // The window is sized for the function WITH its failure-arm toasts, not
+        // without them: the first pass used 900 bytes, which cut off exactly the
+        // statement this test exists to find once a `showToast` was added above it.
+        // A window that stops one statement short of its own subject is a test
+        // that passes for the wrong reason.
+        let action_body = &js[at..(at + 1600).min(js.len())];
         assert!(
             action_body.contains(&format!("retireQueuedBubble(queueId, {keep})")),
             "{name} must retire the chip (keepBubble={keep}): {action_body}"
@@ -16347,4 +16360,631 @@ async fn test_cost_rollup_accounting_and_budget_thresholds() {
     let zero = cost_budget_status(Some(0.0), 5.0);
     assert!(zero["pct_used"].is_null());
     assert_eq!(zero["over_budget"], false);
+}
+
+/// No panel may refuse a load or a mutation in silence.
+///
+/// A read-only audit of the console counted 43 sites where a handler swallowed
+/// its own error: `if (!res.ok) return;` with no failure arm, or a `catch (_) {}`
+/// that ate the network case. The symptom was identical everywhere - a stale or
+/// empty panel, or a button that looked dead - because a failed action looked
+/// exactly like an action that did nothing. The operator's report was "the
+/// console feels broken", and this is why.
+///
+/// A substring test can only see that a failure arm says something, so it pins
+/// the message itself: the words the operator must see, or the silence is back.
+/// Each site is anchored on the function that owns the refusal.
+#[tokio::test]
+async fn test_no_panel_refuses_a_load_or_mutation_silently() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // (anchor, window, the failure messages the arm must show).
+    let sites: &[(&str, usize, &[&str])] = &[
+        (
+            "async function fetchSessions()",
+            1100,
+            &["Could not refresh the session list"],
+        ),
+        ("async function fetchSkills()", 1100, &["Could not load skills"]),
+        (
+            "async function fetchProjects()",
+            1300,
+            &["Could not load projects"],
+        ),
+        (
+            "async function switchActiveProject(projectId)",
+            1700,
+            &["Could not switch project"],
+        ),
+        (
+            "async function fetchSessionQueue(sessionId)",
+            1300,
+            &["Could not load the prompt queue"],
+        ),
+        (
+            "async function fetchSessionSwarmState(sessionId)",
+            4200,
+            &["Could not load the swarm state"],
+        ),
+        ("async function loadConfig()", 6400, &["Could not load settings"]),
+        (
+            "async function postSwarmMessage()",
+            2400,
+            &["Could not post to the swarm board"],
+        ),
+        (
+            "async function renameConversationById(sessionId, currentTitle)",
+            1900,
+            &["Could not rename the conversation"],
+        ),
+        (
+            "async function deleteConversationById(sessionId, title)",
+            1900,
+            &["Could not delete the conversation"],
+        ),
+        (
+            "function startInlineRenameSession()",
+            2600,
+            &["Could not rename the conversation"],
+        ),
+        (
+            "async function promoteQueuedPromptToSteer(queueId)",
+            1900,
+            &["Could not steer the queued prompt"],
+        ),
+        (
+            "async function removeQueuedPrompt(queueId)",
+            2100,
+            &["Could not remove the queued prompt"],
+        ),
+        (
+            "function loadAccountsList()",
+            7000,
+            &["Could not reach the harness to change the role"],
+        ),
+    ];
+
+    for &(anchor, len, needles) in sites {
+        let at = js
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{anchor} must exist in the served app.js"));
+        let body = snippet(&js, at, len);
+        for needle in needles {
+            assert!(
+                body.contains(needle),
+                "when {anchor} cannot do its job it must tell the operator \
+                 \"{needle}\" - silence here reads as a dead button, and a \
+                 refusal is indistinguishable from a no-op: {body}"
+            );
+        }
+    }
+
+    srv.abort();
+}
+
+/// Edit/Undo/Fork/Retry on a queued or in-flight bubble must name why they
+/// cannot act, and a blocked clipboard must say it was blocked.
+///
+/// The guards were bare `if (!currentSessionId || !tid) return;` - a click on
+/// Edit on a queued bubble did nothing, silently, which looks exactly like a
+/// broken button. The copy arms had the same shape:
+/// `if (await copyTextToClipboard(raw)) flashCopiedState(...)` with no else, so
+/// a refused clipboard write looked like the copy simply had not happened.
+///
+/// The silent guard shape must be gone from the whole file, and both wiring
+/// functions must route through helpers that toast.
+#[tokio::test]
+async fn test_bubble_action_buttons_refuse_loudly_instead_of_doing_nothing() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // The silent guard shape is gone everywhere, not just in the two functions
+    // this test reads: a new copy of it is the same bug one keystroke away.
+    assert!(
+        !js.contains("if (!currentSessionId || !tid) return;"),
+        "a bubble action that silently returns on a missing turn id looks \
+         like a broken button - the refusal must say why"
+    );
+
+    let at = js
+        .find("function bubbleActionNeedsSavedTurn")
+        .expect("the bubble-action guard must exist as a named helper");
+    let guard = snippet(&js, at, 700);
+    assert!(
+        guard.contains("showToast("),
+        "the guard must tell the operator why the button did nothing: {guard}"
+    );
+    assert!(
+        guard.contains("queued or still running"),
+        "the refusal must name the condition - queued or in flight: {guard}"
+    );
+
+    let at = js
+        .find("function flashCopyResult")
+        .expect("the copy helper must exist");
+    let copy = snippet(&js, at, 500);
+    assert!(
+        copy.contains("Copy failed"),
+        "a blocked clipboard must say so, or the copy button looks dead \
+         exactly when the browser refused: {copy}"
+    );
+
+    for anchor in [
+        "function wireUserBubbleActions(bubble)",
+        "function wireAssistantBubbleActions(bubble)",
+    ] {
+        let at = js
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{anchor} must exist"));
+        let body = snippet(&js, at, 2600);
+        let uses = body.matches("bubbleActionNeedsSavedTurn(tid)").count();
+        assert!(
+            uses >= 3,
+            "{anchor} must guard every turn-scoped action with the toasting \
+             guard, or clicks on queued bubbles still do nothing silently \
+             ({uses} found)"
+        );
+        assert!(
+            body.contains("flashCopyResult(await copyTextToClipboard"),
+            "{anchor} must route the copy through the toasting helper, or a \
+             blocked clipboard still looks like a dead copy button: {body}"
+        );
+    }
+
+    srv.abort();
+}
+
+/// A send, a save, a provider switch or a server switch that cannot run must
+/// say why.
+///
+/// An empty composer, a double-pressed Send, a Save clicked before the first
+/// config load, a provider preset clicked before the config loads, and a
+/// refused server switch all used to do nothing at all - the button looked
+/// broken because the click produced no response of any kind. A refused skill
+/// toggle was the same story: the toggle snapped back and the list kept its
+/// old state with no explanation.
+#[tokio::test]
+async fn test_a_noop_send_or_refused_switch_says_why() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let sites: &[(&str, usize, &[&str])] = &[
+        (
+            "async function handlePromptSubmit()",
+            900,
+            &["Nothing to send yet"],
+        ),
+        (
+            "async function submitPromptText(rawTask, clearInput = false)",
+            1800,
+            &[
+                "Nothing to send yet",
+                "The previous message is still being sent",
+            ],
+        ),
+        (
+            "async function saveConfig()",
+            1000,
+            &["Settings have not loaded yet"],
+        ),
+        (
+            "window.switchProvider = async function(pId)",
+            1600,
+            &["Settings have not loaded yet", "is not in the saved list"],
+        ),
+        (
+            "window.deleteCustomProvider = async function(pId)",
+            1200,
+            &["Settings have not loaded yet"],
+        ),
+        (
+            "async function selectActiveServer(serverId)",
+            1500,
+            &["Could not switch the primary server"],
+        ),
+        (
+            "async function toggleSkillEnabled(skill)",
+            1500,
+            &["Could not change the skill"],
+        ),
+    ];
+
+    for &(anchor, len, needles) in sites {
+        let at = js
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{anchor} must exist in the served app.js"));
+        let body = snippet(&js, at, len);
+        for needle in needles {
+            assert!(
+                body.contains(needle),
+                "when {anchor} cannot do its job it must tell the operator \
+                 \"{needle}\" - a click that does nothing silently is \
+                 indistinguishable from a broken button: {body}"
+            );
+        }
+    }
+
+    srv.abort();
+}
+
+// ==========================================================================
+// The console must admit when a fetch failed (the silent-failure audit).
+//
+// Each of these handlers used to swallow its own error - `if (!res.ok) return;`
+// or `catch (_) {}` - so a list or button that FAILED looked exactly like one
+// that had done nothing. The user-visible consequence is stated in each
+// assertion message, because "the code contains showToast" is not the fix:
+// the operator seeing something is.
+// ==========================================================================
+
+/// A refused (or unreachable) session list must warn that what the sidebar
+/// shows may be out of date - and must warn ONCE.
+///
+/// `fetchSessions` is called from a dozen places, including a poller. A toast
+/// per response turns an expired token into a screensaver of identical
+/// warnings, which is its own way of telling the operator nothing.
+#[tokio::test]
+async fn test_a_refused_session_list_refresh_warns_once_not_a_storm() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // The rate limiter is ONE shared helper beside showToast, not one per site.
+    assert_eq!(
+        js.matches("function showRateLimitedToast(").count(),
+        1,
+        "one shared rate limiter, not a copy per fetch site: {js}"
+    );
+    assert!(
+        js.contains("const lastFetchToast = new Map()"),
+        "the limiter needs its label map, so a 401 storm admits one warning rather than sixty: {js}"
+    );
+
+    let at = js
+        .find("async function fetchSessions")
+        .expect("the session list refresher must exist");
+    let body = snippet(&js, at, 950);
+    // Both arms - the refused response AND the network failure - are covered.
+    assert_eq!(
+        body.matches("showRateLimitedToast('sessions'").count(),
+        2,
+        "both a refusal and a network failure must reach the user: {body}"
+    );
+    assert!(
+        body.contains("Could not refresh the session list - it may be out of date."),
+        "a stale conversation tree must say it is stale, or yesterday's list reads as current: {body}"
+    );
+    assert!(
+        !body.contains("} catch (_) {}"),
+        "a network failure while refreshing the session list must not be swallowed: {body}"
+    );
+    assert!(
+        !body.contains("if (!res.ok) return;"),
+        "a refused session list must not fall out of the handler silently: {body}"
+    );
+
+    srv.abort();
+}
+
+/// A refused skills list must say the list below may be out of date.
+///
+/// It used to render "No skills found in `.harness/skills/`", which reads as
+/// "this project has no skills" rather than "the server would not answer".
+#[tokio::test]
+async fn test_a_refused_skills_list_says_the_list_below_is_stale() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let at = js
+        .find("async function fetchSkills")
+        .expect("the skills fetcher must exist");
+    let body = snippet(&js, at, 850);
+    assert_eq!(
+        body.matches("Could not load skills").count(),
+        2,
+        "both a refusal and a network failure must say the list is stale: {body}"
+    );
+    assert!(
+        body.contains("the list below may be out of date"),
+        "an unanswered skills request must say the panel is showing the last known values: {body}"
+    );
+    assert!(
+        !body.contains("} catch (_) {}"),
+        "a network failure while loading skills must not be swallowed: {body}"
+    );
+    assert!(
+        !body.contains("if (!res.ok) return;"),
+        "a refused skills list must not fall out of the handler silently: {body}"
+    );
+
+    srv.abort();
+}
+
+/// Clicking a project the server refuses must say why.
+///
+/// `if (!res.ok) return;` left the tree highlighting the old active project, so
+/// the click looked like it had done nothing at all - not even an error.
+#[tokio::test]
+async fn test_clicking_a_project_the_server_refuses_says_why_not_look_dead() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let at = js
+        .find("async function switchActiveProject(")
+        .expect("the project switcher must exist");
+    let body = snippet(&js, at, 1150);
+    assert_eq!(
+        body.matches("Could not switch project").count(),
+        2,
+        "a refused switch AND a network failure must both name the failure: {body}"
+    );
+    assert!(
+        body.contains("serverErrorText(res, 'the server refused')"),
+        "the refusal must carry the SERVER's reason, not just the click disappearing: {body}"
+    );
+    assert!(
+        !body.contains("if (!res.ok) return;"),
+        "clicking a project the server refuses must say why, not look dead: {body}"
+    );
+
+    // The project LIST has the same duty: a refused `/api/projects` used to
+    // leave the tree showing whatever the last successful load left behind.
+    let at = js
+        .find("async function fetchProjects")
+        .expect("the projects fetcher must exist");
+    let body = snippet(&js, at, 1000);
+    assert_eq!(
+        body.matches("Could not load projects").count(),
+        2,
+        "a refused projects list must warn on both arms: {body}"
+    );
+    assert!(
+        !body.contains("} catch (_) {}") && !body.contains("if (!res.ok) return;"),
+        "a refused projects list must not be swallowed: {body}"
+    );
+
+    srv.abort();
+}
+
+/// Settings that fail to load must say the forms are showing the last known
+/// values - and saving before that load finished must say so too.
+#[tokio::test]
+async fn test_settings_that_fail_to_load_say_the_forms_are_stale() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. loadConfig: both a refusal and a network failure warn, and the
+    //    message explains that what you are looking at is not the server's.
+    let at = js
+        .find("async function loadConfig")
+        .expect("the settings loader must exist");
+    let body = snippet(&js, at, 6500);
+    assert_eq!(
+        body.matches("Could not load settings").count(),
+        2,
+        "a refused settings load AND a network failure must both warn: {body}"
+    );
+    assert!(
+        body.contains("the forms below are showing the last known values"),
+        "a defaulted settings form must be labelled as last known values, or a default reads as a chosen setting: {body}"
+    );
+    assert!(
+        !body.contains("} catch (_) {}"),
+        "a network failure while loading settings must not be swallowed: {body}"
+    );
+    assert!(
+        !body.contains("if (!res.ok) return;"),
+        "a refused settings load must not fall out of the handler silently: {body}"
+    );
+
+    // 2. saveConfig: the `if (!currentConfig) return;` that made an early
+    //    save do nothing at all, with the form looking saved.
+    let at = js
+        .find("async function saveConfig")
+        .expect("the settings saver must exist");
+    let body = snippet(&js, at, 500);
+    assert!(
+        body.contains("Settings have not loaded yet"),
+        "saving before settings have loaded must say so, or the click reads as a save: {body}"
+    );
+    assert!(
+        !body.contains("if (!currentConfig) return;"),
+        "an early save must not be a silent no-op: {body}"
+    );
+
+    srv.abort();
+}
+
+/// A refused history, rename or delete must say why - not snap back to the old
+/// title, not leave a dead ✎/✕ button.
+///
+/// The breadcrumb inline rename is the user-visible one: `catch (_) {}` meant
+/// the input cleaned up and the OLD title came back, which reads as "my edit
+/// never took" with nothing saying the server refused it.
+#[tokio::test]
+async fn test_a_failed_rename_or_delete_says_why_instead_of_snapping_back() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // The row-action rename and the breadcrumb inline rename share one duty:
+    // a refusal or a network failure must name the failure, not restore silence.
+    for (name, label, window) in [
+        ("async function renameConversationById", "the conversation-row rename", 1150),
+        ("function startInlineRenameSession", "the breadcrumb inline rename", 2700),
+    ] {
+        let at = js
+            .find(name)
+            .unwrap_or_else(|| panic!("{label} must exist"));
+        let body = snippet(&js, at, window);
+        assert!(
+            body.contains("Could not rename the conversation"),
+            "{label} must name the refusal, so a breadcrumb that snaps back to the old title is explained: {body}"
+        );
+        // Two failure arms, two messages: the refusal names the conversation,
+        // the network failure carries the reason. `Rename failed:` must not be
+        // the only one, or the swallowed catch is back.
+        assert_eq!(
+            body.matches("showToast(").count(),
+            2,
+            "{label} must warn on BOTH the refusal and the network failure: {body}"
+        );
+        assert!(
+            !body.contains("} catch (_) {}"),
+            "{label} must not swallow a network failure: {body}"
+        );
+    }
+
+    // Deleting is the other one: the row stayed in the list with the ✕ button
+    // looking dead.
+    let at = js
+        .find("async function deleteConversationById")
+        .expect("the conversation deleter must exist");
+    let body = snippet(&js, at, 1100);
+    assert!(
+        body.contains("Could not delete the conversation"),
+        "a refused delete must say why, or the row lingers with a dead button: {body}"
+    );
+    assert_eq!(
+        body.matches("showToast(").count(),
+        3,
+        "a delete must confirm success AND report both failure arms, or the failed delete looks exactly like the successful one: {body}"
+    );
+
+    srv.abort();
+}
+
+/// The two sites another agent owns must KEEP their error paths.
+///
+/// `loadHistoricalSession` used to clear the transcript and then swallow both
+/// the refusal and the network failure, so a session whose history could not be
+/// loaded rendered as a completely blank pane - indistinguishable from an empty
+/// conversation, and pressing Send then started a brand-new session.
+/// `switchSettingsTab` used to carry a second, unreachable
+/// `else if (tab === 'tools')` that held the actual server reads.
+#[tokio::test]
+async fn test_the_history_loader_and_tools_tab_keep_their_error_paths() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let at = js
+        .find("async function loadHistoricalSession")
+        .expect("the session loader must exist");
+    let body = snippet(&js, at, 4200);
+    assert!(
+        body.contains("Could not load this conversation"),
+        "a refused history must leave a message, or a blank pane reads as an empty conversation: {body}"
+    );
+    assert!(
+        !body.contains("} catch (_) {}"),
+        "a network failure while loading a conversation must not be swallowed: {body}"
+    );
+    assert!(
+        body.contains("appendSystemError"),
+        "the failure must land in the transcript where the operator is looking: {body}"
+    );
+
+    // Counted over CODE only: the comment that documents the old bug must not
+    // be counted, or the test fails for the right answer to the wrong question.
+    let code_only: String = js
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let branches = code_only.matches("else if (tab === 'tools')").count();
+    assert_eq!(
+        branches, 1,
+        "the second 'tools' branch is unreachable - the tab must read the server on open: {branches} branches"
+    );
+
+    srv.abort();
 }

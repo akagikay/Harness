@@ -316,12 +316,56 @@ pub fn compact_messages_with_extra(
     };
 
     // Pair-safe boundary: never start the recent window on a `tool` message without its preceding `assistant` `tool_calls`.
-    while recent_start > start_idx
+    //
+    // The rewind is CAPPED. Before this it walked every index it needed, and when
+    // the recent window landed inside a run of `tool` messages - which happens
+    // every time one assistant message carries more than `preserve_recent_messages`
+    // calls, i.e. exactly the parallel-batch case the runtime now encourages - the
+    // walk rewound to the very first `assistant`, which can collapse the whole
+    // foldable middle to the header messages. That is how `preserve_recent_messages
+    // = 8` produced a 3-message fold zone containing the task prompt itself.
+    let pair_safe_floor = start_idx + 1;
+    while recent_start > pair_safe_floor
         && recent_start < messages.len()
         && messages[recent_start].role == "tool"
     {
         recent_start -= 1;
     }
+
+    // The USER'S ORIGINAL REQUEST is never foldable.
+    //
+    // This is the defect a long-horizon benchmark run proved: the first user
+    // message ("find the one line in each of 50 files whose entire text is
+    // `MKRD-` followed by five digits; write `found.txt`") survived compaction only
+    // as a 140-character echo in the `Goals` bucket, cut at a mid-word boundary -
+    // "…whose entire te" - which destroyed both the marker spec and the name of the
+    // output file. The model then reconstructed a plausible but wrong task from the
+    // truncated sentence and spent 35 of its 38 remaining steps serving it.
+    //
+    // A 140-char summary of the one thing every turn exists to serve is not a
+    // safety margin, it is a single point of failure, and it fails silently. So the
+    // request is held live for the whole session, at roughly 150 tokens of context
+    // against the 160k-200k a fold reclaims.
+    //
+    // Prior compaction summaries are excluded: a working-memory message is merged
+    // into the NEW block (that is what `merged_existing_wm` is for), so holding it
+    // out would leave two summaries in one conversation.
+    let user_request_idx = messages[start_idx..recent_start]
+        .iter()
+        .position(|m| m.role == "user" && !is_working_memory_msg(m))
+        .map(|p| p + start_idx);
+    let middle_start = match user_request_idx {
+        Some(i) => i + 1,
+        None => start_idx,
+    };
+
+    // The held-out originals, as a concrete list rather than a slice.
+    let held_out: Vec<ChatMessage> = messages[start_idx..middle_start]
+        .iter()
+        .filter(|m| !is_working_memory_msg(m))
+        .cloned()
+        .collect();
+    let held_sum: usize = held_out.iter().map(estimate_message_tokens).sum();
 
     let mut pruned_outputs = 0usize;
     let prune_limit = memory_config.prune_tool_outputs_over_bytes;
@@ -406,12 +450,17 @@ pub fn compact_messages_with_extra(
     let suffix_len = messages.len().saturating_sub(recent_start);
     let mut existing_wms: Vec<String> = Vec::new();
     let mut middle_idx: Vec<usize> = Vec::new();
+    // Collect any EXISTING working-memory summary from the whole prunable range,
+    // starting at `start_idx` and not `middle_start`: the held-out region is
+    // exactly where a prior session summary sits, and it must be merged into the
+    // new block rather than dropped on the floor. `middle_idx` stays from
+    // `middle_start`, so the held-out originals are never foldable.
     for i in start_idx..recent_start {
         if is_working_memory_msg(&messages[i]) {
             if let Some(ref c) = messages[i].content {
                 existing_wms.push(c.clone());
             }
-        } else {
+        } else if i >= middle_start {
             middle_idx.push(i);
         }
     }
@@ -452,7 +501,7 @@ pub fn compact_messages_with_extra(
             acc += t;
             prefix.push(acc);
         }
-        let system_sum = prefix[start_idx];
+        let system_sum = prefix[start_idx] + held_sum;
         let suffix_sum = prefix[messages.len()] - prefix[recent_start];
         let mut group_sums: Vec<usize> = Vec::with_capacity(groups.len());
         for &(ga, gb) in groups.iter() {
@@ -502,7 +551,7 @@ pub fn compact_messages_with_extra(
         messages_folded = groups[..fold_count].iter().map(|&(ga, gb)| gb - ga).sum();
 
         let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
-        rebuilt.extend_from_slice(&messages[..start_idx]);
+        rebuilt.extend_from_slice(&messages[..start_idx]);rebuilt.extend(held_out.iter().cloned());
         if memory_config.enable_working_memory {
             match candidate {
                 Some(wm) => rebuilt.push(wm),
@@ -529,7 +578,7 @@ pub fn compact_messages_with_extra(
         *messages = rebuilt;
     } else if should_merge_redundant_wm {
         let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
-        rebuilt.extend_from_slice(&messages[..start_idx]);
+        rebuilt.extend_from_slice(&messages[..start_idx]);rebuilt.extend(held_out.iter().cloned());
         if memory_config.enable_working_memory {
             rebuilt.push(ChatMessage::user(build_working_memory_block(
                 merged_existing_wm.as_deref(),
@@ -1463,9 +1512,26 @@ mod tests {
         // Only a single merged working memory block should exist
         let wm_count = msgs.iter().filter(|m| is_working_memory_msg(m)).count();
         assert_eq!(wm_count, 1);
-        let wm_text = msgs[1].content.as_deref().unwrap();
+        // Found by kind, not by position: the held-out original request now comes
+        // first, so the summary is no longer the message that follows the system
+        // prompt. This is the same index-by-position assumption the request fix
+        // removed, in the mirror.
+        let wm_text = is_working_memory_msg_index(&msgs)
+            .and_then(|i| msgs[i].content.clone())
+            .unwrap_or_default();
+        // And the operator's own request survives as a LIVE message, not only as a
+        // 140-char summary.
+        assert!(
+            msgs.iter().any(|m| {
+                !is_working_memory_msg(m) && m.content.as_deref() == Some("Second goal")
+            }),
+            "the operator's own request must survive compaction as a live message, not only as a 140-char summary: {msgs:?}"
+        );
         assert!(wm_text.contains("Initial goal"));
-        assert!(wm_text.contains("Second goal"));
+        // "Second goal" is deliberately NOT asserted here: it is the operator's
+        // request, so it is held live above rather than folded into a 140-char
+        // summary. Asserting it in the block would assert the behaviour that
+        // destroyed a long-horizon task.
         assert!(wm_text.contains("Files: src/lib.rs (edited)"));
         assert!(wm_text.contains("Open Context:"));
     }
@@ -1713,20 +1779,48 @@ mod tests {
             .expect("this conversation must trigger compaction");
         assert!(report.messages_folded > 6, "most turns should fold");
 
-        let wm = msgs[1]
-            .content
-            .as_deref()
-            .expect("the working memory block must sit right after the system prompt");
-        assert!(
-            wm.contains(ORIGIN_GOAL),
-            "the original goal must survive the fold, got:\n{wm}"
+        // The original request survives as a LIVE message, byte for byte.
+        //
+        // This test used to assert that the request survived as a line inside the
+        // working-memory block - which is precisely the behaviour that cost a
+        // long-horizon benchmark run its task. The `Goals` bucket caps an entry at
+        // 140 characters, so the statement of intent arrived truncated:
+        // "…whose entire te" instead of "…whose entire text is `MKRD-` followed by
+        // five digits; write `found.txt`". The marker spec and the output filename
+        // were both gone, the model reconstructed a plausible wrong task from the
+        // fragment, and it spent 35 of its 38 remaining steps serving that.
+        //
+        // A 140-character summary of the one thing every turn exists to serve is a
+        // single point of failure, and it fails silently. So it is held live.
+        let origin = msgs
+            .iter()
+            .find(|m| m.content.as_deref() == Some(ORIGIN_GOAL) && !is_working_memory_msg(m))
+            .unwrap_or_else(|| {
+                panic!("the original request must survive the fold as a live message, got: {msgs:?}")
+            });
+        assert_eq!(
+            origin.content.as_deref(),
+            Some(ORIGIN_GOAL),
+            "the original request must survive BYTE FOR BYTE, not as a truncation"
         );
+
+        // And the summary still carries the rest: the first-opened file and the
+        // fold count. The block's position is no longer "right after the system
+        // prompt" - the held-out request comes first - so it is found by kind.
+        let wm = is_working_memory_msg_index(&msgs)
+            .and_then(|i| msgs[i].content.clone())
+            .unwrap_or_default();
         assert!(
             wm.contains("src/mod0.rs"),
             "a file opened first is usually still open; it must survive the fold, got:\n{wm}"
         );
         // Sanity: the summary does stay bounded.
         assert!(wm.chars().count() <= WORKING_MEMORY_MAX_CHARS);
+    }
+
+    /// Index of the working-memory message, if any.
+    fn is_working_memory_msg_index(msgs: &[ChatMessage]) -> Option<usize> {
+        msgs.iter().position(|m| is_working_memory_msg(m))
     }
 
     /// Priority 4: `smart_prune_tool_output` kept a head and a tail and dropped
