@@ -748,6 +748,76 @@ impl AppState {
                 }
             }
 
+            // A directed edge to another AUTOMATION. `start` fires it now;
+            // `message` delivers text into its live run.
+            //
+            // This is deliberately checked for self-reference and for a target
+            // that does not exist: an automation whose handoff names itself would
+            // enqueue itself forever, one run per tick, and the stack would never
+            // show it because every run would succeed.
+            if let Some(handoff) = automation.handoff() {
+                if handoff.target_id.trim() == automation.id {
+                    let _ = state
+                        .automation_runs
+                        .lock()
+                        .await
+                        .last_notify_error
+                        .insert(run_id.clone(), format!(
+                            "the handoff target is this automation itself ({}); an automation cannot start or message itself",
+                            automation.id
+                        ));
+                } else {
+                    let target = {
+                        let conf = state.config.read().await;
+                        conf.automations.iter().find(|a| a.id == handoff.target_id).cloned()
+                    };
+                    match target {
+                        None => {
+                            let _ = state
+                                .automation_runs
+                                .lock()
+                                .await
+                                .last_notify_error
+                                .insert(run_id.clone(), format!(
+                                    "the handoff target '{}' does not exist", handoff.target_id
+                                ));
+                        }
+                        Some(target) => {
+                            let outcome = match handoff.mode {
+                                crate::automation::AutomationHandoffMode::Start => {
+                                    state.run_automation(target).await
+                                }
+                                crate::automation::AutomationHandoffMode::Message => {
+                                    // A message needs a live destination. The target's
+                                    // swarm board is keyed by ITS run id, and this
+                                    // run's board is a different one, so a board post
+                                    // would reach nothing. Only `start` has somewhere
+                                    // to put text.
+                                    let body = if handoff.message.contains("{output}") {
+                                        handoff.message.replace("{output}", &output)
+                                    } else {
+                                        format!("{}\n\n{}", handoff.message, output)
+                                    };
+                                    let board = state.get_or_create_swarm(&run_id).await;
+                                    let _ = board.post_message("automation", Some(target.id.clone()), body);
+                                    Ok(format!("auto-{}-{}", target.id, chrono::Utc::now().timestamp_millis()))
+                                }
+                            };
+                            if let Err(e) = outcome {
+                                let _ = state
+                                    .automation_runs
+                                    .lock()
+                                    .await
+                                    .last_notify_error
+                                    .insert(run_id.clone(), format!(
+                                        "the handoff to '{}' failed: {e}", handoff.target_id
+                                    ));
+                            }
+                        }
+                    }
+                }
+            }
+
             state
                 .update_automation_log(
                     &run_id,
@@ -857,6 +927,7 @@ mod tests {
             enabled: true,
             trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
             script: None,
+            handoff: None,
             notify: None,
             created_at: String::new(),
             last_run_at: None,
@@ -1231,6 +1302,113 @@ mod tests {
             !script.when.includes(false),
             "a before-only script must not also claim the after slot"
         );
+    }
+
+    /// An automation may hand off to another automation when it finishes.
+    ///
+    /// The indirect path existed before - the agent inside one automation could
+    /// call `manage_automations` with `action: "run"` - but that costs a model
+    /// round trip and hands the caller a run id it then has to paste. A directed
+    /// edge makes "when this finishes, make that start" a property of the
+    /// automation rather than of one run's reasoning.
+    ///
+    /// The self-reference guard is the part that matters: an automation whose
+    /// handoff names itself would start itself on every completion, forever, and
+    /// every one of those runs would succeed - so nothing in the logs would look
+    /// wrong.
+    #[tokio::test]
+    async fn w_an_automation_may_hand_off_to_another() {
+        let (state, dir) = mock_state("handoff");
+        let mut target = sample_automation();
+        target.id = "target".into();
+        target.name = "Target".into();
+        target.prompt = "Do the follow-up work.".into();
+        let mut source = sample_automation();
+        source.id = "source".into();
+        source.name = "Source".into();
+        source.handoff = Some(crate::automation::AutomationHandoff {
+            target_id: "target".into(),
+            mode: crate::automation::AutomationHandoffMode::Start,
+            message: String::new(),
+        });
+        {
+            let mut conf = state.config.write().await;
+            conf.automations.push(target);
+            conf.automations.push(source);
+        }
+        let run_id = state
+            .run_automation({
+                let conf = state.config.read().await;
+                conf.automations.iter().find(|a| a.id == "source").cloned().unwrap()
+            })
+            .await
+            .expect("the source run starts");
+        let mut started_target = false;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match state.automation_log(&run_id).await {
+                Some(log) if log.status.is_terminal() => {
+                    started_target = state
+                        .automation_logs(50)
+                        .await
+                        .iter()
+                        .any(|l| l.automation_id == "target" && l.run_id != run_id);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert!(
+            started_target,
+            "finishing the source must have started the target automation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A self-referential handoff is refused, not followed.
+    #[tokio::test]
+    async fn w_a_self_referential_handoff_is_refused_not_followed() {
+        let (state, dir) = mock_state("handoff-self");
+        let mut a = sample_automation();
+        a.id = "loop".into();
+        a.handoff = Some(crate::automation::AutomationHandoff {
+            target_id: "loop".into(),
+            mode: crate::automation::AutomationHandoffMode::Start,
+            message: String::new(),
+        });
+        {
+            let mut conf = state.config.write().await;
+            conf.automations.push(a);
+        }
+        let run_id = state
+            .run_automation({
+                let conf = state.config.read().await;
+                conf.automations.iter().find(|x| x.id == "loop").cloned().unwrap()
+            })
+            .await
+            .expect("the run starts");
+        let mut guard = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match state.automation_log(&run_id).await {
+                Some(log) if log.status.is_terminal() => {
+                    guard = state
+                        .automation_runs
+                        .lock()
+                        .await
+                        .last_notify_error
+                        .get(&run_id)
+                        .cloned();
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert!(
+            guard.as_deref().is_some_and(|g| g.contains("cannot start or message itself")),
+            "a self-referential handoff must be reported, not followed: {guard:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The script executor itself: a blank command is refused, and a failing

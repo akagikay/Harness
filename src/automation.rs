@@ -449,6 +449,42 @@ impl AutomationScriptWhen {
     }
 }
 
+/// Automation-to-automation messaging: start, or message, another automation.
+///
+/// The indirect path already existed - the agent inside one automation could call
+/// `manage_automations` with `action: "run"` - but that costs a model round trip
+/// and gives the caller a run id it then has to paste. A directed edge is
+/// declarative, and it means "when this finishes, make that start" is a property
+/// of the automation rather than of one run's reasoning.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AutomationHandoff {
+    /// The automation to start or message when this one finishes.
+    #[serde(default)]
+    pub target_id: String,
+    /// `start` = fire the target now. `message` = deliver text into it.
+    #[serde(default)]
+    pub mode: AutomationHandoffMode,
+    /// What to deliver when `mode` is `message`. `{output}` is the run's output.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Whether a handoff starts the target or messages it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationHandoffMode {
+    #[default]
+    Start,
+    Message,
+}
+
+impl Automation {
+    /// The handoff target, if this automation has one and its id is not blank.
+    pub fn handoff(&self) -> Option<&AutomationHandoff> {
+        self.handoff.as_ref().filter(|h| !h.target_id.trim().is_empty())
+    }
+}
+
 /// Where an automation delivers its own result when it finishes.
 ///
 /// An automation runs as a detached agent loop with a run id, not a session, so
@@ -517,6 +553,10 @@ pub struct Automation {
     /// A shell command run around the agent turn. `None` = no script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<AutomationScript>,
+    /// A second automation to start or message when this one finishes. `None` =
+    /// no directed edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<AutomationHandoff>,
     /// Where the finished run is delivered. `None` = nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<AutomationNotify>,
@@ -829,6 +869,7 @@ mod tests {
             trigger: AutomationTrigger::Interval { every_secs: 600 },
             created_at: String::new(),
             script: None,
+            handoff: None,
             notify: None,
             last_run_at: None,
             run_count: 0,
@@ -860,6 +901,7 @@ mod tests {
             trigger: AutomationTrigger::Manual,
             created_at: String::new(),
             script: None,
+            handoff: None,
             notify: None,
             last_run_at: None,
             run_count: 0,
@@ -884,6 +926,7 @@ mod tests {
             trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
             created_at: String::new(),
             script: None,
+            handoff: None,
             notify: None,
             last_run_at: None,
             run_count: 0,
@@ -911,6 +954,7 @@ mod tests {
             enabled: true,
             trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
             script: None,
+            handoff: None,
             notify: None,
             created_at: "2026-01-01T00:00:00+00:00".into(),
             last_run_at: None,

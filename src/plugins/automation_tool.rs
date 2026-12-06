@@ -105,6 +105,40 @@ fn parse_notify(args: &Value) -> Option<crate::automation::AutomationNotify> {
     })
 }
 
+/// Read a handoff target out of a `manage_automations` payload.
+fn parse_handoff(args: &Value) -> Option<crate::automation::AutomationHandoff> {
+    let raw = args.get("handoff")?;
+    if raw.is_null() {
+        return None;
+    }
+    let target_id = raw
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if target_id.is_empty() {
+        return None;
+    }
+    let mode = match raw
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("start")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "message" => crate::automation::AutomationHandoffMode::Message,
+        _ => crate::automation::AutomationHandoffMode::Start,
+    };
+    let message = raw.get("message").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    Some(crate::automation::AutomationHandoff {
+        target_id,
+        mode,
+        message,
+    })
+}
+
 fn parse_trigger(args: &Value) -> AutomationTrigger {
     let kind = args
         .get("trigger")
@@ -363,6 +397,7 @@ impl ToolPlugin for ManageAutomationsPlugin {
                     enabled: true,
                     trigger: parse_trigger(&args),
                     script: parse_script(&args),
+                    handoff: parse_handoff(&args),
                     notify: parse_notify(&args),
                     created_at: chrono::Local::now().to_rfc3339(),
                     last_run_at: None,
