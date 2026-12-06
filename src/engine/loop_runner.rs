@@ -19,6 +19,59 @@ use crate::state::AppState;
 
 static PERM_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// How many times a TRANSIENT model failure is retried before it becomes fatal.
+///
+/// This was 1 - one retry on top of the client's own one, at a fixed 1.5 s. The
+/// benchmark endpoint for the key this project runs its A/B on enforces a
+/// CONCURRENCY limit of 3 and answers 429 with `isRetryable: true` the moment
+/// anything else in flight already holds a slot, which on a machine that is also
+/// running two subagents against the same key is most of the time. Two attempts
+/// at 1.5 s against a limit that clears on the order of seconds is not a retry
+/// policy; it is a way of turning a queue into a crash.
+///
+/// A rate limit is the one transient failure where waiting is the CORRECT
+/// answer: the request was not rejected for anything about it, it was rejected
+/// for the company it was keeping. So it gets more attempts AND a growing wait,
+/// up to a cap, so a session being starved still says so in finite time.
+const MAX_MODEL_RETRIES: usize = 5;
+/// Where the doubling starts. Small enough that a genuine blip is invisible.
+const TRANSIENT_BACKOFF_BASE_MS: u64 = 1_500;
+/// Where it stops, so a starved session fails in tens of seconds rather than
+/// minutes. Past this the operator would rather see the error.
+const TRANSIENT_BACKOFF_CAP_MS: u64 = 20_000;
+/// A rate limit gets a longer first wait than a 502, because a concurrency
+/// slot is held by the other requests the operator already has running, and
+/// those end on their own schedule rather than immediately.
+const RATE_LIMIT_BACKOFF_BASE_MS: u64 = 4_000;
+
+/// How long to wait before transient retry `attempt` (1-based).
+///
+/// Exponential from a base, capped, and with a rate limit starting higher than
+/// a gateway error: 429 usually means "we are already running three of yours",
+/// which clears when one of them finishes, whereas 502/503/504 usually means
+/// the endpoint is restarting and clears whenever it clears.
+///
+/// The cap is what keeps this honest. Doubling without one turns a persistent
+/// outage into a session that hangs for minutes on end while looking like it is
+/// still working.
+fn transient_backoff_ms(attempt: usize, err: &str) -> u64 {
+    // `attempt` is 1 on the first retry, so the first wait is the base itself.
+    let n = attempt.saturating_sub(1);
+    let is_rate_limit = {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+    };
+    let base = if is_rate_limit {
+        RATE_LIMIT_BACKOFF_BASE_MS
+    } else {
+        TRANSIENT_BACKOFF_BASE_MS
+    };
+    // `1u64 << n` saturates in practice: n is bounded by MAX_MODEL_RETRIES, and
+    // shifting by >= 64 would panic, so it is clamped rather than assumed.
+    let factor = 1u64.checked_shl(n as u32).unwrap_or(u64::MAX);
+    base.saturating_mul(factor).min(TRANSIENT_BACKOFF_CAP_MS)
+}
+
 /// Detect the harness's own system prompt so a resumed session can replace it
 /// with a freshly built one instead of stacking a duplicate.
 ///
@@ -917,9 +970,10 @@ impl AgentLoopRunner {
                 );
             }
 
-            // Stream turn from model (with 1 transient retry) or handle user stop cancellation
+            // Stream turn from model (with transient retries) or handle user stop
+            // cancellation.
             let mut model_attempt = 0usize;
-            let max_model_retries = 1usize;
+            let max_model_retries = MAX_MODEL_RETRIES;
 
             let turn_result = loop {
                 let stream_res = tokio::select! {
@@ -951,8 +1005,9 @@ impl AgentLoopRunner {
                             model_attempt += 1;
                             let _ = event_tx.send(HarnessEvent::Warning {
                                 message: format!(
-                                    "Transient model stream error ({}); retrying in 1.5s (attempt {}/{})...",
+                                    "Transient model stream error ({}); retrying in {:.1}s (attempt {}/{})...",
                                     err,
+                                    transient_backoff_ms(model_attempt, &err) as f64 / 1000.0,
                                     model_attempt + 1,
                                     max_model_retries + 1
                                 ),
@@ -976,7 +1031,7 @@ impl AgentLoopRunner {
                                     }).await;
                                     return Ok(("(Session stopped by user)".to_string(), context.messages));
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                                _ = tokio::time::sleep(Duration::from_millis(transient_backoff_ms(model_attempt, &err))) => {}
                             }
                             continue;
                         }
@@ -1840,6 +1895,73 @@ fn extract_browser_snapshot(raw_output: &str, args: &serde_json::Value) -> Optio
         console_errors,
         dom_summary,
     })
+}
+
+#[cfg(test)]
+mod transient_retry_tests {
+    use super::*;
+
+    /// A rate limit waits longer on the first retry than a gateway error does.
+    ///
+    /// Not a preference: a 429 on the benchmark key means "you already have
+    /// three in flight", and those end on the other requests' schedule. A 502
+    /// means the endpoint is unhappy, and it usually clears at once.
+    #[test]
+    fn a_rate_limit_waits_longer_than_a_gateway_error() {
+        let rate = transient_backoff_ms(1, "Model API error (status 429): concurrent request limit exceeded");
+        let gateway = transient_backoff_ms(1, "Model API error (status 503): bad gateway");
+        assert!(
+            rate > gateway,
+            "a concurrency collision must not be retried as fast as a restart: {rate} vs {gateway}"
+        );
+    }
+
+    /// The backoff grows, and it is capped.
+    ///
+    /// Exponential growth is the whole point; the cap is what keeps a session
+    /// that is being starved from hanging for minutes while looking alive.
+    #[test]
+    fn the_backoff_grows_and_is_capped() {
+        let one = transient_backoff_ms(1, "stream read error");
+        let two = transient_backoff_ms(2, "stream read error");
+        let three = transient_backoff_ms(3, "stream read error");
+        assert!(one < two && two < three, "1.5s, 3s, 6s: got {one}, {two}, {three}");
+
+        // Every later attempt is at or under the cap, and the cap is reachable.
+        let late = transient_backoff_ms(MAX_MODEL_RETRIES, "stream read error");
+        assert!(late <= TRANSIENT_BACKOFF_CAP_MS, "attempt {MAX_MODEL_RETRIES} waited {late} ms");
+        // Well past the configured attempts, doubling still cannot overflow.
+        let absurd = transient_backoff_ms(64, "stream read error");
+        assert_eq!(
+            absurd, TRANSIENT_BACKOFF_CAP_MS,
+            "attempt 64 must be capped, not panic: {absurd}"
+        );
+        let overflow = transient_backoff_ms(usize::MAX, "stream read error");
+        assert_eq!(overflow, TRANSIENT_BACKOFF_CAP_MS, "an absurd attempt is still capped: {overflow}");
+    }
+
+    /// The 429 detection is on the MESSAGE, because that is all the loop has: the
+    /// client returns a formatted string and the status code is not carried
+    /// structurally. Any of the three spellings counts.
+    #[test]
+    fn rate_limit_is_recognised_from_the_message_alone() {
+        for words in [
+            "Model API error (status 429): ...",
+            "rate limit exceeded",
+            "Too Many Requests",
+        ] {
+            let wait = transient_backoff_ms(1, words);
+            assert_eq!(
+                wait, RATE_LIMIT_BACKOFF_BASE_MS,
+                "{words:?} should start the rate-limit wait, got {wait}"
+            );
+        }
+        // And a message that only looks like one does not.
+        assert_eq!(
+            transient_backoff_ms(1, "stream read error"),
+            TRANSIENT_BACKOFF_BASE_MS
+        );
+    }
 }
 
 #[cfg(test)]

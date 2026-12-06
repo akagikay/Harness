@@ -1106,6 +1106,10 @@ pub enum HitId {
     Button(ButtonId),
     /// A field of the open dialog.
     Field { index: usize },
+    /// One OPTION of a choice field, by which field and which option. Clicking
+    /// an option chooses it, exactly as Left/Right do - which is the whole
+    /// contract: every click has a keystroke that does the same thing.
+    Choice { field: usize, option: usize },
     /// The scrollbar's up button.
     ScrollUp,
     /// The scrollbar's down button.
@@ -1316,18 +1320,40 @@ impl ButtonId {
     }
 }
 
-/// One text field of a dialog.
+/// One field of a dialog. Two shapes, chosen by whether `options` is set:
+/// a text field the operator types into, or a CHOICE field the operator picks
+/// from a list.
+///
+/// The choice shape exists because a free-text field is the wrong control for a
+/// question with a known set of answers, and it is not only a cosmetic wrong.
+/// The invitation dialog asked the operator to TYPE a role, and the API reads an
+/// unparseable role as VIEWER rather than refusing the request - so a typo of
+/// `opertor` minted a read-only invitation and told the operator nothing was
+/// wrong. A list cannot be mistyped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     /// The label drawn to its left.
     pub label: &'static str,
     /// What the operator has typed. A credential-shaped one is masked before it
-    /// ever reaches a frame line.
+    /// ever reaches a frame line. Empty on a choice field, which has nothing to
+    /// type - see `options`.
     pub value: String,
     /// Whether it is a credential, so it is drawn as `'*'` per character.
     pub secret: bool,
     /// The caret, as a byte offset into `value`. Never past its end.
     pub caret: usize,
+    /// The choices this field offers, if it is a choice rather than something to
+    /// type. Each pair is `(wire value, what the operator reads)`: the first is
+    /// what goes on the request and must be exactly what the server accepts, the
+    /// second is allowed to be longer than the first and to explain it.
+    ///
+    /// Owned rather than `&'static` because one of these lists is not static:
+    /// an invitation's server scope is built from the servers this install
+    /// actually has, which is data, not code.
+    pub options: Option<Vec<(String, String)>>,
+    /// Which of `options` is chosen. Only meaningful with `options` set; clamped
+    /// on read so an empty list cannot index past the end.
+    pub chosen: usize,
 }
 
 impl Field {
@@ -1338,6 +1364,8 @@ impl Field {
             value: String::new(),
             secret,
             caret: 0,
+            options: None,
+            chosen: 0,
         }
     }
 
@@ -1349,12 +1377,81 @@ impl Field {
         field
     }
 
+    /// A CHOICE field: a fixed list, one of them chosen.
+    ///
+    /// `chosen` is clamped to the list, so a caller that has computed a default
+    /// from a shorter list gets the last entry rather than a panic on the next
+    /// read.
+    pub fn choice(label: &'static str, options: Vec<(String, String)>) -> Self {
+        Self::choice_at(label, options, 0)
+    }
+
+    /// A choice field with a specific starting choice. See [`Self::choice`].
+    pub fn choice_at(
+        label: &'static str,
+        options: Vec<(String, String)>,
+        chosen: usize,
+    ) -> Self {
+        let chosen = chosen.min(options.len().saturating_sub(1));
+        let mut field = Self::new(label, false);
+        field.options = Some(options);
+        field.chosen = chosen;
+        field
+    }
+
+    /// Whether this field is a choice from a list rather than a text box.
+    pub fn is_choice(&self) -> bool {
+        self.options.as_ref().is_some_and(|o| !o.is_empty())
+    }
+
+    /// The option the operator has chosen, as `(value, label)`.
+    ///
+    /// An empty option list is answered as an empty pair rather than a panic: a
+    /// choice field with no choices can only have been built that way, and the
+    /// caller should treat the empty value as "nothing was offered".
+    pub fn chosen_option(&self) -> (String, String) {
+        let Some(options) = self.options.as_ref() else {
+            return (String::new(), String::new());
+        };
+        options
+            .get(self.chosen)
+            .or_else(|| options.last())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The value this field contributes to the request: what was typed, or the
+    /// chosen option's WIRE value. The one place a caller reads a field, so a
+    /// choice field and a text field cannot be confused for one another.
+    pub fn text_value(&self) -> String {
+        if self.is_choice() {
+            self.chosen_option().0
+        } else {
+            self.value.clone()
+        }
+    }
+
     /// The value as it is DRAWN: masked when it is a credential.
     pub fn shown(&self) -> String {
         if self.secret {
             mask_value(&self.value)
         } else {
             self.value.clone()
+        }
+    }
+
+    /// What the field's value line DRAWS as the value.
+    ///
+    /// A choice field shows its chosen LABEL, because the wire value of `admin`
+    /// and the word an operator reads are not always the same word, and this is
+    /// the only line they see. It also never shows a caret: there is nothing to
+    /// place one in, and a caret next to a list of choices is a lie about what
+    /// the arrow keys do.
+    pub fn shown_as_value(&self) -> String {
+        if self.is_choice() {
+            self.chosen_option().1
+        } else {
+            self.shown()
         }
     }
 
@@ -1378,10 +1475,49 @@ impl Field {
     }
 
     /// Type a character at the caret.
+    ///
+    /// A choice field refuses it, because a keystroke that silently does nothing
+    /// is the failure mode this file has spent several waves removing. Typing at
+    /// a role list should move the choice, not fall on the floor.
     pub fn type_char(&mut self, c: char) {
+        if self.is_choice() {
+            return;
+        }
         self.caret = self.caret.min(self.value.len());
         self.value.insert(self.caret, c);
         self.caret += c.len_utf8();
+    }
+
+    /// Move to the next option, wrapping. A nothing on a text field.
+    pub fn choose_next(&mut self) {
+        let Some(options) = self.options.as_ref() else {
+            return;
+        };
+        if options.is_empty() {
+            return;
+        }
+        self.chosen = (self.chosen + 1) % options.len();
+    }
+
+    /// Move to the previous option, wrapping. A nothing on a text field.
+    pub fn choose_prev(&mut self) {
+        let Some(options) = self.options.as_ref() else {
+            return;
+        };
+        if options.is_empty() {
+            return;
+        }
+        self.chosen = (self.chosen + options.len() - 1) % options.len();
+    }
+
+    /// Pick option `at`, clamped to the list. A nothing on a text field.
+    pub fn choose(&mut self, at: usize) {
+        let Some(options) = self.options.as_ref() else {
+            return;
+        };
+        if at < options.len() {
+            self.chosen = at;
+        }
     }
 
     /// Delete the character BEFORE the caret.
@@ -1487,7 +1623,31 @@ impl DialogKind {
     /// the redaction marker - so there is nothing to pre-fill one from, and a
     /// redacted value is a value. A redacted key must never be a value, so the
     /// operator types a fresh one and it is sent once.
-    pub fn open(&self, rows: &[Row], install: &[(String, String)]) -> Dialog {
+    /// The scope choices an invitation can carry: every server, or one of them.
+    ///
+    /// The first entry's wire value is the EMPTY STRING, which is what the API
+    /// reads an empty `server_scope` as. Its label says "every server" because an
+    /// empty option drawn as blank space reads as a defect rather than as a
+    /// choice.
+    pub fn scope_options(servers: &[Row]) -> Vec<(String, String)> {
+        let mut out = vec![(String::new(), "every server".to_string())];
+        for server in servers {
+            let name = server
+                .field("name")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| server.id.clone());
+            out.push((server.id.clone(), format!("only {name}")));
+        }
+        out
+    }
+
+    pub fn open(
+        &self,
+        rows: &[Row],
+        install: &[(String, String)],
+        servers: &[Row],
+    ) -> Dialog {
         match self {
             DialogKind::NewAccount => Dialog {
                 kind: self.clone(),
@@ -1527,9 +1687,41 @@ impl DialogKind {
                 kind: self.clone(),
                 fields: vec![
                     Field::new("name", false),
-                    Field::new("role", false),
-                    Field::new("uses", false),
-                    Field::new("scope", false),
+                    // The role is a LIST, not a text box, and the reason is not
+                    // cosmetic. The invitation route parses an unparseable role
+                    // as VIEWER and does not refuse the request, so a typo of
+                    // `opertor` used to mint a read-only invitation and tell the
+                    // operator nothing was wrong. A mistyped choice cannot
+                    // happen.
+                    Field::choice(
+                        "role",
+                        vec![
+                            ("viewer".to_string(), "Viewer - read-only".to_string()),
+                            ("operator".to_string(), "Operator - run the agent".to_string()),
+                            ("admin".to_string(), "Admin - everything".to_string()),
+                        ],
+                    ),
+                    // Uses is a bounded positive integer the server floors at
+                    // one. The one shape the API cannot express is "unlimited",
+                    // so the list does not offer one - an option the server
+                    // would refuse to honour is a lie the UI would be telling.
+                    Field::choice(
+                        "uses",
+                        vec![
+                            ("1".to_string(), "1 use".to_string()),
+                            ("3".to_string(), "3 uses".to_string()),
+                            ("5".to_string(), "5 uses".to_string()),
+                            ("10".to_string(), "10 uses".to_string()),
+                            ("25".to_string(), "25 uses".to_string()),
+                            ("100".to_string(), "100 uses".to_string()),
+                        ],
+                    ),
+                    // Scope is every server, or one of them. The empty wire
+                    // value is the API's own word for "every server" - it is
+                    // what an empty list means on the account it is minting for
+                    // - so it is offered as a first option with a label that
+                    // SAYS that, rather than left as an empty line.
+                    Field::choice("scope", Self::scope_options(servers)),
                 ],
                 focus: 0,
                 title: "Invite".to_string(),
@@ -1593,7 +1785,7 @@ impl DialogKind {
     /// The dialog this kind opens, with nothing to pre-fill from. What the
     /// tests and the empty console use.
     pub fn open_empty(&self) -> Dialog {
-        self.open(&[], &[])
+        self.open(&[], &[], &[])
     }
 }
 
@@ -1686,11 +1878,16 @@ impl Dialog {
     }
 
     /// The value of a field by its label, trimmed.
+    ///
+    /// A choice field answers its chosen option's WIRE value, not what was
+    /// typed - there was nothing to type. This is the one function every submit
+    /// path goes through, so a choice field and a text field cannot be confused
+    /// for one another by a caller.
     pub fn value_of(&self, label: &str) -> String {
         self.fields
             .iter()
             .find(|f| f.label == label)
-            .map(|f| f.value.trim().to_string())
+            .map(|f| f.text_value().trim().to_string())
             .unwrap_or_default()
     }
 }
@@ -1784,13 +1981,49 @@ pub fn action_slots(actions: &[ButtonId], rect: Rect) -> Vec<(Rect, ButtonId)> {
     out
 }
 
-/// Where the open dialog is drawn: centred, `min(560, width - 40)` wide, and
-/// tall enough for the rows it has.
+/// How many lines a dialog's fields occupy, drawn.
+///
+/// A text field is a label plus a two-line value box; a CHOICE field is a label
+/// plus one line per option. The count therefore depends on the fields, not on
+/// how many there are, and the rect is sized from it - the previous version
+/// multiplied the field count by two, which cut the bottom off any dialog whose
+/// fields were lists.
+pub fn dialog_field_lines(fields: &[Field]) -> usize {
+    fields
+        .iter()
+        .map(|field| {
+            if field.is_choice() {
+                1 + field.options.as_ref().map(|o| o.len()).unwrap_or(0)
+            } else {
+                1 + 2
+            }
+        })
+        .sum()
+}
+
+/// Where the open dialog is drawn: sized from the LINES its fields actually
+/// take, so a dialog of option lists is not clipped at its bottom border.
+///
+/// The field-count form is kept for the callers that only know how many fields
+/// there are (the layout tests, which build their own); it sizes every field as
+/// a text box.
 pub fn dialog_rect(fields: usize, width: f32, height: f32) -> Rect {
     let w = 560.0f32.min((width - 40.0).max(80.0));
-    // Two borders, the title, a blank line, a label+value pair per field, a
-    // blank line and the button row.
     let rows = 5 + fields * 2;
+    let wanted = rows as f32 * CONSOLE_LINE_HEIGHT + 8.0;
+    let h = wanted.min((height - 8.0).max(CONSOLE_LINE_HEIGHT * 4.0));
+    Rect {
+        x: ((width - w) / 2.0).max(0.0),
+        y: ((height - h) / 2.0).max(0.0),
+        w,
+        h,
+    }
+}
+
+/// The same, from the fields themselves.
+pub fn dialog_rect_for(fields: &[Field], width: f32, height: f32) -> Rect {
+    let w = 560.0f32.min((width - 40.0).max(80.0));
+    let rows = 5 + dialog_field_lines(fields);
     let wanted = rows as f32 * CONSOLE_LINE_HEIGHT + 8.0;
     let h = wanted.min((height - 8.0).max(CONSOLE_LINE_HEIGHT * 4.0));
     Rect {
@@ -2053,7 +2286,7 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
 
     // ---- the dialog, centred over everything -------------------------------
     if let Some(dialog) = app.dialog.as_ref() {
-        let rect = dialog_rect(dialog.fields.len(), width, height);
+        let rect = dialog_rect_for(&dialog.fields, width, height);
         let budget = max_line_chars_for_width(rect.w as f64);
         let inner = budget.saturating_sub(4);
         let border = |kind: LineKind| FrameLine {
@@ -2072,6 +2305,12 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
             text: String::new(),
             kind: LineKind::Dim,
         });
+        // A running cursor down the dialog, in LINES, from the top border. Every hit
+        // rectangle is placed at where its line actually is - the previous code
+        // assumed every field was exactly two lines tall, which was true while
+        // every field was a text box, and stopped being true the moment a field
+        // could be a list of options.
+        let mut line_at = 3.0f32;
         for (index, field) in dialog.fields.iter().enumerate() {
             let focused = index == dialog.focus;
             // The focused field's LABEL is drawn in the focused colour, and its
@@ -2085,20 +2324,63 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
                     LineKind::Dim
                 },
             });
-            lines.push(FrameLine {
-                column: Column::Dialog,
-                text: fit_line(&format!("[ {} ]", field.shown_with_caret()), inner),
-                kind: LineKind::Value,
-            });
-            hits.push(Hit {
-                rect: Rect {
-                    x: rect.x,
-                    y: rect.y + (2.0 + index as f32 * 2.0 + 1.0) * CONSOLE_LINE_HEIGHT,
-                    w: rect.w,
-                    h: CONSOLE_LINE_HEIGHT * 2.0,
-                },
-                id: HitId::Field { index },
-            });
+            if field.is_choice() {
+                // A CHOICE field is drawn as its whole list, one option to a
+                // line, with the chosen one marked. The operator pasted the
+                // version this replaced: `role  [ _ ]`, a text box inviting a
+                // keystroke for a question with three answers. Showing the
+                // answers is the point - a list you cannot see the contents of
+                // is not a list.
+                let options = field.options.as_ref().map(|o| o.as_slice()).unwrap_or(&[]);
+                line_at += 1.0;
+                for (at, (_value, label)) in options.iter().enumerate() {
+                    let chosen = at == field.chosen;
+                    // The LABEL is what is drawn, never the wire value: `admin`
+                    // and `Admin - everything` are the same choice, and the
+                    // second one tells an operator what they are doing. A value
+                    // that is drawn nowhere is a value nobody can predict.
+                    let marker = if chosen { "* " } else { "  " };
+                    lines.push(FrameLine {
+                        column: Column::Dialog,
+                        text: fit_line(&format!("{marker}{label}"), inner),
+                        // The chosen option is drawn like a selected row, which
+                        // is the inverse treatment the console already uses for
+                        // "this is the one that is live" everywhere else.
+                        kind: if chosen {
+                            LineKind::Selected
+                        } else {
+                            LineKind::Dim
+                        },
+                    });
+                    hits.push(Hit {
+                        rect: Rect {
+                            x: rect.x,
+                            y: rect.y + line_at * CONSOLE_LINE_HEIGHT,
+                            w: rect.w,
+                            h: CONSOLE_LINE_HEIGHT,
+                        },
+                        id: HitId::Choice { field: index, option: at },
+                    });
+                    line_at += 1.0;
+                }
+            } else {
+                line_at += 1.0;
+                lines.push(FrameLine {
+                    column: Column::Dialog,
+                    text: fit_line(&format!("[ {} ]", field.shown_as_value()), inner),
+                    kind: LineKind::Value,
+                });
+                hits.push(Hit {
+                    rect: Rect {
+                        x: rect.x,
+                        y: rect.y + line_at * CONSOLE_LINE_HEIGHT,
+                        w: rect.w,
+                        h: CONSOLE_LINE_HEIGHT * 2.0,
+                    },
+                    id: HitId::Field { index },
+                });
+                line_at += 2.0;
+            }
         }
         lines.push(FrameLine {
             column: Column::Dialog,
@@ -2194,6 +2476,18 @@ pub fn activate(app: &mut TrayApp, target: HitId) {
                 if index < dialog.fields.len() {
                     dialog.focus = index;
                     app.focus = Focus::Field(index);
+                }
+            }
+        }
+        HitId::Choice { field, option } => {
+            // Clicking an option chooses it. It does NOT move the keyboard
+            // focus, because choosing is the action: an operator who clicks
+            // `Admin - everything` has said what they meant, and stealing the
+            // caret to prove the click registered would only move them one
+            // unnecessary Tab away from OK.
+            if let Some(dialog) = app.dialog.as_mut() {
+                if let Some(chosen) = dialog.fields.get_mut(field) {
+                    chosen.choose(option);
                 }
             }
         }
@@ -2346,11 +2640,18 @@ pub enum ClientRequest {
     /// Ask the API which provider is in force for an account.
     AskProvider { id: String },
     /// Mint an invitation. Its token is answered ONCE.
+    ///
+    /// `scope` is a `Vec` because that is the API's own shape -
+    /// `server_scope: Vec<String>` - and the old `Option<String>` was round
+    /// tripped through a joined string on the way out, which produced
+    /// `["a,b,c"]` for a multi-server scope and had the handler refuse it as one
+    /// unknown id. An EMPTY vec is the API's word for "every server", which is
+    /// why the option list offers it as a first choice rather than as a blank.
     Invite {
         name: String,
         role: String,
         uses: String,
-        scope: Option<String>,
+        scope: Vec<String>,
     },
     /// Revoke an invitation.
     Revoke { id: String },
@@ -2741,7 +3042,11 @@ async fn run(base_url: &str, updates: &std::sync::mpsc::Sender<ClientUpdate>, re
                 "name": name,
                 "grants_role": role,
                 "uses_total": uses,
-                "server_scope": scope.clone().into_iter().collect::<Vec<_>>(),
+                // The scope is already the API's own shape. Filtering here
+                // rather than trusting the dialog: a blank id is refused by name
+                // upstream, and a list the console built itself should not need
+                // the server to point that out.
+                "server_scope": scope.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
             });
             match post_json(base_url, "/api/auth/reference-tokens", body).await {
                 Ok(body) => {
@@ -3661,10 +3966,23 @@ impl TrayApp {
     }
 
     /// Open a dialog, with its fields pre-filled from what the console has read.
+    ///
+    /// The SERVERS area's rows are passed alongside the current one, because one
+    /// dialog needs them: an invitation's scope is a choice from this install's
+    /// servers, and the console has already read them. Reading them again here
+    /// would be a second request to answer a question the console can already
+    /// answer.
     fn open_dialog(&mut self, kind: DialogKind) {
         let rows = self.console.rows().to_vec();
         let install = self.console.install.clone();
-        self.dialog = Some(kind.open(&rows, &install));
+        let servers = self
+            .console
+            .by_area
+            .get(&Area::Servers)
+            .map(|r| r.as_slice())
+            .unwrap_or(&[])
+            .to_vec();
+        self.dialog = Some(kind.open(&rows, &install, &servers));
         self.focus = Focus::Field(0);
     }
 
@@ -3753,17 +4071,25 @@ impl TrayApp {
                     name,
                     role,
                     uses: dialog.value_of("uses"),
-                    // A scope is a comma-separated list, or empty for every
-                    // server - which is what the route reads an empty list as.
-                    scope: Some(
-                        dialog
-                            .value_of("scope")
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    ),
+                    // The scope is now a LIST, so the field hands back ONE
+                    // server id or the empty string that means every server.
+                    // The old path split a comma-joined string and then turned
+                    // that single string into a one-element Vec, so a
+                    // multi-server scope went on the wire as ["a,b,c"] - one
+                    // element with commas in it - which the handler trims and
+                    // does not split, and therefore refused as one unknown id.
+                    //
+                    // `Vec<String>` is also the API's own shape, so the
+                    // round trip through a joined string is gone rather than
+                    // patched.
+                    scope: {
+                        let chosen = dialog.value_of("scope");
+                        if chosen.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![chosen]
+                        }
+                    },
                 }
             }
             DialogKind::AddServer => {
@@ -4151,9 +4477,21 @@ impl TrayApp {
                 let backward = self.modifiers.state().shift_key();
                 self.tab_focus(backward);
             }
-            // Left and Right on the tab bar move between areas.
-            Some(NamedKey::ArrowLeft) => activate(self, HitId::Tab(self.console.area.prev())),
-            Some(NamedKey::ArrowRight) => activate(self, HitId::Tab(self.console.area.next())),
+            // Left and Right move between areas - UNLESS a dialog is open and
+            // the keyboard is in a CHOICE field, where the same two keys walk
+            // the options instead. This is the difference between a list an
+            // operator can actually use and a list that silently changes the
+            // page while they are trying to pick from it.
+            Some(NamedKey::ArrowLeft) => {
+                if !self.cycle_choice(-1) {
+                    activate(self, HitId::Tab(self.console.area.prev()));
+                }
+            }
+            Some(NamedKey::ArrowRight) => {
+                if !self.cycle_choice(1) {
+                    activate(self, HitId::Tab(self.console.area.next()));
+                }
+            }
             // Up and Down move in the list - or, with a dialog open, between its
             // fields, because that is what the keyboard is on.
             Some(NamedKey::ArrowUp) => {
@@ -4273,6 +4611,15 @@ impl TrayApp {
                 self.focus = Focus::Tab(index);
             }
             HitId::Row { .. } => self.focus = Focus::List,
+            // A choice is not a focus target of its own: the keyboard is IN the
+            // field, and choosing moves the option rather than the focus. This
+            // arm exists so the match is total, and it answers the same thing it
+            // did before choices existed - the field.
+            HitId::Choice { field, .. } => {
+                if field < self.dialog.as_ref().map(|d| d.fields.len()).unwrap_or(0) {
+                    self.focus = Focus::Field(field);
+                }
+            }
             HitId::Button(id) => {
                 let index = if self.dialog.is_some() {
                     self.dialog_buttons()
@@ -4339,6 +4686,30 @@ impl TrayApp {
             None => return,
         };
         activate(self, target);
+    }
+
+    /// Walk the focused field's option list, if that is where the keyboard is.
+    ///
+    /// Returns `true` when it HANDLED the key, so the caller can fall back to
+    /// its own meaning (moving between areas) when the keyboard was anything
+    /// else. A choice field with no options is answered `false`, because there is
+    /// nothing to walk and pretending otherwise would swallow the arrow key.
+    fn cycle_choice(&mut self, direction: i32) -> bool {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return false;
+        };
+        let Some(field) = dialog.focused_mut() else {
+            return false;
+        };
+        if !field.is_choice() {
+            return false;
+        }
+        if direction < 0 {
+            field.choose_prev();
+        } else {
+            field.choose_next();
+        }
+        true
     }
 
     /// The dialog's buttons, in the order they are drawn.
@@ -5792,6 +6163,331 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
     }
 }
 
+/// Choice fields: the lists that replaced the text boxes in the Invite dialog.
+///
+/// The reason these exist at all is not taste. The invitation route parses an
+/// unparseable role as VIEWER and does NOT refuse the request, so a free-text
+/// `role` field turned the keystroke `opertor` into a read-only invitation and
+/// told the operator nothing was wrong. A list cannot be mistyped, which makes
+/// every assertion below a security property as much as a UI one.
+#[cfg(test)]
+mod choice_field_tests {
+    use super::*;
+    // `test_app` is a plain constructor living in the main test module below; it
+    // is not `pub`, so it is reached through the sibling module rather than
+    // redefined - a second definition of an app builder is a second place for
+    // the two to drift.
+    use super::tests::test_app;
+
+    /// The three roles offered are exactly the three the API's enum has.
+    ///
+    /// `AccountRole` serialises as `admin`, `operator` and `viewer`, and its
+    /// `parse` accepts aliases that all normalise to those three. Offering
+    /// anything else would be offering a value the server resolves to nothing.
+    #[test]
+    fn the_role_options_are_the_apis_own_three() {
+        let dialog = DialogKind::Invite.open(&[], &[], &[]);
+        let role = dialog.fields.iter().find(|f| f.label == "role").unwrap();
+        let values: Vec<String> = role
+            .options
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(v, _)| v.clone())
+            .collect();
+        assert_eq!(values, vec!["viewer", "operator", "admin"]);
+        // And the chosen one is the first: a viewer invitation is the least
+        // privilege the dialog can mint, so it must be what an operator gets by
+        // pressing OK without thinking.
+        assert_eq!(role.chosen, 0);
+        assert_eq!(role.text_value(), "viewer");
+    }
+
+    /// The uses options are all positive integers, because the server floors
+    /// anything else at 1 - and there is no "unlimited", because the server has
+    /// no such value to honour.
+    #[test]
+    fn the_uses_options_are_positive_and_honest() {
+        let dialog = DialogKind::Invite.open(&[], &[], &[]);
+        let uses = dialog.fields.iter().find(|f| f.label == "uses").unwrap();
+        let values: Vec<String> = uses
+            .options
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(v, _)| v.clone())
+            .collect();
+        for value in &values {
+            let n: i64 = value.parse().expect("every uses value is an integer");
+            assert!(n >= 1, "{value} would be floored to 1 by the server");
+        }
+        assert!(
+            !values.iter().any(|v| v == "unlimited"),
+            "the server has no unlimited; offering one is a lie the UI would tell"
+        );
+        assert_eq!(values[0], "1", "the default is one use");
+    }
+
+    /// The scope list starts with "every server", whose wire value is the empty
+    /// string - which is what the API reads an empty `server_scope` as.
+    #[test]
+    fn the_scope_list_offers_every_server_first() {
+        let dialog = DialogKind::Invite.open(&[], &[], &[]);
+        let scope = dialog.fields.iter().find(|f| f.label == "scope").unwrap();
+        let options = scope.options.as_ref().unwrap();
+        assert_eq!(options[0].0, "", "the empty string IS every server");
+        assert_eq!(options[0].1, "every server", "and it is labelled as such");
+        assert_eq!(scope.chosen, 0, "every server is the default");
+    }
+
+    /// The scope list is built from the servers this install actually has, by id.
+    #[test]
+    fn the_scope_list_comes_from_the_live_servers() {
+        let servers = parse_servers(&serde_json::json!({
+            "active_server_id": "srv-a",
+            "servers": [
+                { "id": "srv-a", "name": "Box A", "url": "http://a:8080", "enabled": true },
+                { "id": "srv-b", "name": "Box B", "url": "http://b:8080", "enabled": false }
+            ]
+        }));
+        let options = DialogKind::scope_options(&servers);
+        assert_eq!(options.len(), 3, "every server, plus the two there are");
+        assert_eq!(options[1].0, "srv-a");
+        assert_eq!(options[2].0, "srv-b");
+        assert!(
+            options[1].1.contains("Box A"),
+            "the label names the server, not its id: {:?}",
+            options[1].1
+        );
+    }
+
+    /// Left and Right walk the options, wrapping.
+    ///
+    /// The operator's screenshot showed `role [ _ ]` - a text box. Those same
+    /// two keys used to switch AREA while a dialog was open, which meant the
+    /// only gesture an operator had for a choice field silently changed the page
+    /// they were filling in.
+    #[test]
+    fn left_and_right_walk_the_options_and_wrap() {
+        let mut role = Field::choice(
+            "role",
+            vec![
+                ("viewer".to_string(), "Viewer".to_string()),
+                ("operator".to_string(), "Operator".to_string()),
+                ("admin".to_string(), "Admin".to_string()),
+            ],
+        );
+        assert_eq!(role.text_value(), "viewer");
+        role.choose_next();
+        assert_eq!(role.text_value(), "operator");
+        role.choose_next();
+        role.choose_next();
+        assert_eq!(role.text_value(), "viewer", "it wraps forward");
+        role.choose_prev();
+        assert_eq!(role.text_value(), "admin", "and backward");
+
+        // A keystroke into a choice field does NOT edit anything.
+        let before = role.text_value();
+        role.type_char('x');
+        assert_eq!(role.text_value(), before, "typing at a list is refused");
+    }
+
+    /// The wire value and the drawn label are different things, and only one of
+    /// them goes on the request.
+    #[test]
+    fn the_label_is_drawn_and_the_value_is_sent() {
+        let field = Field::choice(
+            "role",
+            vec![("admin".to_string(), "Admin - everything".to_string())],
+        );
+        assert_eq!(field.shown_as_value(), "Admin - everything");
+        assert_eq!(field.text_value(), "admin");
+    }
+
+    /// Clicking an option chooses it. Every click has a keystroke that does the
+    /// same thing, and this is the click half of that pair.
+    #[test]
+    fn clicking_an_option_chooses_it() {
+        let mut app = test_app();
+        app.console.set_rows(
+            Area::Invitations,
+            vec![Row {
+                id: "inv-1".to_string(),
+                label: "bob".to_string(),
+                fields: vec![],
+            }],
+        );
+        app.open_dialog(DialogKind::Invite);
+        let role_index = app
+            .dialog
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .position(|f| f.label == "role")
+            .unwrap();
+        // The second option is `operator`.
+        activate(&mut app, HitId::Choice { field: role_index, option: 1 });
+        let role = app
+            .dialog
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.label == "role")
+            .unwrap();
+        assert_eq!(role.text_value(), "operator", "the click chose the option");
+
+        // And an option index past the end is refused rather than panicking.
+        activate(&mut app, HitId::Choice { field: role_index, option: 99 });
+        assert_eq!(
+            app.dialog
+                .as_ref()
+                .unwrap()
+                .fields
+                .iter()
+                .find(|f| f.label == "role")
+                .unwrap()
+                .text_value(),
+            "operator",
+            "an out-of-range click is ignored"
+        );
+    }
+
+    /// The scope choice produces the API's own shape on the way out.
+    ///
+    /// The old path joined a comma-separated string and turned it into a
+    /// one-element Vec, so a multi-server scope went on the wire as ["a,b,c"]
+    /// and the handler refused it as one unknown id. A choice field has one
+    /// answer, so there is no comma to split.
+    #[test]
+    fn every_server_is_an_empty_vec_and_a_named_server_is_one_element() {
+        let servers = parse_servers(&serde_json::json!({
+            "active_server_id": "srv-a",
+            "servers": [{ "id": "srv-a", "name": "Box A", "url": "http://a:8080", "enabled": true }]
+        }));
+        let dialog = DialogKind::Invite.open(&[], &[], &servers);
+        let scope = dialog.fields.iter().find(|f| f.label == "scope").unwrap();
+        assert_eq!(scope.text_value(), "", "the default is every server");
+        // Choosing the named one yields exactly its id - one element, no commas.
+        let mut scope = scope.clone();
+        scope.choose(1);
+        assert_eq!(scope.text_value(), "srv-a");
+    }
+
+    /// The dialog is TALL enough for the options it draws.
+    ///
+    /// `dialog_rect` used to multiply the field count by two, which cut the
+    /// bottom off a dialog whose fields were lists.
+    #[test]
+    fn the_dialog_sizes_for_its_options() {
+        let invite = DialogKind::Invite.open(&[], &[], &[]);
+        let text_only = 4;
+        let from_lines =
+            (5 + dialog_field_lines(&invite.fields)) as f32 * CONSOLE_LINE_HEIGHT + 8.0;
+        let from_count = (5 + text_only * 2) as f32 * CONSOLE_LINE_HEIGHT + 8.0;
+        assert!(
+            from_lines > from_count,
+            "a dialog of lists must be taller than one of text boxes: {from_lines} vs {from_count}"
+        );
+        // And the computed rectangle really is that tall, at a normal size.
+        let rect = dialog_rect_for(&invite.fields, 780.0, 480.0);
+        assert!(
+            rect.h >= CONSOLE_LINE_HEIGHT * (5 + dialog_field_lines(&invite.fields)) as f32,
+            "the box is at least as tall as the lines inside it"
+        );
+    }
+
+    /// Every choice offers a non-empty option, and every drawn option has a
+    /// label. A choice field with no options is a field that cannot be used.
+    /// What the OPERATOR'S SCREEN shows. The Invite dialog's frame must contain the
+    /// option lines, not the `[ _ ]` text box the screenshot pasted at us.
+    ///
+    /// This is the assertion the change is for: everything else in this module
+    /// checks the data, and this checks the thing an operator reads.
+    #[test]
+    fn the_invite_frame_shows_the_lists_not_text_boxes() {
+        let servers = parse_servers(&serde_json::json!({
+            "active_server_id": "srv-a",
+            "servers": [{ "id": "srv-a", "name": "Box A", "url": "http://a:8080", "enabled": true }]
+        }));
+        let mut app = test_app();
+        app.console.set_rows(
+            Area::Invitations,
+            vec![Row {
+                id: "inv-1".to_string(),
+                label: "bob".to_string(),
+                fields: vec![],
+            }],
+        );
+        // The servers the scope list is built from, the way `load` puts them
+        // there, then the dialog opened over the top.
+        app.console.set_rows(Area::Servers, servers);
+        let servers = app
+            .console
+            .by_area
+            .get(&Area::Servers)
+            .map(|r| r.as_slice())
+            .unwrap_or(&[])
+            .to_vec();
+        app.dialog = Some(DialogKind::Invite.open(&[], &[], &servers));
+
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let dialog_lines: Vec<&str> = frame
+            .lines
+            .iter()
+            .filter(|l| l.column == Column::Dialog)
+            .map(|l| l.text.as_str())
+            .collect();
+        let all = dialog_lines.join("\n");
+
+        // The three roles, drawn with their MEANINGS and not just their ids.
+        for expected in ["Viewer - read-only", "Operator - run the agent", "Admin - everything"] {
+            assert!(all.contains(expected), "the frame does not offer {expected:?}:\n{all}");
+        }
+        // Uses, as a list of counts.
+        assert!(all.contains("1 use"), "the uses list is not drawn:\n{all}");
+        assert!(all.contains("100 uses"), "the uses list is not drawn:\n{all}");
+        // Scope, with the API's own word for "no restriction" spelled out.
+        assert!(all.contains("every server"), "the scope list is not drawn:\n{all}");
+
+        // And the thing this REPLACED: a text box inviting a keystroke for a
+        // question with three answers. `role` must not appear as one.
+        assert!(
+            !all.contains("[ _ ]"),
+            "a field is still drawn as an empty text box:\n{all}"
+        );
+        // The chosen option is marked, so the operator can see what OK will do.
+        assert!(all.contains("* Viewer - read-only"), "the chosen role is not marked:\n{all}");
+        // And each option is CLICKABLE, not merely drawn.
+        let choice_hits: Vec<usize> = frame
+            .hits
+            .iter()
+            .filter_map(|h| match h.id {
+                HitId::Choice { option, .. } => Some(option),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            choice_hits.len() >= 10,
+            "every drawn option must answer a click, got {}: {choice_hits:?}",
+            choice_hits.len()
+        );
+    }
+
+    #[test]
+    fn a_choice_field_with_no_options_is_not_a_choice() {
+        let mut empty = Field::choice("role", Vec::new());
+        assert!(!empty.is_choice(), "an empty list is not something to pick from");
+        assert_eq!(empty.text_value(), "", "and it contributes nothing");
+        // And its editing keys are no-ops rather than panics.
+        empty.choose_next();
+        empty.choose_prev();
+        empty.choose(3);
+        assert_eq!(empty.text_value(), "");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6086,7 +6782,7 @@ mod tests {
     ///
     /// `window` is `None`, which is what makes `logical_size` answer with the
     /// default 780x480 the layout is cut in.
-    fn test_app() -> TrayApp {
+    pub(crate) fn test_app() -> TrayApp {
         TrayApp {
             base_url: "http://127.0.0.1:9".to_string(),
             db: Arc::new(
@@ -6351,7 +7047,7 @@ mod tests {
         let dialog = DialogKind::SetProvider {
             account_id: "acc-2".to_string(),
         }
-        .open(&account_rows(), &[]);
+        .open(&account_rows(), &[], &[]);
         let actions = ButtonId::for_area(Area::Accounts, Some(&account_rows()[1]));
         let order = focus_order(3, &actions, Some(&dialog));
         // Tabs, the list, the actions, the fields, then the dialog's buttons.
@@ -6950,7 +7646,7 @@ mod tests {
         }));
 
         // A NEW account: three empty fields, one of them a secret.
-        let new = DialogKind::NewAccount.open(&rows, &install);
+        let new = DialogKind::NewAccount.open(&rows, &install, &[]);
         assert_eq!(new.title, "New account");
         assert_eq!(new.fields.len(), 3);
         assert_eq!(new.fields[0].label, "username");
@@ -6963,7 +7659,7 @@ mod tests {
         let set = DialogKind::SetProvider {
             account_id: "acc-2".to_string(),
         }
-        .open(&rows, &install);
+        .open(&rows, &install, &[]);
         assert_eq!(set.title, "Set acc-2's provider");
         assert_eq!(set.fields.len(), 3);
         assert_eq!(set.fields[0].label, "api base");
@@ -6984,17 +7680,22 @@ mod tests {
         let none = DialogKind::SetProvider {
             account_id: "acc-1".to_string(),
         }
-        .open(&rows, &install);
+        .open(&rows, &install, &[]);
         assert_eq!(none.fields[0].value, "");
         assert_eq!(none.fields[1].value, "");
 
         // An invitation: a name, a role, a number of uses and a scope.
-        let invite = DialogKind::Invite.open(&rows, &install);
+        let invite = DialogKind::Invite.open(&rows, &install, &[]);
         assert_eq!(invite.fields.len(), 4);
         assert_eq!(
             invite.fields.iter().map(|f| f.label).collect::<Vec<_>>(),
             vec!["name", "role", "uses", "scope"]
         );
+        // The name is still a text box - it IS free text - and the other three
+        // are LISTS, which is the change the operator asked for.
+        let role = invite.fields.iter().find(|f| f.label == "role").unwrap();
+        assert!(role.is_choice(), "a role must be chosen, not typed");
+        assert!(!invite.fields[0].is_choice(), "the name is still free text");
 
         // A server to add and one to edit.
         let servers = parse_servers(&serde_json::json!({
@@ -7003,18 +7704,18 @@ mod tests {
                 { "id": "srv-a", "name": "Box A", "url": "http://a:8080", "enabled": true },
             ]
         }));
-        let add = DialogKind::AddServer.open(&servers, &install);
+        let add = DialogKind::AddServer.open(&servers, &install, &[]);
         assert_eq!(add.fields.len(), 2);
         assert_eq!(add.fields[0].value, "", "a new server starts empty");
         let edit = DialogKind::EditServer { id: "srv-a".to_string() }
-            .open(&servers, &install);
+            .open(&servers, &install, &[]);
         assert_eq!(edit.title, "Edit srv-a");
         assert_eq!(edit.fields[0].value, "Box A", "an edit pre-fills the name");
         assert_eq!(edit.fields[1].value, "http://a:8080", "and the url");
 
         // The install-wide provider pre-fills from the config's own fields, and
         // its key field is empty like every other credential field.
-        let install_dialog = DialogKind::SetInstallProvider.open(&rows, &install);
+        let install_dialog = DialogKind::SetInstallProvider.open(&rows, &install, &[]);
         assert_eq!(install_dialog.fields[0].value, "https://api.openai.com/v1");
         assert_eq!(install_dialog.fields[1].value, "deepseek-chat");
         assert!(install_dialog.fields[2].value.is_empty());
@@ -7024,7 +7725,7 @@ mod tests {
             what: "account".to_string(),
             id: "acc-1".to_string(),
         }
-        .open(&rows, &install);
+        .open(&rows, &install, &[]);
         assert_eq!(confirm.title, "Remove account acc-1?");
         assert!(confirm.fields.is_empty());
 
