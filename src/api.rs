@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:4096";
 
 pub struct HarnessClient {
@@ -160,6 +161,43 @@ impl HarnessClient {
 
     pub async fn list_sessions(&self) -> R {
         self.get("/api/sessions").await
+    }
+
+    /// Stop ONE live subagent, by its id inside a session's swarm.
+    ///
+    /// There is no route that SPAWNS a subagent: the swarm is populated by the
+    /// agent's own `invoke_subagent` tool. Anything that claims to spawn one over
+    /// HTTP would be describing a call that does not exist, so this client does not
+    /// offer it - it offers the direction that is real.
+    pub async fn stop_subagent(&self, session_id: &str, sub_id: &str) -> R {
+        self.post(
+            &format!("/api/sessions/{session_id}/subagents/{sub_id}/stop"),
+            json!({}),
+        )
+        .await
+    }
+
+    /// Promote a QUEUED prompt into a steer against the running turn.
+    pub async fn steer_queued(&self, session_id: &str, queue_id: &str) -> R {
+        self.post(
+            &format!("/api/sessions/{session_id}/queue/{queue_id}/steer"),
+            json!({}),
+        )
+        .await
+    }
+
+    /// Remove a queued prompt.
+    pub async fn remove_queued(&self, session_id: &str, queue_id: &str) -> R {
+        self.send(
+            self.http
+                .delete(format!("{}/api/sessions/{session_id}/queue/{queue_id}", self.base)),
+        )
+        .await
+    }
+
+    /// The live subagents of one session, as the swarm reports them.
+    pub async fn session_subagents(&self, session_id: &str) -> R {
+        self.get(&format!("/api/sessions/{session_id}/swarm")).await
     }
 
     /// Start a conversation: create a session AND begin its first turn.

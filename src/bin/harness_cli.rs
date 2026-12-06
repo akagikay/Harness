@@ -95,6 +95,11 @@ async fn run() -> Result<(), String> {
         err_line("  status <session_id>                 history + queue + swarm + cost in one call");
         err_line("  stop <session_id> | compact <session_id>");
         err_line("  swarm <session_id>                  the subagent board");
+        err_line("  subagents <session_id>              the live subagents, as a table");
+        err_line("  subagent stop <session_id> <sub_id> stop one  (spawn is the agent's job)");
+        err_line("  queue <session_id>                  the prompt queue");
+        err_line("  unqueue <session_id> <queue_id>     remove a queued prompt");
+        err_line("  queue-steer <session_id> <queue_id> promote a queued prompt to steer");
         err_line("  models [--remote]                  available models");
         err_line("  model select <provider_id> <model>  select the active model");
         err_line("  cost                                the install's token ledger");
@@ -229,6 +234,57 @@ let _remote = parsed.remote;
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.session_swarm(&sid).await.map_err(|e| e.to_string())?);
         }
+        // ---- subagents and the queue ----
+        "subagents" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            if sid.is_empty() { err_line("usage: harness-cli subagents <session_id>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            let swarm = c.session_subagents(&sid).await.map_err(|e| e.to_string())?;
+            // Print the subagents as a table if there are any: a raw JSON dump is
+            // correct but it is not readable, and this command exists to be typed by
+            // a human who wants to know who is running.
+            let subs = swarm.get("subagents").and_then(|s| s.as_array());
+            match subs {
+                None => out("  (the swarm reports no subagent list)"),
+                Some(list) if list.is_empty() => out("  (no subagents registered on this session)"),
+                Some(list) => {
+                    out(&format!("  {:<20} {:<10} {}", "ID", "STATUS", "ROLE"));
+                    for s in list {
+                        out(&format!(
+                            "  {:<20} {:<10} {}",
+                            s.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                            s.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                            s.get("role").and_then(|v| v.as_str()).unwrap_or("?"),
+                        ));
+                    }
+                }
+            }
+        }
+        "subagent" => {
+            // `stop` is the only subagent direction the API exposes. There is no
+            // spawn route: the swarm is populated by the agent's own
+            // `invoke_subagent` tool, and a CLI that offered `spawn` would be
+            // describing a call that does not exist.
+            if rest.first().map(|s| s.as_str()) != Some("stop") {
+                err_line("usage: harness-cli subagent stop <session_id> <sub_id>");
+                err_line("  (spawning is not an API capability: the agent's invoke_subagent tool does it)");
+                std::process::exit(2);
+            }
+            let sid = rest.get(1).cloned().unwrap_or_default();
+            let sub = rest.get(2).cloned().unwrap_or_default();
+            if sid.is_empty() || sub.is_empty() {
+                err_line("usage: harness-cli subagent stop <session_id> <sub_id>");
+                std::process::exit(2);
+            }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.stop_subagent(&sid, &sub).await.map_err(|e| e.to_string())?);
+        }
+        "queue" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            if sid.is_empty() { err_line("usage: harness-cli queue <session_id>"); std::process::exit(2); }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.session_queue(&sid).await.map_err(|e| e.to_string())?);
+        }
 
         // ---- models and cost ----
         "models" => {
@@ -246,6 +302,29 @@ let _remote = parsed.remote;
             if pid.is_empty() { err_line("usage: harness-cli model select <provider_id> [model]"); std::process::exit(2); }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.activate_provider(&pid, model.as_deref()).await.map_err(|e| e.to_string())?);
+        }
+        "unqueue" => {
+            let sid = rest.first().cloned().unwrap_or_default();
+            let qid = rest.get(1).cloned().unwrap_or_default();
+            if sid.is_empty() || qid.is_empty() {
+                err_line("usage: harness-cli unqueue <session_id> <queue_id>");
+                err_line("  get the queue_id from: harness-cli queue <session_id>");
+                std::process::exit(2);
+            }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.remove_queued(&sid, &qid).await.map_err(|e| e.to_string())?);
+        }
+        "queue-steer" => {
+            // Promote a queued prompt against the turn in flight, instead of
+            // waiting for it to reach the front of the queue.
+            let sid = rest.first().cloned().unwrap_or_default();
+            let qid = rest.get(1).cloned().unwrap_or_default();
+            if sid.is_empty() || qid.is_empty() {
+                err_line("usage: harness-cli queue-steer <session_id> <queue_id>");
+                std::process::exit(2);
+            }
+            let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
+            dump(&c.steer_queued(&sid, &qid).await.map_err(|e| e.to_string())?);
         }
         "cost" => {
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
