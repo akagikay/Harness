@@ -5872,3 +5872,70 @@ boot functions are present - checked on the downloaded binary too, not only on
 the source. Assets verified three ways with 0 mismatches against each.
 
 Counts at release: 526 unit, 182 integration, 12 MCP.
+
+---
+
+## Release 1.5.9 - the provider switch is gone
+
+### The four removals
+
+Three were asked for by name, one followed from the answer to "what does it even
+do":
+
+- the `+ New Conversation` button, a third door to a thing that already had two
+- the Knowledge chip, whose `+` already carried the restriction in its tooltip
+- the provider preset row - five vendor names that only resolved against
+  providers with exactly those ids, and otherwise said "not in the saved list"
+- and with it, the whole provider-switch concept
+
+`switchProvider`, the per-provider `use` action, and the preset buttons are all
+gone, verified in the SERVED bytes the browser receives rather than in the source.
+
+### What was actually true about "active"
+
+`resolve_provider_credentials` matches on MODEL id against every ENABLED provider
+and always did - steps 1 through 4 deliberately fall through from a hint, to the
+account's own provider, to the install-wide provider whose model matches, to the
+top-level default. Several providers were always usable at once, across main
+turns, the orchestrator and subagents.
+
+`is_active` was never part of that. Nothing in the request path reads it. What it
+did was drive the UI into one-at-a-time, which produced the badge and the dead
+`Use` button the operator was asking about. So the three routes that kept the
+flag single-valued - add, update, and select - no longer clear the others, and
+the flag now marks one thing: whose model is in force.
+
+The test asserts the property, not the flag. Its first draft asserted
+`is_active == true` for the unchosen provider, which would have been asserting
+the single-valued reading being removed - and it failed, which is how the
+inconsistency surfaced across the three routes.
+
+### The check that passed by accident
+
+The boot-fetch invariant searched the whole file for a literal that also appears
+inside `bootstrapAfterAuth`, where it is correct. It passed because the served
+bytes were CRLF and the pattern was written with LF, so it matched nothing.
+Normalising line endings made it match.
+
+A check that passes for a reason unrelated to the code is worse than no check,
+because it produces confidence without evidence. It is now scoped to the
+sanctioned function and asserts it finds something there, so it cannot become
+vacuous.
+
+### The line endings, which were nearly the real bug
+
+Removing the dead function used a script that split and re-joined app.js with
+`\n`. With `core.autocrlf=true` the tracked blob is LF and the working tree is
+CRLF; a file that is CRLF on disk commits CRLF where an LF file does not. The
+result was one commit with a 16,741-line diff for a change that is 16 insertions
+and 80 deletions. Caught by measuring `git diff --numstat` rather than trusting
+the size of the edit.
+
+### Gated twice, on two binaries
+
+PART B, 90 passed / 0 failed, against the local release build AND against the
+binary re-downloaded from GitHub. PART A, the served app.js parses and all four
+boot functions are present, checked on the downloaded binary as well as the local
+one. Assets verified three ways, 0 mismatches against each.
+
+Counts at release: 533 unit, 182 integration, 12 MCP.
