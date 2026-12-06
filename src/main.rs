@@ -40,6 +40,18 @@ fn is_valid_repo_slug(slug: &str) -> bool {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = HarnessConfig::default();
+
+    // Install the crash hook as early as it can be placed in a real directory.
+    //
+    // `HarnessConfig::default()` has already read the environment into
+    // `sandbox_root`, which is where the db lives unless `--db` says otherwise -
+    // so this is the right place: before the server, the tray, the updater or any
+    // engine work, and in a directory that already exists rather than `"."`.
+    //
+    // A panic used to leave nothing but a dead process. Dumps now land beside the
+    // db as `debug_[timestamp].txt`, carrying the panic, the stack, and the ring
+    // of what the harness was doing.
+    let crash_dir = deepseek_harness_rs::crash_report::install(&config.sandbox_root.clone());
     let mut mode = std::env::var("HARNESS_MODE").unwrap_or_else(|_| "standalone".to_string());
     // The tray flag. Default ON for this binary: the tray is how an operator
     // reaches `Open the admin console` without a terminal, and the headless
