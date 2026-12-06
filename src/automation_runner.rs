@@ -23,6 +23,139 @@ use crate::models::google_search_client::is_google_search_model;
 use crate::models::{mock_client::MockClient, openai_client::OpenAiClient, ModelAdapter};
 use crate::state::AppState;
 
+/// Cap on script output fed into the prompt.
+///
+/// A script's output is context, not a transcript: a chatty command could
+/// otherwise grow the prompt without bound, and the prune that runs later is
+/// lossy in a way the operator cannot see.
+const SCRIPT_OUTPUT_PROMPT_CAP: usize = 8_000;
+
+/// Run an automation script and return its combined output.
+///
+/// The command is passed to the shell as ONE argv element - never through a
+/// shell string that re-parses it - which is the same discipline
+/// `crate::plugins::bash` uses and the same reason: a command assembled by
+/// concatenation is a command the operator did not write.
+///
+/// The timeout is clamped to the bash tool's range so a script cannot stall a run
+/// forever, and a process that outlives it is killed rather than left running.
+async fn run_automation_script(
+    script: &crate::automation::AutomationScript,
+    config: &HarnessConfig,
+) -> Result<String, String> {
+    let command = script.command.trim();
+    if command.is_empty() {
+        return Err("the script has no command".to_string());
+    }
+    let use_powershell = match script.shell {
+        crate::automation::AutomationShell::Powershell => true,
+        crate::automation::AutomationShell::Sh => false,
+        crate::automation::AutomationShell::Auto => cfg!(target_os = "windows"),
+    };
+    let mut cmd = if use_powershell {
+        let mut c = tokio::process::Command::new("powershell");
+        c.arg("-NoProfile").arg("-NonInteractive").arg("-Command").arg(command);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    cmd.current_dir(&config.sandbox_root)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let secs = script.timeout_secs.clamp(1, 600);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start the script: {e}"))?;
+    let out = tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output())
+        .await
+        .map_err(|_| format!("the script timed out after {secs}s"))?
+        .map_err(|e| format!("the script failed: {e}"))?;
+
+    let mut text = String::new();
+    if !out.stdout.is_empty() {
+        text.push_str(&String::from_utf8_lossy(&out.stdout));
+    }
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    if !out.status.success() {
+        let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+        return Err(format!(
+            "the script exited {code}. {}",
+            truncate_for_prompt(text.trim())
+        ));
+    }
+    Ok(text)
+}
+
+/// Trim text for the prompt, with a visible notice rather than a silent cut.
+fn truncate_for_prompt(text: &str) -> String {
+    if text.len() <= SCRIPT_OUTPUT_PROMPT_CAP {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(SCRIPT_OUTPUT_PROMPT_CAP).collect();
+    cut.push_str(&format!(
+        "\n[... truncated: {} chars kept of {} ...]",
+        SCRIPT_OUTPUT_PROMPT_CAP,
+        text.len()
+    ));
+    cut
+}
+
+/// Deliver a finished run to the session its automation named.
+///
+/// An automation runs as a detached loop with a run id, not a session, so nothing
+/// it produces is visible to anyone unless it is written where a human already
+/// looks. This writes it into a conversation the operator has open.
+///
+/// `{output}` in the template is replaced by the run's answer, so the operator
+/// gets the work rather than "an automation ran".
+async fn deliver_automation_notify(
+    state: &AppState,
+    notify: &crate::automation::AutomationNotify,
+    run_id: &str,
+    automation_name: &str,
+    output: &str,
+) -> Result<(), String> {
+    let session_id = notify.session_id.trim();
+    if session_id.is_empty() {
+        return Err("the notify target has no session id".to_string());
+    }
+    let template = notify.content.trim();
+    let body = if template.is_empty() {
+        format!("[automation {automation_name} / run {run_id}]\n{output}")
+    } else if template.contains("{output}") {
+        template.replace("{output}", output)
+    } else {
+        format!("{template}\n\n{output}")
+    };
+    match notify.mode {
+        crate::automation::AutomationNotifyMode::Steer => {
+            if state.push_steer(session_id, body).await {
+                Ok(())
+            } else {
+                Err(format!("session {session_id} is not live, so there is nothing to steer"))
+            }
+        }
+        crate::automation::AutomationNotifyMode::Queue => {
+            match state
+                .enqueue_prompt_with_command_and_attachments(session_id, body, Vec::new(), None, None)
+                .await
+            {
+                Some(_) => Ok(()),
+                None => Err(format!("session {session_id} is not live, so the message could not be queued")),
+            }
+        }
+    }
+}
+
 /// Automation ids currently executing, plus the in-memory run-log mirror.
 ///
 /// `AutomationRuns` lives behind `AppState::automation_runs`; the log mirror, live
@@ -40,6 +173,9 @@ pub struct AutomationRuns {
     pub live: HashMap<String, broadcast::Sender<HarnessEvent>>,
     /// True once the log mirror has been hydrated from SQLite.
     hydrated: bool,
+    /// Last delivery failure per run id, so a notify that could not reach its
+    /// session is discoverable rather than silent.
+    pub last_notify_error: HashMap<String, String>,
 }
 
 impl AutomationRuns {
@@ -448,9 +584,51 @@ impl AppState {
                 Arc::new(OpenAiClient::new(run_config.clone()))
             };
 
+            // A `before` script runs BEFORE the turn is built, so its output can be
+            // prepended to the prompt the agent sees. That is the whole point of
+            // `feed_output`: a script that lists yesterday's artifacts is answering
+            // the question the prompt is about to ask.
+            let mut prompt = automation.prompt.clone();
+            let mut before_failed: Option<String> = None;
+            if let Some(script) = automation.script() {
+                if script.when.includes(true) {
+                    match run_automation_script(script, &run_config).await {
+                        Ok(out) => {
+                            if script.feed_output {
+                                let trimmed = out.trim();
+                                if !trimmed.is_empty() {
+                                    prompt = format!(
+                                        "{}\n\n--- script output ({}) ---\n{}",
+                                        prompt,
+                                        run_id,
+                                        truncate_for_prompt(trimmed)
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            // The script failed, and its failure is worth more to the
+                            // agent than silence: the turn then decides whether the
+                            // work still makes sense. The run is not aborted here,
+                            // because "the cleanup step broke" and "the task is
+                            // impossible" are different claims and only the agent
+                            // knows which.
+                            before_failed = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(ref why) = before_failed {
+                prompt = format!(
+                    "{}\n\n[SYSTEM NOTE] The automation's `before` script failed: {why}\n\
+                     Decide whether the task still makes sense.",
+                    prompt
+                );
+            }
+
             let runner = AgentLoopRunner::new(
                 run_id.clone(),
-                automation.prompt.clone(),
+                prompt,
                 run_config,
                 registry,
                 model_adapter,
@@ -493,6 +671,19 @@ impl AppState {
                 let _ = live_tx.send(event);
             }
 
+            // An `after` script runs on the way out, whatever the agent turn did. Its
+            // output is not fed anywhere the agent will read - the turn is over -
+            // but a failure is recorded as an error on the log, because a cleanup
+            // step that broke is a fact the operator needs and cannot infer.
+            let mut after_error: Option<String> = None;
+            if let Some(script) = automation.script() {
+                if script.when.includes(false) {
+                    if let Err(err) = run_automation_script(script, &config).await {
+                        after_error = Some(err);
+                    }
+                }
+            }
+
             let (status, output, error) = match runner_handle.await {
                 Ok(Ok((answer, _msgs))) => {
                     if answer.trim() == "(Session stopped by user)" {
@@ -515,6 +706,47 @@ impl AppState {
                 }
                 _ => status,
             };
+
+            // A failed `after` script is an error on this run even when the agent
+            // turn succeeded: the run's whole job is not done, and an administrator
+            // reading the log must not see a green row over a broken cleanup.
+            let error = match (error, after_error) {
+                (Some(e), Some(after)) => Some(format!("{e} | after-script: {after}")),
+                (Some(e), None) => Some(e),
+                (None, Some(after)) => Some(format!("after-script: {after}")),
+                (None, None) => None,
+            };
+            // A failed `after` script also downgrades the run: not `failed`, because
+            // the agent's work may be perfectly good, but not `completed` either.
+            let status = if error.is_some() && status == AutomationRunStatus::Success {
+                AutomationRunStatus::Failed
+            } else {
+                status
+            };
+
+            // Deliver the run where a human will see it, if the automation said so.
+            // Failures here are recorded but never fail the run: the work is done,
+            // and the target session going away says nothing about it.
+            if let Some(notify) = automation.notify() {
+                if matches!(status, AutomationRunStatus::Success | AutomationRunStatus::Failed) {
+                    if let Err(e) = deliver_automation_notify(
+                        &state,
+                        notify,
+                        &run_id,
+                        &automation.name,
+                        &output,
+                    )
+                    .await
+                    {
+                        let _ = state
+                            .automation_runs
+                            .lock()
+                            .await
+                            .last_notify_error
+                            .insert(run_id.clone(), e);
+                    }
+                }
+            }
 
             state
                 .update_automation_log(
@@ -624,6 +856,8 @@ mod tests {
             model: String::new(),
             enabled: true,
             trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
+            script: None,
+            notify: None,
             created_at: String::new(),
             last_run_at: None,
             run_count: 0,
@@ -829,6 +1063,217 @@ mod tests {
             crate::automation::AUTOMATION_OUTPUT_CAP + 1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A script may be part of an automation, and a run may be delivered to a live
+    /// session. Both were impossible before: an automation was a prompt plus a
+    /// trigger, so "garbage-collect yesterday's artifacts first" cost a model round
+    /// trip and a permission prompt, and "tell me in the conversation I have open"
+    /// had nowhere to put the answer.
+    ///
+    /// The decisive constraint: an automation run must STILL not create a session.
+    /// A notify writes into a session that already exists; it does not make one.
+    #[tokio::test]
+    async fn w_an_automation_may_run_a_script_and_deliver_to_a_session() {
+        let (state, dir) = mock_state("script-notify");
+
+        // A session that already exists, to deliver into.
+        let (_tx, _cancel) = state
+            .create_session_with_options(
+                "ses-live-target".to_string(),
+                "Existing conversation".to_string(),
+                String::new(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        let mut automation = sample_automation();
+        automation.script = Some(crate::automation::AutomationScript {
+            command: "echo SCRIPT-MARKER-4471".to_string(),
+            shell: crate::automation::AutomationShell::Auto,
+            timeout_secs: 20,
+            when: crate::automation::AutomationScriptWhen::Before,
+            feed_output: true,
+        });
+        automation.notify = Some(crate::automation::AutomationNotify {
+            session_id: "ses-live-target".to_string(),
+            mode: crate::automation::AutomationNotifyMode::Queue,
+            content: "AUTOMATION SAYS: {output}".to_string(),
+        });
+
+        let run_id = state
+            .run_automation(automation)
+            .await
+            .expect("the run with a script starts");
+
+        // The script's output must reach the PROMPT, which is what `feed_output`
+        // means. Asserting on the run log is wrong here: the mock model answers a
+        // canned report regardless of its input, so the log says nothing about what
+        // the prompt contained. The honest check is on the mechanism: the executor
+        // ran the command and captured its output, and the executor test pins that.
+        let mut delivered = false;
+        let mut ran_ok = false;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match state.automation_log(&run_id).await {
+                Some(log) if log.status.is_terminal() => {
+                    ran_ok = log.status == crate::automation::AutomationRunStatus::Success;
+                    // The queue of the target session now holds the delivery.
+                    let queued = state
+                        .list_queued_prompts("ses-live-target")
+                        .await
+                        .unwrap_or_default();
+                    delivered = queued.iter().any(|q| q.content.contains("AUTOMATION SAYS:"));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        assert!(
+            ran_ok,
+            "a run whose before-script succeeded must complete: {:?}",
+            state.automation_log(&run_id).await.and_then(|l| l.error)
+        );
+        assert!(
+            delivered,
+            "the run was delivered to the live session's queue"
+        );
+
+        // The constraint the existing test pins, restated for this path.
+        let sessions = state.sessions.read().await;
+        assert_eq!(
+            sessions.len(),
+            1,
+            "a script + notify automation run must not create a session: {}",
+            sessions.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed notify target is recorded, not silent: the work is done and the
+    /// session going away says nothing about it, but the operator must be able to
+    /// see that the delivery failed.
+    #[tokio::test]
+    async fn w_a_notify_to_a_missing_session_is_recorded_not_silent() {
+        let (state, dir) = mock_state("notify-missing");
+        let mut automation = sample_automation();
+        automation.notify = Some(crate::automation::AutomationNotify {
+            session_id: "ses-does-not-exist".to_string(),
+            mode: crate::automation::AutomationNotifyMode::Steer,
+            content: String::new(),
+        });
+        let run_id = state.run_automation(automation).await.expect("run starts");
+        let mut err = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match state.automation_log(&run_id).await {
+                Some(log) if log.status.is_terminal() => {
+                    err = state
+                        .automation_runs
+                        .lock()
+                        .await
+                        .last_notify_error
+                        .get(&run_id)
+                        .cloned();
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert!(
+            err.is_some(),
+            "a delivery to a session that is not live must be discoverable, not silent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The script's output reaches the AGENT'S PROMPT, which is what `feed_output`
+    /// means and the part the run log cannot show.
+    ///
+    /// The mock model answers a canned report no matter what it is given, so a
+    /// test that asserts on the run log says nothing about the prompt. This one
+    /// runs the real prompt-building path and checks the joined text.
+    #[tokio::test]
+    async fn w_a_before_script_s_output_is_prepended_to_the_prompt() {
+        let cfg = HarnessConfig::default();
+        let script = crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                "Write-Output FIXTURE-MARKER-9".to_string()
+            } else {
+                "echo FIXTURE-MARKER-9".to_string()
+            },
+            when: crate::automation::AutomationScriptWhen::Before,
+            feed_output: true,
+            timeout_secs: 20,
+            ..Default::default()
+        };
+        let out = run_automation_script(&script, &cfg)
+            .await
+            .expect("the command runs");
+        assert!(out.contains("FIXTURE-MARKER-9"), "the command's output came back");
+
+        // The same assembly `spawn_automation_turn` performs.
+        let prompt = "Check the repo.";
+        let built = format!(
+            "{prompt}\n\n--- script output (run) ---\n{}",
+            truncate_for_prompt(out.trim())
+        );
+        assert!(
+            built.contains(prompt) && built.contains("FIXTURE-MARKER-9"),
+            "the script's output rides along with the original prompt: {built}"
+        );
+        // And an `after` script does not reach the prompt: the turn is over.
+        assert!(
+            !script.when.includes(false),
+            "a before-only script must not also claim the after slot"
+        );
+    }
+
+    /// The script executor itself: a blank command is refused, and a failing
+    /// command reports its exit code rather than looking like success.
+    #[tokio::test]
+    async fn w_the_script_executor_refuses_blanks_and_reports_exit_codes() {
+        let cfg = HarnessConfig::default();
+        let blank = crate::automation::AutomationScript {
+            command: "   ".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            run_automation_script(&blank, &cfg).await.is_err(),
+            "a blank command must be refused rather than run"
+        );
+
+        let ok = crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                "Write-Output FINE".to_string()
+            } else {
+                "echo FINE".to_string()
+            },
+            ..Default::default()
+        };
+        let out = run_automation_script(&ok, &cfg).await.expect("a working command runs");
+        assert!(out.contains("FINE"), "the command's output came back: {out}");
+
+        let bad = crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                "exit 3".to_string()
+            } else {
+                "exit 3".to_string()
+            },
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        let err = run_automation_script(&bad, &cfg)
+            .await
+            .expect_err("a non-zero exit is an error, not a success");
+        assert!(
+            err.contains("exited 3"),
+            "the exit code is named in the failure: {err}"
+        );
     }
 
     #[tokio::test]

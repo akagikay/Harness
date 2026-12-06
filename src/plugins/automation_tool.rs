@@ -12,6 +12,99 @@ use crate::automation::{Automation, AutomationTrigger};
 
 pub struct ManageAutomationsPlugin;
 
+/// Read a script out of a `manage_automations` create/edit payload.
+///
+/// `None` when there is no script, when its command is blank, or when the shape
+/// is malformed - a malformed script is refused rather than half-built, because a
+/// half-built script runs something other than what was asked for.
+fn parse_script(args: &Value) -> Option<crate::automation::AutomationScript> {
+    let raw = args.get("script")?;
+    if raw.is_null() {
+        return None;
+    }
+    let command = raw
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| raw.as_str().unwrap_or_default())
+        .trim()
+        .to_string();
+    if command.is_empty() {
+        return None;
+    }
+    let shell = match raw
+        .get("shell")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "powershell" | "powershell.exe" | "windows" => crate::automation::AutomationShell::Powershell,
+        "sh" | "bash" | "posix" => crate::automation::AutomationShell::Sh,
+        _ => crate::automation::AutomationShell::Auto,
+    };
+    let when = match raw
+        .get("when")
+        .and_then(|v| v.as_str())
+        .unwrap_or("before")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "after" => crate::automation::AutomationScriptWhen::After,
+        "both" => crate::automation::AutomationScriptWhen::Both,
+        _ => crate::automation::AutomationScriptWhen::Before,
+    };
+    let timeout_secs = raw.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(60);
+    let feed_output = raw.get("feed_output").and_then(|v| v.as_bool()).unwrap_or(true);
+    Some(crate::automation::AutomationScript {
+        command,
+        shell,
+        when,
+        timeout_secs: timeout_secs.clamp(1, 600),
+        feed_output,
+    })
+}
+
+/// Read a notify target out of the same payload. `None` when absent or blank.
+fn parse_notify(args: &Value) -> Option<crate::automation::AutomationNotify> {
+    let raw = args.get("notify")?;
+    if raw.is_null() {
+        return None;
+    }
+    let session_id = raw
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if session_id.is_empty() {
+        return None;
+    }
+    let mode = match raw
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("queue")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "steer" => crate::automation::AutomationNotifyMode::Steer,
+        _ => crate::automation::AutomationNotifyMode::Queue,
+    };
+    let content = raw
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(crate::automation::AutomationNotify {
+        session_id,
+        mode,
+        content,
+    })
+}
+
 fn parse_trigger(args: &Value) -> AutomationTrigger {
     let kind = args
         .get("trigger")
@@ -269,6 +362,8 @@ impl ToolPlugin for ManageAutomationsPlugin {
                         .to_string(),
                     enabled: true,
                     trigger: parse_trigger(&args),
+                    script: parse_script(&args),
+                    notify: parse_notify(&args),
                     created_at: chrono::Local::now().to_rfc3339(),
                     last_run_at: None,
                     run_count: 0,

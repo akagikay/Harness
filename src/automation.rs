@@ -386,6 +386,112 @@ impl AutomationEdit {
     }
 }
 
+/// A shell command an automation runs around its agent turn.
+///
+/// The prompt turns into agent work; a script is ordinary shell work, which is a
+/// different job. Garbage-collecting yesterday's artifacts, checking a URL, or
+/// rotating a file should not cost a model call, and before this existed the only
+/// way to do it was to ask the agent to run `bash` - a model round trip plus a
+/// permission prompt for something a shell did perfectly well without thinking.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AutomationScript {
+    /// The command itself. Trimmed on use; never shell-interpreted here.
+    #[serde(default)]
+    pub command: String,
+    /// Where it runs. Powershell on Windows, sh on Unix - the same shell
+    /// `bash` uses, because there is no second shell to learn.
+    #[serde(default)]
+    pub shell: AutomationShell,
+    /// Seconds. Clamped to the bash tool's range so a script cannot stall a run.
+    #[serde(default)]
+    pub timeout_secs: u64,
+    /// When it runs.
+    #[serde(default)]
+    pub when: AutomationScriptWhen,
+    /// Feed the command's output into the agent's prompt as context.
+    ///
+    /// Default true: a `before` script that prints the artifacts list is saying
+    /// something the agent needs, which is usually why it was written. An `after`
+    /// script whose output nobody will read runs just as well with this off.
+    #[serde(default = "default_true")]
+    pub feed_output: bool,
+}
+
+/// Which shell a script runs in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationShell {
+    #[default]
+    Auto,
+    Powershell,
+    Sh,
+}
+
+/// When a script runs relative to the agent turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationScriptWhen {
+    #[default]
+    Before,
+    After,
+    Both,
+}
+
+impl AutomationScriptWhen {
+    /// Whether the script runs at the given point.
+    pub fn includes(&self, before: bool) -> bool {
+        matches!(
+            (self, before),
+            (AutomationScriptWhen::Before, true)
+                | (AutomationScriptWhen::After, false)
+                | (AutomationScriptWhen::Both, _)
+        )
+    }
+}
+
+/// Where an automation delivers its own result when it finishes.
+///
+/// An automation runs as a detached agent loop with a run id, not a session, so
+/// nothing it produces is visible to anyone unless it is written somewhere a
+/// human looks. A `notify` is that somewhere: a running conversation the operator
+/// already has open. Without it, an automation's output exists only in a log row
+/// capped at 4000 characters and a ring buffer capped at 200.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AutomationNotify {
+    /// The session to deliver to. Must be a live session id.
+    #[serde(default)]
+    pub session_id: String,
+    /// `queue` appends as the next prompt; `steer` redirects the turn in flight.
+    #[serde(default)]
+    pub mode: AutomationNotifyMode,
+    /// What to deliver. `{output}` is replaced by the run's output.
+    #[serde(default)]
+    pub content: String,
+}
+
+/// How a notification reaches its session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationNotifyMode {
+    #[default]
+    Queue,
+    Steer,
+}
+
+impl Automation {
+    /// The script to run, if this automation has one and its command is not blank.
+    pub fn script(&self) -> Option<&AutomationScript> {
+        self.script.as_ref().filter(|s| !s.command.trim().is_empty())
+    }
+
+    /// The notify target, if this automation has one and its session is not blank.
+    pub fn notify(&self) -> Option<&AutomationNotify> {
+        self.notify
+            .as_ref()
+            .filter(|n| !n.session_id.trim().is_empty())
+    }
+}
+
 /// A saved automation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Automation {
@@ -408,6 +514,12 @@ pub struct Automation {
     pub enabled: bool,
     #[serde(default)]
     pub trigger: AutomationTrigger,
+    /// A shell command run around the agent turn. `None` = no script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<AutomationScript>,
+    /// Where the finished run is delivered. `None` = nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<AutomationNotify>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -716,6 +828,8 @@ mod tests {
             enabled: true,
             trigger: AutomationTrigger::Interval { every_secs: 600 },
             created_at: String::new(),
+            script: None,
+            notify: None,
             last_run_at: None,
             run_count: 0,
             last_status: String::new(),
@@ -745,6 +859,8 @@ mod tests {
             enabled: true,
             trigger: AutomationTrigger::Manual,
             created_at: String::new(),
+            script: None,
+            notify: None,
             last_run_at: None,
             run_count: 0,
             last_status: String::new(),
@@ -767,6 +883,8 @@ mod tests {
             enabled: true,
             trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
             created_at: String::new(),
+            script: None,
+            notify: None,
             last_run_at: None,
             run_count: 0,
             last_status: String::new(),
@@ -792,6 +910,8 @@ mod tests {
             model: String::new(),
             enabled: true,
             trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
+            script: None,
+            notify: None,
             created_at: "2026-01-01T00:00:00+00:00".into(),
             last_run_at: None,
             run_count: 0,
