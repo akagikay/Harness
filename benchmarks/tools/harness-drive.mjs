@@ -3,6 +3,21 @@
 //   node bench.mjs --client harness   --only he-0
 //   node bench.mjs --client opencode  --only he-0
 //   node bench.mjs --client both               # the full A/B
+//   node bench.mjs --client both --no-serialize # (see "--serialize" below)
+//
+// --serialize is ON by default: only one runner at a time, across PROCESSES.
+// The endpoint enforces a concurrency limit of 3 on the key - an observed
+// failure is `429 {"error":{"message":"API key concurrent request limit
+// exceeded (limit=3, usage=3)"}}`, which shows up in a run's history.json as
+// `Warning: Transient model stream error` - and two runners side by side spend
+// that budget on each other: both crawl, both start failing steps for reasons
+// that have nothing to do with what is being measured, and the numbers look
+// like a product regression when they are a queueing artefact. They also delete
+// each other's artifacts, because a run directory is rm -rf'd before it is
+// written. A second invocation therefore WAITS for the lock
+// (target/bench/bench-run.lock, held by name and pid) and, if it cannot wait,
+// fails naming the holder - it never silently runs alongside. Use
+// --lock-timeout <seconds> to bound the wait (0, the default, waits forever).
 //
 // Both clients get BYTE-IDENTICAL workspace contents (from fixtures.json, which
 // was generated from a seeded PRNG), the same model, and the same prompt. Only
@@ -17,6 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { ROOT, BENCH, CACHE, PY, OPENCODE, RUNS } from "../paths.mjs";
+import { acquire, releaseOnExit } from "./runlock.mjs";
 
 const TASKS = JSON.parse(fs.readFileSync(path.join(BENCH, "tasks.json"), "utf8"));
 const FIX = JSON.parse(fs.readFileSync(path.join(BENCH, "fixtures.json"), "utf8"));
@@ -52,8 +68,15 @@ function arg(name, dflt) {
   const i = argv.indexOf("--" + name);
   return i >= 0 ? argv[i + 1] : dflt;
 }
+const has = (f) => argv.includes("--" + f);
 const CLIENT = arg("client", "both");
 const ONLY = argv.includes("--only") ? argv.slice(argv.indexOf("--only") + 1).filter((a) => !a.startsWith("--")) : null;
+// Serialisation: on unless overruled. 0 = wait for the holder indefinitely
+// rather than give up mid-wait; a bounded wait that expires fails with a message
+// naming the holder, never by starting anyway.
+const SERIALIZE = !has("no-serialize");
+const LOCK_TIMEOUT_MS = Math.max(0, Number(arg("lock-timeout", 0)) * 1000);
+const LOCK_PATH = path.join(CACHE, "bench-run.lock");
 
 // ------------------------------------------------------------------ helpers --
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -420,6 +443,30 @@ function grade(task, runDir, res, wsDir) {
 const TASKDIR = path.join(BENCH, "tasks");
 fs.mkdirSync(TASKDIR, { recursive: true });
 for (const t of TASKS) fs.writeFileSync(path.join(TASKDIR, t.id + ".json"), JSON.stringify(t), "utf8");
+
+// Take the run lock BEFORE the first task, and hold it for the whole run: the
+// concurrency limit is on the key, so a run that released it between tasks would
+// still let a second invocation start inside the gap.
+let lock = null;
+if (SERIALIZE) {
+  try {
+    lock = await acquire({
+      path: LOCK_PATH,
+      timeoutMs: LOCK_TIMEOUT_MS,
+      label: "harness-drive.mjs",
+    });
+  } catch (e) {
+    console.error("harness-drive: " + e.message);
+    process.exit(3);
+  }
+  releaseOnExit(lock);
+  console.log("serialize: holding " + LOCK_PATH + " (pid " + process.pid + "), waiting for nothing");
+} else {
+  console.error(
+    "harness-drive: --no-serialize given. If another runner is active, both will spend the " +
+      "key's concurrency limit of 3 on each other and both will delete each other's run directories."
+  );
+}
 
 const toRun = ONLY ? TASKS.filter((t) => ONLY.includes(t.id)) : TASKS;
 const clients = CLIENT === "both" ? ["harness", "opencode"] : [CLIENT];

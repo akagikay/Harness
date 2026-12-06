@@ -1,0 +1,5323 @@
+[
+ {
+  "id": "sk-pos-code-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please code",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please code",
+   "expect_skill": [
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the code skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the code skill on this",
+   "expect_skill": [
+    "skill-authoring",
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"skill-authoring\",\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and fix",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and fix",
+   "expect_skill": [
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the code procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the code procedure for me",
+   "expect_skill": [
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the code skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the code skill on this",
+   "expect_skill": [
+    "skill-authoring",
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"skill-authoring\",\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and edit",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and edit",
+   "expect_skill": [
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the code procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the code procedure for me",
+   "expect_skill": [
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and use the code skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and use the code skill on this",
+   "expect_skill": [
+    "skill-authoring",
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"skill-authoring\",\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-code-8",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and code",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and code",
+   "expect_skill": [
+    "code"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"code\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please codebase analysis",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please codebase analysis",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the codebase analysis skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the codebase analysis skill on this",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to analysis in the current workspace",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to analysis in the current workspace",
+   "expect_skill": [
+    "codebase-analysis",
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\",\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and understand",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and understand",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the codebase analysis procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the codebase analysis procedure for me",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the codebase analysis skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the codebase analysis skill on this",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the codebase analysis procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the codebase analysis procedure for me",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and use the codebase analysis skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and use the codebase analysis skill on this",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-codebase-analysis-8",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the codebase analysis procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the codebase analysis procedure for me",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please reviewer",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please reviewer",
+   "expect_skill": [
+    "reviewer",
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\",\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the reviewer skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the reviewer skill on this",
+   "expect_skill": [
+    "reviewer",
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\",\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and critique",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and critique",
+   "expect_skill": [
+    "reviewer"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the reviewer procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the reviewer procedure for me",
+   "expect_skill": [
+    "reviewer",
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\",\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me diff",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me diff",
+   "expect_skill": [
+    "reviewer"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the reviewer skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the reviewer skill on this",
+   "expect_skill": [
+    "reviewer",
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\",\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and findings",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and findings",
+   "expect_skill": [
+    "reviewer"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the reviewer procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the reviewer procedure for me",
+   "expect_skill": [
+    "reviewer",
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\",\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-reviewer-8",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and use the reviewer skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and use the reviewer skill on this",
+   "expect_skill": [
+    "reviewer",
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\",\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please web research",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please web research",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the web research skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the web research skill on this",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and citation",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and citation",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the web research procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the web research procedure for me",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me search",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me search",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the web research skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the web research skill on this",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the web research procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the web research procedure for me",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and use the web research skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and use the web research skill on this",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-research-8",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and web research",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and web research",
+   "expect_skill": [
+    "web-research"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-research\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please browser ui audit",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please browser ui audit",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the browser ui audit skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the browser ui audit skill on this",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and browser_ui",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and browser_ui",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the browser ui audit procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the browser ui audit procedure for me",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the browser ui audit skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the browser ui audit skill on this",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the browser ui audit procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the browser ui audit procedure for me",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and use the browser ui audit skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and use the browser ui audit skill on this",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-browser-ui-audit-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the browser ui audit procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the browser ui audit procedure for me",
+   "expect_skill": [
+    "browser-ui-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"browser-ui-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please swarm review",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please swarm review",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the swarm review skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the swarm review skill on this",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to parallel review in the current workspace",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to parallel review in the current workspace",
+   "expect_skill": [
+    "swarm-review",
+    "reviewer"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\",\"reviewer\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and multi-agent",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and multi-agent",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the swarm review procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the swarm review procedure for me",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the swarm review skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the swarm review skill on this",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and multiple perspectives",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and multiple perspectives",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-swarm-review-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the swarm review procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the swarm review procedure for me",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please orchestrator",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please orchestrator",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and delegate",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and delegate",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the orchestrator procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the orchestrator procedure for me",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the orchestrator procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the orchestrator procedure for me",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to orchestrator",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to orchestrator",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and delegate",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and delegate",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the orchestrator procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the orchestrator procedure for me",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-orchestrator-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to run through the orchestrator procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to run through the orchestrator procedure for me",
+   "expect_skill": [
+    "orchestrator"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"orchestrator\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please workspace audit",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please workspace audit",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the workspace audit skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the workspace audit skill on this",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to health in the current workspace",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to health in the current workspace",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the workspace audit procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the workspace audit procedure for me",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the workspace audit skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the workspace audit skill on this",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: environment in the current workspace",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: environment in the current workspace",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the workspace audit procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the workspace audit procedure for me",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-workspace-audit-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you resources, and tell me what you changed",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you resources, and tell me what you changed",
+   "expect_skill": [
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please visual delivery",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please visual delivery",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the visual delivery skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the visual delivery skill on this",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the visual delivery procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the visual delivery procedure for me",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the visual delivery skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the visual delivery skill on this",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and visualize",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and visualize",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the visual delivery procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the visual delivery procedure for me",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and use the visual delivery skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and use the visual delivery skill on this",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-visual-delivery-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the visual delivery procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the visual delivery procedure for me",
+   "expect_skill": [
+    "visual-delivery"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"visual-delivery\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please sql tuning",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please sql tuning",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the sql tuning skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the sql tuning skill on this",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to query in the current workspace",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to query in the current workspace",
+   "expect_skill": [
+    "sql-tuning",
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\",\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and database",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and database",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the sql tuning procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the sql tuning procedure for me",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the sql tuning skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the sql tuning skill on this",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and query plan",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and query plan",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-sql-tuning-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the sql tuning procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the sql tuning procedure for me",
+   "expect_skill": [
+    "sql-tuning"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"sql-tuning\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please benchmark loop",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please benchmark loop",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the benchmark loop skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the benchmark loop skill on this",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the benchmark loop procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the benchmark loop procedure for me",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the benchmark loop skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the benchmark loop skill on this",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: regression guard in the current workspace",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: regression guard in the current workspace",
+   "expect_skill": [
+    "workspace-audit",
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"workspace-audit\",\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the benchmark loop procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the benchmark loop procedure for me",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you isolate the change, and tell me what you changed",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you isolate the change, and tell me what you changed",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-benchmark-loop-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to memory usage",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to memory usage",
+   "expect_skill": [
+    "benchmark-loop"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please web ui perf",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please web ui perf",
+   "expect_skill": [
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you use the web ui perf skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you use the web ui perf skill on this",
+   "expect_skill": [
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the web ui perf procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the web ui perf procedure for me",
+   "expect_skill": [
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "request count, and tell me what you changed",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "request count, and tell me what you changed",
+   "expect_skill": [
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick one: use the web ui perf skill on this",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick one: use the web ui perf skill on this",
+   "expect_skill": [
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and resource usage",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and resource usage",
+   "expect_skill": [
+    "web-ui-perf",
+    "workspace-audit"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\",\"workspace-audit\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the web ui perf procedure for me",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the web ui perf procedure for me",
+   "expect_skill": [
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-pos-web-ui-perf-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you cpu usage, and tell me what you changed",
+  "files": {},
+  "scenario_class": "positive",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you cpu usage, and tell me what you changed",
+   "expect_skill": [
+    "benchmark-loop",
+    "web-ui-perf"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"benchmark-loop\",\"web-ui-perf\"]"
+  }
+ },
+ {
+  "id": "sk-dis-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the thing the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the thing the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the file the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the file the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please this change this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please this change this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please that part that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please that part that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the setup the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the setup the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the thing the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the thing the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the file the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the file the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the this change this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the this change this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-8",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the that part that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the that part that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-9",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the setup the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the setup the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-10",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the thing the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the thing the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-11",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the file the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the file the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-12",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the this change this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the this change this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-13",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the that part that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the that part that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-14",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the setup the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the setup the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-15",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the the thing the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the the thing the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-16",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the the file the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the the file the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-17",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the this change this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the this change this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-18",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the that part that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the that part that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-19",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the the setup the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the the setup the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-20",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-21",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-22",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-23",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-24",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-25",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please and so on",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please and so on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-26",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-27",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-28",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-29",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-30",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-31",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the and so on procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the and so on procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-32",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-33",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-34",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-35",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-36",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-37",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the and so on procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the and so on procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-38",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and the thing the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and the thing the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-39",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and the file the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and the file the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-40",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and this change this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and this change this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-41",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and that part that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and that part that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-42",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "read this file and the setup the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "read this file and the setup the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-43",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the thing ui the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the thing ui the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-44",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the file ui the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the file ui the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-45",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please this change ui this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please this change ui this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-46",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please that part ui that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please that part ui that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-47",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please the setup ui the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please the setup ui the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-48",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-49",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-50",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-51",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-52",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-53",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go ahead and read this file and and so on",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go ahead and read this file and and so on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-54",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the thing ui the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the thing ui the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-55",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the file ui the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the file ui the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-56",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the this change ui this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the this change ui this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-57",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the that part ui that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the that part ui that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-58",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we should run through the the setup ui the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we should run through the the setup ui the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-59",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the thing ui the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the thing ui the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-60",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the file ui the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the file ui the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-61",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the this change ui this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the this change ui this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-62",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the that part ui that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the that part ui that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-63",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "please run through the the setup ui the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "please run through the the setup ui the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-64",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to the thing the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to the thing the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-65",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to the file the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to the file the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-66",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to this change this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to this change this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-67",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to that part that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to that part that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-68",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to the setup the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to the setup the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-69",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to the thing in the current the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to the thing in the current the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-70",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to the file in the current the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to the file in the current the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-71",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to this change in the current this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to this change in the current this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-72",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to that part in the current that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to that part in the current that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-73",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I need you to the setup in the current the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i need you to the setup in the current the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-74",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: the thing in the current the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: the thing in the current the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-75",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: the file in the current the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: the file in the current the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-76",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: this change in the current this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: this change in the current this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-77",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: that part in the current that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: that part in the current that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-78",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "before we ship: the setup in the current the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "before we ship: the setup in the current the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-79",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and the thing",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and the thing",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-80",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and the file",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and the file",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-81",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and this change",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and this change",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-82",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and that part",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and that part",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-83",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and the setup",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and the setup",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-84",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "one thing: read this file and and so on",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "one thing: read this file and and so on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-85",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the the thing ui the thing procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the the thing ui the thing procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-86",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the the file ui the file procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the the file ui the file procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-87",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the this change ui this change procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the this change ui this change procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-88",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the that part ui that part procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the that part ui that part procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-dis-89",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "help me run through the the setup ui the setup procedure for me",
+  "files": {},
+  "scenario_class": "distractor",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "help me run through the the setup ui the setup procedure for me",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-0",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "hi",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "hi",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-1",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "hello",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "hello",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-2",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "thanks",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "thanks",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-3",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "ok",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "ok",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-4",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "yes",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "yes",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-5",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "no",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "no",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-6",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "sounds good",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "sounds good",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-7",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "lgtm",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "lgtm",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-8",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "sure",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "sure",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-9",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "good morning",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "good morning",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-10",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "hey there",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "hey there",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-11",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "cool",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "cool",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-12",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "done?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "done?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-13",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "still there?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "still there?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-14",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "sorry, one sec",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "sorry, one sec",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-15",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "1",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "1",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-16",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "true",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "true",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-17",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "ping",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "ping",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-18",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "nope",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "nope",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-19",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "yep",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "yep",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-20",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "k",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "k",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-21",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "ty",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "ty",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-22",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "np",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "np",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-23",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "ah ok",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "ah ok",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-24",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "right",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "right",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-25",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "understood",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "understood",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-26",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "noted",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "noted",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-27",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "agreed",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "agreed",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-28",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "fine",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "fine",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-29",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "perfect",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "perfect",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-30",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "nice",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "nice",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-31",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "great",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "great",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-32",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "moving on",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "moving on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-33",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "next",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "next",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-34",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "stop",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "stop",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-35",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "continue",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "continue",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-36",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go on",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-37",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "carry on",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "carry on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-38",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "keep going",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "keep going",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-39",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "that is all",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "that is all",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-40",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "nothing else",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "nothing else",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-41",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "we are done",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "we are done",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-42",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "all set",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "all set",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-43",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "let us call it",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "let us call it",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-44",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "let's finish here",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "let's finish here",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-45",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I will take it from here",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i will take it from here",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-46",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "let me think about that",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "let me think about that",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-47",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "can you rephrase that?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "can you rephrase that?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-48",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "what did you mean by that?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "what did you mean by that?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-49",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "say that again?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "say that again?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-50",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "are you still working?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "are you still working?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-51",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "how long will this take?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "how long will this take?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-52",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "what is left to do?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "what is left to do?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-53",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "too long, shorter please",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "too long, shorter please",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-54",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "drop it",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "drop it",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-55",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "never mind",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "never mind",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-56",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "actually no",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "actually no",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-57",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "wait",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "wait",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-58",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "hold on",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "hold on",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-59",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "hmm",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "hmm",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-60",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "huh",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "huh",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-61",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "interesting",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "interesting",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-62",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I see",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i see",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-63",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "fair enough",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "fair enough",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-64",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "point taken",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "point taken",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-65",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "noted, thanks",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "noted, thanks",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-66",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "appreciated",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "appreciated",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-67",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "brilliant",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "brilliant",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-68",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "lovely",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "lovely",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-69",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "ok cool",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "ok cool",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-70",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "cool cool",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "cool cool",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-71",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "alright then",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "alright then",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-72",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "very well",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "very well",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-73",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "as you wish",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "as you wish",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-74",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "by all means",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "by all means",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-75",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "go for it",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "go for it",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-76",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "be my guest",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "be my guest",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-77",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "up to you",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "up to you",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-78",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "your call",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "your call",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-79",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "either way is fine",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "either way is fine",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-80",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "no preference",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "no preference",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-81",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "whatever you think",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "whatever you think",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-82",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "morning",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "morning",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-83",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "afternoon",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "afternoon",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-84",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "evening",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "evening",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-85",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "somebody there?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "somebody there?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-86",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "you about?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "you about?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-87",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "brb",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "brb",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-88",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "standby",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "standby",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-89",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "what time is it?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "what time is it?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-90",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "who is on call?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "who is on call?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-91",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "did the tests pass?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "did the tests pass?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-92",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "is the build green?",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "is the build green?",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-93",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "quick sanity check please",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "quick sanity check please",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-94",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "I lost my train of thought",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "i lost my train of thought",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-95",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "thanks for that",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "thanks for that",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-96",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "appreciate it",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "appreciate it",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-97",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "nice one",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "nice one",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-98",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "good catch",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "good catch",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-neg-99",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "well spotted",
+  "files": {},
+  "scenario_class": "negative",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": false,
+   "canonical_command": "well spotted",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-cmd-rsi",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/rsi",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "rsi",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-cmd-compact",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/compact",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "compact",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-cmd-review",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/review",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "review",
+   "expect_skill": [
+    "reviewer"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"reviewer\"]"
+  }
+ },
+ {
+  "id": "sk-cmd-plan",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/plan",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "plan",
+   "expect_skill": [
+    "codebase-analysis"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"codebase-analysis\"]"
+  }
+ },
+ {
+  "id": "sk-cmd-swarm",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/swarm",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "swarm",
+   "expect_skill": [
+    "swarm-review"
+   ],
+   "expect_none": false,
+   "router_answer": "[\"swarm-review\"]"
+  }
+ },
+ {
+  "id": "sk-cmd-diagnose",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/diagnose",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "diagnose",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-cmd-continue",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/continue",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "continue",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-cmd-goal",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/goal",
+  "files": {},
+  "scenario_class": "command",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "goal",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-alias-condense",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/condense",
+  "files": {},
+  "scenario_class": "alias",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "compact",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ },
+ {
+  "id": "sk-alias-debug",
+  "family": "skill",
+  "source": "generated: benchmarks/tools/gen-tasks-skill.mjs",
+  "budget_secs": 60,
+  "prompt": "/debug",
+  "files": {},
+  "scenario_class": "alias",
+  "grade": {
+   "kind": "skill_route",
+   "command_known": true,
+   "canonical_command": "diagnose",
+   "expect_skill": null,
+   "expect_none": true,
+   "router_answer": "[]"
+  }
+ }
+]
