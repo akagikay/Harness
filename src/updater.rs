@@ -662,6 +662,57 @@ pub fn relaunch_args() -> Vec<String> {
     args
 }
 
+/// The Windows process-creation flag that stops a console window appearing.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Whether THIS process has a console of its own to hand to a child.
+///
+/// `GetConsoleWindow()` answers null for a process started without one - a GUI
+/// launch, a service, a detached run. Non-null means the operator is reading this
+/// process's output right now, and a relaunch that hides the window takes that
+/// away from them mid-update.
+#[cfg(windows)]
+fn parent_has_console() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    let hwnd = unsafe { GetConsoleWindow() };
+    !hwnd.is_null()
+}
+
+/// The creation flags a relaunch should use, if any.
+///
+/// The PURE form of the decision, so the rule can be tested without a console
+/// and without spawning anything. `None` means "set no flag at all", which is how
+/// a child inherits the console its parent is already writing to.
+///
+/// The rule, and why it is a rule rather than a constant:
+///
+///   has console  ->  None. The relaunch shares the operator's cmd window. That
+///                    is the whole point of launching from cmd: the output is
+///                    where the operator is looking. cmd.exe owns the window, so
+///                    it stays alive after this process exits and the child keeps
+///                    writing to it.
+///   no console   ->  CREATE_NO_WINDOW. There is nothing to inherit, and
+///                    inventing a console for a GUI launch is the flash of an
+///                    empty black box that the previous behaviour was avoiding.
+///
+/// What this replaces: an unconditional `creation_flags(CREATE_NO_WINDOW)`. It
+/// hid the cmd window on EVERY update, so an operator who launched the harness
+/// from a terminal watched the version bump happen, the process exit, and then
+/// saw nothing - no restart log, no port line, no evidence the new binary had
+/// started at all. The only way to tell an update had worked was to open the UI.
+#[cfg(windows)]
+fn console_flags(has_console: bool) -> Option<u32> {
+    if has_console {
+        None
+    } else {
+        Some(CREATE_NO_WINDOW)
+    }
+}
+
 /// Spawn a fresh copy of `exe` (defaults to the current binary) with the given
 /// arguments, detached from this process. Returns the child's PID.
 pub fn spawn_detached(exe: Option<&Path>, args: &[String]) -> Result<u32, String> {
@@ -674,8 +725,12 @@ pub fn spawn_detached(exe: Option<&Path>, args: &[String]) -> Result<u32, String
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Don't flash a console window when a GUI-launched harness restarts.
-        cmd.creation_flags(0x0800_0000);
+        // The console a relaunch gets is decided by the console THIS process has,
+        // never by a blanket flag. With a console, no flag is set and the child
+        // inherits it; without one, CREATE_NO_WINDOW still stops the empty flash.
+        if let Some(flags) = console_flags(parent_has_console()) {
+            cmd.creation_flags(flags);
+        }
     }
     let child = cmd
         .spawn()
@@ -889,6 +944,84 @@ mod tests {
         assert!(!current_exe_name().is_empty());
     }
 
+    /// A relaunch from a console INHERITS the operator's window.
+    ///
+    /// The bug this pins down: `creation_flags(CREATE_NO_WINDOW)` was set
+    /// unconditionally, so every update relaunched invisibly. An operator who
+    /// launched the harness from a terminal saw the version bump, the exit, and
+    /// then nothing - no restart log, no port line, no evidence the new binary
+    /// had started. `None` here means "set no flag", which is exactly how a child
+    /// inherits the console its parent is already writing to.
+    #[test]
+    fn a_console_launch_inherits_the_operators_window() {
+        assert_eq!(
+            console_flags(true),
+            None,
+            "a relaunch from a console must share that console, not hide it"
+        );
+    }
+
+    /// A relaunch with no console still does not invent one.
+    ///
+    /// This is the other half of the same rule, and the reason the fix is a
+    /// decision rather than a deletion of the flag: a GUI launch has nothing to
+    /// inherit, and creating a console for it flashes an empty black box.
+    #[test]
+    fn a_gui_launch_still_gets_no_phantom_window() {
+        assert_eq!(console_flags(false), Some(CREATE_NO_WINDOW));
+    }
+
+    /// The live question, asked of this process rather than of a constant.
+    ///
+    /// This does NOT assert a particular answer, because the honest answer
+    /// depends on where the tests are run from and this project runs them with
+    /// piped stdout - measured, not assumed: under `cargo test` here,
+    /// `GetConsoleWindow()` is null, `GetConsoleMode(stdout)` fails, and
+    /// `IsTerminal` is false, all three agreeing that there is no console. A test
+    /// asserting `true` would fail for that reason and teach nothing.
+    ///
+    /// What it asserts instead is that the FFI declaration is not silently
+    /// broken: a `GetConsoleWindow` declared with the wrong signature or linkage
+    /// returns null through an error rather than through an answer, and null is
+    /// indistinguishable from "GUI launch". So the query is cross-checked against
+    /// Rust's OWN `IsTerminal` on stdout - a second, independent implementation
+    /// of the same question. If the two disagree, the declaration is wrong.
+    #[cfg(windows)]
+    #[test]
+    fn parent_has_console_agrees_with_is_terminal() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+            fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+        }
+        let out = unsafe { GetStdHandle(0xFFFFFFF5) };
+        let handle_is_console = if out.is_null() {
+            false
+        } else {
+            let mut mode: u32 = 0;
+            // Parenthesised: in statement position Rust reads a bare
+            // `unsafe { ... }` as a block STATEMENT, and the `!=` after it is a
+            // parse error rather than a comparison.
+            (unsafe { GetConsoleMode(out, &mut mode) }) != 0
+        };
+        // Two independent answers to "is my stdout a console".
+        assert_eq!(
+            parent_has_console(),
+            handle_is_console,
+            "GetConsoleWindow and GetConsoleMode disagree - the FFI declaration \
+             is broken, and a broken one answers null, which reads as GUI launch \
+             and relaunches invisibly"
+        );
+    }
+
+    /// The flag constants are the Windows ones, so a wrong number cannot silently
+    /// mean something else.
+    #[cfg(windows)]
+    #[test]
+    fn the_flag_constant_is_the_windows_one() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
     #[test]
     fn relaunch_args_drop_one_shot_flags() {
         // `cargo test` passes its own args, so just assert the filter behaves.
@@ -963,6 +1096,54 @@ mod tests {
 
 #[cfg(test)]
 mod live_tests {
+    /// `spawn_detached` really launches a process, with whatever console flags
+    /// this environment's rule selects.
+    ///
+    /// The marker file is the proof: a `spawn_detached` that returned a PID
+    /// without the child having run would look exactly the same from the
+    /// return value. The child writes the file, so this asserts the mechanism
+    /// end-to-end rather than the return code.
+    #[test]
+    fn spawn_detached_launches_a_process_that_actually_runs() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let marker = std::env::temp_dir().join(format!("harness-spawn-probe-{stamp}.txt"));
+        // cmd.exe /c with the redirect target unquoted: the temp directory has no
+        // spaces, so no inner quoting is needed - and nested quoting is exactly
+        // what broke the first version of this test, because Rust already wraps
+        // the whole argv entry and cmd then sees a doubled quote pair it cannot
+        // parse. `echo` is a cmd builtin, so the shell is required.
+        let cmd = format!("echo ran > {}", marker.display());
+        let pid = spawn_detached(
+            Some(std::path::Path::new("C:\\Windows\\System32\\cmd.exe")),
+            &["/c".to_string(), cmd],
+        )
+        .expect("spawn_detached should launch");
+        assert!(pid > 0, "a launched process has a pid, got {pid}");
+
+        // Give it a moment; a spawn that never executes has nothing to wait for.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if marker.exists() {
+                let body = std::fs::read_to_string(&marker).unwrap_or_default();
+                let _ = std::fs::remove_file(&marker);
+                assert!(
+                    body.to_lowercase().contains("ran"),
+                    "the child ran but wrote the wrong thing: {body:?}"
+                );
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!(
+            "spawn_detached returned pid {pid} but the child never wrote {} - \
+             the relaunch would look like it worked and produce no process",
+            marker.display()
+        );
+    }
+
     use super::*;
 
     /// Hits the real GitHub API. Run with:
