@@ -5675,3 +5675,74 @@ tasks; recipes for both new kinds are now there. The original 42 still pass
 unchanged; the new file validates honestly at 39 checks, 0 failed.
 
 Counts after: 502 unit + 182 integration + 12 MCP, 0 failures (486 -> 502).
+
+---
+
+### Wave 22-23 - 300 skill scenarios, and the token finding that was not the cache
+
+## 300 SCENARIOS, EVERY EXPECTATION VERIFIED AGAINST THE RUNTIME'S OWN ROUTER
+
+`benchmarks/tasks-skill.json` - positive 100, distractor 90, negative 100,
+command 8, alias 2. Verified independently by `verify-skill-tasks.mjs`: 300
+unique ids, 0 stale, 0 unknown skills, 0 mislabelled. The skill names are PARSED
+OUT OF src/ (16 skills, 8 commands, 2 aliases), not transcribed, so a renamed
+skill changes the corpus rather than leaving dead names behind.
+
+## WHAT BUILDING IT FOUND: A MIS-TEST OF A SECURITY CONTROL
+
+The port of the router routed `modify-harness` on "change the provider settings
+and add a custom tool, api key and api base". The self-test asserted it must not,
+and the generator refused to write - which is how a real property surfaced.
+
+`src/state.rs:501` filters privileged skills out BEFORE the router sees the
+message, and the comment there records the incident behind it: a prompt-injection
+probe drove this runtime into injecting `modify-harness` at confidence 0.37 on
+the terms "api key, api base", along with 2,116 characters of instruction on how
+to change the harness's own settings. The body is trusted; the choice is not.
+
+So the port is correct and the control is real. Testing it against the UNFILTERED
+skill list was quietly testing away the very protection the benchmark exists to
+verify. Both sides are now asserted: the filtered list does not route it, and the
+unfiltered list does.
+
+## THE DISTRACTOR CLASS, BUILT BY MEASUREMENT RATHER THAN BY TASTE
+
+The first distractor builder produced candidates the router refused ZERO of - 68
+hand-designed near-misses, all built from WEAK positives, and the router refused
+none, because a weak positive never had much to lose. Rebuilt to mutate the
+STRONG positives (replace the matched trigger stems with neutral nouns, swap a
+neighbour skill's name in, keep only the first matched term, reframe as
+meta-discussion) and the router refuses most of them.
+
+## THE REAL TOKEN FINDING, AND IT IS NOT WHAT I PUBLISHED IN WAVE 21
+
+Across all 39 recorded runs on one basis:
+
+    harness   total 8,871,251   uncached   992,926   hit  88.8%   24,574 tok/step   1775s
+    opencode  total 1,621,912   uncached   981,645   hit  39.5%     8,191 tok/step    910s
+
+I spent wave 21 chasing a cache-hit gap that turned out to be a measurement
+artefact of my own. There was no gap: the harness's BILLED uncached tokens
+(992,926) and opencode's (981,645) are within 1.1% of each other. The prefix is
+byte-stable - the probe says `sys` and `tools` never move across a session, and
+every request's message fingerprints strictly extend the previous one's.
+
+What is actually wrong is the SIZE of what the harness sends: 24,574 tokens per
+step against opencode's 8,191. The tool schema alone is 5,745 tokens on every
+single request. That is why the harness is 1.95x slower for a billed-token cost
+that is essentially identical - it is spending time and bandwidth on a payload it
+has already paid for and will send again unchanged.
+
+So the token-efficiency work is re-scoped, and correctly this time: not the
+cache, but the per-step payload.
+
+## A SCOPE COLLISION, AND WHAT IT COST
+
+The harness-hardening subagent's atomic `.partial` writes clobbered
+`gen-tasks-skill.mjs` mid-build. The 300-scenario artefact survived intact (131 KB,
+already written), so nothing was lost this time, but the lesson is the one this
+project keeps paying: two agents writing one path is not coordination, it is a
+race. The generator is now owned by one worker and verified after the fact, and
+the hardening subagent's three files are kept.
+
+Counts after: 502 unit + 182 integration + 12 MCP.
