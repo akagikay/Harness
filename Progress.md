@@ -5746,3 +5746,61 @@ race. The generator is now owned by one worker and verified after the fact, and
 the hardening subagent's three files are kept.
 
 Counts after: 502 unit + 182 integration + 12 MCP.
+
+---
+
+## Release 1.5.7 - antigravity's work merged, gated twice, published
+
+### The merge
+
+Antigravity left ~26 modified source files uncommitted, plus `src/wgpu_workspace.rs`
+(111 KB) and two new benchmark generators. Verified before adopting rather than
+trusting the report: 515 unit + 182 integration + 12 MCP with zero failures
+(502 -> 515, so thirteen tests were added and all of them pass), the UI harness
+runs all 12 steps with 0 dialog defects and 0 silent buttons, 0 U+FFFD and 0 BOM
+across every touched file, and 0 compiler warnings on a FORCED rebuild - where
+the tree it was built on had one. 1,812 lines added, 292 removed.
+
+The most consequential change for the token work is in
+`src/models/openai_client.rs`: the 429 path now retries three times instead of
+once and honours the endpoint's own `Retry-After` header, rather than retrying
+once at a fixed 1.5 s and then calling the failure fatal. That is the same defect
+this round found from the engine side, closed from the client side as well.
+
+### Gated twice, on two binaries
+
+PART B, 90 passed / 0 failed, against the local release build AND against the
+binary re-downloaded from GitHub. PART A, the manual browser boot check that
+exists because v1.1.6 shipped a JavaScript SyntaxError that left every function
+undefined while every HTTP assertion passed anyway: the served `/static/app.js`
+parses and all four boot functions are present.
+
+### Assets, verified three ways
+
+Each asset was downloaded from the release, re-hashed locally, and compared
+against the digest GitHub itself records on upload. Three layers - what
+SHA256SUMS claims, what the file hashes to, what GitHub recorded - and 0
+mismatches.
+
+### The version bump, and the mistake not repeated
+
+One line in Cargo.toml, one line in Cargo.lock, confirmed with `git diff -U0`
+showing exactly `-1.5.6 / +1.5.7`. The blanket string replace that hit
+`crc32fast v1.5.5` in 1.5.6 was not repeated: this time the lock line was edited
+by NAME rather than by number, so a dependency that happens to share the version
+cannot be swept up in the change.
+
+### What is measured and still open
+
+The A/B over 39 runs on one basis: the harness sends 24,574 prompt tokens per
+step against opencode's 8,191, while billed uncached tokens are within 1.1% of
+each other. So the cache was never the problem - the per-step payload is. The
+tool schema alone is 5,745 tokens re-sent on every request, 2,073,945 tokens over
+the 361 recorded tool calls. Whether this release moves that number is not yet
+measured and is the first thing to check.
+
+`skill_route` still has no grader: the 300 skill scenarios are generated, stored
+and independently verified, but cannot be scored until a telemetry event records
+which skills the router injected.
+
+Counts at release: 515 unit, 182 integration, 12 MCP.
