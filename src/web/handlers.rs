@@ -11165,6 +11165,16 @@ pub async fn list_automations(State(state): State<AppState>) -> Json<serde_json:
                 "model": a.model,
                 "enabled": a.enabled,
                 "trigger": a.trigger,
+                // The three additions that make an automation more than a prompt
+                // with a schedule. They were being dropped here and nowhere else,
+                // which is the specific way a field goes invisible: the POST
+                // accepts it, `save_automation` stores it, and the list projection
+                // hand-writes a JSON object that simply does not mention it. The
+                // round-trip then loses it, and an operator concludes the feature
+                // does not work rather than that the read path forgot it.
+                "script": a.script,
+                "notify": a.notify,
+                "handoff": a.handoff,
                 "trigger_label": a.trigger.describe(),
                 "created_at": a.created_at,
                 "last_run_at": a.last_run_at,

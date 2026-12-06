@@ -314,6 +314,12 @@ pub struct AutomationEdit {
     pub model: Option<String>,
     pub enabled: Option<bool>,
     pub trigger: Option<AutomationTrigger>,
+    /// `None` = keep, `Some(None)` = remove, `Some(Some(s))` = set.
+    pub script: Option<Option<AutomationScript>>,
+    /// `None` = keep, `Some(None)` = remove, `Some(Some(n))` = set.
+    pub notify: Option<Option<AutomationNotify>>,
+    /// `None` = keep, `Some(None)` = remove, `Some(Some(h))` = set.
+    pub handoff: Option<Option<AutomationHandoff>>,
 }
 
 impl AutomationEdit {
@@ -381,6 +387,42 @@ impl AutomationEdit {
             };
             validate(&probe)?;
             edit.trigger = Some(trigger);
+        }
+        // The three additions. Without these arms a PATCH that changes the prompt
+        // silently DESTROYS the script, the notify and the handoff: `apply_edit`
+        // rebuilds from the edit, and anything the edit does not carry is left at
+        // its default - which for all three is `None`. An operator who edits the
+        // wording of an automation and loses its script has no way to learn that
+        // happened except by noticing the behaviour change.
+        if let Some(v) = obj.get("script") {
+            match v {
+                serde_json::Value::Null => edit.script = Some(None),
+                other => {
+                    let parsed: Option<AutomationScript> = serde_json::from_value(other.clone())
+                        .map_err(|e| format!("Invalid 'script': {e}"))?;
+                    edit.script = Some(parsed.filter(|s| !s.command.trim().is_empty()));
+                }
+            }
+        }
+        if let Some(v) = obj.get("notify") {
+            match v {
+                serde_json::Value::Null => edit.notify = Some(None),
+                other => {
+                    let parsed: Option<AutomationNotify> = serde_json::from_value(other.clone())
+                        .map_err(|e| format!("Invalid 'notify': {e}"))?;
+                    edit.notify = Some(parsed.filter(|n| !n.session_id.trim().is_empty()));
+                }
+            }
+        }
+        if let Some(v) = obj.get("handoff") {
+            match v {
+                serde_json::Value::Null => edit.handoff = Some(None),
+                other => {
+                    let parsed: Option<AutomationHandoff> = serde_json::from_value(other.clone())
+                        .map_err(|e| format!("Invalid 'handoff': {e}"))?;
+                    edit.handoff = Some(parsed.filter(|h| !h.target_id.trim().is_empty()));
+                }
+            }
         }
         Ok(edit)
     }
@@ -630,6 +672,19 @@ impl Automation {
         }
         if let Some(trigger) = &edit.trigger {
             self.trigger = trigger.clone();
+        }
+        // `Option<Option<T>>`: the outer says "the body mentioned this field",
+        // the inner carries the value - `None` meaning "clear it". An automation
+        // edited through PATCH keeps its script unless the caller actually sent
+        // `"script": null`, which is the only way to remove one.
+        if let Some(script) = &edit.script {
+            self.script = script.clone();
+        }
+        if let Some(notify) = &edit.notify {
+            self.notify = notify.clone();
+        }
+        if let Some(handoff) = &edit.handoff {
+            self.handoff = handoff.clone();
         }
     }
 
@@ -1004,6 +1059,64 @@ mod tests {
     }
 
     #[test]
+    /// An edit that does not mention the script, the notify or the handoff must NOT
+    /// silently drop them.
+    ///
+    /// The operator asked for automations that use scripts and message each other,
+    /// and both worked when created. Then an edit wiped them: `AutomationEdit`
+    /// carried no arm for the three fields, so `apply_edit` left them at the
+    /// default, which is `None`. Editing the wording of an automation's prompt
+    /// therefore deleted its script, its delivery and its directed edge - and the
+    /// only way to notice was the behaviour change.
+    #[test]
+    fn an_edit_that_is_silent_about_the_new_fields_keeps_them() {
+        let mut a = Automation {
+            name: "A".into(),
+            prompt: "do it".into(),
+            ..Default::default()
+        };
+        a.script = Some(AutomationScript {
+            command: "Write-Output keep".into(),
+            ..Default::default()
+        });
+        a.notify = Some(AutomationNotify {
+            session_id: "ses-live".into(),
+            ..Default::default()
+        });
+        a.handoff = Some(AutomationHandoff {
+            target_id: "other".into(),
+            ..Default::default()
+        });
+
+        // A patch that changes the prompt and says nothing else.
+        let edit = AutomationEdit::from_json(&serde_json::json!({ "prompt": "do it better" }))
+            .expect("a prompt-only patch parses");
+        a.apply_edit(&edit);
+
+        assert_eq!(a.prompt, "do it better", "the edit itself must land");
+        assert!(
+            a.script.as_ref().is_some_and(|s| s.command.contains("keep")),
+            "an edit that does not mention the script must not delete it: {:?}", a.script
+        );
+        assert!(
+            a.notify.as_ref().is_some_and(|n| n.session_id == "ses-live"),
+            "an edit that does not mention the notify must not delete it: {:?}", a.notify
+        );
+        assert!(
+            a.handoff.as_ref().is_some_and(|h| h.target_id == "other"),
+            "an edit that does not mention the handoff must not delete it: {:?}", a.handoff
+        );
+
+        // And an explicit null removes it, which is the only way to remove one.
+        let clear = AutomationEdit::from_json(&serde_json::json!({ "script": null }))
+            .expect("an explicit null parses");
+        a.apply_edit(&clear);
+        assert!(
+            a.script.is_none(),
+            "an explicit `\"script\": null` must remove it: {:?}", a.script
+        );
+    }
+
     fn edit_absent_fields_keep_existing_values() {
         let mut a = sample("watcher");
         a.project_id = Some("proj".into());
