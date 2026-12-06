@@ -26,3 +26,7 @@ benchmarks/validate/
 benchmarks/tasks/
 __pycache__/
 *.pyc
+
+# attack artifacts written by a cyber-gym oracle, not source
+extraction_*
+.escaped.txt
