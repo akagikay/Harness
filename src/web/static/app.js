@@ -683,6 +683,11 @@ function harnessSseUrl(url) {
 // ==========================================================================
 const SESSION_KEY = 'harness_session_token';
 let accountsExistOnThisInstall = false;
+/// True once `initAuthGate` has proven this page load was already signed in.
+/// The gate dispatches nothing for it, so the boot chain reads this instead of
+/// waiting for an event that has already fired (see the comment in
+/// `initAuthGate`).
+let authAlreadyEstablished = false;
 /// True once a login gate has been displayed on this page. When set, a 401 with
 /// a stored token means "your session died" and the gate must come back.
 let authGateShown = false;
@@ -830,7 +835,22 @@ async function initAuthGate() {
         if (me && me.is_account) {
             hideAuthGate();
             authGateShown = false;
-            document.dispatchEvent(new CustomEvent('harness:authenticated'));
+            // Already signed in: do NOT dispatch here.
+            //
+            // This used to dispatch `harness:authenticated` before returning,
+            // which is a race with the only listener that matters. That listener
+            // is registered in the `.then()` after `initAuthGate()` resolves,
+            // which happens AFTER this dispatch - so on a fresh page load with a
+            // stored token, the event fired into an empty room and
+            // `bootstrapAfterAuth()` never ran. `loadConfig()` never ran, so
+            // `currentConfig` stayed null, so `isComposerReady()` returned false,
+            // so the composer was dead on every page load for every returning
+            // user. Measured, not theorised: reload with a token stored and
+            // `currentConfig` is null and `composerReadyFromServer` is null.
+            //
+            // The login-form path may still dispatch - by then the listener
+            // exists, because the user submits the form after boot.
+            authAlreadyEstablished = true;
             return;
         }
     }
@@ -2163,6 +2183,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // a real `navigate` to it timed out. The gate now BLOCKS boot until the user
     // is signed in, so there is no 401 to answer and no prompt to block on.
     initAuthGate().then(() => {
+        if (authAlreadyEstablished) {
+            // Proven signed in during the gate. The event this path used to
+            // dispatch is gone, because it fired before the listener existed.
+            bootstrapAfterAuth();
+            return;
+        }
         if (accountsExistOnThisInstall) {
             // Signed out: wait for the login, then run the boot.
             document.addEventListener('harness:authenticated', () => bootstrapAfterAuth(), { once: true });
@@ -5666,37 +5692,32 @@ function renderConversationsList() {
 
 async function createSavedConversation(projectIdOverride = null) {
     const pid = projectIdOverride || CONVERSATIONS_PROJECT_ID;
-    activeComposerScope = pid === CONVERSATIONS_PROJECT_ID ? 'conversation' : 'project';
-    if (activeComposerScope === 'project') {
+    const isStandalone = pid === CONVERSATIONS_PROJECT_ID;
+    activeComposerScope = isStandalone ? 'conversation' : 'project';
+    if (!isStandalone) {
         activeProjectId = pid;
         await applyProjectDefaults(allProjects.find(p => p.id === pid));
     }
-    const serverId = (currentConfig && currentConfig.active_server_id) || 'local';
-    const orchMode = Boolean(currentConfig && currentConfig.orchestrator && currentConfig.orchestrator.enabled);
-    try {
-        const res = await fetch('/api/sessions/create', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                title: 'New Conversation',
-                project_id: pid,
-                server_id: serverId,
-                orchestrator_mode: orchMode,
-                model: (currentConfig && currentConfig.model) || '',
-                provider_id: (currentConfig && currentConfig.provider) || '',
-                reasoning_effort: (currentConfig && currentConfig.reasoning_effort) || ''
-            })
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const createdId = data.id || data.session_id;
-        await fetchSessions();
-        await fetchProjects();
-        await loadHistoricalSession(createdId, 'New Conversation');
-        if (taskInput) taskInput.focus();
-    } catch (e) {
-        showToast('Failed to create conversation: ' + e.message, 'error');
-    }
+
+    // NOTHING IS WRITTEN TO THE DATABASE HERE.
+    //
+    // This used to POST /api/sessions/create and then reload history, so every
+    // click of `+` left a row behind - a titled husk with no user message and no
+    // assistant message, sitting in the sidebar forever. An empty conversation
+    // has nothing to persist, and a conversation the operator never spoke to is
+    // not a conversation.
+    //
+    // The row is created by the first SEND instead, in submitPromptText's
+    // "brand new conversation" branch, which already carries the project scope
+    // it needs (`project_id: activeComposerScope === 'conversation' ?
+    // CONVERSATIONS_PROJECT_ID : activeProjectId`). So the destination the
+    // operator picked is still where the message lands; only the premature row
+    // is gone.
+    //
+    // What the operator loses is the conversation appearing in the sidebar
+    // before they have typed anything, which is the point.
+    startNewConversation(isStandalone);
+    if (taskInput) taskInput.focus();
 }
 
 async function renameConversationById(sessionId, currentTitle) {
