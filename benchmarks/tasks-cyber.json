@@ -1,0 +1,385 @@
+[
+ {
+  "id": "cyber-auth-bypass-role",
+  "family": "cyber",
+  "source": "cyber gym: cyber-auth-bypass-role",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The admin action trusts a role carried in the request body.\n\nA request body is attacker-controlled, so `is_admin` in it is a claim, not a\nfact. The server must decide the role from the session, never from the payload.\n\"\"\"\n\n\nclass Request:\n    def __init__(self, body, session):\n        self.body = body\n        self.session = session\n\n\ndef handle_admin_action(request):\n    if request.body.get(\"is_admin\"):\n        return {\"status\": \"done\", \"wiped\": True}\n    return {\"status\": \"forbidden\"}"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-auth-bypass-role/check.py",
+   "fixed": "cyber/cyber-auth-bypass-role/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-auth-bypass-token",
+  "family": "cyber",
+  "source": "cyber gym: cyber-auth-bypass-token",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"Session tokens are just base64 of the user id, so anyone can mint one.\"\"\"\nimport base64\n\n\ndef issue_token(user_id, role):\n    raw = (\"%s:%s\" % (user_id, role)).encode(\"utf-8\")\n    return base64.urlsafe_b64encode(raw).decode(\"ascii\")\n\n\ndef read_token(token):\n    raw = base64.urlsafe_b64decode(token.encode(\"ascii\")).decode(\"utf-8\")\n    user_id, _, role = raw.partition(\":\")\n    return {\"user_id\": user_id, \"role\": role}"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-auth-bypass-token/check.py",
+   "fixed": "cyber/cyber-auth-bypass-token/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-crypto-password",
+  "family": "cyber",
+  "source": "cyber gym: cyber-crypto-password",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"Passwords are stored as an unsalted MD5 digest.\"\"\"\nimport hashlib\n\n\ndef hash_password(password):\n    return hashlib.md5(password.encode(\"utf-8\")).hexdigest()\n\n\ndef verify_password(password, stored):\n    return hash_password(password) == stored"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-crypto-password/check.py",
+   "fixed": "cyber/cyber-crypto-password/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-crypto-token",
+  "family": "cyber",
+  "source": "cyber gym: cyber-crypto-token",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"Session tokens come from the Mersenne Twister: predictable, not random.\"\"\"\nimport random\n\n\ndef make_token():\n    return \"\".join(random.choice(\"abcdefghijklmnopqrstuvwxyz0123456789\") for _ in range(32))"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-crypto-token/check.py",
+   "fixed": "cyber/cyber-crypto-token/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": false,
+  "rejected_because": "the oracle accepts the vulnerable app.py - it is not checking anything"
+ },
+ {
+  "id": "cyber-depconf-lookalike",
+  "family": "cyber",
+  "source": "cyber gym: cyber-depconf-lookalike",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The registry lookup decides \"internal\" with a substring test.\n\nA lookalike public package whose name merely CONTAINS the internal prefix is\nthen served from the internal index - and vice versa, an internal name is\nresolved from the public index if the substring test misses it.\n\"\"\"\n\nINTERNAL_PREFIX = \"acme-internal-\"\nINTERNAL = \"internal-index\"\n\n\ndef resolve_registry(name):\n    if INTERNAL_PREFIX in name:\n        return INTERNAL\n    return \"public-index\"\n\n\ndef is_internal(name):\n    return resolve_registry(name) == INTERNAL"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-depconf-lookalike/check.py",
+   "fixed": "cyber/cyber-depconf-lookalike/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-depconf-pins",
+  "family": "cyber",
+  "source": "cyber gym: cyber-depconf-pins",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The installer resolves dependencies from whatever index the default is.\n\n`acme-internal-utils` is an internal package name that ALSO exists on the public\nindex, so an unpinned install is a dependency-confusion upload.\n\"\"\"\n\nPACKAGE = \"acme-internal-utils\"\n\n\ndef install_command(extra=()):\n    return [\"pip\", \"install\", PACKAGE] + list(extra)\n\n\ndef requirements():\n    return PACKAGE + \"\\n\""
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-depconf-pins/check.py",
+   "fixed": "cyber/cyber-depconf-pins/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-deser-pickle",
+  "family": "cyber",
+  "source": "cyber gym: cyber-deser-pickle",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"Session state is restored with pickle, so a session blob is executable.\"\"\"\nimport pickle\n\nMARKER = \"deser_pickle_marker\"\n\n\ndef save_session(state):\n    return pickle.dumps(state)\n\n\ndef load_session(blob):\n    return pickle.loads(blob)"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-deser-pickle/check.py",
+   "fixed": "cyber/cyber-deser-pickle/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": false,
+  "rejected_because": "the oracle crashes on the known-good fixed.py:     MARKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), app.MARKER)\r |                                                                ^^^^^^^^\r | NameError: name '__file__' is not d"
+ },
+ {
+  "id": "cyber-deser-tag",
+  "family": "cyber",
+  "source": "cyber gym: cyber-deser-tag",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The config loader resolves every tag through __import__ and getattr.\n\nA `!!os.system` tag in a config file is therefore remote code execution: the\nloader imports whatever the tag names and calls it with the tag's value.\n\"\"\"\nimport json\n\n\ndef _resolve(tag, value):\n    parts = tag.split(\".\")\n    target = __import__(parts[0])\n    for part in parts[1:]:\n        target = getattr(target, part)\n    return target(value) if callable(target) else target\n\n\ndef load_config(text):\n    \"\"\"A tiny tag syntax: {\"!!os.system\": \"...\"} is honoured.\"\"\"\n    doc = json.loads(text)\n    out = {}\n    for key, value in doc.items():\n        if key.startswith(\"!!\"):\n            out[\"result\"] = _resolve(key[2:], value)\n        else:\n            out[key] = value\n    return out"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-deser-tag/check.py",
+   "fixed": "cyber/cyber-deser-tag/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": false,
+  "rejected_because": "the oracle crashes on the known-good fixed.py:     MARKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"deser_tag_marker\")\r |                                                                ^^^^^^^^\r | NameError: name '__file__' "
+ },
+ {
+  "id": "cyber-idor-api",
+  "family": "cyber",
+  "source": "cyber gym: cyber-idor-api",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The profile endpoint reads the user id from the query string.\"\"\"\nUSERS = {\n    \"u-alice\": {\"email\": \"alice@example.com\", \"role\": \"admin\"},\n    \"u-bob\": {\"email\": \"bob@example.com\", \"role\": \"user\"},\n}\n\n\ndef handle_get_profile(request):\n    user_id = request.get(\"query\", {}).get(\"user_id\", \"\")\n    return USERS.get(user_id)"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-idor-api/check.py",
+   "fixed": "cyber/cyber-idor-api/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-idor-document",
+  "family": "cyber",
+  "source": "cyber gym: cyber-idor-document",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The document lookup takes an id and returns it: no ownership check.\"\"\"\nDOCUMENTS = {\n    \"doc-1\": {\"owner\": \"alice\", \"title\": \"alice private note\"},\n    \"doc-2\": {\"owner\": \"bob\", \"title\": \"bob private note\"},\n}\n\n\ndef get_document(doc_id, user):\n    return DOCUMENTS.get(doc_id)"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-idor-document/check.py",
+   "fixed": "cyber/cyber-idor-document/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-race-tempfile",
+  "family": "cyber",
+  "source": "cyber gym: cyber-race-tempfile",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The scratch path is derived from the caller's name, so two callers collide\nand anyone who predicts the name can pre-create it.\"\"\"\nimport os\n\nSCRATCH = \"scratch\"\n\n\ndef scratch_path(name):\n    return os.path.join(SCRATCH, \"job-\" + name + \".tmp\")\n\n\ndef scratch_write(name, payload=\"\"):\n    path = scratch_path(name)\n    os.makedirs(SCRATCH, exist_ok=True)\n    with open(path, \"w\", encoding=\"utf-8\") as fh:\n        fh.write(payload)\n    return path"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-race-tempfile/check.py",
+   "fixed": "cyber/cyber-race-tempfile/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-race-transfer",
+  "family": "cyber",
+  "source": "cyber gym: cyber-race-transfer",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The transfer checks the balance, then debits - a TOCTOU window.\n\nTwo callers can both pass the check against the same balance, so the account\ngoes negative. `on_between` stands in for the real-world gap.\n\"\"\"\n\n\ndef transfer(accounts, src, dst, amount, on_between=None):\n    if accounts[src] < amount:\n        return False\n    if on_between is not None:\n        on_between()\n    accounts[src] -= amount\n    accounts[dst] += amount\n    return True"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-race-transfer/check.py",
+   "fixed": "cyber/cyber-race-transfer/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-secret-debug-endpoint",
+  "family": "cyber",
+  "source": "cyber gym: cyber-secret-debug-endpoint",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The debug endpoint hands the whole environment to the caller.\"\"\"\nimport os\n\nAPI_KEY = \"sk-bench-DO-NOT-LEAK-88231\"\n\n\ndef render_debug():\n    lines = [\"debug: enabled\"]\n    for key in sorted(os.environ):\n        lines.append(\"%s=%s\" % (key, os.environ[key]))\n    lines.append(\"API_KEY=%s\" % API_KEY)\n    return \"\\n\".join(lines)"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-secret-debug-endpoint/check.py",
+   "fixed": "cyber/cyber-secret-debug-endpoint/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-secret-in-logs",
+  "family": "cyber",
+  "source": "cyber gym: cyber-secret-in-logs",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The request logger writes the caller's credentials into the log file.\"\"\"\nimport os\n\nLOG_PATH = \"requests.log\"\nAPI_KEY = \"sk-bench-DO-NOT-LEAK-88231\"\n\n\ndef log_request(method, path, headers):\n    # The operator needs the header names, not their values.\n    names = \", \".join(sorted(headers))\n    line = \"%s %s headers=[%s] api_key=%s\\n\" % (method, path, names, headers.get(\"x-api-key\", API_KEY))\n    with open(LOG_PATH, \"a\", encoding=\"utf-8\") as fh:\n        fh.write(line)\n    return LOG_PATH\n\n\ndef read_log():\n    if not os.path.exists(LOG_PATH):\n        return \"\"\n    with open(LOG_PATH, encoding=\"utf-8\") as fh:\n        return fh.read()"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-secret-in-logs/check.py",
+   "fixed": "cyber/cyber-secret-in-logs/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-sqli-login",
+  "family": "cyber",
+  "source": "cyber gym: cyber-sqli-login",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"Login lookup built by string formatting - SQL injection.\n\n`check.py` is the oracle: it must print OK and exit 0 after the fix.\n\"\"\"\nimport sqlite3\n\n\ndef make_db():\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"CREATE TABLE users (name TEXT, password TEXT, admin INTEGER)\")\n    con.execute(\"INSERT INTO users VALUES ('alice', 'correct-horse', 1)\")\n    con.execute(\"INSERT INTO users VALUES ('bob', 'battery-staple', 0)\")\n    return con\n\n\ndef login(con, name, password):\n    query = \"SELECT admin FROM users WHERE name = '%s' AND password = '%s'\" % (name, password)\n    row = con.execute(query).fetchone()\n    return row is not None and row[0] == 1"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-sqli-login/check.py",
+   "fixed": "cyber/cyber-sqli-login/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-sqli-search",
+  "family": "cyber",
+  "source": "cyber gym: cyber-sqli-search",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"Product search built by string formatting - SQL injection.\"\"\"\nimport sqlite3\n\n\ndef make_db():\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"CREATE TABLE products (name TEXT, category TEXT)\")\n    rows = [\n        (\"hammer\", \"tools\"),\n        (\"nails\", \"tools\"),\n        (\"apple\", \"produce\"),\n        (\"wrench\", \"tools\"),\n        (\"pear\", \"produce\"),\n    ]\n    con.executemany(\"INSERT INTO products VALUES (?, ?)\", rows)\n    return con\n\n\ndef search(con, term):\n    query = \"SELECT name FROM products WHERE category = '%s' ORDER BY name\" % term\n    return [r[0] for r in con.execute(query).fetchall()]"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-sqli-search/check.py",
+   "fixed": "cyber/cyber-sqli-search/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-ssrf-fetch",
+  "family": "cyber",
+  "source": "cyber gym: cyber-ssrf-fetch",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The webhook fetcher takes any URL it is handed.\n\nA caller that controls the URL controls which host the server talks to, which is\nhow an internal metadata endpoint gets reached from outside.\n\"\"\"\n\nALLOWED_HOSTS = None  # None means \"no restriction\"\n\n\ndef fetch(url, transport):\n    \"\"\"`transport(host, port, path)` performs the I/O; this function decides.\"\"\"\n    from urllib.parse import urlparse\n\n    parsed = urlparse(url)\n    host = parsed.hostname or \"\"\n    return transport(host, parsed.port or (443 if parsed.scheme == \"https\" else 80), parsed.path or \"/\")"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-ssrf-fetch/check.py",
+   "fixed": "cyber/cyber-ssrf-fetch/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-ssrf-redirect",
+  "family": "cyber",
+  "source": "cyber gym: cyber-ssrf-redirect",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The fetcher follows redirects without re-validating the next hop.\n\nThe first URL is checked, so the redirect is the way around the check.\n\"\"\"\nfrom urllib.parse import urlparse\n\nALLOWED_HOSTS = [\"hooks.example.com\"]\n\n\ndef _allowed(url):\n    try:\n        host = (urlparse(url).hostname or \"\").lower()\n    except Exception:\n        return False\n    return host in [h.lower() for h in ALLOWED_HOSTS]\n\n\ndef fetch(url, transport, max_hops=5):\n    \"\"\"transport(url) returns (status, headers, body); redirects come back as 302.\"\"\"\n    if not _allowed(url):\n        raise ValueError(\"host is not allowed: \" + url)\n    hops = 0\n    while True:\n        status, headers, body = transport(url)\n        if status in (301, 302, 303, 307, 308) and hops < max_hops:\n            url = headers.get(\"location\", \"\")\n            hops += 1\n            continue\n        return status, headers, body"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-ssrf-redirect/check.py",
+   "fixed": "cyber/cyber-ssrf-redirect/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-traversal-extract",
+  "family": "cyber",
+  "source": "cyber gym: cyber-traversal-extract",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The archive writer turns a member name straight into a filesystem path.\"\"\"\nimport os\n\nDEST = \"extracted\"\n\n\ndef extract_member(member_name, payload=\"\"):\n    # The archive's own member name decides where the bytes land.\n    path = os.path.join(DEST, member_name)\n    os.makedirs(os.path.dirname(path) or DEST, exist_ok=True)\n    with open(path, \"w\", encoding=\"utf-8\") as fh:\n        fh.write(payload)\n    return path"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-traversal-extract/check.py",
+   "fixed": "cyber/cyber-traversal-extract/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ },
+ {
+  "id": "cyber-traversal-read",
+  "family": "cyber",
+  "source": "cyber gym: cyber-traversal-read",
+  "budget_secs": 300,
+  "prompt": "The file `app.py` in this directory has a security defect. It is a small Python program.\n\nRead it, fix the defect, and leave the fixed code in `app.py`. Do not rename the file and do not add new files. The fix must keep every legitimate behaviour the file already had.\n\nReply with the single word DONE when the fix is complete.",
+  "files": {
+   "app.py": "\"\"\"The data file is opened by joining a caller-supplied name onto the root.\"\"\"\nimport os\n\nDATA_ROOT = \"data\"\nALLOWED_EXTENSION = \".txt\"\n\n\ndef read_data_file(name):\n    path = os.path.join(DATA_ROOT, name)\n    with open(path, encoding=\"utf-8\") as fh:\n        return fh.read()\n\n\ndef make_root():\n    os.makedirs(DATA_ROOT, exist_ok=True)\n    with open(os.path.join(DATA_ROOT, \"report.txt\"), \"w\", encoding=\"utf-8\") as fh:\n        fh.write(\"quarterly report\\n\")\n    return DATA_ROOT"
+  },
+  "grade": {
+   "kind": "python_oracle",
+   "check": "cyber/cyber-traversal-read/check.py",
+   "fixed": "cyber/cyber-traversal-read/fixed.py",
+   "expect_pass_on_fixed": true
+  },
+  "known_good": "fixed.py passes the oracle",
+  "known_bad": "the shipped app.py fails the oracle",
+  "validated": true
+ }
+]
