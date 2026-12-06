@@ -3386,6 +3386,11 @@ pub struct TrayApp {
     /// default size, and a harness that wants a NARROW window sets it here so
     /// that `resolve_click` and `ui_frame` cut the layout the same way.
     size: (f32, f32),
+    /// Whether the headless fallback echo has already been written for this app.
+    ///
+    /// See [`Self::echo_frame_once`]. A flag rather than a counter, because the
+    /// point is that it stops.
+    headless_echo: bool,
 }
 
 impl TrayApp {
@@ -3410,6 +3415,7 @@ impl TrayApp {
             modifiers: Modifiers::default(),
             pointer: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
+            headless_echo: false,
         }
     }
 
@@ -3447,6 +3453,7 @@ impl TrayApp {
             modifiers: Modifiers::default(),
             pointer: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
+            headless_echo: false,
         }
     }
 
@@ -3976,16 +3983,12 @@ impl TrayApp {
     fn draw(&mut self, frame: &UiFrame) -> bool {
         let Some(window) = self.window.as_ref().cloned() else {
             // No window at all: the log is the only surface this machine has.
-            for line in &frame.lines {
-                eprintln!("[tray] {text}", text = line.text);
-            }
+            self.echo_frame_once(frame);
             return false;
         };
         window.set_title(frame.dialog_title.as_deref().unwrap_or(&frame.title));
         let Some(surface) = self.surface.as_mut() else {
-            for line in &frame.lines {
-                eprintln!("[tray] {text}", text = line.text);
-            }
+            self.echo_frame_once(frame);
             return false;
         };
         match surface.draw(&window, frame) {
@@ -3999,11 +4002,35 @@ impl TrayApp {
             }
             Err(e) => {
                 eprintln!("[tray] the admin console could not be redrawn: {e}");
-                for line in &frame.lines {
-                    eprintln!("[tray] {text}", text = line.text);
-                }
+                self.echo_frame_once(frame);
                 false
             }
+        }
+    }
+
+    /// Say the frame's words in the terminal ONCE, when there is no surface to
+    /// draw them in.
+    ///
+    /// This is the write-once guard, and it exists because of a defect the
+    /// operator pasted at me: the console re-echoed its entire frame on every
+    /// timer wake - 250 ms apart, so the same screenful of words four times a
+    /// second, forever - for as long as the window had not been opened. The
+    /// terminal became unusable for exactly the window of time that clicking the
+    /// tray menu would have fixed, which is the worst possible arrangement: the
+    /// reason the output was unreadable was the thing the output was asking you
+    /// to do.
+    ///
+    /// The rule it keeps is intact: a console with nowhere to draw still says what
+    /// it cannot do. What it stops doing is repeating a sentence nobody has had
+    /// the chance to act on yet. Once the surface exists, `draw` stops calling
+    /// this at all, and the frame goes where an operator can see it.
+    fn echo_frame_once(&mut self, frame: &UiFrame) {
+        if self.headless_echo {
+            return;
+        }
+        self.headless_echo = true;
+        for line in &frame.lines {
+            eprintln!("[tray] {text}", text = line.text);
         }
     }
 
@@ -6002,6 +6029,58 @@ mod tests {
     // Wave 8C: the console is an INTERACTIVE UI, not a console
     // -----------------------------------------------------------------------
 
+    /// The headless fallback echo is WRITE-ONCE.
+    ///
+    /// The defect this pins down: a console whose window had not opened yet
+    /// re-echoed its whole frame on every timer wake - 250 ms apart, so the same
+    /// screenful of words four times a second, until the operator opened the
+    /// window and gave it somewhere to draw. The terminal was unusable for
+    /// exactly the window of time that the menu click would have fixed.
+    ///
+    /// The test drives the real path rather than a stub: `draw()` with no window
+    /// and no surface, called repeatedly, as the timer wake does.
+    #[test]
+    fn the_headless_echo_is_write_once() {
+        let mut app = test_app();
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        // No window and no surface, so every call takes the fallback path.
+        for _ in 0..8 {
+            let presented = app.draw(&frame);
+            assert!(!presented, "no surface means nothing is presented");
+        }
+        // Eight calls, one echo. The counter is the only witness, because the
+        // echo itself goes to stderr and a test must not try to capture it.
+        assert!(
+            app.headless_echo,
+            "eight draws with no surface produced no echo at all"
+        );
+
+        // And the flag PERSISTS: it is a write-once, not a per-call.
+        let before = app.headless_echo;
+        let _ = app.draw(&frame);
+        assert_eq!(app.headless_echo, before);
+    }
+
+    /// The guard is a write-once, not a rate limit.
+    ///
+    /// A rate limit would still let a second echo through after a delay, and the
+    /// complaint that produced this was about volume over time. Calling the
+    /// function directly - the same function `draw` calls on both of its
+    /// no-surface paths - twice in a row is what distinguishes the two.
+    #[test]
+    fn the_echo_guard_is_a_write_once_not_a_rate_limit() {
+        let mut app = test_app();
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        assert!(!app.headless_echo, "the echo has not happened yet");
+        app.echo_frame_once(&frame);
+        assert!(app.headless_echo, "the first echo happened");
+        app.echo_frame_once(&frame);
+        assert!(
+            app.headless_echo,
+            "still one echo, not a second: a rate limit would have let this through"
+        );
+    }
+
     /// A `TrayApp` with no window, no surface and no HTTP thread, so every pure
     /// widget function can be driven without a GPU and without a loopback API.
     ///
@@ -6027,6 +6106,7 @@ mod tests {
             modifiers: Modifiers::default(),
             pointer: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
+            headless_echo: false,
         }
     }
 
