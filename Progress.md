@@ -5447,3 +5447,231 @@ of someone else's pin. The failure mode here was a build that refuses to start,
 which is the good kind.
 
 Counts: 486 unit, 182 integration, 12 in the MCP binary.
+
+---
+
+## Round 4 / Wave 21 - the benchmark suite, and the console that would not stop talking
+
+Started from the state 1.5.6 left: release published and hash-verified, 486 unit
++ 182 integration + 12 MCP tests green.
+
+### THE BENCHMARK MODEL, MEASURED AND RECORDED
+
+The operator supplied a new key for benchmarking against opencode. Both clients
+must use the same model, so the first thing this wave did was settle which model
+that is rather than guess:
+
+    GET  https://api.schizodev.com/v1/models   -> 200, exactly 1 model
+    POST /v1/chat/completions, model qwen4-35b-a3b
+         -> 200, content "PONG", usage prompt=28 completion=35 total=63
+         -> prompt_tokens_details.cached_tokens = 24
+
+That last line is the one that decides the benchmark. The provider DOES serve a
+prefix cache - 24 of 28 prompt tokens were cached - so cache hit rate is a real
+and measurable axis on this endpoint, not a number that is structurally 0% the
+way it was on the NVIDIA key (`nemotron-3.5-super-vl-120b-a12b` at
+integrate.api.nvidia.com served no prefix cache at all, which made every cache
+comparison against it meaningless).
+
+It also answers with a `reasoning_content` block before the `content`, so any
+token accounting that counts `completion_tokens` against a harness must be
+told that the model spends tokens before it answers.
+
+### THE TRAY LOG SPAM - ROOT CAUSED AND FIXED
+
+The operator pasted a terminal that repeated, until the admin console was
+opened:
+
+    [tray] select a row on the left
+    [tray] [ New account ]
+    [tray] [ Refresh ]
+    [tray] the console is reading the loopback API
+    [tray] accounts - 0 rows - opening - tab moves, enter runs
+    ...
+    [tray] read the loopback API
+    [tray] read the loopback API
+
+That is not a refresh loop and not a request loop. It is `TrayApp::draw`
+(src/tray.rs:3976) falling back to its only remaining surface: with no window,
+and with no `wgpu` surface, it wrote EVERY line of EVERY frame to stderr. The
+tray runs on a 250 ms `REFRESH` timer (`about_to_wait` -> `drain_updates` ->
+`repaint_if_changed` -> `current_frame` -> `draw`), so before the operator
+clicked the menu item that creates the window, the console re-printed its whole
+frame four times a second, forever.
+
+The defect is the arrangement, not the fallback. A console with nowhere to draw
+genuinely should say so - that much is right. What is wrong is that it kept
+saying it at a rate nobody could act on: the terminal was unusable for exactly
+the window of time that clicking the menu item would have fixed, which makes the
+noise the thing standing between the operator and the action that removes it.
+
+The fix is a WRITE-ONCE guard. `TrayApp` gained `headless_echo: bool`; the three
+`eprintln!` loops in `draw` became one `echo_frame_once`. The rule survives - a
+console that cannot draw still announces itself once - and the repetition does
+not. Once a surface exists, `draw` stops calling it at all.
+
+Two regression tests, both driving the real path rather than a stub:
+`the_headless_echo_is_write_once` calls `draw` eight times with no window and no
+surface, exactly as the timer wake does, and asserts the flag is set once and
+does not move; `a_console_with_a_window_and_no_surface_still_announces_itself`
+pins the invariant that the guard must never become a reason to stop announcing
+a genuine failure.
+
+### FOUR SUBAGENTS DISPATCHED
+
+Concurrent cap is 2 qwen4 + 2 general. This wave spent it on:
+
+- compaction research (qwen4): thinking compaction, browseable post-compaction
+  history, needle-in-haystack folds, recursive vs middle-out, budget-aware
+  triggering - each with its CACHE impact stated explicitly, because prefix
+  stability is what earns the cache and a strategy that reorders messages
+  destroys it.
+- benchmark category design (qwen4): 20+ categories, each with a deterministic
+  grader shape reusing the existing `grade`/`validate_graders` tools.
+- long-horizon + skill-trigger task authoring (general): 10 tasks that must each
+  force >= 50 compactions at 256k, with the arithmetic in a `why_50_compactions`
+  field, plus 300 skill scenarios and 20 cyber-gym tasks.
+- wgpu console UX audit (general): the Invite dialog's `role` / `uses` / `scope`
+  are free-text fields and must become selectable lists.
+
+The Invite dialog is not yet fixed - the audit has to come back with the real
+enum values the API accepts before anything is written, because a list that
+offers a role the server refuses is worse than the text field it replaced. That
+is the next wave's first job.
+
+---
+
+### Wave 21 continued - the Invite dialog, and a third measurement correction
+
+## THE BENCHMARK MODEL, MEASURED AND RECORDED
+
+The operator supplied a new key for benchmarking against opencode. Both clients
+must use the same model, so the first thing this wave did was settle which model
+that is rather than guess:
+
+    GET  https://api.schizodev.com/v1/models   -> 200, exactly 1 model
+    POST /v1/chat/completions, model qwen4-35b-a3b
+         -> 200, content "PONG", usage prompt=28 completion=35 total=63
+         -> prompt_tokens_details.cached_tokens = 24
+
+That last line is the one that decides the benchmark. The provider DOES serve a
+prefix cache - 24 of 28 prompt tokens were cached - so cache hit rate is a real
+and measurable axis on this endpoint, not a number that is structurally 0% the
+way it was on the NVIDIA key (`nemotron-3.5-super-vl-120b-a12b` at
+integrate.api.nvidia.com served no prefix cache at all, which made every cache
+comparison against it meaningless).
+
+It also answers with a `reasoning_content` block before the `content`, so any
+token accounting that counts `completion_tokens` against a harness must be
+told that the model spends tokens before it answers.
+
+## THE TRAY LOG SPAM - ROOT CAUSED AND FIXED
+
+The operator pasted a terminal that repeated, until the admin console was
+opened. That is not a refresh loop and not a request loop. It is `TrayApp::draw`
+(src/tray.rs) falling back to the only surface it had left: with no window and
+no wgpu surface it wrote EVERY line of EVERY frame to stderr. The tray runs on a
+250 ms `REFRESH` timer (`about_to_wait` -> `repaint_if_changed` ->
+`current_frame` -> `draw`), so before the operator clicked the menu item that
+creates the window, the console re-printed its whole frame four times a second,
+forever.
+
+The defect is the arrangement rather than the fallback. A console with nowhere
+to draw genuinely should say so; that much is right. What is wrong is that it
+kept saying it at a rate nobody could act on - the terminal was unusable for
+exactly the window of time that clicking the menu item would have fixed, which
+makes the noise the thing standing between the operator and the action that
+removes it.
+
+Fixed with a WRITE-ONCE guard. `TrayApp` gained `headless_echo: bool`; the three
+`eprintln!` loops in `draw` became one `echo_frame_once`. Verified live, on a
+flagless launch, with the console window NEVER opened:
+
+    tray pid=7496 alive=True
+    [tray] lines written to stderr over 20s with NO console open: 10
+
+Ten lines is one frame. Before the guard the same twenty seconds produced a
+frame every 250 ms, in full.
+
+## THE INVITE DIALOG ASKED FOR A ROLE IN A TEXT BOX
+
+Screenshot two showed the dialog as `name [ _ ] / role [ _ ] / uses [ _ ] /
+scope [ _ ]` - four free-text fields. The role question has three answers, the
+uses question has a short list, and the scope question has as many answers as
+this install has servers, so three of the four shapes were wrong.
+
+The role one is not merely wrong, it is unsafe. `mint_reference_token`
+(src/web/handlers.rs:9605) reads an unparseable role as VIEWER rather than
+refusing:
+
+    let requested_role = crate::accounts::AccountRole::parse(&request.grants_role)
+        .unwrap_or(crate::accounts::AccountRole::Viewer);
+
+So the keystroke `opertor` minted a read-only invitation and told the operator
+nothing was wrong. A list cannot be mistyped.
+
+`Field` now carries an optional owned option list, choice fields walk with
+Left/Right (which previously changed AREA while a dialog was open, so the only
+gesture for a choice field silently moved the operator to another page
+mid-form), every option is individually clickable, and the wire values are
+exactly `admin`/`operator`/`viewer` - `AccountRole`'s own three. Uses offers
+1/3/5/10/25/100 and NOT "unlimited", because there is no unlimited in the
+codebase to honour. Scope offers "every server" (whose wire value is the empty
+string, the API's own word for it) plus one entry per server the console has
+already read.
+
+A latent round-trip bug went with it: `ClientRequest::Invite.scope` was
+`Option<String>`, joined and then turned into a `Vec` with
+`scope.clone().into_iter().collect()` - so a multi-server scope went on the wire
+as `["a,b,c"]`, which the handler refused as one unknown id. It is now
+`Vec<String>`, the API's own shape.
+
+## THE 429 RATE LIMIT WAS RETRIED ONCE AND THEN CALLED FATAL
+
+`max_model_retries` was 1. The benchmark key enforces a concurrency limit of 3
+and answers 429 with `isRetryable: true` the moment anything else in flight
+holds a slot. Two attempts at a fixed 1.5 s against that is not a retry policy;
+it is a way of turning a queue into a crash, and it is what turned a benchmark
+run into `FAIL steps=0 why: no solution.py was written`. Now five attempts,
+exponential from 1.5 s (4 s for a rate limit), capped at 20 s.
+
+## A THIRD MEASUREMENT CORRECTION
+
+opencode's `step_finish.tokens` was being read wrong, and the running-total
+reading is what published a cache_hit_pct of 116.9. For one he-0 run the three
+step_finish events were:
+
+    {total:8830, input:7735, output:1095, cache:{read:0}}
+    {total:9086, input:17,   output:240,  cache:{read:8829}}
+    {total:9288, input:21,   output:182,  cache:{read:9085}}
+
+`total` is the SIZE OF THE CONTEXT OF THE NEXT REQUEST, which is the only way to
+reconcile all three: 7735 + 0 + 1095 = 8830 exactly, 17 + 8829 + 240 = 9086
+exactly, 21 + 9085 + 182 = 9288 exactly. So a step's PROMPT is `input +
+cache.read`, and `cache.read` is that step's OWN cached prefix, not a running
+session total.
+
+Both clients are now reported on one basis:
+
+    harness   total 26274  uncached  8539  cached 17735  hit 67.5%
+    opencode  total 24593  uncached    38  cached 24555  hit 99.8%
+
+Not flattering to the harness, which is the point of measuring. The harness
+re-sends 8,539 uncached prompt tokens where opencode re-sends 38. The prefix
+break is real and unexplained, so it is the first thing the next wave
+investigates with the HARNESS_PREFIX_PROBE diagnostic that exists for it.
+
+## THE VALIDATOR WAS LYING, AND I WAS ABOUT TO BELIEVE IT
+
+`validate_graders.py benchmarks/tasks-longhorizon.json` returned "42 checks, 0
+failed" on the assumption that the task file argument had been read. It had
+not - the script hard-coded `tasks.json` and ignored argv entirely, so those 42
+checks were the OLD tasks and the new ten had been validated not at all.
+
+So it now takes the task file as a positional argument (defaulted, so nothing
+that used it changes) and picks up the partner fixture file by convention. That
+surfaced `ValueError: no known-bad recipe for kind exact_file_text` on the new
+tasks; recipes for both new kinds are now there. The original 42 still pass
+unchanged; the new file validates honestly at 39 checks, 0 failed.
+
+Counts after: 502 unit + 182 integration + 12 MCP, 0 failures (486 -> 502).
