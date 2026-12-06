@@ -27,6 +27,49 @@ function readSrc(rel) {
   return fs.readFileSync(path.join(SRC, rel), "utf8");
 }
 
+// Remove Rust line and block comments, but never a marker inside a string
+// literal. Needed because a trigger list carries a prose comment that itself
+// quotes example triggers ("rows read", "write a helper that reads the config"),
+// and a parser that does not strip comments lifts those quotes into the registry.
+function stripRustComments(s) {
+  let out = "";
+  let i = 0;
+  let inStr = false;
+  while (i < s.length) {
+    const c = s[i];
+    if (inStr) {
+      if (c === "\\") {
+        out += s.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (c === '"') inStr = false;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "/") {
+      while (i < s.length && s[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "*") {
+      i += 2;
+      while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 /** Every `BuiltinSkill { ... }` literal in src/builtin_skills.rs, in file order. */
 export function parseBuiltinSkills() {
   const src = readSrc("builtin_skills.rs");
@@ -36,12 +79,16 @@ export function parseBuiltinSkills() {
   const parts = src.split("BuiltinSkill {");
   for (const part of parts.slice(1)) {
     const chunk = part.slice(0, 40_000);
-    const name = /(?:^|\n)\s*name:\s*"([^"]*)"/.exec(chunk);
-    const description = /description:\s*"((?:[^"\\]|\\.)*)"/.exec(chunk);
-    const triggersBlock = /triggers:\s*&\[([\s\S]*?)\]/.exec(chunk);
+    // Take the raw-string body out FIRST: it legitimately contains `//`, `"`
+    // and Rust-looking prose that comment stripping would damage.
     const content = /content:\s*r#"([\s\S]*?)"#,/.exec(chunk);
-    const privileged = /privileged:\s*(true|false)/.exec(chunk);
-    if (!name || !content) continue;
+    if (!content) continue;
+    const rest = stripRustComments(chunk.replace(content[0], "\n"));
+    const name = /(?:^|\n)\s*name:\s*"([^"]*)"/.exec(rest);
+    const description = /description:\s*"((?:[^"\\]|\\.)*)"/.exec(rest);
+    const triggersBlock = /triggers:\s*&\[([\s\S]*?)\]/.exec(rest);
+    const privileged = /privileged:\s*(true|false)/.exec(rest);
+    if (!name) continue;
     const triggers = [];
     if (triggersBlock) {
       for (const m of triggersBlock[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)) triggers.push(m[1]);
@@ -226,7 +273,9 @@ export function routableFromBuiltin(skill) {
   };
 }
 
-function scoreSkill(features, skill) {
+/** `score_skill`, exported so a scenario's score can be inspected, not just its
+ *  gate outcome (the runtime's sr_5 test asserts on the raw score). */
+export function scoreSkill(features, skill) {
   const matched = [];
   const seenTriggers = new Set();
   let triggerHits = 0;

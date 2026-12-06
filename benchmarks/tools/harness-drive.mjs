@@ -116,8 +116,26 @@ async function runHarness(task, runDir) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   fs.writeFileSync(path.join(runDir, "pid.txt"), String(server.pid));
+  // THE SERVER'S STDERR, ACTUALLY WRITTEN OUT.
+  //
+  // This was captured and then thrown away. Two lines truncated
+  // `server-stderr.log` to an empty string and nothing ever appended to it, so
+  // every run produced a 0-byte file - and the one diagnostic this benchmark has
+  // for cache-prefix stability (`HARNESS_PREFIX_PROBE=1`, which prints
+  // `[PREFIX-PROBE] step=... sys=... tools=... fps=...` per model request) went
+  // to a file that was always empty. That is why a probe run produced nothing:
+  // not because the probe did not fire, but because there was nowhere for it to
+  // land. It cost a whole subagent a 429 and a wasted dispatch to find out.
+  //
+  // It is appended on exit - including every early-return path below, because a
+  // run that fails is exactly the run whose stderr matters - and the 20 KB cap
+  // keeps a runaway trace from filling the disk.
   let stderr = "";
   server.stderr.on("data", (d) => { stderr += d.toString(); if (stderr.length > 20000) stderr = stderr.slice(-20000); });
+  const flushStderr = () => {
+    try { fs.appendFileSync(path.join(runDir, "server-stderr.log"), stderr); } catch { /* the run dir is gone; nothing to report to */ }
+  };
+  server.on("exit", flushStderr);
   fs.writeFileSync(path.join(runDir, "server-stderr.log"), "");
 
   const base = `http://127.0.0.1:${port}`;
@@ -127,6 +145,7 @@ async function runHarness(task, runDir) {
     for (let i = 0; i < 60; i++) {
       try { await get(base + "/api/health"); up = true; break; } catch { await sleep(500); }
     }
+    flushStderr();
     if (!up) return { client: "harness", taskId: task.id, error: "server never came up", stderr };
 
     const login = await post(base + "/api/auth/login", { username: "admin", password: process.env.BENCH_ADMIN_PASS || "bootstrap-pass-1" });
@@ -137,12 +156,14 @@ async function runHarness(task, runDir) {
       const user = "bench-" + Math.random().toString(36).slice(2, 8);
       await post(base + "/api/auth/setup", { username: user, password: pw, confirm: pw });
       const again = await post(base + "/api/auth/login", { username: user, password: pw });
+      flushStderr();
       if (!again.body.token) return { client: "harness", taskId: task.id, error: "login failed after setup: " + JSON.stringify(again.body).slice(0, 300), stderr };
       var token = again.body.token;
     } else {
       var token = login.body.token;
     }
     const h = { authorization: "Bearer " + token };
+    flushStderr();
     if (!token) return { client: "harness", taskId: task.id, error: "no token", stderr };
 
     // Set the provider in ONE call with a real key. A read-modify-write of
@@ -159,18 +180,21 @@ async function runHarness(task, runDir) {
       api_key: KEY, api_base: BASE, default_model: MODEL,
     }, h);
     if (provRes.status >= 400) {
+      flushStderr();
       return { client: "harness", taskId: task.id, error: "provider add failed " + provRes.status + ": " + JSON.stringify(provRes.body).slice(0, 300), stderr };
     }
     // Selecting it is a separate route, and it is the one that actually makes
     // the model available to a session.
     const actRes = await post(base + "/api/providers/active", { provider_id: provId }, h);
     if (actRes.status >= 400) {
+      flushStderr();
       return { client: "harness", taskId: task.id, error: "provider activate failed " + actRes.status + ": " + JSON.stringify(actRes.body).slice(0, 300), stderr };
     }
 
     const t0 = Date.now();
     const created = await post(base + "/api/sessions", { task: task.prompt }, h);
     const sid = created.body.session_id;
+    flushStderr();
     if (!sid) return { client: "harness", taskId: task.id, error: "session create failed: " + JSON.stringify(created.body).slice(0, 300), stderr };
 
     // poll the session's own event log until it completes
@@ -194,6 +218,7 @@ async function runHarness(task, runDir) {
         permPrompts++;
         const d = await post(base + "/api/permissions/" + id + "/decision", { approved: true, always_allow: true }, h);
         if (d.status >= 400) {
+          flushStderr();
           return { client: "harness", taskId: task.id, error: "permission decision failed " + d.status + ": " + JSON.stringify(d.body).slice(0, 200), stderr, ws };
         }
       }
@@ -205,6 +230,7 @@ async function runHarness(task, runDir) {
     const usage = [...hist].reverse().find((e) => e.type === "TokenUsageUpdate");
     const tools = hist.filter((e) => e.type === "ToolCallFinished").length;
     fs.writeFileSync(path.join(runDir, "history.json"), JSON.stringify(hist, null, 1), "utf8");
+    flushStderr();
     return {
       client: "harness",
       taskId: task.id,
