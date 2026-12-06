@@ -1221,11 +1221,21 @@ async function loadAccountsList() {
         const username = card.querySelector('.settings-pref-title').textContent;
         const roleSel = card.querySelector('[data-role-select]');
         if (roleSel) roleSel.addEventListener('change', async () => {
-            const res = await fetch('/api/accounts/' + encodeURIComponent(id), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ role: roleSel.value })
-            });
+            // try/catch, for the same reason the two buttons below have one:
+            // a network failure here was an unhandled rejection, and the
+            // select snapped back with nothing saying the change never
+            // reached the server.
+            let res;
+            try {
+                res = await fetch('/api/accounts/' + encodeURIComponent(id), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ role: roleSel.value })
+                });
+            } catch (netErr) {
+                showToast(`Could not reach the harness to change the role for ${username}.`, 'error');
+                return;
+            }
             // A refusal must carry the SERVER's reason, not just its status code. The
             // last-administrator protection returns 409 with a paragraph saying
             // which rule applies and what to do instead; this used to show
@@ -1489,6 +1499,23 @@ function showToast(message, type = 'info', duration = 4200) {
         clearTimeout(toast._toastTimer);
         toast._toastTimer = setTimeout(dismiss, duration);
     }
+}
+
+// One shared rate limiter for the fetchers that fail while being polled.
+//
+// `showToast` collapses identical messages that are on screen at the same
+// instant, but it still builds and appends a toast for every response: a
+// session list that answers 401 a few times a minute would spawn dozens of
+// identical warnings over a long afternoon. A label is therefore admitted at
+// most once per cooldown window and the rest are dropped - the operator sees
+// one clear "this is stale" message, not a wall of them.
+const lastFetchToast = new Map();
+function showRateLimitedToast(label, message, type = 'warning', cooldownMs = 8000) {
+    const now = Date.now();
+    const last = lastFetchToast.get(label) || 0;
+    if (now - last < cooldownMs) return;
+    lastFetchToast.set(label, now);
+    showToast(message, type);
 }
 
 let activeDialogResolver = null;
@@ -4049,7 +4076,12 @@ async function fetchSessionSwarmState(sessionId) {
     if (!sessionId) return;
     try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/swarm`);
-        if (!res.ok) return;
+        if (!res.ok) {
+            // The swarm panel kept whatever it already had - or stayed empty -
+            // with nothing saying the server refused to answer.
+            showToast(`Could not load the swarm state (HTTP ${res.status}).`, 'error');
+            return;
+        }
         const data = await res.json();
 
         if (typeof data.swarm_title === 'string' && data.swarm_title.trim()) {
@@ -4101,7 +4133,9 @@ async function fetchSessionSwarmState(sessionId) {
             data.artifacts.forEach(a => addArtifactRecord(a, false));
             renderInspectorArtifacts();
         }
-    } catch (_) {}
+    } catch (e) {
+        showToast('Could not load the swarm state: ' + e.message, 'error');
+    }
 }
 
 function renderInspectorSwarmTags() {
@@ -4514,9 +4548,15 @@ async function postSwarmMessage() {
             const msg = await res.json();
             addSwarmBoardMessage(msg, true);
             if (swarmPostInput) swarmPostInput.value = '';
+        } else {
+            // The send button re-enabled and the input kept its text, but a
+            // refusal used to vanish here: the message never appeared on the
+            // board and nothing said why.
+            showToast(`Could not post to the swarm board - ${await serverErrorText(res, 'the server refused')}`, 'error');
         }
     } catch (e) {
         console.error('Failed to post swarm message', e);
+        showToast('Could not post to the swarm board: ' + e.message, 'error');
     } finally {
         if (btnSwarmPostSend) btnSwarmPostSend.disabled = false;
     }
@@ -5196,10 +5236,19 @@ async function fetchSkills() {
     try {
         let url = sessionScopedUrl('/api/skills');
         const res = await fetch(url);
-        if (!res.ok) return;
+        if (!res.ok) {
+            // A refused skill list used to render as "No skills found", which
+            // reads as "this project has no skills" rather than "the server
+            // would not answer". The panel keeps whatever it already had, so
+            // say so: the list below may be stale.
+            showToast(`Could not load skills (HTTP ${res.status}) - the list below may be out of date.`, 'error');
+            return;
+        }
         allSkills = await res.json();
         renderSkillsList();
-    } catch (_) {}
+    } catch (e) {
+        showToast('Could not load skills - the list below may be out of date: ' + e.message, 'error');
+    }
 }
 
 function renderSkillsList() {
@@ -5302,7 +5351,13 @@ async function toggleSkillEnabled(skill) {
                 enabled: skill.enabled === false
             })
         });
-        if (res.ok) await fetchSkills();
+        if (res.ok) {
+            await fetchSkills();
+        } else {
+            // The toggle snapped back to its old state with no explanation:
+            // the skill list still said Enabled/Disabled exactly as before.
+            showToast(`Could not change the skill "${skill.name}" - ${await serverErrorText(res, 'the server refused')}`, 'error');
+        }
     } catch (e) {
         showToast('Failed to toggle skill: ' + e.message, 'error');
     }
@@ -5333,7 +5388,13 @@ let selectedProjectIcon = '📁';
 async function fetchProjects() {
     try {
         const res = await fetch('/api/projects');
-        if (!res.ok) return;
+        if (!res.ok) {
+            // The project tree kept its old contents - or stayed empty - with
+            // nothing saying the server refused to list them. The tree below is
+            // whatever the last successful load left behind.
+            showToast(`Could not load projects (HTTP ${res.status}) - the tree below may be out of date.`, 'error');
+            return;
+        }
         allProjects = await res.json();
 
         const active = allProjects.find(p => p.is_active) || allProjects[0];
@@ -5344,6 +5405,7 @@ async function fetchProjects() {
         renderProjectsTree();
     } catch (e) {
         console.error('Failed to fetch projects', e);
+        showToast('Could not load projects - the tree below may be out of date: ' + e.message, 'error');
     }
 }
 
@@ -5352,7 +5414,12 @@ async function switchActiveProject(projectId) {
         const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/active`, {
             method: 'POST'
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+            // The tree kept highlighting the old active project: the click
+            // looked like it had done nothing at all.
+            showToast(`Could not switch project - ${await serverErrorText(res, 'the server refused')}`, 'error');
+            return;
+        }
         activeProjectId = projectId;
         activeComposerScope = 'project';
         await fetchProjects();
@@ -5365,6 +5432,7 @@ async function switchActiveProject(projectId) {
         }
     } catch (e) {
         console.error('Failed to switch active project', e);
+        showToast('Could not switch project: ' + e.message, 'error');
     }
 }
 
@@ -5589,6 +5657,10 @@ async function renameConversationById(sessionId, currentTitle) {
         if (res.ok) {
             if (currentSessionId === sessionId) updateBreadcrumbSessionUI(next.trim());
             await fetchSessions();
+        } else {
+            // The dialog closed and the old name stayed: without this the
+            // rename looked like it had never been attempted at all.
+            showToast(`Could not rename the conversation - ${await serverErrorText(res, 'the server refused')}`, 'error');
         }
     } catch (e) {
         showToast('Rename failed: ' + e.message, 'error');
@@ -5609,6 +5681,9 @@ async function deleteConversationById(sessionId, title) {
             await fetchSessions();
             await fetchProjects();
             showToast('Conversation deleted.', 'info');
+        } else {
+            // The row stayed in the list with the delete button looking dead.
+            showToast(`Could not delete the conversation - ${await serverErrorText(res, 'the server refused')}`, 'error');
         }
     } catch (e) {
         showToast('Delete failed: ' + e.message, 'error');
@@ -6289,10 +6364,23 @@ async function stopActiveSession() {
 async function fetchSessions() {
     try {
         const res = await fetch('/api/sessions');
-        if (!res.ok) return;
+        if (!res.ok) {
+            // The conversation tree kept its old contents - or stayed empty -
+            // with nothing saying the server refused to list them. This runs
+            // from a poller and from a dozen user actions, so the warning is
+            // admitted once per cooldown: a 401 storm must not bury the console.
+            showRateLimitedToast('sessions',
+                'Could not refresh the session list - it may be out of date.',
+                'warning');
+            return;
+        }
         allSessions = await res.json();
         renderProjectsTree();
-    } catch (_) {}
+    } catch (e) {
+        showRateLimitedToast('sessions',
+            'Could not refresh the session list - it may be out of date.',
+            'warning');
+    }
 }
 
 function formatTimeAgo(isoString) {
@@ -6471,8 +6559,13 @@ async function stageFiles(fileList) {
             showToast(`Maximum ${maxCount} attachments per message reached.`, 'warning');
             break;
         }
-        const name = file.name || (kind === 'text' ? 'attachment.txt' : 'attachment');
+        // `kind` must be declared BEFORE `name`: `name` reads it, and a const
+        // read ahead of its declaration is a ReferenceError. That error would
+        // sit OUTSIDE the guard below, so a file with an empty name would
+        // escape as an unhandled rejection - the same silence this guard
+        // exists to remove.
         const kind = inferAttachmentKind(file);
+        const name = file.name || (kind === 'text' ? 'attachment.txt' : 'attachment');
         const mimeType = file.type || (kind === 'text' ? 'text/plain' : 'application/octet-stream');
 
         // EVERY read is guarded. A file the browser cannot read - locked,
@@ -6610,7 +6703,12 @@ function renderAttachmentListHtml(attachments) {
 
 async function handlePromptSubmit() {
     const task = taskInput ? taskInput.value.trim() : '';
-    if (!task && !selectedSlashCommand && stagedAttachments.length === 0) return;
+    if (!task && !selectedSlashCommand && stagedAttachments.length === 0) {
+        // An empty Send used to look like a broken button. Say there is
+        // nothing to send yet, rather than pretending the click did nothing.
+        showToast('Nothing to send yet - type a message or attach a file first.', 'warning');
+        return;
+    }
     await submitPromptText(task, true);
 }
 
@@ -6621,14 +6719,24 @@ async function submitPromptText(rawTask, clearInput = false) {
     const content = parsed.content;
     const attachmentsToSend = clearInput ? stagedAttachments.map(a => ({ ...a })) : [];
 
-    if (!content && !slashCommand && attachmentsToSend.length === 0) return;
+    if (!content && !slashCommand && attachmentsToSend.length === 0) {
+        // Reached by callers other than the Send button (a restored prompt
+        // that turned out to be empty, for one); the no-op must still say so.
+        showToast('Nothing to send yet - there is no message or attachment to submit.', 'warning');
+        return;
+    }
 
     if (slashCommand === 'clear' && !content && attachmentsToSend.length === 0) {
         startNewConversation();
         return;
     }
 
-    if (isSubmittingPrompt) return;
+    if (isSubmittingPrompt) {
+        // The previous send is still in flight. Double-pressing Send or Enter
+        // used to look like the second message vanished without a trace.
+        showToast('The previous message is still being sent - wait for it to finish.', 'warning');
+        return;
+    }
     // No model, no key: every turn would die at the model call. Say so here
     // instead of implying the agent is ready and failing after a round-trip.
     if (!isComposerReady()) {
@@ -7691,6 +7799,25 @@ function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
     return appendUserMessage(content, turnId, false, attachments);
 }
 
+/// A bubble with no turn id is queued or still in flight: there is no saved
+/// turn for Edit/Undo/Fork/Retry to act on yet. All of those buttons used to
+/// return silently on that condition, so clicking one on a queued bubble
+/// looked exactly like a broken button. The refusal must name the reason.
+function bubbleActionNeedsSavedTurn(tid) {
+    if (!currentSessionId || !tid) {
+        showToast('This message is queued or still running - there is no saved turn to act on yet.', 'warning');
+        return false;
+    }
+    return true;
+}
+
+/// A blocked clipboard is a refusal, not a nothing-happened: say so, or the
+/// copy button looks dead exactly when the browser said no.
+function flashCopyResult(copied, btn) {
+    if (copied) flashCopiedState(btn, `${getCopySvgIcon()} Copy`);
+    else showToast('Copy failed - the browser would not allow clipboard access.', 'error');
+}
+
 function wireUserBubbleActions(bubble) {
     const copyBtn = bubble.querySelector('[data-action="copy"]');
     const editBtn = bubble.querySelector('[data-action="edit"]');
@@ -7700,27 +7827,27 @@ function wireUserBubbleActions(bubble) {
     if (copyBtn) {
         copyBtn.addEventListener('click', async () => {
             const raw = bubble.dataset.rawText || bubble.querySelector('.user-msg-content')?.textContent || '';
-            if (await copyTextToClipboard(raw)) flashCopiedState(copyBtn, `${getCopySvgIcon()} Copy`);
+            flashCopyResult(await copyTextToClipboard(raw), copyBtn);
         });
     }
     if (editBtn) {
         editBtn.addEventListener('click', () => {
             const tid = Number(bubble.dataset.turnId);
-            if (!currentSessionId || !tid) return;
+            if (!bubbleActionNeedsSavedTurn(tid)) return;
             undoToTurn(tid, 'edit');
         });
     }
     if (undoBtn) {
         undoBtn.addEventListener('click', () => {
             const tid = Number(bubble.dataset.turnId);
-            if (!currentSessionId || !tid) return;
+            if (!bubbleActionNeedsSavedTurn(tid)) return;
             undoToTurn(tid, 'undo');
         });
     }
     if (forkBtn) {
         forkBtn.addEventListener('click', () => {
             const tid = Number(bubble.dataset.turnId);
-            if (!currentSessionId || !tid) return;
+            if (!bubbleActionNeedsSavedTurn(tid)) return;
             forkCurrentSession(tid);
         });
     }
@@ -7736,27 +7863,27 @@ function wireAssistantBubbleActions(bubble) {
         copyBtn.addEventListener('click', async () => {
             const contentEl = bubble.querySelector('.assistant-msg-content');
             const raw = contentEl ? (contentEl.getAttribute('data-raw') || contentEl.textContent || '') : '';
-            if (await copyTextToClipboard(raw)) flashCopiedState(copyBtn, `${getCopySvgIcon()} Copy`);
+            flashCopyResult(await copyTextToClipboard(raw), copyBtn);
         });
     }
     if (retryBtn) {
         retryBtn.addEventListener('click', () => {
             const tid = Number(bubble.dataset.turnId);
-            if (!currentSessionId || !tid) return;
+            if (!bubbleActionNeedsSavedTurn(tid)) return;
             undoToTurn(tid, 'retry');
         });
     }
     if (forkBtn) {
         forkBtn.addEventListener('click', () => {
             const tid = Number(bubble.dataset.turnId);
-            if (!currentSessionId || !tid) return;
+            if (!bubbleActionNeedsSavedTurn(tid)) return;
             forkCurrentSession(tid);
         });
     }
     if (undoBtn) {
         undoBtn.addEventListener('click', () => {
             const tid = Number(bubble.dataset.turnId);
-            if (!currentSessionId || !tid) return;
+            if (!bubbleActionNeedsSavedTurn(tid)) return;
             undoToTurn(tid, 'undo');
         });
     }
@@ -7813,11 +7940,18 @@ async function fetchSessionQueue(sessionId) {
     if (!sessionId) return;
     try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/queue`);
-        if (!res.ok) return;
+        if (!res.ok) {
+            // The tray stayed hidden or stale while the prompts sat on the
+            // server, with nothing saying the list never arrived.
+            showToast(`Could not load the prompt queue (HTTP ${res.status}).`, 'error');
+            return;
+        }
         const data = await res.json();
         queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
         renderQueuedPromptsTray();
-    } catch (_) {}
+    } catch (e) {
+        showToast('Could not load the prompt queue: ' + e.message, 'error');
+    }
 }
 
 async function promoteQueuedPromptToSteer(queueId) {
@@ -7826,16 +7960,22 @@ async function promoteQueuedPromptToSteer(queueId) {
         const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/queue/${encodeURIComponent(queueId)}/steer`, {
             method: 'POST'
         });
-        if (!res.ok) return;
-        const data = await res.json();
-        queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
-        // The prompt has left the queue and is on its way to the model as a
-        // steer injection. Its chip must stop claiming "runs next"; the words
-        // themselves stay in the transcript, because they really are being used.
-        retireQueuedBubble(queueId, true);
-        renderQueuedPromptsTray();
+        if (res.ok) {
+            const data = await res.json();
+            queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
+            // The prompt has left the queue and is on its way to the model as a
+            // steer injection. Its chip must stop claiming "runs next"; the words
+            // themselves stay in the transcript, because they really are being used.
+            retireQueuedBubble(queueId, true);
+            renderQueuedPromptsTray();
+        } else {
+            // The chip kept its "runs next" badge while the steer never
+            // happened: the button looked dead.
+            showToast(`Could not steer the queued prompt - ${await serverErrorText(res, 'the server refused')}`, 'error');
+        }
     } catch (e) {
         console.error('Failed to promote queued prompt to steer', e);
+        showToast('Could not steer the queued prompt: ' + e.message, 'error');
     }
 }
 
@@ -7845,17 +7985,22 @@ async function removeQueuedPrompt(queueId) {
         const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/queue/${encodeURIComponent(queueId)}`, {
             method: 'DELETE'
         });
-        if (!res.ok) return;
-        const data = await res.json();
-        queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
-        // This prompt will never run and never becomes a turn, so its inline
-        // chip goes too. Leaving it behind is the bug: a "Queued - runs next"
-        // badge over words nobody will ever act on, and worse, a stale
-        // data-queued bubble that a later upgrade-by-text-match can steal.
-        retireQueuedBubble(queueId, false);
-        renderQueuedPromptsTray();
+        if (res.ok) {
+            const data = await res.json();
+            queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
+            // This prompt will never run and never becomes a turn, so its inline
+            // chip goes too. Leaving it behind is the bug: a "Queued - runs next"
+            // badge over words nobody will ever act on, and worse, a stale
+            // data-queued bubble that a later upgrade-by-text-match can steal.
+            retireQueuedBubble(queueId, false);
+            renderQueuedPromptsTray();
+        } else {
+            // The row stayed in the tray with the remove button looking dead.
+            showToast(`Could not remove the queued prompt - ${await serverErrorText(res, 'the server refused')}`, 'error');
+        }
     } catch (e) {
         console.error('Failed to remove queued prompt', e);
+        showToast('Could not remove the queued prompt: ' + e.message, 'error');
     }
 }
 
@@ -8006,8 +8151,15 @@ function startInlineRenameSession() {
                 const data = await res.json();
                 currentTaskBreadcrumb.textContent = data.title || nextTitle;
                 await fetchSessions();
+            } else {
+                // cleanup() below restores the old title, so without this the
+                // rename silently reverted - the breadcrumb snapping back read
+                // as "my edit never took".
+                showToast(`Could not rename the conversation - ${await serverErrorText(res, 'the server refused')}`, 'error');
             }
-        } catch (_) {}
+        } catch (e) {
+            showToast('Could not rename the conversation: ' + e.message, 'error');
+        }
         cleanup();
     };
 
@@ -8682,6 +8834,8 @@ function appendToolCall(callId, tool, args) {
                     copyBtn.innerHTML = getCopySvgIcon();
                     delete copyBtn.dataset.copying;
                 }, 1400);
+            } else {
+                showToast('Copy failed - the browser would not allow clipboard access.', 'error');
             }
         });
     }
@@ -9246,6 +9400,8 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
                         copyOutBtn.innerHTML = orig;
                         delete copyOutBtn.dataset.copying;
                     }, 1400);
+                } else {
+                    showToast('Copy failed - the browser would not allow clipboard access.', 'error');
                 }
             });
         }
@@ -10992,7 +11148,12 @@ window.editCustomProvider = function(pId) {
 };
 
 window.deleteCustomProvider = async function(pId) {
-    if (!currentConfig || !currentConfig.custom_providers) return;
+    if (!currentConfig || !currentConfig.custom_providers) {
+        // Same silent no-op as the switch-preset guard above: a delete clicked
+        // before the config has loaded did nothing and said nothing.
+        showToast('Settings have not loaded yet - wait a moment and try again.', 'warning');
+        return;
+    }
     const ok = await uiConfirm(`Delete provider '${pId}'?`, {
         title: 'Delete AI Provider',
         confirmText: 'Delete Provider',
@@ -11007,9 +11168,18 @@ window.deleteCustomProvider = async function(pId) {
 };
 
 window.switchProvider = async function(pId) {
-    if (!currentConfig || !currentConfig.custom_providers) return;
+    if (!currentConfig || !currentConfig.custom_providers) {
+        // Clicking a preset before the config has loaded used to do nothing.
+        showToast('Settings have not loaded yet - wait a moment and try again.', 'warning');
+        return;
+    }
     const p = currentConfig.custom_providers.find(x => x.id === pId);
-    if (!p) return;
+    if (!p) {
+        // The preset buttons and the saved config can disagree; a preset with
+        // no provider behind it must say so instead of doing nothing.
+        showToast(`Provider '${pId}' is not in the saved list - save it first.`, 'error');
+        return;
+    }
 
     try {
         const res = await fetch('/api/providers/active', {
@@ -12066,7 +12236,14 @@ function showSettingsFeedback(message, isError = false) {
 async function loadConfig() {
     try {
         const res = await fetch('/api/config');
-        if (!res.ok) return;
+        if (!res.ok) {
+            // Every settings field would stay at its default, and the composer
+            // could stay blocked by "no provider" on an install that has one.
+            // Say that the forms are showing the last known values, or a
+            // default reads as a setting somebody chose.
+            showToast(`Could not load settings (HTTP ${res.status}) - the forms below are showing the last known values.`, 'error');
+            return;
+        }
         currentConfig = await res.json();
         // The mock switch is a UI-local toggle, but the SERVER's mock_mode is the
         // source of truth: without this, enabling mock mode in Settings (or via
@@ -12156,7 +12333,9 @@ async function loadConfig() {
         }
         fetchRemoteModels();
         probeAllServers();
-    } catch (_) {}
+    } catch (e) {
+        showToast('Could not load settings - the forms below are showing the last known values: ' + e.message, 'error');
+    }
 }
 
 /// Populate the auto-continue form from the stored config.
@@ -12719,7 +12898,13 @@ async function selectActiveServer(serverId) {
         const res = await fetch(`/api/servers/${encodeURIComponent(serverId)}/active`, {
             method: 'POST'
         });
-        if (res.ok && currentConfig) {
+        if (!res.ok) {
+            // The popover re-rendered with the old selection and nothing said
+            // the switch had failed.
+            showToast(`Could not switch the primary server - ${await serverErrorText(res, 'the server refused')}`, 'error');
+            return;
+        }
+        if (currentConfig) {
             currentConfig.active_server_id = serverId;
             if (Array.isArray(currentConfig.servers)) {
                 currentConfig.servers.forEach(s => { s.is_default = (s.id === serverId); });
@@ -12906,7 +13091,14 @@ async function deleteServerNode(serverId) {
 }
 
 async function saveConfig() {
-    if (!currentConfig) return;
+    if (!currentConfig) {
+        // Saving before the first load has completed used to do nothing at
+        // all, with the form looking exactly as if the click had landed. The
+        // fields are whatever the HTML shipped - not what the server has - so
+        // persist nothing and say why.
+        showToast('Settings have not loaded yet - reload the page.', 'error');
+        return;
+    }
     if (cfgApiBase) currentConfig.api_base = cfgApiBase.value.trim();
     if (cfgApiKey) currentConfig.api_key = cfgApiKey.value.trim();
     if (cfgModel) currentConfig.model = cfgModel.value.trim();
