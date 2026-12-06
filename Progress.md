@@ -5274,3 +5274,136 @@ every download command.
 - **`resolve_path` dead code warning** in `file_ops.rs:164`. Pre-existing (verified
   by stashing the change), and left alone because it is in a file a research agent
   was reading.
+
+---
+
+## Round 3: the harness as an MCP server and a CLI, and the console that would not admit it was broken
+
+The operator's directive for this round was threefold: add an MCP server and a CLI
+with per-account configuration; let automations use scripts and message each other;
+and debug the wgpu admin console end to end, every button.
+
+### The MCP server
+
+`src/bin/harness_mcp.rs` (~1,330 lines) speaks MCP over stdio: JSON-RPC 2.0,
+newline-delimited, mirroring the conventions of the existing MCP *client* rather
+than inventing a second style. Twelve tools with real JSON Schemas - whoami,
+list_sessions, start_conversation, send_message, session_status, stop_session,
+compact_session, spawn_subagent, list_models, select_model, install_cost,
+session_cost.
+
+The design decision that mattered was answered by a red-team review before any
+code was written: this server is a NEW LOCAL CALLER that is not the tray, and the
+harness's local story is one deliberate, still-open decision - a credential-less
+loopback caller is `LocalTrusted`, full admin, so the tray's console can drive the
+API with no credential at all. A server that omitted the token would be an
+unauthenticated admin door wired to stdio. So it refuses to start without one, and
+takes a scoped per-account API key from the environment rather than argv, which
+Windows exposes in process listings.
+
+Verified live, including the refusal and the capability boundary:
+
+    no token                       -> refuses, exit 2, names the reason
+    initialize                     -> 2024-11-05, serverInfo, capabilities{tools:{}}
+    whoami                         -> the account, capabilities exactly [view, run_agent]
+    select_model (manage_settings) -> JSON-RPC -32001 naming the missing capability
+    install_cost / whoami          -> succeed under the same key
+
+`spawn_subagent` is honest about what the API lacks. There is NO route that
+injects a subagent into an existing session's swarm - the board is populated by
+the agent's own `invoke_subagent` tool. So the tool starts a new conversation whose
+task is the subagent's work, returns it plus the parent's swarm board, and says so
+in as many words in its description. Inventing a capability that does not exist
+would have been the easier and worse choice.
+
+### The CLI
+
+`src/api.rs` is the shared HTTP client - a view over the 106 existing routes, held
+as `serde_json::Value` rather than mirrored structs, because the API changes faster
+than a mirror could be kept honest. `harness-cli` authenticates as the account,
+messages sessions, and lists their subagents.
+
+`subagent spawn` is deliberately not offered, for the same reason the MCP server
+does not pretend otherwise. The usage text says so, and the `stop` direction -
+which is real - is available.
+
+Verified live: login, subagents, queue, say, and both failure routes answering
+with substantive errors rather than 404-on-the-route.
+
+### The console
+
+The operator reported it as very buggy. A read-only audit found why, and it was
+not missing handlers - every control in the markup is wired. The failure mode was
+handlers that would not admit they had failed: 43 verified silent-failure sites, so
+a button that failed looked exactly like a button that did nothing.
+
+Four waves of that fix, each with tests that pin the swallow shape is GONE as well
+as the toast is present:
+
+- `resErr` was declared inside one handler and used by two siblings, so every
+  account Disable/Delete the server refused threw a ReferenceError and did
+  nothing.
+- A refused history left a completely blank transcript, which read as "this
+  conversation has no messages" - and pressing Send then started a new session
+  instead of continuing that one.
+- An unreadable attachment vanished: no chip, no toast, no error.
+- The Tools settings tab had two `else if` arms in one chain, so it never read the
+  server.
+- Plus the whole fetch group, with one shared rate limiter rather than one per
+  site, so a 401 storm produces one toast rather than sixty.
+
+And the tray console's buttons: SIX of the EIGHT row-requiring buttons did
+nothing at all when no row was selected - no dialog, no request, no status change,
+no log line. Two of the eight said "select a row first", which is what let it
+ship: the code read as a guard clause in eight places when six of them were a dead
+end. Two exhaustive e2e steps now drive every button in every area, twice, and
+every dialog, and assert that none of them is silent.
+
+### Compaction, and the bug the long-horizon tasks found
+
+The five `longhor` tasks were added because compaction had never fired: the
+largest conversation across all 16 short tasks was 13,173 tokens against a
+~198,222-token gate. With a task long enough, it fired - and then FAILED the task.
+
+The persisted bytes show why. A parallel batch of 50 reads landed in one atomic
+group; the pair-safe rewind collapsed the foldable middle to three messages, the
+header messages; and the fold ate the original request, which survived only as a
+140-character `Goals` entry cut mid-word - "…whose entire te" instead of "…whose
+entire text is `MKRD-` followed by five digits; write `found.txt`". The marker
+spec and the output filename were both gone. The model reconstructed a plausible
+wrong task from the fragment and spent 35 of its 38 remaining steps serving it.
+
+A 140-character summary of the one thing every turn exists to serve is not a
+safety margin. It is a single point of failure, and it fails silently. The request
+is now held live, byte for byte, and the pair-safe rewind is capped at one atomic
+group.
+
+Two things I owe the record here. First, I introduced two bugs on the way - the
+first rebuild dropped the held-out request entirely, trading one data-loss bug for
+a worse one - and both were caught by looking at actual output rather than
+assuming the change did what its name said. Second, while mutation-testing the fix
+I ran `git checkout -- src/engine/context.rs` and destroyed my own uncommitted
+work; the standing rule against exactly that exists for exactly this reason, and
+the fix was re-applied from the notes above.
+
+### The number that changed the product
+
+The runtime had always been able to run independent read-only calls in one turn,
+and nothing told the model it could. One paragraph of system prompt, on the same
+task:
+
+    before   54 turns,  4,957,393 prompt tokens, 137.1 s, ctx 58,505
+    after     7 turns,    144,484 prompt tokens,  65.3 s, ctx 23,428
+
+34x fewer prompt tokens and 2.1x faster. opencode's bash tool description carries
+the same advice, which is where the difference was visible as a cost rather than a
+design.
+
+And the correction that came with it: I published "compaction cost 0.8 percentage
+points of cache hit", which is wrong. `cache_hit_rate_pct` is a session-cumulative
+average, not a per-request figure. Differencing the counters gives -95.8 pp on the
+compacted request itself and about -9.5 pp for the three turns after, against
+158,089 tokens removed from every subsequent request. The conclusion survives;
+the number I published did not.
+
+Counts: 485 unit, 182 integration, 12 in the MCP binary.
