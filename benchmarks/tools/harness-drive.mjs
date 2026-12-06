@@ -20,10 +20,31 @@ import { ROOT, BENCH, CACHE, PY, OPENCODE, RUNS } from "../paths.mjs";
 
 const TASKS = JSON.parse(fs.readFileSync(path.join(BENCH, "tasks.json"), "utf8"));
 const FIX = JSON.parse(fs.readFileSync(path.join(BENCH, "fixtures.json"), "utf8"));
-const KEY = fs.readFileSync(process.env.NVIDIA_KEY_FILE, "utf8").trim();
 
-const MODEL = process.env.BENCH_MODEL || "nvidia/nemotron-3.5-super-vl-120b-a12b";
-const BASE = "https://integrate.api.nvidia.com/v1";
+// The benchmark key lives in a GITIGNORED file, never in `benchmarks/`, which is
+// tracked. An earlier round put the NVIDIA key in the runner itself and it would
+// have been committed; `target/` is not, so the key goes there. The endpoint and
+// the model are the SAME for both clients - that is the whole point of an A/B -
+// so they are read from the environment with the values that were verified
+// end-to-end before the first run as the defaults.
+const KEY =
+  process.env.BENCH_KEY ||
+  (process.env.BENCH_KEY_FILE
+    ? fs.readFileSync(process.env.BENCH_KEY_FILE, "utf8").trim()
+    : (() => { throw new Error("set BENCH_KEY or BENCH_KEY_FILE - a benchmark with no key measures nothing"); })());
+
+// Verified: GET /v1/models on this key answers exactly one model, and the chat
+// completion returns 200 with prompt_tokens_details.cached_tokens = 24 of 28,
+// i.e. the gateway DOES serve a prefix cache. That last number is what makes
+// cache-hit-rate a measurable axis here; the previous endpoint (NVIDIA) served
+// no prefix cache at all, so every cache comparison against it was structurally
+// meaningless.
+const MODEL = process.env.BENCH_MODEL || "qwen4-35b-a3b";
+const BASE = process.env.BENCH_BASE || "https://api.schizodev.com/v1";
+// The provider alias both clients use. It is NOT the real account name; it is a
+// short handle so `provider/model` survives opencode's first-slash split.
+const PROVIDER_ALIAS = process.env.BENCH_PROVIDER || "sd";
+const PROVIDER_NAME = process.env.BENCH_PROVIDER_NAME || "SchizoDev";
 const PORT_BASE = Number(process.env.BENCH_PORT_BASE || 8730);
 
 const argv = process.argv.slice(2);
@@ -128,9 +149,13 @@ async function runHarness(task, runDir) {
     // /api/config stores the literal __harness_redacted__ marker as the key,
     // which is the shape that cost an hour in 1.5.4. The field names matter:
     // `id` and `default_model`, not `name` and `model`.
-    const provId = "bench-nvidia";
+    //
+    // The id is derived from the provider alias rather than hard-coded to a
+    // vendor: switching the benchmark endpoint must not leave the harness dialling
+    // the old one through a stale `bench-nvidia` id that the API still accepts.
+    const provId = "bench-" + PROVIDER_ALIAS;
     const provRes = await post(base + "/api/providers", {
-      id: provId, name: "Bench NVIDIA",
+      id: provId, name: "Bench " + PROVIDER_NAME,
       api_key: KEY, api_base: BASE, default_model: MODEL,
     }, h);
     if (provRes.status >= 400) {
@@ -195,6 +220,12 @@ async function runHarness(task, runDir) {
       total_tokens: usage ? usage.data.total_tokens : 0,
       cached_tokens: usage ? usage.data.cached_tokens : 0,
       cache_hit_pct: usage ? usage.data.cache_hit_rate_pct : 0,
+      // The SAME one basis the opencode branch reports, spelled out rather than
+      // assumed. The harness's `prompt_tokens` ALREADY includes the cached
+      // prefix - it is the whole prompt - so the uncached figure is what has to
+      // be derived here, not the inclusive one.
+      prompt_tokens_total: usage ? usage.data.prompt_tokens : 0,
+      prompt_tokens_uncached: usage ? usage.data.prompt_tokens - usage.data.cached_tokens : 0,
       current_context_tokens: usage ? usage.data.current_context_tokens : 0,
       max_context_tokens: usage ? usage.data.max_context_tokens : 0,
       ws,
@@ -215,14 +246,17 @@ async function runOpencode(task, runDir) {
   const oc = OPENCODE;
   const cfg = {
     provider: {
-      nv: {
+      [PROVIDER_ALIAS]: {
         npm: "@ai-sdk/openai-compatible",
-        name: "NVIDIA Nemotron",
+        name: PROVIDER_NAME,
         options: { baseURL: BASE, apiKey: KEY },
-        // The model key must be NVIDIA's OWN id, prefix included. opencode
-        // splits `provider/model` on the first slash and strips the provider,
-        // so a bare `nemotron-...` reaches the gateway and 404s.
-        models: { [MODEL]: { name: "Nemotron Super VL 120B" } },
+        // The model key must be the gateway's OWN id. opencode splits
+        // `provider/model` on the FIRST slash and strips the provider prefix, so
+        // a model id that carries a vendor prefix of its own never survives the
+        // trip and reaches the gateway in a shape it 404s on. `qwen4-35b-a3b`
+        // has no such prefix; a model that does would need the alias trick the
+        // previous round used for exactly this reason.
+        models: { [MODEL]: { name: MODEL } },
       },
     },
   };
@@ -230,9 +264,12 @@ async function runOpencode(task, runDir) {
 
   const t0 = Date.now();
   const child = spawn(oc, ["run", task.prompt,
-    "--model", "nv/" + MODEL, "--dir", ws, "--format", "json", "--auto"], {
+    "--model", PROVIDER_ALIAS + "/" + MODEL, "--dir", ws, "--format", "json", "--auto"], {
     cwd: ws,
-    env: { ...process.env, XDG_DATA_HOME: path.join(runDir, "oc-state"), NVIDIA_API_KEY: KEY },
+    // A per-run state dir, because opencode keeps a SQLite session store under
+    // XDG_DATA_HOME and a dir shared across runs carries the previous run's
+    // sessions into this one's telemetry.
+    env: { ...process.env, XDG_DATA_HOME: path.join(runDir, "oc-state"), BENCH_API_KEY: KEY },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "", err = "";
@@ -256,29 +293,40 @@ async function runOpencode(task, runDir) {
   let input = 0, output = 0, reasoning = 0, cacheRead = 0, cacheWrite = 0, steps = 0, tools = 0;
   let finalAnswer = "";
   const eventTypes = {};
-  let lastCacheRead = 0;
   for (const e of events) {
     eventTypes[e.type] = (eventTypes[e.type] || 0) + 1;
     const p = e.part || {};
     if (e.type === "step_finish") {
       steps++;
       const tk = p.tokens || {};
+      // WHAT THESE FIELDS ACTUALLY MEAN, established by arithmetic rather than
+      // by trusting the names. For one he-0 run the three step_finish events were:
+      //
+      //     {total:8830, input:7735, output:1095, cache:{read:0}}
+      //     {total:9086, input:17,   output:240,  cache:{read:8829}}
+      //     {total:9288, input:21,   output:182,  cache:{read:9085}}
+      //
+      // `total` is the SIZE OF THE CONTEXT OF THE NEXT REQUEST, which is the only
+      // way to reconcile all three: 7735 + 0 + 1095 = 8830 exactly, 17 + 8829 +
+      // 240 = 9086 exactly, 21 + 9085 + 182 = 9288 exactly. So a step's PROMPT is
+      // `input + cache.read`, and `cache.read` is that step's OWN cached prefix,
+      // not a running session total.
+      //
+      // The running-total reading - which this code believed until now - is what
+      // published a cache_hit_pct of 116.9, because it divided a session-total
+      // cache.read by a per-step SUM of input. Both fields are per-step, both are
+      // summed, and anything above 100% is the tell: cache.read can never exceed
+      // the prompt it is part of.
       input += tk.input || 0; output += tk.output || 0;
       reasoning += tk.reasoning || 0;
+      cacheRead += (tk.cache && tk.cache.read) || 0;
       cacheWrite += (tk.cache && tk.cache.write) || 0;
-      // `input`/`output`/`reasoning` are per-step, but `cache.read` is a RUNNING
-      // TOTAL: observed 4336, 4336, 8672, 8672 while per-step input fell to 67.
-      // Summing it double-counts by 2x or worse, so the session figure is the
-      // last step's value, exactly as the harness reports session_cached_tokens.
-      lastCacheRead = (tk.cache && tk.cache.read) || 0;
-      if (lastCacheRead < cacheRead) lastCacheRead = cacheRead;
     }
     // Text arrives as parts; concatenate in order so a streamed answer and a
     // single-part answer are handled the same way.
     if (e.type === "text" && typeof p.text === "string") finalAnswer += p.text;
     if (String(e.type).includes("tool")) tools++;
   }
-  cacheRead = lastCacheRead;
   const lastSteps = events.filter((e) => e.type === "step_finish");
   const ctx = lastSteps.length && lastSteps[lastSteps.length - 1].part
     ? (lastSteps[lastSteps.length - 1].part.tokens || {}) : {};
@@ -297,7 +345,17 @@ async function runOpencode(task, runDir) {
     total_tokens: input + output,
     cached_tokens: cacheRead,
     cache_write_tokens: cacheWrite,
-    cache_hit_pct: input ? (100 * cacheRead) / input : 0,
+    // The ONE BASIS both clients are reported on. The harness's `prompt_tokens`
+    // counts the whole prompt INCLUDING the cached prefix, and its
+    // `cache_hit_pct` is `cached / prompt`. opencode's `input` excludes the
+    // cached prefix, so the comparable figure is `input + cache.read` and the
+    // comparable ratio is `cache.read / (input + cache.read)`. Comparing the
+    // harness's inclusive number against opencode's exclusive one understated
+    // opencode by roughly a third, in the harness's favour, for no reason other
+    // than that the two fields have the same name.
+    prompt_tokens_total: input + cacheRead,
+    prompt_tokens_uncached: input,
+    cache_hit_pct: (input + cacheRead) ? (100 * cacheRead) / (input + cacheRead) : 0,
     last_step_tokens: ctx,
     event_types: eventTypes,
     ws,
