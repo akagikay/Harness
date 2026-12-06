@@ -497,6 +497,7 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // itself a privileged read.
         "/api/audit" => Some(ManageAccounts),
         "/api/onboarding" => Some(View),
+        "/api/ui/tokens" => Some(View),
         "/api/server/info" => Some(View),
         "/api/server/runs" if read => Some(View),
         "/api/automations" if read => Some(View),

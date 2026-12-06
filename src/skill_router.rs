@@ -652,13 +652,15 @@ fn score_skill(features: &MessageFeatures, skill: &RoutableSkill) -> Option<Skil
     }
 
     let mut tool_hints: Vec<String> = Vec::new();
-    let haystack = skill.content.to_ascii_lowercase();
-    for mention in &features.tool_mentions {
-        let name = mention.to_ascii_lowercase();
-        let referenced = name.len() >= MIN_KEYWORD_LEN
-            && (haystack.contains(&name) || skill.triggers.iter().any(|t| *t == name));
-        if referenced {
-            tool_hints.push(mention.clone());
+    if !features.tool_mentions.is_empty() {
+        let haystack = skill.content.to_ascii_lowercase();
+        for mention in &features.tool_mentions {
+            let name = mention.to_ascii_lowercase();
+            let referenced = name.len() >= MIN_KEYWORD_LEN
+                && (haystack.contains(&name) || skill.triggers.iter().any(|t| *t == name));
+            if referenced {
+                tool_hints.push(mention.clone());
+            }
         }
     }
 

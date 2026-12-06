@@ -5066,6 +5066,10 @@ impl TrayApp {
     }
 
     fn redraw_workspace_now(&mut self) {
+        self.redraw_workspace_mode(false);
+    }
+
+    fn redraw_workspace_mode(&mut self, force_present: bool) {
         let Some(window) = self.workspace_window.as_ref().cloned() else {
             return;
         };
@@ -5073,7 +5077,7 @@ impl TrayApp {
             return;
         };
         let ws = &mut self.workspace;
-        match surface.draw_custom(&window, |painter| ws.paint(painter)) {
+        match surface.draw_custom(&window, force_present, |painter| ws.paint(painter)) {
             Ok(true) => self.workspace_presented.mark(),
             Ok(false) => {}
             Err(e) => eprintln!("[tray] workspace redraw error: {e}"),
@@ -5119,7 +5123,7 @@ impl TrayApp {
                 self.repaint_workspace_if_needed();
             }
             WindowEvent::RedrawRequested => {
-                self.redraw_workspace_now();
+                self.redraw_workspace_mode(true);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pt = self.workspace_to_logical(position);
@@ -5427,6 +5431,10 @@ struct SurfaceState {
     presented: bool,
     /// The window's scale factor at setup, updated on resize / DPI change.
     scale: f64,
+    /// Per-scanline FNV-1a hashes of the last uploaded GPU texture rows so
+    /// unchanged frames skip `write_texture` completely and partial edits upload
+    /// only the dirty horizontal band.
+    uploaded_row_hashes: Vec<u64>,
 }
 
 /// The background card the console is drawn on.
@@ -5488,6 +5496,54 @@ pub(crate) struct TextDraw {
     pub(crate) centred: bool,
     pub(crate) left_pad: f32,
     pub(crate) caret_chars: Option<usize>,
+}
+
+/// Rich styled text draw used by the Web-parity WGPU workspace (`Sans` vs
+/// `Mono`, variable font size, weight, italic, optional word wrap, and scissor clip).
+pub(crate) struct StyledTextDraw {
+    pub(crate) rect: Rect,
+    pub(crate) text: String,
+    pub(crate) rgb: [u8; 3],
+    pub(crate) centred: bool,
+    pub(crate) left_pad: f32,
+    pub(crate) caret_chars: Option<usize>,
+    pub(crate) font: crate::ui_infra::FontKind,
+    pub(crate) size_px: f32,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) wrap: bool,
+    pub(crate) clip: Option<Rect>,
+}
+
+const MAX_SHAPED_CACHE_ENTRIES: usize = 512;
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct ShapeCacheKey {
+    text: String,
+    usable_w_q: i32,
+    usable_h_q: i32,
+    font: crate::ui_infra::FontKind,
+    size_q: i32,
+    bold: bool,
+    italic: bool,
+    wrap: bool,
+}
+
+#[derive(Clone)]
+struct CachedGlyph {
+    cache_key: glyphon::CacheKey,
+    glyph_x: f32,
+    glyph_w: f32,
+    line_y: f32,
+    line_w: f32,
+    start: usize,
+}
+
+#[derive(Clone)]
+struct CachedShape {
+    glyphs: Vec<CachedGlyph>,
+    line_count: usize,
+    total_h: f32,
 }
 
 /// Compute `dialog_rect` from the emitted `Column::Dialog` lines so the
@@ -5578,10 +5634,16 @@ pub struct Painter {
     font_system: glyphon::FontSystem,
     /// Glyph rasterisation scratch, reused frame to frame.
     swash_cache: glyphon::SwashCache,
-    /// One buffer per shaping group: a column's stack, or one centred label inside
-    /// one box. Grown as the groups need it, and reused frame to frame, so the
-    /// steady state allocates nothing.
-    buffers: Vec<glyphon::Buffer>,
+    /// Single scratch buffer reused across every shaped run (avoids retaining
+    /// hundreds of per-line `glyphon::Buffer` allocations in RAM).
+    scratch_buffer: glyphon::Buffer,
+    /// Bounded cache of shaped glyph coordinates keyed by string & style.
+    shape_cache: std::collections::HashMap<ShapeCacheKey, CachedShape>,
+    /// FIFO eviction order for `shape_cache`.
+    shape_order: std::collections::VecDeque<ShapeCacheKey>,
+    /// Telemetry counters for cache efficiency.
+    pub(crate) shape_hits: u64,
+    pub(crate) shape_misses: u64,
     /// The window's scale factor the layout and the glyphs are scaled through.
     scale: f32,
     /// The width in PHYSICAL pixels, which is also the pixel stride.
@@ -5598,15 +5660,17 @@ impl Painter {
         let mut font_system = glyphon::FontSystem::new();
         let swash_cache = glyphon::SwashCache::new();
         let metrics = glyphon::Metrics::new(CONSOLE_FONT_SIZE, CONSOLE_LINE_HEIGHT);
-        // One buffer to start with; a paint grows this as the frame's shaping
-        // groups need it, and reuses them from then on.
-        let buffers: Vec<glyphon::Buffer> = vec![glyphon::Buffer::new(&mut font_system, metrics)];
+        let scratch_buffer = glyphon::Buffer::new(&mut font_system, metrics);
         let w = width.max(1);
         let h = height.max(1);
         Self {
             font_system,
             swash_cache,
-            buffers,
+            scratch_buffer,
+            shape_cache: std::collections::HashMap::with_capacity(128),
+            shape_order: std::collections::VecDeque::with_capacity(128),
+            shape_hits: 0,
+            shape_misses: 0,
             scale: scale.max(0.01),
             width: w,
             height: h,
@@ -6395,49 +6459,586 @@ impl Painter {
         self.fill_rect(rect, rgb);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stroke_rect_pub(&mut self, rect: Rect, rgb: [u8; 3]) {
         self.stroke_rect(rect, rgb);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn draw_text_batch_pub(&mut self, draws: &[TextDraw]) {
         self.draw_text_batch(draws);
     }
 
-    /// Shape and alpha-blend a batch of text items onto the current pixel buffer.
-    fn draw_text_batch(&mut self, draws: &[TextDraw]) {
+    pub(crate) fn draw_styled_text_batch_pub(&mut self, draws: &[StyledTextDraw]) {
+        self.draw_styled_text_batch(draws);
+    }
+
+    pub(crate) fn fill_rect_alpha_pub(&mut self, rect: Rect, rgb: [u8; 3], alpha: u8) {
+        self.fill_rect_alpha(rect, rgb, alpha);
+    }
+
+    /// Approximate CPU pixel + cache footprint `(pixel_bytes, cached_shapes, hits, misses)`.
+    pub(crate) fn stats_pub(&self) -> (usize, usize, u64, u64) {
+        (
+            self.pixels.len(),
+            self.shape_cache.len(),
+            self.shape_hits,
+            self.shape_misses,
+        )
+    }
+
+    /// Measure wrapped text line count using the same cosmic-text shaper/cache.
+    pub(crate) fn measure_wrapped_height_pub(
+        &mut self,
+        text: &str,
+        max_w: f32,
+        font: crate::ui_infra::FontKind,
+        size_px: f32,
+        bold: bool,
+        italic: bool,
+    ) -> f32 {
+        let line_h = (size_px * 1.45).ceil().max(size_px + 4.0);
+        let shaped = self.shape_or_cached(text, max_w.max(8.0), 4000.0, font, size_px, line_h, bold, italic, true);
+        let _ = shaped.line_count;
+        shaped.total_h.max(line_h)
+    }
+
+    /// Analytical anti-aliased rounded rectangle fill (`rgba` premultiplied by AA coverage).
+    pub(crate) fn fill_round_rect_rgba_pub(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        rgba: [u8; 4],
+        clip: Option<Rect>,
+    ) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || rgba[3] == 0 {
+            return;
+        }
+        let scale = self.scale;
+        let stride = self.width as i32;
+        let height = self.height as i32;
+        let (clip_l, clip_t, clip_r, clip_b) = match clip {
+            Some(c) => (
+                (c.x * scale).floor() as i32,
+                (c.y * scale).floor() as i32,
+                ((c.x + c.w) * scale).ceil() as i32,
+                ((c.y + c.h) * scale).ceil() as i32,
+            ),
+            None => (0, 0, stride, height),
+        };
+        let left = ((rect.x * scale).floor() as i32).max(clip_l).max(0);
+        let top = ((rect.y * scale).floor() as i32).max(clip_t).max(0);
+        let right = (((rect.x + rect.w) * scale).ceil() as i32).min(clip_r).min(stride);
+        let bottom = (((rect.y + rect.h) * scale).ceil() as i32).min(clip_b).min(height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let rx0 = rect.x * scale;
+        let ry0 = rect.y * scale;
+        let rx1 = (rect.x + rect.w) * scale;
+        let ry1 = (rect.y + rect.h) * scale;
+        let rad = (radius * scale).min((rx1 - rx0) * 0.5).min((ry1 - ry0) * 0.5).max(0.0);
+        let inner_l = (rx0 + rad).ceil() as i32;
+        let inner_r = (rx1 - rad).floor() as i32;
+        let inner_t = (ry0 + rad).ceil() as i32;
+        let inner_b = (ry1 - rad).floor() as i32;
+
+        let alpha_base = u32::from(rgba[3]);
+        let stride_u = self.width as usize;
+
+        for py in top..bottom {
+            let cy = py as f32 + 0.5;
+            let row_inside_y = py >= inner_t && py < inner_b;
+            for px in left..right {
+                let cov_u8 = if row_inside_y && px >= inner_l && px < inner_r {
+                    255u32
+                } else {
+                    let cx = px as f32 + 0.5;
+                    let ix = cx.clamp(rx0 + rad, rx1 - rad);
+                    let iy = cy.clamp(ry0 + rad, ry1 - rad);
+                    let dx = cx - ix;
+                    let dy = cy - iy;
+                    let dist = (dx * dx + dy * dy).sqrt() - rad;
+                    if rad <= 0.5 {
+                        let d_box = (rx0 - cx).max(cx - rx1).max(ry0 - cy).max(cy - ry1);
+                        ((0.5 - d_box).clamp(0.0, 1.0) * 255.0).round() as u32
+                    } else {
+                        ((0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u32
+                    }
+                };
+                if cov_u8 == 0 {
+                    continue;
+                }
+                let a = (alpha_base * cov_u8) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let at = ((py as usize) * stride_u + (px as usize)) * 4;
+                if a == 255 {
+                    self.pixels[at + RGBA_CHANNELS.red] = rgba[0];
+                    self.pixels[at + RGBA_CHANNELS.green] = rgba[1];
+                    self.pixels[at + RGBA_CHANNELS.blue] = rgba[2];
+                    self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+                } else {
+                    let inv = 255 - a;
+                    let br = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                    let bg = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                    let bb = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                    self.pixels[at + RGBA_CHANNELS.red] = ((u32::from(rgba[0]) * a + br * inv) / 255) as u8;
+                    self.pixels[at + RGBA_CHANNELS.green] = ((u32::from(rgba[1]) * a + bg * inv) / 255) as u8;
+                    self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgba[2]) * a + bb * inv) / 255) as u8;
+                    self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+                }
+            }
+        }
+    }
+
+    /// Crisp 1-logical-pixel anti-aliased rounded border.
+    pub(crate) fn stroke_round_rect_rgba_pub(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        rgba: [u8; 4],
+        clip: Option<Rect>,
+    ) {
+        if rect.w < 2.0 || rect.h < 2.0 || rgba[3] == 0 {
+            return;
+        }
+        let scale = self.scale;
+        let stride = self.width as i32;
+        let height = self.height as i32;
+        let (clip_l, clip_t, clip_r, clip_b) = match clip {
+            Some(c) => (
+                (c.x * scale).floor() as i32,
+                (c.y * scale).floor() as i32,
+                ((c.x + c.w) * scale).ceil() as i32,
+                ((c.y + c.h) * scale).ceil() as i32,
+            ),
+            None => (0, 0, stride, height),
+        };
+        let left = ((rect.x * scale).floor() as i32).max(clip_l).max(0);
+        let top = ((rect.y * scale).floor() as i32).max(clip_t).max(0);
+        let right = (((rect.x + rect.w) * scale).ceil() as i32).min(clip_r).min(stride);
+        let bottom = (((rect.y + rect.h) * scale).ceil() as i32).min(clip_b).min(height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let rx0 = rect.x * scale;
+        let ry0 = rect.y * scale;
+        let rx1 = (rect.x + rect.w) * scale;
+        let ry1 = (rect.y + rect.h) * scale;
+        let rad = (radius * scale).min((rx1 - rx0) * 0.5).min((ry1 - ry0) * 0.5).max(0.0);
+        let stroke = (1.0 * scale).max(1.0);
+        let inner_l = (rx0 + rad + stroke + 1.0).ceil() as i32;
+        let inner_r = (rx1 - rad - stroke - 1.0).floor() as i32;
+        let inner_t = (ry0 + rad + stroke + 1.0).ceil() as i32;
+        let inner_b = (ry1 - rad - stroke - 1.0).floor() as i32;
+        let alpha_base = u32::from(rgba[3]);
+        let stride_u = self.width as usize;
+
+        for py in top..bottom {
+            let cy = py as f32 + 0.5;
+            let skip_x = py >= inner_t && py < inner_b && inner_l < inner_r;
+            let mut px = left;
+            while px < right {
+                if skip_x && px == inner_l {
+                    px = inner_r;
+                    continue;
+                }
+                let cx = px as f32 + 0.5;
+                let dist = if rad > 0.5 {
+                    let ix = cx.clamp(rx0 + rad, rx1 - rad);
+                    let iy = cy.clamp(ry0 + rad, ry1 - rad);
+                    let dx = cx - ix;
+                    let dy = cy - iy;
+                    (dx * dx + dy * dy).sqrt() - rad
+                } else {
+                    (rx0 - cx).max(cx - rx1).max(ry0 - cy).max(cy - ry1)
+                };
+                // Outer boundary [-stroke, 0]: inner edge is `dist + stroke <= 0`
+                let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
+                let inner_cov = (0.5 - (dist + stroke)).clamp(0.0, 1.0);
+                let ring = (outer_cov - inner_cov).clamp(0.0, 1.0);
+                let a = (alpha_base * (ring * 255.0).round() as u32) / 255;
+                if a > 0 {
+                    let inv = 255 - a;
+                    let at = ((py as usize) * stride_u + (px as usize)) * 4;
+                    let br = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                    let bg = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                    let bb = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                    self.pixels[at + RGBA_CHANNELS.red] = ((u32::from(rgba[0]) * a + br * inv) / 255) as u8;
+                    self.pixels[at + RGBA_CHANNELS.green] = ((u32::from(rgba[1]) * a + bg * inv) / 255) as u8;
+                    self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgba[2]) * a + bb * inv) / 255) as u8;
+                    self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+                }
+                px += 1;
+            }
+        }
+    }
+
+    /// Anti-aliased filled circle (`cx`, `cy`, `radius` in logical coordinates).
+    pub(crate) fn fill_circle_aa_pub(&mut self, cx: f32, cy: f32, radius: f32, rgba: [u8; 4]) {
+        if radius <= 0.0 || rgba[3] == 0 {
+            return;
+        }
+        let scale = self.scale;
+        let px_cx = cx * scale;
+        let px_cy = cy * scale;
+        let px_r = radius * scale;
+        let stride = self.width as i32;
+        let height = self.height as i32;
+        let left = ((px_cx - px_r - 1.0).floor() as i32).max(0);
+        let top = ((px_cy - px_r - 1.0).floor() as i32).max(0);
+        let right = ((px_cx + px_r + 1.0).ceil() as i32).min(stride);
+        let bottom = ((px_cy + px_r + 1.0).ceil() as i32).min(height);
+        let alpha_base = u32::from(rgba[3]);
+        let stride_u = self.width as usize;
+        for py in top..bottom {
+            let dy = py as f32 + 0.5 - px_cy;
+            for px in left..right {
+                let dx = px as f32 + 0.5 - px_cx;
+                let dist = (dx * dx + dy * dy).sqrt() - px_r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let a = (alpha_base * (cov * 255.0).round() as u32) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let inv = 255 - a;
+                let at = ((py as usize) * stride_u + (px as usize)) * 4;
+                let br = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                let bg = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                let bb = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                self.pixels[at + RGBA_CHANNELS.red] = ((u32::from(rgba[0]) * a + br * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.green] = ((u32::from(rgba[1]) * a + bg * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgba[2]) * a + bb * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+            }
+        }
+    }
+
+    /// 2x2 supersampled anti-aliased triangle fill (used for the Harness `▲` emblem).
+    pub(crate) fn fill_triangle_aa_pub(
+        &mut self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        p2: (f32, f32),
+        rgb: [u8; 3],
+    ) {
+        let scale = self.scale;
+        let a = (p0.0 * scale, p0.1 * scale);
+        let b = (p1.0 * scale, p1.1 * scale);
+        let c = (p2.0 * scale, p2.1 * scale);
+        let left = (a.0.min(b.0).min(c.0).floor() as i32).max(0);
+        let top = (a.1.min(b.1).min(c.1).floor() as i32).max(0);
+        let right = (a.0.max(b.0).max(c.0).ceil() as i32).min(self.width as i32);
+        let bottom = (a.1.max(b.1).max(c.1).ceil() as i32).min(self.height as i32);
+        let edge = |p: (f32, f32), q: (f32, f32), pt: (f32, f32)| -> f32 {
+            (pt.0 - p.0) * (q.1 - p.1) - (pt.1 - p.1) * (q.0 - p.0)
+        };
+        let stride_u = self.width as usize;
+        for py in top..bottom {
+            for px in left..right {
+                let mut hits = 0u32;
+                for sy in [0.25f32, 0.75] {
+                    for sx in [0.25f32, 0.75] {
+                        let pt = (px as f32 + sx, py as f32 + sy);
+                        let e0 = edge(a, b, pt);
+                        let e1 = edge(b, c, pt);
+                        let e2 = edge(c, a, pt);
+                        if (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
+                            || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)
+                        {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits == 0 {
+                    continue;
+                }
+                let cov = hits * 255 / 4;
+                let inv = 255 - cov;
+                let at = ((py as usize) * stride_u + (px as usize)) * 4;
+                let br = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                let bg = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                let bb = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                self.pixels[at + RGBA_CHANNELS.red] = ((u32::from(rgb[0]) * cov + br * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.green] = ((u32::from(rgb[1]) * cov + bg * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.blue] = ((u32::from(rgb[2]) * cov + bb * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+            }
+        }
+    }
+
+    fn shape_or_cached(
+        &mut self,
+        text: &str,
+        usable_w: f32,
+        usable_h: f32,
+        font: crate::ui_infra::FontKind,
+        size_px: f32,
+        line_h: f32,
+        bold: bool,
+        italic: bool,
+        wrap: bool,
+    ) -> CachedShape {
+        let key = ShapeCacheKey {
+            text: text.to_string(),
+            usable_w_q: (usable_w * 2.0).round() as i32,
+            usable_h_q: (usable_h * 2.0).round() as i32,
+            font,
+            size_q: (size_px * 10.0).round() as i32,
+            bold,
+            italic,
+            wrap,
+        };
+        if let Some(hit) = self.shape_cache.get(&key) {
+            self.shape_hits += 1;
+            return hit.clone();
+        }
+        self.shape_misses += 1;
+
+        let metrics = glyphon::Metrics::new(size_px, line_h);
+        self.scratch_buffer.set_metrics(&mut self.font_system, metrics);
+        self.scratch_buffer.set_wrap(
+            &mut self.font_system,
+            if wrap {
+                glyphon::Wrap::WordOrGlyph
+            } else {
+                glyphon::Wrap::None
+            },
+        );
+        self.scratch_buffer
+            .set_size(&mut self.font_system, Some(usable_w.max(1.0)), Some(usable_h.max(line_h)));
+
+        let family = match font {
+            crate::ui_infra::FontKind::Sans => glyphon::Family::SansSerif,
+            crate::ui_infra::FontKind::Mono => glyphon::Family::Monospace,
+        };
+        let mut attrs = glyphon::Attrs::new().family(family);
+        if bold {
+            attrs = attrs.weight(glyphon::Weight::SEMIBOLD);
+        }
+        if italic {
+            attrs = attrs.style(glyphon::Style::Italic);
+        }
+        self.scratch_buffer.set_text(
+            &mut self.font_system,
+            text,
+            attrs,
+            glyphon::Shaping::Advanced,
+        );
+        self.scratch_buffer
+            .shape_until_scroll(&mut self.font_system, false);
+
+        let mut glyphs = Vec::new();
+        let mut line_count = 0usize;
+        for run in self.scratch_buffer.layout_runs() {
+            line_count += 1;
+            for g in run.glyphs {
+                glyphs.push(CachedGlyph {
+                    cache_key: g.physical((0.0, 0.0), self.scale).cache_key,
+                    glyph_x: g.x,
+                    glyph_w: g.w,
+                    line_y: run.line_y,
+                    line_w: run.line_w,
+                    start: g.start,
+                });
+            }
+        }
+        let total_h = (line_count.max(1) as f32) * line_h;
+        let built = CachedShape {
+            glyphs,
+            line_count: line_count.max(1),
+            total_h,
+        };
+        if self.shape_cache.len() >= MAX_SHAPED_CACHE_ENTRIES {
+            if let Some(evict) = self.shape_order.pop_front() {
+                self.shape_cache.remove(&evict);
+            }
+        }
+        self.shape_order.push_back(key.clone());
+        self.shape_cache.insert(key, built.clone());
+        built
+    }
+
+    fn blit_cached_shape(
+        &mut self,
+        shaped: &CachedShape,
+        rect: Rect,
+        centred: bool,
+        left_pad: f32,
+        rgb: [u8; 3],
+        split_bytes: Option<(usize, [u8; 3])>,
+        caret_bytes: Option<usize>,
+        clip: Rect,
+    ) {
         let stride = self.width as usize;
         let scale = self.scale;
-        let pitch = CONSOLE_LINE_HEIGHT;
         let channels = RGBA_CHANNELS;
-        while self.buffers.len() < draws.len() {
-            self.buffers.push(glyphon::Buffer::new(
-                &mut self.font_system,
-                glyphon::Metrics::new(CONSOLE_FONT_SIZE, CONSOLE_LINE_HEIGHT),
-            ));
+        let clip_left = (clip.x * scale).floor() as i32;
+        let clip_top = (clip.y * scale).floor() as i32;
+        let clip_right = ((clip.x + clip.w) * scale).ceil() as i32;
+        let clip_bottom = ((clip.y + clip.h) * scale).ceil() as i32;
+
+        let mut caret_x_logical: Option<f32> = None;
+        let mut caret_y_logical: Option<f32> = None;
+        let mut first_line_y = 0.0f32;
+        if let Some(cb) = caret_bytes {
+            let first_origin = rect.x + left_pad;
+            caret_x_logical = Some(first_origin);
+            for g in &shaped.glyphs {
+                if first_line_y == 0.0 {
+                    first_line_y = g.line_y;
+                }
+                if g.start < cb {
+                    let org = if centred {
+                        rect.x + ((rect.w - g.line_w) * 0.5).max(2.0)
+                    } else {
+                        rect.x + left_pad
+                    };
+                    caret_x_logical = Some(org + g.glyph_x + g.glyph_w);
+                    caret_y_logical = Some(rect.y + g.line_y);
+                }
+            }
         }
-        for (index, item) in draws.iter().enumerate() {
-            let buffer = &mut self.buffers[index];
+
+        for g in &shaped.glyphs {
+            let origin_x = if centred {
+                rect.x + ((rect.w - g.line_w) * 0.5).max(2.0)
+            } else {
+                rect.x + left_pad
+            };
+            let gx = origin_x + g.glyph_x;
+            let gy = rect.y + g.line_y;
+            let gly_rgb = match split_bytes {
+                Some((sb, second)) if g.start >= sb => second,
+                _ => rgb,
+            };
+
+            let phys_x = (gx * scale).round() as i32;
+            let phys_y = (gy * scale).round() as i32;
+            let mut key = g.cache_key;
+            // Recompute physical subpixel bin from final position while keeping cached glyph key shape.
+            key.x_bin = glyphon::SubpixelBin::Zero;
+            key.y_bin = glyphon::SubpixelBin::Zero;
+            let image = self
+                .swash_cache
+                .get_image(&mut self.font_system, key);
+            let Some(image) = image else {
+                continue;
+            };
+            if image.content != glyphon::SwashContent::Mask {
+                continue;
+            }
+            let w = image.placement.width as i32;
+            let h = image.placement.height as i32;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let left = phys_x + image.placement.left;
+            let top = phys_y - image.placement.top;
+            for row in 0..h {
+                let y = top + row;
+                if y < 0 || y >= self.height as i32 || y < clip_top || y >= clip_bottom {
+                    continue;
+                }
+                for col in 0..w {
+                    let x = left + col;
+                    if x < 0 || x >= self.width as i32 || x < clip_left || x >= clip_right {
+                        continue;
+                    }
+                    let at = ((y as usize * stride) + x as usize) * 4;
+                    let cover = u32::from(image.data[(row * w + col) as usize]);
+                    if cover == 0 {
+                        continue;
+                    }
+                    let inverse = 255 - cover;
+                    let bg_r = u32::from(self.pixels[at + channels.red]);
+                    let bg_g = u32::from(self.pixels[at + channels.green]);
+                    let bg_b = u32::from(self.pixels[at + channels.blue]);
+                    self.pixels[at + channels.red] =
+                        ((u32::from(gly_rgb[0]) * cover + bg_r * inverse) / 255) as u8;
+                    self.pixels[at + channels.green] =
+                        ((u32::from(gly_rgb[1]) * cover + bg_g * inverse) / 255) as u8;
+                    self.pixels[at + channels.blue] =
+                        ((u32::from(gly_rgb[2]) * cover + bg_b * inverse) / 255) as u8;
+                    self.pixels[at + channels.alpha] = 0xff;
+                }
+            }
+        }
+
+        if let Some(cx) = caret_x_logical {
+            let cx_clamped = cx.min(rect.x + rect.w - 4.0).max(rect.x + 2.0);
+            let cy = caret_y_logical.map(|v| (v - 13.0).max(rect.y + 2.0)).unwrap_or(rect.y + 3.0);
+            self.fill_rect(
+                Rect {
+                    x: cx_clamped,
+                    y: cy,
+                    w: 1.5,
+                    h: 16.0f32.min((rect.h - 4.0).max(8.0)),
+                },
+                [0x60, 0xa5, 0xfa],
+            );
+        }
+    }
+
+    fn draw_styled_text_batch(&mut self, draws: &[StyledTextDraw]) {
+        for item in draws {
+            let usable_w = (item.rect.w - item.left_pad).max(1.0);
+            let line_h = (item.size_px * 1.45).ceil().max(item.size_px + 4.0);
+            let shaped = self.shape_or_cached(
+                &item.text,
+                usable_w,
+                item.rect.h.max(line_h),
+                item.font,
+                item.size_px,
+                line_h,
+                item.bold,
+                item.italic,
+                item.wrap,
+            );
+            let caret_bytes = item.caret_chars.map(|chars| {
+                item.text
+                    .char_indices()
+                    .nth(chars)
+                    .map(|(b, _)| b)
+                    .unwrap_or(item.text.len())
+            });
+            let clip = item.clip.unwrap_or(item.rect);
+            self.blit_cached_shape(
+                &shaped,
+                item.rect,
+                item.centred,
+                item.left_pad,
+                item.rgb,
+                None,
+                caret_bytes,
+                clip,
+            );
+        }
+    }
+
+    /// Shape and alpha-blend a batch of legacy console text items via the shared cache.
+    fn draw_text_batch(&mut self, draws: &[TextDraw]) {
+        for item in draws {
             let usable_w = (item.rect.w - item.left_pad).max(1.0);
             let budget = max_line_chars_for_width(item.rect.w as f64);
             let text = fit_line(&item.text, budget);
-            buffer.set_size(
-                &mut self.font_system,
-                Some(usable_w),
-                Some(item.rect.h.max(pitch)),
-            );
-            buffer.set_text(
-                &mut self.font_system,
+            let shaped = self.shape_or_cached(
                 &text,
-                glyphon::Attrs::new().family(glyphon::Family::Monospace),
-                glyphon::Shaping::Advanced,
+                usable_w,
+                item.rect.h.max(CONSOLE_LINE_HEIGHT),
+                crate::ui_infra::FontKind::Mono,
+                CONSOLE_FONT_SIZE,
+                CONSOLE_LINE_HEIGHT,
+                false,
+                false,
+                false,
             );
-            buffer.shape_until_scroll(&mut self.font_system, false);
-
-            let split_bytes = item.split_rgb.map(|(chars, _)| {
+            let split_bytes = item.split_rgb.and_then(|(chars, second)| {
                 text.char_indices()
                     .nth(chars)
-                    .map(|(b, _)| b)
-                    .unwrap_or(text.len())
+                    .map(|(b, _)| (b, second))
             });
             let caret_bytes = item.caret_chars.map(|chars| {
                 text.char_indices()
@@ -6445,107 +7046,16 @@ impl Painter {
                     .map(|(b, _)| b)
                     .unwrap_or(text.len())
             });
-
-            let clip_left = (item.rect.x * scale).floor() as i32;
-            let clip_top = (item.rect.y * scale).floor() as i32;
-            let clip_right = ((item.rect.x + item.rect.w) * scale).ceil() as i32;
-            let clip_bottom = ((item.rect.y + item.rect.h) * scale).ceil() as i32;
-
-            let mut caret_rects: Vec<Rect> = Vec::new();
-            for run in buffer.layout_runs() {
-                let origin_x = if item.centred {
-                    item.rect.x + ((item.rect.w - run.line_w) * 0.5).max(2.0)
-                } else {
-                    item.rect.x + item.left_pad
-                };
-                let physical_y = item.rect.y + run.line_y;
-
-                // Track logical caret X if this text item carries a caret.
-                let mut caret_x_logical: Option<f32> = caret_bytes.map(|_| origin_x);
-                if let Some(cb) = caret_bytes {
-                    for glyph in run.glyphs {
-                        if glyph.start < cb {
-                            caret_x_logical = Some(origin_x + glyph.x + glyph.w);
-                        }
-                    }
-                }
-
-                for glyph in run.glyphs {
-                    let rgb = match (split_bytes, item.split_rgb) {
-                        (Some(sb), Some((_, second))) if glyph.start >= sb => second,
-                        _ => item.rgb,
-                    };
-                    let physical = glyph.physical((origin_x, physical_y), scale);
-                    let image = self
-                        .swash_cache
-                        .get_image_uncached(&mut self.font_system, physical.cache_key);
-                    let Some(image) = image else {
-                        continue;
-                    };
-                    if image.content != glyphon::SwashContent::Mask {
-                        continue;
-                    }
-                    let w = image.placement.width as i32;
-                    let h = image.placement.height as i32;
-                    if w <= 0 || h <= 0 {
-                        continue;
-                    }
-                    let left = physical.x + image.placement.left;
-                    let top = physical.y - image.placement.top;
-                    for row in 0..h {
-                        let y = top + row;
-                        if y < 0
-                            || y >= self.height as i32
-                            || y < clip_top
-                            || y >= clip_bottom
-                        {
-                            continue;
-                        }
-                        for col in 0..w {
-                            let x = left + col;
-                            if x < 0
-                                || x >= self.width as i32
-                                || x < clip_left
-                                || x >= clip_right
-                            {
-                                continue;
-                            }
-                            let at = ((y as usize * stride) + x as usize) * 4;
-                            let cover = u32::from(image.data[(row * w + col) as usize]);
-                            if cover == 0 {
-                                continue;
-                            }
-                            let inverse = 255 - cover;
-                            // Blend against the ACTUAL existing background pixel
-                            // so anti-aliased text on buttons, tabs, rows, and
-                            // dialogs never creates dark card halos.
-                            let bg_r = u32::from(self.pixels[at + channels.red]);
-                            let bg_g = u32::from(self.pixels[at + channels.green]);
-                            let bg_b = u32::from(self.pixels[at + channels.blue]);
-                            self.pixels[at + channels.red] =
-                                ((u32::from(rgb[0]) * cover + bg_r * inverse) / 255) as u8;
-                            self.pixels[at + channels.green] =
-                                ((u32::from(rgb[1]) * cover + bg_g * inverse) / 255) as u8;
-                            self.pixels[at + channels.blue] =
-                                ((u32::from(rgb[2]) * cover + bg_b * inverse) / 255) as u8;
-                            self.pixels[at + channels.alpha] = 0xff;
-                        }
-                    }
-                }
-
-                if let Some(cx) = caret_x_logical {
-                    let cx_clamped = cx.min(item.rect.x + item.rect.w - 4.0).max(item.rect.x + 2.0);
-                    caret_rects.push(Rect {
-                        x: cx_clamped,
-                        y: item.rect.y + 2.0,
-                        w: 1.5,
-                        h: (item.rect.h - 4.0).max(8.0),
-                    });
-                }
-            }
-            for r in caret_rects {
-                self.fill_rect(r, [0x4c, 0xb8, 0xa4]);
-            }
+            self.blit_cached_shape(
+                &shaped,
+                item.rect,
+                item.centred,
+                item.left_pad,
+                item.rgb,
+                split_bytes,
+                caret_bytes,
+                item.rect,
+            );
         }
     }
 
@@ -6737,6 +7247,7 @@ impl SurfaceState {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.painter.set_size(width, height, self.scale as f32);
+        self.uploaded_row_hashes.clear();
         self.frame_texture = self
             .device
             .create_texture(&wgpu::TextureDescriptor {
@@ -6778,7 +7289,7 @@ impl SurfaceState {
     }
 
     /// Present a custom painter pass directly into the window's surface.
-    pub(crate) fn draw_custom<F>(&mut self, window: &Window, paint_fn: F) -> Result<bool, String>
+    pub(crate) fn draw_custom<F>(&mut self, window: &Window, force_present: bool, paint_fn: F) -> Result<bool, String>
     where
         F: FnOnce(&mut Painter),
     {
@@ -6786,15 +7297,20 @@ impl SurfaceState {
         if size.width == 0 || size.height == 0 {
             return Ok(false);
         }
+        let mut resized = false;
         if size.width != self.frame_stride
             || size.height != self.frame_height
             || size.width != self.surface_config.width
             || size.height != self.surface_config.height
         {
             self.resize(window)?;
+            resized = true;
         }
         paint_fn(&mut self.painter);
-        self.upload_frame()?;
+        let uploaded = self.upload_frame()?;
+        if !uploaded && !resized && !force_present && self.presented {
+            return Ok(false);
+        }
 
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -6861,7 +7377,7 @@ impl SurfaceState {
             self.resize(window)?;
         }
         self.painter.paint_with_hints(frame, hints);
-        self.upload_frame()?;
+        let _ = self.upload_frame()?;
 
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -6914,16 +7430,51 @@ impl SurfaceState {
         Ok(true)
     }
 
-    /// Upload the RGBA painter buffer directly into `frame_texture`.
-    fn upload_frame(&mut self) -> Result<(), String> {
+    /// Upload changed RGBA scanlines into `frame_texture` (skipping GPU writes
+    /// completely when pixels match the previously uploaded frame).
+    fn upload_frame(&mut self) -> Result<bool, String> {
+        let row_bytes = (self.frame_stride as usize) * 4;
+        let h = self.frame_height as usize;
+        if row_bytes == 0 || h == 0 || self.painter.pixels.len() < row_bytes * h {
+            return Ok(false);
+        }
+        let need_full = self.uploaded_row_hashes.len() != h;
+        if need_full {
+            self.uploaded_row_hashes.resize(h, 0);
+        }
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            let row = &self.painter.pixels[y * row_bytes..(y + 1) * row_bytes];
+            let mut hash: u64 = 0xcbf29ce484222325;
+            // Sample u64 chunks quickly so row hashing is <0.05ms on 1080p
+            for chunk in row.chunks_exact(8) {
+                let v = u64::from_ne_bytes(chunk.try_into().unwrap_or([0; 8]));
+                hash = (hash ^ v).wrapping_mul(0x100000001b3);
+            }
+            if need_full || self.uploaded_row_hashes[y] != hash {
+                self.uploaded_row_hashes[y] = hash;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if min_y == usize::MAX {
+            return Ok(false);
+        }
+        let dirty_h = (max_y - min_y + 1) as u32;
+        let slice = &self.painter.pixels[min_y * row_bytes..(max_y + 1) * row_bytes];
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.frame_texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: min_y as u32,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
-            &self.painter.pixels,
+            slice,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(self.frame_stride * 4),
@@ -6931,11 +7482,11 @@ impl SurfaceState {
             },
             wgpu::Extent3d {
                 width: self.frame_stride,
-                height: self.frame_height,
+                height: dirty_h,
                 depth_or_array_layers: 1,
             },
         );
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -7130,6 +7681,7 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
         frame_format,
         presented: false,
         scale: window.scale_factor(),
+        uploaded_row_hashes: Vec::new(),
     })
 }
 

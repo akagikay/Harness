@@ -1,15 +1,12 @@
-//! Native wgpu Harness Workspace window — Antigravity-style desktop client.
+//! Native wgpu Harness Workspace window — Web-parity desktop UI built on the
+//! shared `ui_infra` design/layout system with zero Electron/Chromium overhead.
 //!
 //! Talks exclusively to the Harness loopback HTTP/SSE API (`/api/sessions`,
 //! `/api/sessions/:id/history`, `/api/sessions/:id/events`, `/api/sessions/:id/message`,
 //! `/api/sessions/:id/stop`, `/api/sessions/:id/continue`, `/api/sessions/:id/compact`,
-//! `/api/goal`, `/api/config`, `/api/permissions/:id/decision`) on its own
-//! dedicated background runtime thread, waking the winit event loop immediately
-//! on every streamed event chunk.
-//!
-//! Renders through the same CPU RGBA + `glyphon` cosmic-text [`Painter`] and
-//! [`SurfaceState`] blitter used by the Admin Console so both native windows
-//! share one hardened wgpu 24 presentation pipeline.
+//! `/api/sessions/:id/swarm`, `/api/workspace/tree`, `/api/tools`, `/api/automations`,
+//! `/api/goal`, `/api/config`, `/api/permissions/:id/decision`) on its own dedicated
+//! background runtime thread, waking `winit` immediately on streamed chunks.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,42 +19,18 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::NamedKey;
 
 use crate::engine::events::HarnessEvent;
-use crate::tray::{Painter, Rect, TextDraw, TrayCommand, CONSOLE_ADVANCE, CONSOLE_LINE_HEIGHT};
+use crate::tray::{Painter, Rect, StyledTextDraw, TrayCommand};
+use crate::ui_infra::{
+    parse_markdown_blocks, FontKind, InspectorTab, LayoutSpec, MarkdownBlock, OverlayKind,
+    ThemeTokens, PROVIDER_CATALOG, STARTER_PROMPTS,
+};
 
-pub const WORKSPACE_TITLE: &str = "Harness Workspace (wgpu)";
-pub const WORKSPACE_WIDTH: f32 = 1120.0;
-pub const WORKSPACE_HEIGHT: f32 = 720.0;
+pub const WORKSPACE_TITLE: &str = "Harness — Agentic Workspace";
+pub const WORKSPACE_WIDTH: f32 = 1280.0;
+pub const WORKSPACE_HEIGHT: f32 = 800.0;
 
-const HEADER_H: f32 = 38.0;
-const GOAL_BAR_H: f32 = 26.0;
-const SIDEBAR_W: f32 = 232.0;
-const COMPOSER_H: f32 = 88.0;
-const SCROLLBAR_W: f32 = 10.0;
-const LINE_H: f32 = CONSOLE_LINE_HEIGHT;
-
-const BG_CANVAS: [u8; 3] = [0x0d, 0x0f, 0x16];
-const BG_SIDEBAR: [u8; 3] = [0x10, 0x13, 0x1d];
-const BG_HEADER: [u8; 3] = [0x13, 0x17, 0x24];
-const BG_COMPOSER: [u8; 3] = [0x14, 0x18, 0x25];
-const BG_USER_CARD: [u8; 3] = [0x1b, 0x24, 0x36];
-const BG_GROUP_CARD: [u8; 3] = [0x13, 0x18, 0x24];
-const BG_GROUP_OPEN: [u8; 3] = [0x17, 0x1d, 0x2c];
-const BG_TOOL_ROW: [u8; 3] = [0x0f, 0x13, 0x1c];
-const BG_PERM_CARD: [u8; 3] = [0x24, 0x1b, 0x14];
-const BG_BTN: [u8; 3] = [0x22, 0x29, 0x3a];
-const BG_BTN_HOVER: [u8; 3] = [0x2f, 0x38, 0x4e];
-const BG_GOAL_BAR: [u8; 3] = [0x10, 0x21, 0x1d];
-
-const ACCENT_MINT: [u8; 3] = [0x5f, 0xc2, 0xae];
-const ACCENT_BLUE: [u8; 3] = [0x60, 0xa5, 0xfa];
-const ACCENT_AMBER: [u8; 3] = [0xf5, 0x9e, 0x0b];
-const ACCENT_RED: [u8; 3] = [0xf8, 0x71, 0x71];
-const ACCENT_GREEN: [u8; 3] = [0x34, 0xd3, 0x99];
-const TEXT_PRIMARY: [u8; 3] = [0xea, 0xee, 0xf6];
-const TEXT_SECONDARY: [u8; 3] = [0xa1, 0xab, 0xbd];
-const TEXT_MUTED: [u8; 3] = [0x6d, 0x75, 0x88];
-const TEXT_DARK: [u8; 3] = [0x0a, 0x0c, 0x12];
-const BORDER_SUBTLE: [u8; 3] = [0x25, 0x2c, 0x3d];
+const T: ThemeTokens = ThemeTokens::DARK;
+const L: LayoutSpec = LayoutSpec::WEB_PARITY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerbosityMode {
@@ -105,16 +78,34 @@ pub enum WsFocus {
     Composer,
     Sidebar,
     Stream,
+    OverlaySearch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsHit {
     SessionRow(usize),
     NewSession,
+    NewKnowledgeSession,
+    ToggleSidebar,
+    ToggleInspector,
+    SwitchInspectorTab(InspectorTab),
+    OpenOverlay(OverlayKind),
+    CloseOverlay,
+    CommandPalettePickSession(String),
+    SelectProviderPreset(usize),
+    SelectConnectedProvider(String),
+    FocusProviderField(usize),
+    SaveProvider,
+    StarterPrompt(usize),
+    SetVerbosity(VerbosityMode),
     CycleVerbosity,
+    CycleReasoning,
+    TogglePermMode,
     CompactContext,
     StopOrContinue,
+    PauseOrResumeGoal,
     ClearGoal,
+    JumpLatest,
     ActivityGroup(usize),
     ToolRow { item_idx: usize, tool_idx: usize },
     PermApprove { perm_id: String, always: bool },
@@ -162,11 +153,11 @@ pub enum TranscriptItem {
     },
     ActivityGroup {
         turn_id: Option<usize>,
+        reasoning: String,
+        tools: Vec<ActivityTool>,
         running: bool,
         expanded: bool,
         user_toggled: bool,
-        reasoning: String,
-        tools: Vec<ActivityTool>,
     },
     Assistant {
         turn_id: Option<usize>,
@@ -188,19 +179,48 @@ pub enum TranscriptItem {
 pub enum WorkspaceCmd {
     LoadInitial,
     RefreshSessions,
+    RefreshInspector {
+        tab: InspectorTab,
+        session_id: Option<String>,
+    },
+    LoadAutomations,
     SelectSession(String),
-    CreateAndSelect { initial_prompt: Option<String> },
-    SendPrompt { session_id: String, content: String },
+    CreateAndSelect {
+        initial_prompt: Option<String>,
+    },
+    SendPrompt {
+        session_id: String,
+        content: String,
+    },
     StopSession(String),
     ContinueSession(String),
     CompactSession(String),
+    GoalAction(&'static str),
     ClearGoal,
     DecidePermission {
         perm_id: String,
         approved: bool,
         always_allow: bool,
     },
-    SaveVerbosity(String),
+    SaveConfigField {
+        key: &'static str,
+        value: serde_json::Value,
+    },
+    SaveAndActivateProvider {
+        id: String,
+        name: String,
+        api_base: String,
+        api_key: String,
+        default_model: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectedProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub api_base: String,
+    pub default_model: String,
 }
 
 #[derive(Debug, Clone)]
@@ -208,11 +228,25 @@ pub enum WorkspaceUpdate {
     Sessions(Vec<SessionInfo>),
     ConfigSnapshot {
         goal: String,
+        goal_status: String,
+        goal_note: String,
         model: String,
         reasoning_effort: String,
         verbosity: String,
+        permission_mode: String,
+        sandbox_root: String,
+        providers: Vec<ConnectedProviderInfo>,
     },
     GoalChanged(String),
+    GoalStatusChanged {
+        goal: String,
+        status: String,
+        note: String,
+    },
+    InspectorSwarm(Vec<String>),
+    InspectorFiles(Vec<String>),
+    InspectorTools(Vec<String>),
+    AutomationsList(Vec<String>),
     SessionOpened {
         session_id: String,
         history: Vec<HarnessEvent>,
@@ -281,7 +315,6 @@ async fn run_worker(
         .unwrap_or_default();
     let base = base_url.trim_end_matches('/').to_string();
 
-    // Forward blocking std::mpsc into tokio mpsc without busy waiting.
     let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<WorkspaceCmd>();
     std::thread::spawn(move || {
         while let Ok(cmd) = cmd_rx.recv() {
@@ -317,6 +350,98 @@ async fn run_worker(
             WorkspaceCmd::RefreshSessions => {
                 fetch_sessions_list(&client, &base, &emit).await;
                 fetch_goal_only(&client, &base, &emit).await;
+            }
+            WorkspaceCmd::RefreshInspector { tab, session_id } => match tab {
+                InspectorTab::Swarm => {
+                    let Some(sid) = session_id else {
+                        emit(WorkspaceUpdate::InspectorSwarm(vec![
+                            "Open or start a session to inspect Swarm board.".into(),
+                        ]));
+                        continue;
+                    };
+                    if let Ok(resp) = client
+                        .get(format!("{base}/api/sessions/{sid}/swarm"))
+                        .send()
+                        .await
+                    {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            let mut lines = Vec::new();
+                            let title = v
+                                .get("title")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Background Swarm");
+                            lines.push(format!("Title: {title}"));
+                            if let Some(arr) = v.get("agents").and_then(|a| a.as_array()) {
+                                lines.push(format!("Members ({}):", arr.len()));
+                                for a in arr.iter().take(12) {
+                                    let role = a.get("role").and_then(|x| x.as_str()).unwrap_or("agent");
+                                    let status = a.get("status").and_then(|x| x.as_str()).unwrap_or("?");
+                                    lines.push(format!("  • {role} [{status}]"));
+                                }
+                            }
+                            if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
+                                lines.push(format!("Board ({} posts):", msgs.len()));
+                                for m in msgs.iter().rev().take(10) {
+                                    let from = m.get("from").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let body = m.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                                    lines.push(format!("  {from}: {}", compact_line(body, 64)));
+                                }
+                            }
+                            emit(WorkspaceUpdate::InspectorSwarm(lines));
+                        }
+                    }
+                }
+                InspectorTab::Files => {
+                    if let Ok(resp) = client.get(format!("{base}/api/workspace/tree")).send().await {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            let mut lines = Vec::new();
+                            collect_tree_lines(&v, 0, &mut lines, 42);
+                            if lines.is_empty() {
+                                lines.push("(workspace empty)".into());
+                            }
+                            emit(WorkspaceUpdate::InspectorFiles(lines));
+                        }
+                    }
+                }
+                InspectorTab::Tools => {
+                    if let Ok(resp) = client.get(format!("{base}/api/tools")).send().await {
+                        if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                            let mut lines = Vec::new();
+                            for item in arr.iter().take(32) {
+                                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
+                                let perm = item
+                                    .get("permission_level")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("read_only");
+                                lines.push(format!("• {name}  [{perm}]"));
+                            }
+                            emit(WorkspaceUpdate::InspectorTools(lines));
+                        }
+                    }
+                }
+            },
+            WorkspaceCmd::LoadAutomations => {
+                if let Ok(resp) = client.get(format!("{base}/api/automations")).send().await {
+                    if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                        let mut lines = Vec::new();
+                        for a in arr.iter().take(20) {
+                            let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("automation");
+                            let trigger = a.get("trigger").and_then(|x| x.as_str()).unwrap_or("manual");
+                            let enabled = a.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                            lines.push(format!(
+                                "{}  •  {}  ({})",
+                                if enabled { "ON " } else { "OFF" },
+                                name,
+                                trigger
+                            ));
+                        }
+                        if lines.is_empty() {
+                            lines.push("No automations configured yet.".into());
+                        }
+                        emit(WorkspaceUpdate::AutomationsList(lines));
+                    }
+                }
             }
             WorkspaceCmd::SelectSession(session_id) => {
                 attach_session(
@@ -436,16 +561,42 @@ async fn run_worker(
                     Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Compact error: {e}"))),
                 }
             }
-            WorkspaceCmd::ClearGoal => {
+            WorkspaceCmd::GoalAction(action) => {
                 let url = format!("{base}/api/goal");
                 match client
                     .post(&url)
-                    .json(&serde_json::json!({ "goal": "" }))
+                    .json(&serde_json::json!({ "action": action }))
                     .send()
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
-                        emit(WorkspaceUpdate::GoalChanged(String::new()));
+                        let val = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                        let goal = val.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let status = val.get("goal_status").and_then(|v| v.as_str()).unwrap_or(action).to_string();
+                        let note = val.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        emit(WorkspaceUpdate::GoalStatusChanged { goal, status, note });
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!("Goal action failed: {txt}")));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Goal error: {e}"))),
+                }
+            }
+            WorkspaceCmd::ClearGoal => {
+                let url = format!("{base}/api/goal");
+                match client
+                    .post(&url)
+                    .json(&serde_json::json!({ "action": "clear" }))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        emit(WorkspaceUpdate::GoalStatusChanged {
+                            goal: String::new(),
+                            status: String::new(),
+                            note: String::new(),
+                        });
                         emit(WorkspaceUpdate::StatusNote("Standing goal cleared".to_string()));
                     }
                     Ok(resp) => {
@@ -488,15 +639,87 @@ async fn run_worker(
                     ))),
                 }
             }
-            WorkspaceCmd::SaveVerbosity(v) => {
+            WorkspaceCmd::SaveConfigField { key, value } => {
                 let cfg_url = format!("{base}/api/config");
                 if let Ok(resp) = client.get(&cfg_url).send().await {
                     if let Ok(mut cfg) = resp.json::<serde_json::Value>().await {
-                        cfg["display_verbosity"] = serde_json::json!(v);
+                        cfg[key] = value;
                         let _ = client.post(&cfg_url).json(&cfg).send().await;
                     }
                 }
             }
+            WorkspaceCmd::SaveAndActivateProvider {
+                id,
+                name,
+                api_base,
+                api_key,
+                default_model,
+            } => {
+                let add_url = format!("{base}/api/providers");
+                let act_url = format!("{base}/api/providers/active");
+                match client
+                    .post(&add_url)
+                    .json(&serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "api_base": api_base,
+                        "api_key": api_key,
+                        "default_model": default_model,
+                    }))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let _ = client
+                            .post(&act_url)
+                            .json(&serde_json::json!({ "provider_id": id }))
+                            .send()
+                            .await;
+                        fetch_config_and_goal(&client, &base, &emit).await;
+                        emit(WorkspaceUpdate::StatusNote(format!("Activated {name}")));
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!("Save provider failed: {txt}")));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Save provider error: {e}"))),
+                }
+            }
+        }
+    }
+}
+
+fn collect_tree_lines(node: &serde_json::Value, depth: usize, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let indent = "  ".repeat(depth.min(4));
+    if let Some(name) = node.get("name").and_then(|n| n.as_str()) {
+        let is_dir = node
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .is_some_and(|k| k == "dir" || k == "directory")
+            || node.get("children").is_some();
+        if depth > 0 {
+            out.push(format!(
+                "{indent}{} {name}",
+                if is_dir { ">" } else { " " }
+            ));
+        }
+    }
+    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+        for ch in children {
+            if out.len() >= limit {
+                break;
+            }
+            collect_tree_lines(ch, depth + 1, out, limit);
+        }
+    } else if let Some(arr) = node.as_array() {
+        for ch in arr {
+            if out.len() >= limit {
+                break;
+            }
+            collect_tree_lines(ch, depth, out, limit);
         }
     }
 }
@@ -508,17 +731,10 @@ async fn fetch_config_and_goal(
 ) {
     if let Ok(resp) = client.get(format!("{base}/api/config")).send().await {
         if let Ok(cfg) = resp.json::<serde_json::Value>().await {
-            let goal = cfg
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let model = cfg
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string();
+            let goal = cfg.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let goal_status = cfg.get("goal_status").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let goal_note = cfg.get("goal_note").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let model = cfg.get("model").and_then(|v| v.as_str()).unwrap_or("default").to_string();
             let reasoning_effort = cfg
                 .get("reasoning_effort")
                 .and_then(|v| v.as_str())
@@ -529,11 +745,43 @@ async fn fetch_config_and_goal(
                 .and_then(|v| v.as_str())
                 .unwrap_or("compact")
                 .to_string();
+            let permission_mode = cfg
+                .get("permissions")
+                .and_then(|p| p.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("safe")
+                .to_string();
+            let sandbox_root = cfg
+                .get("sandbox_root")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Workspace")
+                .to_string();
+            let providers = cfg
+                .get("custom_providers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            Some(ConnectedProviderInfo {
+                                id: p.get("id")?.as_str()?.to_string(),
+                                name: p.get("name").and_then(|v| v.as_str()).unwrap_or("Provider").to_string(),
+                                api_base: p.get("api_base").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                default_model: p.get("default_model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             emit(WorkspaceUpdate::ConfigSnapshot {
                 goal,
+                goal_status,
+                goal_note,
                 model,
                 reasoning_effort,
                 verbosity,
+                permission_mode,
+                sandbox_root,
+                providers,
             });
         }
     }
@@ -546,13 +794,10 @@ async fn fetch_goal_only(
 ) {
     if let Ok(resp) = client.get(format!("{base}/api/goal")).send().await {
         if let Ok(val) = resp.json::<serde_json::Value>().await {
-            let goal = val
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            emit(WorkspaceUpdate::GoalChanged(goal));
+            let goal = val.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let note = val.get("note").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            emit(WorkspaceUpdate::GoalStatusChanged { goal, status, note });
         }
     }
 }
@@ -578,9 +823,7 @@ async fn fetch_sessions_list(
             )));
         }
         Err(e) => {
-            emit(WorkspaceUpdate::ErrorNote(format!(
-                "Cannot reach Harness server: {e}"
-            )));
+            emit(WorkspaceUpdate::ErrorNote(format!("Connection error: {e}")));
         }
     }
     None
@@ -599,75 +842,72 @@ async fn attach_session(
     }
 
     let hist_url = format!("{base}/api/sessions/{session_id}/history");
-    let history = match client.get(&hist_url).send().await {
+    let mut history: Vec<HarnessEvent> = Vec::new();
+    match client.get(&hist_url).send().await {
         Ok(resp) if resp.status().is_success() => {
-            resp.json::<Vec<HarnessEvent>>().await.unwrap_or_default()
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Ok(ev) = serde_json::from_value::<HarnessEvent>(item.clone()) {
+                            history.push(ev);
+                        }
+                    }
+                } else if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Ok(ev) = serde_json::from_value::<HarnessEvent>(item.clone()) {
+                            history.push(ev);
+                        }
+                    }
+                }
+            }
         }
-        _ => Vec::new(),
-    };
-    let hist_count = history.len();
+        Ok(resp) => {
+            let _ = upd_tx.send(WorkspaceUpdate::ErrorNote(format!(
+                "History HTTP {}: {session_id}",
+                resp.status()
+            )));
+        }
+        Err(e) => {
+            let _ = upd_tx.send(WorkspaceUpdate::ErrorNote(format!("History error: {e}")));
+        }
+    }
+
     let _ = upd_tx.send(WorkspaceUpdate::SessionOpened {
         session_id: session_id.to_string(),
         history,
     });
     let _ = wake.send_event(TrayCommand::Wake);
 
+    let sse_client = client.clone();
     let sse_url = format!("{base}/api/sessions/{session_id}/events");
-    let client_cl = client.clone();
     let sid = session_id.to_string();
     let handle = tokio::spawn(async move {
-        let Ok(resp) = client_cl.get(&sse_url).send().await else {
+        let Ok(resp) = sse_client.get(&sse_url).send().await else {
             return;
         };
         if !resp.status().is_success() {
             return;
         }
         let mut stream = resp.bytes_stream();
-        let mut raw_buf: Vec<u8> = Vec::new();
-        let mut skipped_replay = 0usize;
-
-        while let Some(chunk_res) = stream.next().await {
-            let Ok(chunk) = chunk_res else {
-                break;
-            };
-            raw_buf.extend_from_slice(&chunk);
-            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line_bytes);
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(Ok(chunk)) = stream.next().await {
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw);
                 let trimmed = line.trim();
-                let Some(data) = trimmed.strip_prefix("data:") else {
+                let Some(payload) = trimmed.strip_prefix("data:") else {
                     continue;
                 };
-                let data = data.trim_start();
-                if data.is_empty() || data == "[DONE]" {
+                let json_str = payload.trim_start();
+                if json_str.is_empty() || json_str == "[DONE]" {
                     continue;
                 }
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
-                    continue;
-                };
-                let is_replay = val
-                    .get("__replay")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let ev_val = if is_replay {
-                    val.get("event").cloned().unwrap_or(val)
-                } else {
-                    val
-                };
-                if is_replay && skipped_replay < hist_count {
-                    skipped_replay += 1;
-                    continue;
-                }
-                if let Ok(event) = serde_json::from_value::<HarnessEvent>(ev_val) {
-                    if upd_tx
-                        .send(WorkspaceUpdate::StreamEvent {
-                            session_id: sid.clone(),
-                            event,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                if let Ok(ev) = serde_json::from_str::<HarnessEvent>(json_str) {
+                    let _ = upd_tx.send(WorkspaceUpdate::StreamEvent {
+                        session_id: sid.clone(),
+                        event: ev,
+                    });
                     let _ = wake.send_event(TrayCommand::Wake);
                 }
             }
@@ -676,15 +916,19 @@ async fn attach_session(
     *sse_abort = Some(handle.abort_handle());
 }
 
-/// Pure stateful UI model for the native wgpu Harness Workspace window.
+/// Pure stateful Web-parity UI model for the native wgpu Harness Workspace window.
 pub struct WorkspaceApp {
     pub sessions: Vec<SessionInfo>,
     pub active_session_id: Option<String>,
     pub items: Vec<TranscriptItem>,
     pub verbosity: VerbosityMode,
     pub goal: String,
+    pub goal_status: String,
+    pub goal_note: String,
     pub model: String,
     pub reasoning_effort: String,
+    pub permission_mode: String,
+    pub sandbox_label: String,
     pub ctx_tokens: usize,
     pub max_ctx_tokens: usize,
     pub prompt_tokens: usize,
@@ -696,6 +940,24 @@ pub struct WorkspaceApp {
     pub composer: String,
     pub caret: usize,
     pub focus: WsFocus,
+    pub sidebar_collapsed: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub inspector_swarm: Vec<String>,
+    pub inspector_files: Vec<String>,
+    pub inspector_tools: Vec<String>,
+    pub overlay: OverlayKind,
+    pub palette_query: String,
+    pub provider_search: String,
+    pub connected_providers: Vec<ConnectedProviderInfo>,
+    pub provider_selected_idx: Option<usize>,
+    pub provider_edit_id: String,
+    pub provider_edit_name: String,
+    pub provider_edit_base: String,
+    pub provider_edit_key: String,
+    pub provider_edit_model: String,
+    pub provider_edit_field: usize, // 0=search, 1=base, 2=key, 3=model
+    pub automations: Vec<String>,
     pub sidebar_scroll: usize,
     pub stream_scroll: usize,
     pub auto_follow: bool,
@@ -709,6 +971,10 @@ pub struct WorkspaceApp {
     pub pending_cmds: Vec<WorkspaceCmd>,
     pub link: Option<WorkspaceLink>,
     pub dirty: bool,
+    pub last_painter_bytes: usize,
+    pub last_shape_cache_len: usize,
+    pub last_shape_hits: u64,
+    pub last_shape_misses: u64,
     seen_replay_perm_ids: HashSet<String>,
     last_max_stream_scroll: usize,
 }
@@ -727,8 +993,12 @@ impl WorkspaceApp {
             items: Vec::new(),
             verbosity: VerbosityMode::Compact,
             goal: String::new(),
+            goal_status: String::new(),
+            goal_note: String::new(),
             model: "default".to_string(),
             reasoning_effort: "high".to_string(),
+            permission_mode: "safe".to_string(),
+            sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
             max_ctx_tokens: 128_000,
             prompt_tokens: 0,
@@ -740,10 +1010,28 @@ impl WorkspaceApp {
             composer: String::new(),
             caret: 0,
             focus: WsFocus::Composer,
+            sidebar_collapsed: false,
+            inspector_open: false,
+            inspector_tab: InspectorTab::Swarm,
+            inspector_swarm: vec!["Click Swarm or run /swarm to inspect board.".into()],
+            inspector_files: vec!["Loading workspace files...".into()],
+            inspector_tools: vec!["Loading tools...".into()],
+            overlay: OverlayKind::None,
+            palette_query: String::new(),
+            provider_search: String::new(),
+            connected_providers: Vec::new(),
+            provider_selected_idx: None,
+            provider_edit_id: String::new(),
+            provider_edit_name: String::new(),
+            provider_edit_base: String::new(),
+            provider_edit_key: String::new(),
+            provider_edit_model: String::new(),
+            provider_edit_field: 0,
+            automations: vec!["Loading automations...".into()],
             sidebar_scroll: 0,
             stream_scroll: 0,
             auto_follow: true,
-            status_note: "Connecting to Harness server...".to_string(),
+            status_note: "Local Server".to_string(),
             pointer: None,
             hover: None,
             hits: Vec::new(),
@@ -753,19 +1041,23 @@ impl WorkspaceApp {
             pending_cmds: Vec::new(),
             link: None,
             dirty: true,
+            last_painter_bytes: 0,
+            last_shape_cache_len: 0,
+            last_shape_hits: 0,
+            last_shape_misses: 0,
             seen_replay_perm_ids: HashSet::new(),
             last_max_stream_scroll: 0,
         }
     }
 
     pub fn attach_link(&mut self, base_url: String, wake: EventLoopProxy<TrayCommand>) {
-        if self.link.is_none() {
-            let link = WorkspaceLink::spawn(base_url, wake);
-            link.send(WorkspaceCmd::LoadInitial);
-            self.link = Some(link);
-        } else if let Some(ref link) = self.link {
-            link.send(WorkspaceCmd::RefreshSessions);
+        let link = WorkspaceLink::spawn(base_url, wake);
+        for cmd in self.pending_cmds.drain(..) {
+            link.send(cmd);
         }
+        link.send(WorkspaceCmd::LoadInitial);
+        self.link = Some(link);
+        self.dirty = true;
     }
 
     pub fn send_cmd(&mut self, cmd: WorkspaceCmd) {
@@ -797,26 +1089,51 @@ impl WorkspaceApp {
                             }
                         }
                     }
-                    self.status_note = format!("{} sessions", self.sessions.len());
+                    self.status_note = format!("Local Server · {} chats", self.sessions.len());
                 }
                 WorkspaceUpdate::ConfigSnapshot {
                     goal,
+                    goal_status,
+                    goal_note,
                     model,
                     reasoning_effort,
                     verbosity,
+                    permission_mode,
+                    sandbox_root,
+                    providers,
                 } => {
+                    self.connected_providers = providers;
                     self.goal = goal;
+                    self.goal_status = goal_status;
+                    self.goal_note = goal_note;
                     if !model.is_empty() {
                         self.model = model;
                     }
                     if !reasoning_effort.is_empty() {
                         self.reasoning_effort = reasoning_effort;
                     }
+                    if !permission_mode.is_empty() {
+                        self.permission_mode = permission_mode;
+                    }
+                    if !sandbox_root.is_empty() {
+                        self.sandbox_label = std::path::Path::new(&sandbox_root)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&sandbox_root)
+                            .to_string();
+                    }
                     self.set_verbosity(VerbosityMode::from_str(&verbosity), false);
                 }
-                WorkspaceUpdate::GoalChanged(g) => {
-                    self.goal = g;
+                WorkspaceUpdate::GoalChanged(g) => self.goal = g,
+                WorkspaceUpdate::GoalStatusChanged { goal, status, note } => {
+                    self.goal = goal;
+                    self.goal_status = status;
+                    self.goal_note = note;
                 }
+                WorkspaceUpdate::InspectorSwarm(lines) => self.inspector_swarm = lines,
+                WorkspaceUpdate::InspectorFiles(lines) => self.inspector_files = lines,
+                WorkspaceUpdate::InspectorTools(lines) => self.inspector_tools = lines,
+                WorkspaceUpdate::AutomationsList(lines) => self.automations = lines,
                 WorkspaceUpdate::SessionOpened {
                     session_id,
                     history,
@@ -839,16 +1156,19 @@ impl WorkspaceApp {
                         self.apply_event(ev, true);
                     }
                     self.auto_follow = true;
-                    self.status_note = format!("Loaded session {session_id}");
+                    if self.inspector_open {
+                        self.send_cmd(WorkspaceCmd::RefreshInspector {
+                            tab: self.inspector_tab,
+                            session_id: self.active_session_id.clone(),
+                        });
+                    }
                 }
                 WorkspaceUpdate::StreamEvent { session_id, event } => {
                     if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                         self.apply_event(event, false);
                     }
                 }
-                WorkspaceUpdate::StatusNote(note) => {
-                    self.status_note = note;
-                }
+                WorkspaceUpdate::StatusNote(note) => self.status_note = note,
                 WorkspaceUpdate::ErrorNote(err) => {
                     self.status_note = err.clone();
                     self.items.push(TranscriptItem::Notice {
@@ -874,40 +1194,51 @@ impl WorkspaceApp {
             } = item
             {
                 if !*user_toggled {
-                    let has_err = tools.iter().any(|t| t.success == Some(false));
                     *expanded = match mode {
-                        VerbosityMode::Compact => false,
-                        VerbosityMode::Balanced => *running || has_err,
+                        VerbosityMode::Compact => *running,
+                        VerbosityMode::Balanced => {
+                            *running || tools.iter().any(|t| t.success == Some(false))
+                        }
                         VerbosityMode::Verbose => true,
                     };
                 }
-                for t in tools {
+                for t in tools.iter_mut() {
                     t.expanded = mode == VerbosityMode::Verbose
                         || (mode == VerbosityMode::Balanced && t.success == Some(false));
                 }
             }
         }
         if persist {
-            self.send_cmd(WorkspaceCmd::SaveVerbosity(mode.as_str().to_string()));
+            self.send_cmd(WorkspaceCmd::SaveConfigField {
+                key: "display_verbosity",
+                value: serde_json::json!(mode.as_str()),
+            });
         }
         self.dirty = true;
     }
 
     fn ensure_activity_group(&mut self, is_replay: bool) -> usize {
-        if let Some(TranscriptItem::ActivityGroup { .. }) = self.items.last() {
-            return self.items.len() - 1;
+        if let Some(idx) = self.items.len().checked_sub(1) {
+            if let Some(TranscriptItem::ActivityGroup { turn_id, running, .. }) =
+                self.items.get_mut(idx)
+            {
+                if *turn_id == self.active_turn_id && (*running || is_replay) {
+                    return idx;
+                }
+            }
         }
-        let expanded = matches!(
-            (self.verbosity, is_replay),
-            (VerbosityMode::Verbose, _) | (VerbosityMode::Balanced, false)
-        );
+        let default_expanded = match self.verbosity {
+            VerbosityMode::Compact => !is_replay,
+            VerbosityMode::Balanced => !is_replay,
+            VerbosityMode::Verbose => true,
+        };
         self.items.push(TranscriptItem::ActivityGroup {
             turn_id: self.active_turn_id,
-            running: !is_replay,
-            expanded,
-            user_toggled: false,
             reasoning: String::new(),
             tools: Vec::new(),
+            running: !is_replay,
+            expanded: default_expanded,
+            user_toggled: false,
         });
         self.items.len() - 1
     }
@@ -921,14 +1252,15 @@ impl WorkspaceApp {
             ..
         }) = self.items.last_mut()
         {
-            *running = false;
-            if !*user_toggled {
-                let has_err = tools.iter().any(|t| t.success == Some(false));
-                *expanded = match self.verbosity {
-                    VerbosityMode::Compact => false,
-                    VerbosityMode::Balanced => has_err,
-                    VerbosityMode::Verbose => true,
-                };
+            if *running {
+                *running = false;
+                if !*user_toggled {
+                    *expanded = match self.verbosity {
+                        VerbosityMode::Compact => false,
+                        VerbosityMode::Balanced => tools.iter().any(|t| t.success == Some(false)),
+                        VerbosityMode::Verbose => true,
+                    };
+                }
             }
         }
     }
@@ -983,7 +1315,9 @@ impl WorkspaceApp {
             HarnessEvent::ThoughtDelta { delta } => {
                 let idx = self.ensure_activity_group(is_replay);
                 if let TranscriptItem::ActivityGroup { reasoning, .. } = &mut self.items[idx] {
-                    reasoning.push_str(&delta);
+                    if reasoning.len() < 8_192 {
+                        reasoning.push_str(&delta);
+                    }
                 }
             }
             HarnessEvent::ToolCallStarted {
@@ -1026,7 +1360,7 @@ impl WorkspaceApp {
                         if let Some(t) = tools.iter_mut().find(|t| t.call_id == call_id) {
                             t.success = Some(success);
                             t.duration_ms = duration_ms;
-                            t.output_preview = compact_line(&output, 600);
+                            t.output_preview = compact_line(&output, 520);
                             t.expanded = self.verbosity == VerbosityMode::Verbose
                                 || (self.verbosity == VerbosityMode::Balanced && !success);
                             if !success
@@ -1142,12 +1476,23 @@ impl WorkspaceApp {
             } => {
                 self.seal_activity_group();
                 self.session_running = false;
-                self.status_note = format!("Done ({total_steps} steps in {duration_secs:.1}s)");
+                self.status_note = format!("Done · {total_steps} steps · {duration_secs:.1}s");
                 if !is_replay {
                     self.send_cmd(WorkspaceCmd::RefreshSessions);
+                    if self.inspector_open {
+                        self.send_cmd(WorkspaceCmd::RefreshInspector {
+                            tab: self.inspector_tab,
+                            session_id: self.active_session_id.clone(),
+                        });
+                    }
                 }
             }
             _ => {}
+        }
+        // Keep long-horizon UI memory bounded cleanly.
+        if self.items.len() > 400 {
+            let excess = self.items.len() - 400;
+            self.items.drain(0..excess);
         }
         self.dirty = true;
     }
@@ -1160,9 +1505,12 @@ impl WorkspaceApp {
         self.composer.clear();
         self.caret = 0;
         self.auto_follow = true;
+        self.launch_prompt(trimmed);
+    }
 
-        if trimmed.starts_with("/goal ") {
-            let arg = trimmed.strip_prefix("/goal ").unwrap_or("").trim();
+    fn launch_prompt(&mut self, prompt: String) {
+        if prompt.starts_with("/goal ") {
+            let arg = prompt.strip_prefix("/goal ").unwrap_or("").trim();
             if matches!(
                 arg.to_ascii_lowercase().as_str(),
                 "clear" | "off" | "reset" | "none"
@@ -1178,12 +1526,12 @@ impl WorkspaceApp {
             self.session_failed = false;
             self.send_cmd(WorkspaceCmd::SendPrompt {
                 session_id: sid.clone(),
-                content: trimmed,
+                content: prompt,
             });
         } else {
             self.session_running = true;
             self.send_cmd(WorkspaceCmd::CreateAndSelect {
-                initial_prompt: Some(trimmed),
+                initial_prompt: Some(prompt),
             });
         }
         self.dirty = true;
@@ -1203,11 +1551,32 @@ impl WorkspaceApp {
                         self.dirty = true;
                         return;
                     }
+                    "\u{b}" | "k" | "K" => {
+                        self.overlay = if self.overlay == OverlayKind::CommandPalette {
+                            self.focus = WsFocus::Composer;
+                            OverlayKind::None
+                        } else {
+                            self.palette_query.clear();
+                            self.focus = WsFocus::OverlaySearch;
+                            OverlayKind::CommandPalette
+                        };
+                        self.dirty = true;
+                        return;
+                    }
                     "\u{e}" | "n" | "N" => {
                         self.send_cmd(WorkspaceCmd::CreateAndSelect {
                             initial_prompt: None,
                         });
                         self.dirty = true;
+                        return;
+                    }
+                    "\u{2}" | "b" | "B" => {
+                        self.sidebar_collapsed = !self.sidebar_collapsed;
+                        self.dirty = true;
+                        return;
+                    }
+                    "\u{9}" | "i" | "I" => {
+                        self.toggle_inspector();
                         return;
                     }
                     "\u{4}" | "d" | "D" => {
@@ -1216,6 +1585,84 @@ impl WorkspaceApp {
                         return;
                     }
                     _ => {}
+                }
+            }
+        }
+
+        if self.overlay != OverlayKind::None {
+            match key {
+                Some(NamedKey::Escape) => {
+                    self.overlay = OverlayKind::None;
+                    self.focus = WsFocus::Composer;
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Backspace) if self.overlay == OverlayKind::Providers => {
+                    match self.provider_edit_field {
+                        1 => { self.provider_edit_base.pop(); }
+                        2 => { self.provider_edit_key.pop(); }
+                        3 => { self.provider_edit_model.pop(); }
+                        _ => { self.provider_search.pop(); }
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Tab) if self.overlay == OverlayKind::Providers => {
+                    if self.provider_selected_idx.is_some() || !self.provider_edit_id.is_empty() {
+                        self.provider_edit_field = (self.provider_edit_field % 3) + 1;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Backspace) if self.overlay == OverlayKind::CommandPalette => {
+                    self.palette_query.pop();
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Enter) if self.overlay == OverlayKind::CommandPalette => {
+                    let q = self.palette_query.trim().to_ascii_lowercase();
+                    if let Some(s) = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.task.to_ascii_lowercase().contains(&q) || q.is_empty())
+                        .map(|s| s.id.clone())
+                    {
+                        self.send_cmd(WorkspaceCmd::SelectSession(s));
+                    }
+                    self.overlay = OverlayKind::None;
+                    self.focus = WsFocus::Composer;
+                    self.dirty = true;
+                    return;
+                }
+                _ => {
+                    if self.overlay == OverlayKind::Providers && !ctrl {
+                        if let Some(t) = text {
+                            let target = match self.provider_edit_field {
+                                1 => &mut self.provider_edit_base,
+                                2 => &mut self.provider_edit_key,
+                                3 => &mut self.provider_edit_model,
+                                _ => &mut self.provider_search,
+                            };
+                            for ch in t.chars() {
+                                if !ch.is_control() {
+                                    target.push(ch);
+                                }
+                            }
+                            self.dirty = true;
+                        }
+                        return;
+                    }
+                    if self.overlay == OverlayKind::CommandPalette && !ctrl {
+                        if let Some(t) = text {
+                            for ch in t.chars() {
+                                if !ch.is_control() {
+                                    self.palette_query.push(ch);
+                                }
+                            }
+                            self.dirty = true;
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -1229,6 +1676,7 @@ impl WorkspaceApp {
                     (WsFocus::Composer, true) => WsFocus::Stream,
                     (WsFocus::Stream, true) => WsFocus::Sidebar,
                     (WsFocus::Sidebar, true) => WsFocus::Composer,
+                    _ => WsFocus::Composer,
                 };
             }
             Some(NamedKey::Enter) => {
@@ -1269,63 +1717,58 @@ impl WorkspaceApp {
             }
             Some(NamedKey::ArrowRight) if self.focus == WsFocus::Composer => {
                 let max = self.composer.chars().count();
-                self.caret = (self.caret + 1).min(max);
+                if self.caret < max {
+                    self.caret += 1;
+                }
             }
-            Some(NamedKey::Home) if self.focus == WsFocus::Composer => {
-                self.caret = 0;
-            }
+            Some(NamedKey::Home) if self.focus == WsFocus::Composer => self.caret = 0,
             Some(NamedKey::End) if self.focus == WsFocus::Composer => {
-                self.caret = self.composer.chars().count();
+                self.caret = self.composer.chars().count()
             }
             Some(NamedKey::ArrowUp) => {
-                if self.focus == WsFocus::Sidebar && !self.sessions.is_empty() {
-                    let cur = self
+                if self.focus == WsFocus::Sidebar {
+                    let idx = self
                         .active_session_id
-                        .as_deref()
-                        .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+                        .as_ref()
+                        .and_then(|id| self.sessions.iter().position(|s| &s.id == id))
                         .unwrap_or(0);
-                    if cur > 0 {
-                        let next_id = self.sessions[cur - 1].id.clone();
-                        self.send_cmd(WorkspaceCmd::SelectSession(next_id));
+                    if idx > 0 {
+                        let prev = self.sessions[idx - 1].id.clone();
+                        self.send_cmd(WorkspaceCmd::SelectSession(prev));
                     }
-                } else {
-                    self.scroll_stream(-2);
+                } else if self.focus == WsFocus::Stream {
+                    self.scroll_stream(-3);
                 }
             }
             Some(NamedKey::ArrowDown) => {
-                if self.focus == WsFocus::Sidebar && !self.sessions.is_empty() {
-                    let cur = self
+                if self.focus == WsFocus::Sidebar {
+                    let idx = self
                         .active_session_id
-                        .as_deref()
-                        .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+                        .as_ref()
+                        .and_then(|id| self.sessions.iter().position(|s| &s.id == id))
                         .unwrap_or(0);
-                    if cur + 1 < self.sessions.len() {
-                        let next_id = self.sessions[cur + 1].id.clone();
-                        self.send_cmd(WorkspaceCmd::SelectSession(next_id));
+                    if idx + 1 < self.sessions.len() {
+                        let next = self.sessions[idx + 1].id.clone();
+                        self.send_cmd(WorkspaceCmd::SelectSession(next));
                     }
-                } else {
-                    self.scroll_stream(2);
+                } else if self.focus == WsFocus::Stream {
+                    self.scroll_stream(3);
                 }
             }
-            Some(NamedKey::PageUp) => self.scroll_stream(-8),
-            Some(NamedKey::PageDown) => self.scroll_stream(8),
+            Some(NamedKey::PageUp) => self.scroll_stream(-12),
+            Some(NamedKey::PageDown) => self.scroll_stream(12),
             Some(NamedKey::Escape) => {
                 if self.session_running {
-                    if let Some(ref sid) = self.active_session_id.clone() {
-                        self.send_cmd(WorkspaceCmd::StopSession(sid.clone()));
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.send_cmd(WorkspaceCmd::StopSession(sid));
                     }
-                } else {
-                    self.focus = WsFocus::Composer;
                 }
             }
+            Some(NamedKey::Space) if self.focus == WsFocus::Composer => self.insert_char(' '),
             _ => {
-                if self.focus == WsFocus::Composer {
+                if self.focus == WsFocus::Composer && !ctrl {
                     if let Some(t) = text {
-                        for ch in t.chars() {
-                            if !ch.is_control() {
-                                self.insert_char(ch);
-                            }
-                        }
+                        self.insert_str(t);
                     }
                 }
             }
@@ -1334,27 +1777,38 @@ impl WorkspaceApp {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        let b = byte_index_of_char(&self.composer, self.caret);
-        self.composer.insert(b, ch);
+        let byte_idx = byte_index_of_char(&self.composer, self.caret);
+        self.composer.insert(byte_idx, ch);
         self.caret += 1;
     }
 
     pub fn insert_str(&mut self, s: &str) {
         for ch in s.chars() {
-            if !ch.is_control() || ch == '\n' {
+            if ch == '\n' || !ch.is_control() {
                 self.insert_char(ch);
             }
         }
     }
 
+    fn toggle_inspector(&mut self) {
+        self.inspector_open = !self.inspector_open;
+        if self.inspector_open {
+            self.send_cmd(WorkspaceCmd::RefreshInspector {
+                tab: self.inspector_tab,
+                session_id: self.active_session_id.clone(),
+            });
+        }
+        self.dirty = true;
+    }
+
     pub fn scroll_stream(&mut self, delta: i32) {
+        let max_s = self.last_max_stream_scroll;
         if delta < 0 {
-            self.stream_scroll = self.stream_scroll.saturating_sub((-delta) as usize);
+            self.stream_scroll = self.stream_scroll.saturating_sub(delta.unsigned_abs() as usize);
             self.auto_follow = false;
-        } else if delta > 0 {
-            let next = (self.stream_scroll + delta as usize).min(self.last_max_stream_scroll);
-            self.stream_scroll = next;
-            if next >= self.last_max_stream_scroll {
+        } else {
+            self.stream_scroll = (self.stream_scroll + delta as usize).min(max_s);
+            if self.stream_scroll >= max_s {
                 self.auto_follow = true;
             }
         }
@@ -1362,33 +1816,23 @@ impl WorkspaceApp {
     }
 
     pub fn handle_wheel(&mut self, delta: MouseScrollDelta) {
-        let lines = match delta {
-            MouseScrollDelta::LineDelta(_, y) => y,
-            MouseScrollDelta::PixelDelta(at) => (at.y / LINE_H as f64) as f32,
+        let px_step = match delta {
+            MouseScrollDelta::LineDelta(_, y) => -(y * 48.0).round() as i32,
+            MouseScrollDelta::PixelDelta(pos) => -(pos.y).round() as i32,
         };
-        let step = if lines > 0.0 {
-            -3
-        } else if lines < 0.0 {
-            3
-        } else {
-            0
-        };
-        if step == 0 {
-            return;
-        }
-        let in_sidebar = self
-            .pointer
-            .is_some_and(|(x, _)| self.size.0 >= 760.0 && x < SIDEBAR_W);
+        let in_sidebar = !self.sidebar_collapsed
+            && self.pointer.is_some_and(|(x, _)| x < L.sidebar_w);
         if in_sidebar {
-            if step < 0 {
-                self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1);
-            } else if self.sidebar_scroll + 1 < self.sessions.len() {
-                self.sidebar_scroll += 1;
+            if px_step < 0 {
+                self.sidebar_scroll = self.sidebar_scroll.saturating_sub((-px_step) as usize / 24);
+            } else {
+                let max_sb = self.sessions.len().saturating_sub(1);
+                self.sidebar_scroll = (self.sidebar_scroll + (px_step as usize / 24).max(1)).min(max_sb);
             }
-            self.dirty = true;
         } else {
-            self.scroll_stream(step);
+            self.scroll_stream(px_step);
         }
+        self.dirty = true;
     }
 
     pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
@@ -1416,6 +1860,12 @@ impl WorkspaceApp {
             .find(|(r, _)| rect_contains(*r, x, y))
             .map(|(_, id)| id.clone())
         else {
+            if self.overlay != OverlayKind::None {
+                self.overlay = OverlayKind::None;
+                self.focus = WsFocus::Composer;
+                self.dirty = true;
+                return true;
+            }
             return false;
         };
 
@@ -1423,17 +1873,132 @@ impl WorkspaceApp {
             WsHit::SessionRow(idx) => {
                 if let Some(s) = self.sessions.get(idx) {
                     let id = s.id.clone();
+                    self.overlay = OverlayKind::None;
                     self.send_cmd(WorkspaceCmd::SelectSession(id));
                 }
             }
-            WsHit::NewSession => {
+            WsHit::CommandPalettePickSession(id) => {
+                self.overlay = OverlayKind::None;
+                self.focus = WsFocus::Composer;
+                self.send_cmd(WorkspaceCmd::SelectSession(id));
+            }
+            WsHit::NewSession | WsHit::NewKnowledgeSession => {
+                self.overlay = OverlayKind::None;
                 self.send_cmd(WorkspaceCmd::CreateAndSelect {
                     initial_prompt: None,
                 });
             }
+            WsHit::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            WsHit::ToggleInspector => self.toggle_inspector(),
+            WsHit::SwitchInspectorTab(tab) => {
+                self.inspector_tab = tab;
+                self.inspector_open = true;
+                self.send_cmd(WorkspaceCmd::RefreshInspector {
+                    tab,
+                    session_id: self.active_session_id.clone(),
+                });
+            }
+            WsHit::OpenOverlay(kind) => {
+                self.overlay = kind;
+                if kind == OverlayKind::CommandPalette {
+                    self.palette_query.clear();
+                    self.focus = WsFocus::OverlaySearch;
+                } else if kind == OverlayKind::Providers {
+                    self.provider_search.clear();
+                    self.provider_edit_field = 0;
+                    self.focus = WsFocus::OverlaySearch;
+                } else if kind == OverlayKind::Automations {
+                    self.send_cmd(WorkspaceCmd::LoadAutomations);
+                }
+            }
+            WsHit::SelectProviderPreset(idx) => {
+                if let Some(p) = PROVIDER_CATALOG.get(idx) {
+                    self.provider_selected_idx = Some(idx);
+                    self.provider_edit_id = p.id.to_string();
+                    self.provider_edit_name = p.name.to_string();
+                    self.provider_edit_base = p.api_base.to_string();
+                    self.provider_edit_key.clear();
+                    self.provider_edit_model = p.default_model.to_string();
+                    self.provider_edit_field = 2; // focus API key input cleanly
+                }
+            }
+            WsHit::SelectConnectedProvider(id) => {
+                if let Some(p) = self.connected_providers.iter().find(|x| x.id == id) {
+                    self.provider_selected_idx = None;
+                    self.provider_edit_id = p.id.clone();
+                    self.provider_edit_name = p.name.clone();
+                    self.provider_edit_base = p.api_base.clone();
+                    self.provider_edit_key.clear();
+                    self.provider_edit_model = p.default_model.clone();
+                    self.provider_edit_field = 2;
+                }
+            }
+            WsHit::FocusProviderField(f) => {
+                self.provider_edit_field = f;
+            }
+            WsHit::SaveProvider => {
+                if !self.provider_edit_base.trim().is_empty() && !self.provider_edit_name.trim().is_empty() {
+                    let id = if self.provider_edit_id.trim().is_empty() {
+                        "custom-openai".to_string()
+                    } else {
+                        self.provider_edit_id.trim().to_string()
+                    };
+                    let model = if self.provider_edit_model.trim().is_empty() {
+                        "default".to_string()
+                    } else {
+                        self.provider_edit_model.trim().to_string()
+                    };
+                    self.send_cmd(WorkspaceCmd::SaveAndActivateProvider {
+                        id,
+                        name: self.provider_edit_name.trim().to_string(),
+                        api_base: self.provider_edit_base.trim().to_string(),
+                        api_key: self.provider_edit_key.trim().to_string(),
+                        default_model: model,
+                    });
+                    self.overlay = OverlayKind::None;
+                    self.focus = WsFocus::Composer;
+                }
+            }
+            WsHit::CloseOverlay => {
+                self.overlay = OverlayKind::None;
+                self.focus = WsFocus::Composer;
+            }
+            WsHit::StarterPrompt(idx) => {
+                if let Some(spec) = STARTER_PROMPTS.get(idx) {
+                    self.active_session_id = None;
+                    self.items.clear();
+                    self.launch_prompt(spec.prompt.to_string());
+                }
+            }
+            WsHit::SetVerbosity(mode) => self.set_verbosity(mode, true),
             WsHit::CycleVerbosity => {
                 let next = self.verbosity.next();
                 self.set_verbosity(next, true);
+            }
+            WsHit::CycleReasoning => {
+                self.reasoning_effort = match self.reasoning_effort.to_ascii_lowercase().as_str() {
+                    "low" => "medium".into(),
+                    "medium" => "high".into(),
+                    "high" => "none".into(),
+                    _ => "low".into(),
+                };
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "reasoning_effort",
+                    value: serde_json::json!(self.reasoning_effort),
+                });
+            }
+            WsHit::TogglePermMode => {
+                self.permission_mode = if self.permission_mode.eq_ignore_ascii_case("auto") {
+                    "safe".into()
+                } else {
+                    "auto".into()
+                };
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "permissions",
+                    value: serde_json::json!({ "mode": self.permission_mode }),
+                });
             }
             WsHit::CompactContext => {
                 if let Some(sid) = self.active_session_id.clone() {
@@ -1449,9 +2014,24 @@ impl WorkspaceApp {
                     }
                 }
             }
+            WsHit::PauseOrResumeGoal => {
+                let next = if self.goal_status.eq_ignore_ascii_case("paused") {
+                    "resume"
+                } else {
+                    "pause"
+                };
+                self.goal_status = if next == "pause" { "paused".into() } else { "active".into() };
+                self.send_cmd(WorkspaceCmd::GoalAction(next));
+            }
             WsHit::ClearGoal => {
                 self.goal.clear();
+                self.goal_status.clear();
+                self.goal_note.clear();
                 self.send_cmd(WorkspaceCmd::ClearGoal);
+            }
+            WsHit::JumpLatest => {
+                self.auto_follow = true;
+                self.stream_scroll = self.last_max_stream_scroll;
             }
             WsHit::ActivityGroup(idx) => {
                 if let Some(TranscriptItem::ActivityGroup {
@@ -1513,1283 +2093,2412 @@ impl WorkspaceApp {
                     }
                 }
             }
-            WsHit::ComposerBox => {
-                self.focus = WsFocus::Composer;
-            }
-            WsHit::SendPrompt => {
-                self.submit_composer();
-            }
+            WsHit::ComposerBox => self.focus = WsFocus::Composer,
+            WsHit::SendPrompt => self.submit_composer(),
         }
         self.dirty = true;
         true
     }
 
-    /// Render the full native workspace frame into `painter` and populate `self.hits`.
+    /// Paint the Web-parity WGPU workspace frame into `painter` cleanly.
     pub fn paint(&mut self, painter: &mut Painter) {
         let w = (painter.width() as f32 / painter.scale()).max(240.0);
         let h = (painter.height() as f32 / painter.scale()).max(200.0);
         self.size = (w, h);
         self.hits.clear();
-        painter.clear_rgb(BG_CANVAS);
+        painter.clear_rgb(T.bg_base);
 
-        let mut texts: Vec<TextDraw> = Vec::new();
+        let mut texts: Vec<StyledTextDraw> = Vec::with_capacity(96);
         let hovered = self.hover.clone();
         let is_hovered = |id: &WsHit| hovered.as_ref() == Some(id);
 
-        // ---- 1. Top Header Bar ---------------------------------------------
-        let header_rect = Rect {
+        let show_sidebar = !self.sidebar_collapsed && w >= 720.0;
+        let sb_w = if show_sidebar { L.sidebar_w } else { 0.0 };
+        let show_inspector = self.inspector_open && w >= 920.0;
+        let insp_w = if show_inspector { L.inspector_w } else { 0.0 };
+
+        // ---- 1. LEFT SIDEBAR (264px, #0d0e13) ------------------------------
+        if show_sidebar {
+            self.paint_sidebar(painter, &mut texts, h, &is_hovered);
+        }
+
+        // ---- 2. MAIN SHELL (Top Nav + Stream + Composer + Inspector) -------
+        let shell_x = sb_w;
+        let shell_w = (w - sb_w).max(240.0);
+        self.paint_top_nav(painter, &mut texts, shell_x, shell_w, show_sidebar, &is_hovered);
+
+        let center_w = (shell_w - insp_w).max(240.0);
+        let mut body_y = L.top_nav_h;
+        if !self.goal.trim().is_empty() {
+            self.paint_goal_banner(painter, &mut texts, shell_x, body_y, center_w, &is_hovered);
+            body_y += L.goal_banner_h;
+        }
+        let composer_h = self.compute_composer_height(center_w);
+        let composer_y = (h - composer_h - 14.0).max(body_y + 48.0);
+        let stream_rect = Rect {
+            x: shell_x,
+            y: body_y,
+            w: center_w,
+            h: (composer_y - body_y - 8.0).max(60.0),
+        };
+
+        if self.items.is_empty() {
+            self.paint_welcome_canvas(painter, &mut texts, stream_rect, &is_hovered);
+        } else {
+            self.paint_stream_canvas(painter, &mut texts, stream_rect, &is_hovered);
+        }
+
+        self.paint_floating_composer(
+            painter,
+            &mut texts,
+            shell_x,
+            center_w,
+            composer_y,
+            composer_h,
+            &is_hovered,
+        );
+
+        if show_inspector {
+            self.paint_inspector_drawer(
+                painter,
+                &mut texts,
+                Rect {
+                    x: shell_x + center_w,
+                    y: L.top_nav_h,
+                    w: insp_w,
+                    h: (h - L.top_nav_h).max(80.0),
+                },
+                &is_hovered,
+            );
+        }
+
+        if self.overlay != OverlayKind::None {
+            painter.draw_styled_text_batch_pub(&texts);
+            texts.clear();
+            self.paint_overlay(painter, &mut texts, w, h, &is_hovered);
+        }
+
+        painter.draw_styled_text_batch_pub(&texts);
+        let (pbytes, sc_len, hits, misses) = painter.stats_pub();
+        self.last_painter_bytes = pbytes;
+        self.last_shape_cache_len = sc_len;
+        self.last_shape_hits = hits;
+        self.last_shape_misses = misses;
+    }
+
+    fn paint_sidebar<'a>(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        h: f32,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let sb_rect = Rect {
             x: 0.0,
             y: 0.0,
-            w,
-            h: HEADER_H,
+            w: L.sidebar_w,
+            h,
         };
-        painter.fill_rect_pub(header_rect, BG_HEADER);
+        painter.fill_rect_pub(sb_rect, T.bg_sidebar);
         painter.fill_rect_pub(
             Rect {
-                x: 0.0,
-                y: HEADER_H - 1.0,
-                w,
-                h: 1.0,
+                x: L.sidebar_w - 1.0,
+                y: 0.0,
+                w: 1.0,
+                h,
             },
-            BORDER_SUBTLE,
+            [0x1d, 0x20, 0x2a],
         );
 
-        let mut rx = w - 8.0;
-        let btn_y = 6.0;
-        let btn_h = HEADER_H - 12.0;
+        // Brand triangle `▲` + "Harness"
+        painter.fill_triangle_aa_pub((22.0, 16.0), (14.5, 29.0), (29.5, 29.0), T.text_primary);
+        texts.push(StyledTextDraw {
+            rect: Rect { x: 38.0, y: 12.0, w: 110.0, h: 24.0 },
+            text: "Harness".into(),
+            rgb: T.text_primary,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 14.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
 
-        let new_rect = Rect {
-            x: rx - 62.0,
-            y: btn_y,
-            w: 62.0,
-            h: btn_h,
-        };
-        painter.fill_rect_pub(
-            new_rect,
-            if is_hovered(&WsHit::NewSession) {
-                BG_BTN_HOVER
+        // Command Palette button (Ctrl+K) + Collapse Sidebar button
+        let cmdk_rect = Rect { x: L.sidebar_w - 64.0, y: 11.0, w: 26.0, h: 26.0 };
+        painter.fill_round_rect_rgba_pub(
+            cmdk_rect,
+            6.0,
+            if is_hovered(&WsHit::OpenOverlay(OverlayKind::CommandPalette)) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
             } else {
-                BG_BTN
+                ThemeTokens::rgba(T.bg_card, 255)
             },
+            None,
         );
-        painter.stroke_rect_pub(new_rect, ACCENT_MINT);
-        texts.push(TextDraw {
-            rect: new_rect,
-            text: "+ New".to_string(),
-            rgb: ACCENT_MINT,
-            split_rgb: None,
+        painter.stroke_round_rect_rgba_pub(cmdk_rect, 6.0, T.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: cmdk_rect,
+            text: "K".into(),
+            rgb: T.text_secondary,
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 11.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((cmdk_rect, WsHit::OpenOverlay(OverlayKind::CommandPalette)));
+
+        let col_rect = Rect { x: L.sidebar_w - 34.0, y: 11.0, w: 26.0, h: 26.0 };
+        painter.fill_round_rect_rgba_pub(
+            col_rect,
+            6.0,
+            if is_hovered(&WsHit::ToggleSidebar) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
+            } else {
+                ThemeTokens::rgba(T.bg_card, 255)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(col_rect, 6.0, T.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: col_rect,
+            text: "<<".into(),
+            rgb: T.text_secondary,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 11.0,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((col_rect, WsHit::ToggleSidebar));
+
+        // Primary CTA: "+ New Conversation  ^N"
+        let new_rect = Rect { x: 12.0, y: 50.0, w: L.sidebar_w - 24.0, h: 36.0 };
+        painter.fill_round_rect_rgba_pub(
+            new_rect,
+            L.radius_md,
+            if is_hovered(&WsHit::NewSession) {
+                ThemeTokens::rgba(T.bg_card_hover, 255)
+            } else {
+                ThemeTokens::rgba(T.bg_elevated, 255)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(new_rect, L.radius_md, T.border_card, None);
+        texts.push(StyledTextDraw {
+            rect: Rect { x: new_rect.x, y: new_rect.y + 8.0, w: new_rect.w - 42.0, h: 20.0 },
+            text: "+  New Conversation".into(),
+            rgb: T.text_primary,
+            centred: false,
+            left_pad: 12.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 13.0,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        let kbd_rect = Rect { x: new_rect.x + new_rect.w - 36.0, y: new_rect.y + 8.0, w: 28.0, h: 20.0 };
+        painter.fill_round_rect_rgba_pub(kbd_rect, 5.0, ThemeTokens::rgba(T.bg_card, 255), None);
+        texts.push(StyledTextDraw {
+            rect: kbd_rect,
+            text: "^N".into(),
+            rgb: T.text_muted,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 10.5,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
         });
         self.hits.push((new_rect, WsHit::NewSession));
-        rx = new_rect.x - 6.0;
 
-        if self.session_running || self.session_failed {
-            let lbl = if self.session_running {
-                "Stop"
+        // Nav link: Automations
+        let auto_rect = Rect { x: 12.0, y: 94.0, w: L.sidebar_w - 24.0, h: 30.0 };
+        if is_hovered(&WsHit::OpenOverlay(OverlayKind::Automations)) {
+            painter.fill_round_rect_rgba_pub(auto_rect, 8.0, ThemeTokens::rgba(T.bg_card_hover, 255), None);
+        }
+        texts.push(StyledTextDraw {
+            rect: Rect { x: auto_rect.x, y: auto_rect.y + 5.0, w: auto_rect.w, h: 20.0 },
+            text: "Automations".into(),
+            rgb: T.text_secondary,
+            centred: false,
+            left_pad: 12.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 12.5,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((auto_rect, WsHit::OpenOverlay(OverlayKind::Automations)));
+
+        // Projects header + active workspace card
+        texts.push(StyledTextDraw {
+            rect: Rect { x: 14.0, y: 136.0, w: 120.0, h: 18.0 },
+            text: "PROJECTS".into(),
+            rgb: T.text_dim,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 10.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        let proj_card = Rect { x: 12.0, y: 158.0, w: L.sidebar_w - 24.0, h: 32.0 };
+        painter.fill_round_rect_rgba_pub(proj_card, 8.0, ThemeTokens::rgba(T.bg_card, 255), None);
+        painter.stroke_round_rect_rgba_pub(proj_card, 8.0, T.border_subtle, None);
+        painter.fill_circle_aa_pub(proj_card.x + 14.0, proj_card.y + 16.0, 3.5, ThemeTokens::rgba(T.accent_blue, 255));
+        texts.push(StyledTextDraw {
+            rect: Rect { x: proj_card.x + 24.0, y: proj_card.y + 6.0, w: proj_card.w - 30.0, h: 20.0 },
+            text: compact_line(&self.sandbox_label, 24),
+            rgb: T.text_primary,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 12.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+
+        // Conversations header + Knowledge chip
+        texts.push(StyledTextDraw {
+            rect: Rect { x: 14.0, y: 204.0, w: 118.0, h: 18.0 },
+            text: "CONVERSATIONS".into(),
+            rgb: T.text_dim,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 10.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        let kn_pill = Rect { x: L.sidebar_w - 98.0, y: 201.0, w: 66.0, h: 20.0 };
+        painter.fill_round_rect_rgba_pub(kn_pill, 6.0, ThemeTokens::rgba(T.accent_cyan, 36), None);
+        texts.push(StyledTextDraw {
+            rect: kn_pill,
+            text: "Knowledge".into(),
+            rgb: T.accent_cyan,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 10.0,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        let add_conv = Rect { x: L.sidebar_w - 28.0, y: 201.0, w: 20.0, h: 20.0 };
+        painter.fill_round_rect_rgba_pub(
+            add_conv,
+            5.0,
+            if is_hovered(&WsHit::NewKnowledgeSession) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
             } else {
-                "Retry"
+                ThemeTokens::rgba(T.bg_card, 255)
+            },
+            None,
+        );
+        texts.push(StyledTextDraw {
+            rect: add_conv,
+            text: "+".into(),
+            rgb: T.text_secondary,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 12.0,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((add_conv, WsHit::NewKnowledgeSession));
+
+        // Scrollable Sessions list
+        let list_top = 228.0;
+        let footer_h = 46.0;
+        let list_clip = Rect {
+            x: 8.0,
+            y: list_top,
+            w: L.sidebar_w - 16.0,
+            h: (h - footer_h - list_top - 4.0).max(20.0),
+        };
+        let row_h = 34.0;
+        let mut y = list_top;
+        for (idx, sess) in self.sessions.iter().enumerate().skip(self.sidebar_scroll) {
+            if y + row_h > list_clip.y + list_clip.h {
+                break;
+            }
+            let row_rect = Rect {
+                x: 10.0,
+                y,
+                w: L.sidebar_w - 20.0,
+                h: row_h - 4.0,
             };
-            let bw = 58.0;
-            let b_rect = Rect {
-                x: rx - bw,
-                y: btn_y,
-                w: bw,
-                h: btn_h,
+            let is_active = self.active_session_id.as_deref() == Some(sess.id.as_str());
+            if is_active || is_hovered(&WsHit::SessionRow(idx)) {
+                painter.fill_round_rect_rgba_pub(
+                    row_rect,
+                    8.0,
+                    if is_active {
+                        ThemeTokens::rgba(T.bg_elevated, 255)
+                    } else {
+                        ThemeTokens::rgba(T.bg_card_hover, 255)
+                    },
+                    Some(list_clip),
+                );
+            }
+            if is_active {
+                painter.fill_round_rect_rgba_pub(
+                    Rect { x: row_rect.x + 2.0, y: row_rect.y + 6.0, w: 3.0, h: row_rect.h - 12.0 },
+                    2.0,
+                    ThemeTokens::rgba(T.accent_blue, 255),
+                    Some(list_clip),
+                );
+            }
+            let dot_rgb = match sess.status.as_str() {
+                "running" => T.accent_amber,
+                "failed" | "error" => T.accent_red,
+                _ => T.accent_green,
             };
-            painter.fill_rect_pub(
-                b_rect,
-                if is_hovered(&WsHit::StopOrContinue) {
-                    BG_BTN_HOVER
+            painter.fill_circle_aa_pub(row_rect.x + 14.0, row_rect.y + row_rect.h * 0.5, 3.0, ThemeTokens::rgba(dot_rgb, 255));
+            let title = if sess.task.trim().is_empty() {
+                "New Conversation".to_string()
+            } else {
+                compact_line(&sess.task, 25)
+            };
+            texts.push(StyledTextDraw {
+                rect: Rect { x: row_rect.x + 24.0, y: row_rect.y + 5.0, w: row_rect.w - 28.0, h: 20.0 },
+                text: title,
+                rgb: if is_active { T.text_primary } else { T.text_secondary },
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.5,
+                bold: is_active,
+                italic: false,
+                wrap: false,
+                clip: Some(list_clip),
+            });
+            self.hits.push((row_rect, WsHit::SessionRow(idx)));
+            y += row_h;
+        }
+
+        // Sidebar footer: Settings button
+        let foot_y = h - footer_h;
+        painter.fill_rect_pub(
+            Rect { x: 0.0, y: foot_y, w: L.sidebar_w - 1.0, h: 1.0 },
+            [0x1d, 0x20, 0x2a],
+        );
+        let settings_rect = Rect { x: 10.0, y: foot_y + 7.0, w: L.sidebar_w - 20.0, h: 32.0 };
+        if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
+            painter.fill_round_rect_rgba_pub(settings_rect, 8.0, ThemeTokens::rgba(T.bg_card_hover, 255), None);
+        }
+        texts.push(StyledTextDraw {
+            rect: Rect { x: settings_rect.x, y: settings_rect.y + 6.0, w: settings_rect.w, h: 20.0 },
+            text: "Settings  &  Telemetry".into(),
+            rgb: T.text_secondary,
+            centred: false,
+            left_pad: 12.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 12.5,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((settings_rect, WsHit::OpenOverlay(OverlayKind::Settings)));
+    }
+
+    fn paint_top_nav(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        shell_x: f32,
+        shell_w: f32,
+        show_sidebar: bool,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let nav_rect = Rect {
+            x: shell_x,
+            y: 0.0,
+            w: shell_w,
+            h: L.top_nav_h,
+        };
+        painter.fill_rect_pub(nav_rect, T.bg_nav);
+        painter.fill_rect_pub(
+            Rect { x: shell_x, y: L.top_nav_h - 1.0, w: shell_w, h: 1.0 },
+            [0x1d, 0x20, 0x2a],
+        );
+
+        let mut lx = shell_x + 14.0;
+        if !show_sidebar {
+            let exp_rect = Rect { x: lx, y: 10.0, w: 28.0, h: 28.0 };
+            painter.fill_round_rect_rgba_pub(
+                exp_rect,
+                6.0,
+                if is_hovered(&WsHit::ToggleSidebar) {
+                    ThemeTokens::rgba(T.bg_elevated, 255)
                 } else {
-                    BG_BTN
+                    ThemeTokens::rgba(T.bg_card, 255)
                 },
+                None,
             );
-            painter.stroke_rect_pub(
-                b_rect,
-                if self.session_running {
-                    ACCENT_RED
-                } else {
-                    ACCENT_AMBER
-                },
-            );
-            texts.push(TextDraw {
-                rect: b_rect,
-                text: lbl.to_string(),
-                rgb: TEXT_PRIMARY,
-                split_rgb: None,
+            painter.stroke_round_rect_rgba_pub(exp_rect, 6.0, T.border_subtle, None);
+            texts.push(StyledTextDraw {
+                rect: exp_rect,
+                text: ">>".into(),
+                rgb: T.text_secondary,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
+                font: FontKind::Mono,
+                size_px: 11.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: None,
             });
-            self.hits.push((b_rect, WsHit::StopOrContinue));
-            rx = b_rect.x - 6.0;
+            self.hits.push((exp_rect, WsHit::ToggleSidebar));
+            lx += 36.0;
         }
 
-        let compact_rect = Rect {
-            x: rx - 76.0,
-            y: btn_y,
-            w: 76.0,
-            h: btn_h,
-        };
-        painter.fill_rect_pub(
-            compact_rect,
-            if is_hovered(&WsHit::CompactContext) {
-                BG_BTN_HOVER
+        // Right-side pill clusters matching index.html `.top-nav-right`
+        let mut rx = shell_x + shell_w - 12.0;
+
+        // 1. Inspector toggle button
+        let insp_btn = Rect { x: rx - 30.0, y: 10.0, w: 30.0, h: 28.0 };
+        painter.fill_round_rect_rgba_pub(
+            insp_btn,
+            7.0,
+            if self.inspector_open {
+                ThemeTokens::rgba(T.accent_blue, 42)
+            } else if is_hovered(&WsHit::ToggleInspector) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
             } else {
-                BG_BTN
+                ThemeTokens::rgba(T.bg_card, 255)
             },
+            None,
         );
-        painter.stroke_rect_pub(compact_rect, BORDER_SUBTLE);
-        texts.push(TextDraw {
-            rect: compact_rect,
-            text: "Compact".to_string(),
-            rgb: TEXT_SECONDARY,
-            split_rgb: None,
+        painter.stroke_round_rect_rgba_pub(
+            insp_btn,
+            7.0,
+            if self.inspector_open { T.border_focus } else { T.border_subtle },
+            None,
+        );
+        texts.push(StyledTextDraw {
+            rect: insp_btn,
+            text: "[]".into(),
+            rgb: if self.inspector_open { T.accent_blue } else { T.text_secondary },
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 11.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
         });
-        self.hits.push((compact_rect, WsHit::CompactContext));
-        rx = compact_rect.x - 6.0;
+        self.hits.push((insp_btn, WsHit::ToggleInspector));
+        rx = insp_btn.x - 8.0;
 
-        let verb_text = format!("View: {}", self.verbosity.label());
-        let verb_w = (verb_text.chars().count() as f32 * CONSOLE_ADVANCE + 16.0).max(96.0);
-        let verb_rect = Rect {
-            x: rx - verb_w,
-            y: btn_y,
-            w: verb_w,
-            h: btn_h,
-        };
-        painter.fill_rect_pub(
-            verb_rect,
-            if is_hovered(&WsHit::CycleVerbosity) {
-                BG_BTN_HOVER
-            } else {
-                BG_BTN
-            },
-        );
-        painter.stroke_rect_pub(verb_rect, ACCENT_BLUE);
-        texts.push(TextDraw {
-            rect: verb_rect,
-            text: verb_text,
-            rgb: ACCENT_BLUE,
-            split_rgb: None,
-            centred: true,
-            left_pad: 0.0,
-            caret_chars: None,
-        });
-        self.hits.push((verb_rect, WsHit::CycleVerbosity));
-        rx = verb_rect.x - 8.0;
-
-        let ctx_pct = if self.max_ctx_tokens > 0 {
-            ((self.ctx_tokens as f32 / self.max_ctx_tokens as f32) * 100.0).min(100.0)
+        // 2. Context & Cache telemetry pill
+        let pct = if self.max_ctx_tokens > 0 {
+            ((self.ctx_tokens as f64 / self.max_ctx_tokens as f64) * 100.0).min(100.0)
         } else {
             0.0
         };
-        let tele_text = if w >= 920.0 {
-            format!(
-                "ctx {ctx_pct:.0}% | cache {:.0}% | ${:.4}",
-                self.cache_hit_pct, self.cost_usd
-            )
+        let ctx_txt = if self.cached_tokens > 0 || self.cache_hit_pct > 0.0 {
+            format!("ctx {:.1}k ({:.0}%)  cache {:.0}%", self.ctx_tokens as f64 / 1000.0, pct, self.cache_hit_pct)
         } else {
-            format!("ctx {ctx_pct:.0}% | {:.0}%", self.cache_hit_pct)
+            format!("ctx {:.1}k ({:.0}%)", self.ctx_tokens as f64 / 1000.0, pct)
         };
-        let tele_w = (tele_text.chars().count() as f32 * CONSOLE_ADVANCE + 12.0).min((rx - 140.0).max(0.0));
-        if tele_w > 60.0 {
-            let tele_rect = Rect {
-                x: rx - tele_w,
-                y: btn_y,
-                w: tele_w,
-                h: btn_h,
-            };
-            painter.fill_rect_pub(tele_rect, [0x10, 0x14, 0x1f]);
-            painter.stroke_rect_pub(tele_rect, BORDER_SUBTLE);
-            texts.push(TextDraw {
-                rect: tele_rect,
-                text: tele_text,
-                rgb: if self.cache_hit_pct >= 50.0 {
-                    ACCENT_GREEN
-                } else {
-                    TEXT_SECONDARY
-                },
-                split_rgb: None,
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-            });
-            rx = tele_rect.x - 10.0;
-        }
-
-        let active_title = self
-            .active_session_id
-            .as_deref()
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .map(|s| {
-                if s.task.trim().is_empty() {
-                    "New Conversation"
-                } else {
-                    s.task.trim()
-                }
-            })
-            .unwrap_or("Harness Workspace");
-        let short_model = self.model.rsplit('/').next().unwrap_or(&self.model);
-        let title_str = fit_chars(
-            &format!("Harness · {active_title}  [{short_model}]"),
-            ((rx - 12.0) / CONSOLE_ADVANCE).floor().max(8.0) as usize,
-        );
-        texts.push(TextDraw {
-            rect: Rect {
-                x: 10.0,
-                y: (HEADER_H - LINE_H) * 0.5,
-                w: (rx - 12.0).max(40.0),
-                h: LINE_H,
-            },
-            text: title_str,
-            rgb: TEXT_PRIMARY,
-            split_rgb: None,
-            centred: false,
-            left_pad: 4.0,
-            caret_chars: None,
-        });
-
-        // ---- 2. Optional Standing Goal Banner ------------------------------
-        let mut content_top = HEADER_H;
-        if !self.goal.trim().is_empty() {
-            let goal_rect = Rect {
-                x: 0.0,
-                y: content_top,
-                w,
-                h: GOAL_BAR_H,
-            };
-            painter.fill_rect_pub(goal_rect, BG_GOAL_BAR);
-            painter.fill_rect_pub(
-                Rect {
-                    x: 0.0,
-                    y: goal_rect.y + goal_rect.h - 1.0,
-                    w,
-                    h: 1.0,
-                },
-                [0x1d, 0x42, 0x39],
-            );
-            let clear_rect = Rect {
-                x: w - 74.0,
-                y: goal_rect.y + 3.0,
-                w: 66.0,
-                h: GOAL_BAR_H - 6.0,
-            };
-            painter.fill_rect_pub(
-                clear_rect,
-                if is_hovered(&WsHit::ClearGoal) {
-                    BG_BTN_HOVER
-                } else {
-                    BG_BTN
-                },
-            );
-            painter.stroke_rect_pub(clear_rect, ACCENT_RED);
-            texts.push(TextDraw {
-                rect: clear_rect,
-                text: "Clear".to_string(),
-                rgb: ACCENT_RED,
-                split_rgb: None,
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-            });
-            self.hits.push((clear_rect, WsHit::ClearGoal));
-
-            let max_g_chars = ((clear_rect.x - 16.0) / CONSOLE_ADVANCE).floor().max(8.0) as usize;
-            let g_line = fit_chars(&format!("GOAL: {}", self.goal.trim()), max_g_chars);
-            texts.push(TextDraw {
-                rect: Rect {
-                    x: 8.0,
-                    y: goal_rect.y + 3.0,
-                    w: (clear_rect.x - 14.0).max(40.0),
-                    h: LINE_H,
-                },
-                text: g_line,
-                rgb: ACCENT_GREEN,
-                split_rgb: None,
-                centred: false,
-                left_pad: 4.0,
-                caret_chars: None,
-            });
-            content_top += GOAL_BAR_H;
-        }
-
-        // ---- 3. Left Sessions Sidebar --------------------------------------
-        let show_sidebar = w >= 760.0;
-        let sidebar_w = if show_sidebar { SIDEBAR_W } else { 0.0 };
-        let body_h = (h - content_top).max(60.0);
-        if show_sidebar {
-            let sb_rect = Rect {
-                x: 0.0,
-                y: content_top,
-                w: sidebar_w,
-                h: body_h,
-            };
-            painter.fill_rect_pub(sb_rect, BG_SIDEBAR);
-            painter.fill_rect_pub(
-                Rect {
-                    x: sidebar_w - 1.0,
-                    y: content_top,
-                    w: 1.0,
-                    h: body_h,
-                },
-                BORDER_SUBTLE,
-            );
-
-            let sb_hdr_rect = Rect {
-                x: 8.0,
-                y: content_top + 6.0,
-                w: sidebar_w - 16.0,
-                h: LINE_H,
-            };
-            texts.push(TextDraw {
-                rect: sb_hdr_rect,
-                text: if self.focus == WsFocus::Sidebar {
-                    "SESSIONS [focus]".to_string()
-                } else {
-                    format!("SESSIONS ({})", self.sessions.len())
-                },
-                rgb: ACCENT_MINT,
-                split_rgb: None,
-                centred: false,
-                left_pad: 4.0,
-                caret_chars: None,
-            });
-
-            let row_top_start = content_top + 30.0;
-            let row_h = 26.0;
-            let max_rows = ((h - row_top_start - 26.0) / row_h).floor().max(1.0) as usize;
-            let start = self
-                .sidebar_scroll
-                .min(self.sessions.len().saturating_sub(max_rows));
-            let char_budget = ((sidebar_w - 32.0) / CONSOLE_ADVANCE).floor().max(6.0) as usize;
-
-            for (offset, sess) in self.sessions.iter().skip(start).take(max_rows).enumerate() {
-                let idx = start + offset;
-                let ry = row_top_start + offset as f32 * row_h;
-                let r = Rect {
-                    x: 6.0,
-                    y: ry,
-                    w: sidebar_w - 12.0,
-                    h: row_h - 3.0,
-                };
-                let is_active = self.active_session_id.as_deref() == Some(sess.id.as_str());
-                let hit = WsHit::SessionRow(idx);
-                if is_active {
-                    painter.fill_rect_pub(r, [0x1c, 0x2a, 0x35]);
-                    painter.stroke_rect_pub(r, ACCENT_MINT);
-                } else if is_hovered(&hit) {
-                    painter.fill_rect_pub(r, [0x19, 0x1f, 0x2d]);
-                }
-                let dot_color = match sess.status.as_str() {
-                    "running" => ACCENT_BLUE,
-                    "failed" | "error" => ACCENT_RED,
-                    _ => ACCENT_GREEN,
-                };
-                painter.fill_rect_pub(
-                    Rect {
-                        x: r.x + 6.0,
-                        y: r.y + (r.h - 6.0) * 0.5,
-                        w: 6.0,
-                        h: 6.0,
-                    },
-                    dot_color,
-                );
-                let title = if sess.task.trim().is_empty() {
-                    "New Conversation"
-                } else {
-                    sess.task.trim()
-                };
-                texts.push(TextDraw {
-                    rect: Rect {
-                        x: r.x + 14.0,
-                        y: r.y + (r.h - LINE_H) * 0.5,
-                        w: (r.w - 18.0).max(20.0),
-                        h: LINE_H,
-                    },
-                    text: fit_chars(title, char_budget),
-                    rgb: if is_active {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_SECONDARY
-                    },
-                    split_rgb: None,
-                    centred: false,
-                    left_pad: 2.0,
-                    caret_chars: None,
-                });
-                self.hits.push((r, hit));
-            }
-
-            texts.push(TextDraw {
-                rect: Rect {
-                    x: 8.0,
-                    y: h - 24.0,
-                    w: sidebar_w - 16.0,
-                    h: LINE_H,
-                },
-                text: fit_chars(&self.status_note, char_budget + 1),
-                rgb: TEXT_MUTED,
-                split_rgb: None,
-                centred: false,
-                left_pad: 4.0,
-                caret_chars: None,
-            });
-        }
-
-        // ---- 4. Main Stream + Composer Layout ------------------------------
-        let main_x = sidebar_w;
-        let main_w = (w - sidebar_w).max(200.0);
-        let composer_y = (h - COMPOSER_H - 8.0).max(content_top + 48.0);
-        let stream_rect = Rect {
-            x: main_x,
-            y: content_top,
-            w: main_w,
-            h: (composer_y - content_top - 6.0).max(40.0),
-        };
-
-        // Pre-measure every transcript block into virtual rows from y=0 so scroll
-        // clamping and drawing agree pixel-for-pixel.
-        let inner_w = (stream_rect.w - 32.0 - SCROLLBAR_W).max(160.0);
-        let wrap_cols = ((inner_w - 20.0) / CONSOLE_ADVANCE).floor().max(24.0) as usize;
-        let blocks = build_stream_blocks(&self.items, wrap_cols);
-
-        let total_content_h: f32 = blocks.iter().map(|b| b.height + 8.0).sum();
-        let max_scroll_px = (total_content_h - stream_rect.h + 12.0).max(0.0);
-        let max_scroll_lines = (max_scroll_px / LINE_H).ceil() as usize;
-        self.last_max_stream_scroll = max_scroll_lines;
-        if self.auto_follow {
-            self.stream_scroll = max_scroll_lines;
-        } else {
-            self.stream_scroll = self.stream_scroll.min(max_scroll_lines);
-        }
-        let scroll_offset_px = (self.stream_scroll as f32 * LINE_H).min(max_scroll_px);
-
-        if self.items.is_empty() {
-            let welcome_y = stream_rect.y + (stream_rect.h * 0.34).max(20.0);
-            texts.push(TextDraw {
-                rect: Rect {
-                    x: stream_rect.x + 16.0,
-                    y: welcome_y,
-                    w: stream_rect.w - 32.0,
-                    h: LINE_H,
-                },
-                text: "Harness Native Workspace — Ask anything, or /goal <objective>".to_string(),
-                rgb: ACCENT_MINT,
-                split_rgb: None,
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-            });
-            texts.push(TextDraw {
-                rect: Rect {
-                    x: stream_rect.x + 16.0,
-                    y: welcome_y + LINE_H + 4.0,
-                    w: stream_rect.w - 32.0,
-                    h: LINE_H,
-                },
-                text: "Ctrl+N new session · Ctrl+D verbosity · Enter sends · Shift+Enter newline"
-                    .to_string(),
-                rgb: TEXT_MUTED,
-                split_rgb: None,
-                centred: true,
-                left_pad: 0.0,
-                caret_chars: None,
-            });
-        } else {
-            let mut cursor_y = stream_rect.y + 8.0 - scroll_offset_px;
-            let clip_top = stream_rect.y;
-            let clip_bottom = stream_rect.y + stream_rect.h;
-            let card_x = stream_rect.x + 14.0;
-
-            for block in blocks {
-                let bh = block.height;
-                let block_top = cursor_y;
-                let block_bottom = cursor_y + bh;
-                cursor_y += bh + 8.0;
-
-                if block_bottom < clip_top || block_top > clip_bottom {
-                    continue;
-                }
-
-                let card_rect = Rect {
-                    x: card_x,
-                    y: block_top.max(clip_top),
-                    w: inner_w,
-                    h: (block_bottom.min(clip_bottom) - block_top.max(clip_top)).max(1.0),
-                };
-
-                if let Some(fill) = block.bg {
-                    painter.fill_rect_pub(card_rect, fill);
-                }
-                if let Some(border) = block.border {
-                    let hovered_hit = block.hit.as_ref().is_some_and(is_hovered);
-                    painter.stroke_rect_pub(
-                        card_rect,
-                        if hovered_hit { ACCENT_BLUE } else { border },
-                    );
-                }
-                if let Some(accent) = block.left_accent {
-                    painter.fill_rect_pub(
-                        Rect {
-                            x: card_rect.x,
-                            y: card_rect.y,
-                            w: 3.0,
-                            h: card_rect.h,
-                        },
-                        accent,
-                    );
-                }
-                if let Some(hit_id) = block.hit {
-                    if let Some(sub_y) = block.header_hit_h {
-                        let hr = Rect {
-                            x: card_rect.x,
-                            y: card_rect.y,
-                            w: card_rect.w,
-                            h: sub_y.min(card_rect.h),
-                        };
-                        self.hits.push((hr, hit_id));
-                    } else {
-                        self.hits.push((card_rect, hit_id));
-                    }
-                }
-
-                for row in block.rows {
-                    let ry = block_top + row.rel_y;
-                    if ry + LINE_H <= clip_top + 2.0 || ry >= clip_bottom - 2.0 {
-                        continue;
-                    }
-                    let row_rect = Rect {
-                        x: card_x + row.indent,
-                        y: ry,
-                        w: (inner_w - row.indent - 8.0).max(24.0),
-                        h: LINE_H,
-                    };
-                    if let Some(row_bg) = row.bg {
-                        painter.fill_rect_pub(row_rect, row_bg);
-                    }
-                    if let Some(ref hit) = row.hit {
-                        if is_hovered(hit) {
-                            painter.stroke_rect_pub(row_rect, ACCENT_BLUE);
-                        }
-                        self.hits.push((row_rect, hit.clone()));
-                    }
-                    texts.push(TextDraw {
-                        rect: row_rect,
-                        text: row.text,
-                        rgb: row.rgb,
-                        split_rgb: None,
-                        centred: row.centred,
-                        left_pad: if row.centred { 0.0 } else { 8.0 },
-                        caret_chars: None,
-                    });
-                }
-
-                for btn in block.buttons {
-                    let by = block_top + btn.rel_y;
-                    if by + btn.h <= clip_top || by >= clip_bottom {
-                        continue;
-                    }
-                    let br = Rect {
-                        x: card_x + btn.rel_x,
-                        y: by,
-                        w: btn.w,
-                        h: btn.h,
-                    };
-                    painter.fill_rect_pub(
-                        br,
-                        if is_hovered(&btn.hit) {
-                            BG_BTN_HOVER
-                        } else {
-                            BG_BTN
-                        },
-                    );
-                    painter.stroke_rect_pub(br, btn.border);
-                    texts.push(TextDraw {
-                        rect: br,
-                        text: btn.label,
-                        rgb: TEXT_PRIMARY,
-                        split_rgb: None,
-                        centred: true,
-                        left_pad: 0.0,
-                        caret_chars: None,
-                    });
-                    self.hits.push((br, btn.hit));
-                }
-            }
-        }
-
-        // Scrollbar track & proportional thumb on stream right edge
-        if max_scroll_lines > 0 {
-            let sb_x = stream_rect.x + stream_rect.w - SCROLLBAR_W - 2.0;
-            painter.fill_rect_pub(
-                Rect {
-                    x: sb_x,
-                    y: stream_rect.y + 4.0,
-                    w: SCROLLBAR_W - 2.0,
-                    h: (stream_rect.h - 8.0).max(10.0),
-                },
-                [0x13, 0x17, 0x23],
-            );
-            let track_h = (stream_rect.h - 8.0).max(12.0);
-            let frac_vis = (stream_rect.h / total_content_h.max(1.0)).clamp(0.08, 1.0);
-            let thumb_h = (track_h * frac_vis).max(18.0);
-            let progress = (self.stream_scroll as f32 / max_scroll_lines as f32).clamp(0.0, 1.0);
-            let thumb_y = stream_rect.y + 4.0 + progress * (track_h - thumb_h);
-            painter.fill_rect_pub(
-                Rect {
-                    x: sb_x + 1.0,
-                    y: thumb_y,
-                    w: SCROLLBAR_W - 4.0,
-                    h: thumb_h,
-                },
-                ACCENT_MINT,
-            );
-        }
-
-        // ---- 5. Multi-line Prompt Composer ---------------------------------
-        let comp_rect = Rect {
-            x: main_x + 14.0,
-            y: composer_y,
-            w: (main_w - 28.0).max(120.0),
-            h: COMPOSER_H,
-        };
-        painter.fill_rect_pub(comp_rect, BG_COMPOSER);
-        painter.stroke_rect_pub(
-            comp_rect,
-            if self.focus == WsFocus::Composer {
-                ACCENT_MINT
-            } else {
-                BORDER_SUBTLE
-            },
-        );
-
-        let send_rect = Rect {
-            x: comp_rect.x + comp_rect.w - 78.0,
-            y: comp_rect.y + comp_rect.h - 32.0,
-            w: 70.0,
-            h: 24.0,
-        };
-        let send_hit = if self.session_running && self.composer.trim().is_empty() {
-            WsHit::StopOrContinue
-        } else {
-            WsHit::SendPrompt
-        };
-        let send_lbl = if matches!(send_hit, WsHit::StopOrContinue) {
-            "Stop"
-        } else {
-            "Send"
-        };
-        painter.fill_rect_pub(
-            send_rect,
-            if is_hovered(&send_hit) {
-                ACCENT_MINT
-            } else if self.composer.trim().is_empty() && !self.session_running {
-                BG_BTN
-            } else {
-                [0x29, 0x73, 0x67]
-            },
-        );
-        painter.stroke_rect_pub(
-            send_rect,
-            if matches!(send_hit, WsHit::StopOrContinue) {
-                ACCENT_RED
-            } else {
-                ACCENT_MINT
-            },
-        );
-        texts.push(TextDraw {
-            rect: send_rect,
-            text: send_lbl.to_string(),
-            rgb: if is_hovered(&send_hit) {
-                TEXT_DARK
-            } else {
-                TEXT_PRIMARY
-            },
-            split_rgb: None,
+        let ctx_w = (ctx_txt.len() as f32 * 6.8 + 18.0).clamp(112.0, 210.0);
+        let ctx_rect = Rect { x: rx - ctx_w, y: 10.0, w: ctx_w, h: 28.0 };
+        painter.fill_round_rect_rgba_pub(ctx_rect, 14.0, ThemeTokens::rgba(T.bg_card, 255), None);
+        painter.stroke_round_rect_rgba_pub(ctx_rect, 14.0, T.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: ctx_rect,
+            text: ctx_txt,
+            rgb: if self.cache_hit_pct >= 75.0 { T.accent_green } else { T.text_secondary },
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 11.0,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
         });
-        self.hits.push((comp_rect, WsHit::ComposerBox));
-        self.hits.push((send_rect, send_hit));
+        self.hits.push((ctx_rect, WsHit::OpenOverlay(OverlayKind::Settings)));
+        rx = ctx_rect.x - 8.0;
 
-        let input_cols = ((comp_rect.w - 96.0) / CONSOLE_ADVANCE).floor().max(16.0) as usize;
-        let max_comp_lines = ((comp_rect.h - 24.0) / LINE_H).floor().max(1.0) as usize;
-
-        if self.composer.is_empty() {
-            texts.push(TextDraw {
-                rect: Rect {
-                    x: comp_rect.x + 6.0,
-                    y: comp_rect.y + 8.0,
-                    w: (comp_rect.w - 92.0).max(40.0),
-                    h: LINE_H,
-                },
-                text: "Ask anything, or /goal <objective> (Enter sends, Shift+Enter newline)".to_string(),
-                rgb: TEXT_MUTED,
-                split_rgb: None,
-                centred: false,
-                left_pad: 4.0,
-                caret_chars: if self.focus == WsFocus::Composer {
-                    Some(0)
+        // 3. Condensed Settings button in top bar (hosts Server, Verbosity, Compact Context, Providers)
+        if rx - 76.0 > lx + 80.0 {
+            let set_rect = Rect { x: rx - 70.0, y: 10.0, w: 70.0, h: 28.0 };
+            painter.fill_round_rect_rgba_pub(
+                set_rect,
+                14.0,
+                if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
+                    ThemeTokens::rgba(T.bg_elevated, 255)
                 } else {
-                    None
+                    ThemeTokens::rgba(T.bg_card, 255)
                 },
+                None,
+            );
+            painter.stroke_round_rect_rgba_pub(set_rect, 14.0, T.border_subtle, None);
+            texts.push(StyledTextDraw {
+                rect: set_rect,
+                text: "Settings".into(),
+                rgb: T.text_secondary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: None,
             });
-        } else {
-            let (wrapped_lines, caret_line_idx, caret_col_chars) =
-                wrap_with_caret(&self.composer, input_cols, self.caret);
-            let start_line = caret_line_idx.saturating_sub(max_comp_lines.saturating_sub(1));
-            for (vis_idx, line) in wrapped_lines
-                .iter()
-                .enumerate()
-                .skip(start_line)
-                .take(max_comp_lines)
-            {
-                let row_y = comp_rect.y + 8.0 + (vis_idx - start_line) as f32 * LINE_H;
-                let line_caret = if self.focus == WsFocus::Composer && vis_idx == caret_line_idx {
-                    Some(caret_col_chars)
-                } else {
-                    None
-                };
-                texts.push(TextDraw {
-                    rect: Rect {
-                        x: comp_rect.x + 6.0,
-                        y: row_y,
-                        w: (comp_rect.w - 92.0).max(40.0),
-                        h: LINE_H,
-                    },
-                    text: line.clone(),
-                    rgb: TEXT_PRIMARY,
-                    split_rgb: None,
-                    centred: false,
-                    left_pad: 4.0,
-                    caret_chars: line_caret,
-                });
-            }
+            self.hits.push((set_rect, WsHit::OpenOverlay(OverlayKind::Settings)));
+            rx = set_rect.x - 8.0;
         }
 
-        let footer_hint = if self.session_running {
-            "Running... click Activity Groups to expand · Esc stops · Ctrl+D verbosity"
-        } else {
-            "Tab switches pane · Click Activity Groups to inspect tool calls · Ctrl+N new chat"
-        };
-        texts.push(TextDraw {
-            rect: Rect {
-                x: comp_rect.x + 6.0,
-                y: comp_rect.y + comp_rect.h - 22.0,
-                w: (comp_rect.w - 96.0).max(40.0),
-                h: LINE_H,
-            },
-            text: fit_chars(footer_hint, input_cols),
-            rgb: TEXT_MUTED,
-            split_rgb: None,
+        // Running / error state dot (condensed beside title rather than heavy extra pill)
+        if self.session_running || self.session_failed {
+            let dot_c = if self.session_running { T.accent_amber } else { T.accent_red };
+            painter.fill_circle_aa_pub(lx + 4.0, 24.0, 4.0, ThemeTokens::rgba(dot_c, 255));
+            lx += 14.0;
+        }
+
+        // Breadcrumb title in remaining left space
+        let title = self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+            .map(|s| {
+                if s.task.trim().is_empty() {
+                    "New Conversation".to_string()
+                } else {
+                    s.task.clone()
+                }
+            })
+            .unwrap_or_else(|| "New Conversation".to_string());
+        let title_w = (rx - lx - 8.0).max(40.0);
+        texts.push(StyledTextDraw {
+            rect: Rect { x: lx, y: 13.0, w: title_w, h: 22.0 },
+            text: compact_line(&title, (title_w / 7.5).max(8.0) as usize),
+            rgb: T.text_primary,
             centred: false,
-            left_pad: 4.0,
+            left_pad: 0.0,
             caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 13.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: Some(Rect { x: lx, y: 0.0, w: title_w, h: L.top_nav_h }),
+        });
+    }
+
+    fn paint_goal_banner(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        shell_x: f32,
+        y: f32,
+        shell_w: f32,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let is_paused = self.goal_status.eq_ignore_ascii_case("paused");
+        let r = Rect { x: shell_x, y, w: shell_w, h: L.goal_banner_h };
+        painter.fill_rect_pub(r, if is_paused { [0x22, 0x1a, 0x0f] } else { [0x0d, 0x1e, 0x1b] });
+        painter.fill_rect_pub(
+            Rect { x: shell_x, y: y + L.goal_banner_h - 1.0, w: shell_w, h: 1.0 },
+            if is_paused { [0x4b, 0x36, 0x1a] } else { [0x17, 0x3a, 0x31] },
+        );
+
+        let badge_w = if is_paused { 58.0 } else { 46.0 };
+        let badge_c = if is_paused { T.accent_amber } else { T.accent_green };
+        let badge = Rect { x: shell_x + 14.0, y: y + 7.0, w: badge_w, h: 20.0 };
+        painter.fill_round_rect_rgba_pub(badge, 5.0, ThemeTokens::rgba(badge_c, 45), None);
+        texts.push(StyledTextDraw {
+            rect: badge,
+            text: if is_paused { "PAUSED".into() } else { "GOAL".into() },
+            rgb: badge_c,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 10.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
         });
 
-        painter.draw_text_batch_pub(&texts);
-        self.dirty = false;
+        let clr = Rect { x: shell_x + shell_w - 64.0, y: y + 6.0, w: 52.0, h: 22.0 };
+        painter.fill_round_rect_rgba_pub(
+            clr,
+            6.0,
+            if is_hovered(&WsHit::ClearGoal) {
+                ThemeTokens::rgba(T.accent_red, 50)
+            } else {
+                ThemeTokens::rgba(T.bg_card, 220)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(clr, 6.0, T.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: clr,
+            text: "Clear".into(),
+            rgb: T.text_secondary,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 11.0,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((clr, WsHit::ClearGoal));
+
+        let pr_btn = Rect { x: clr.x - 66.0, y: y + 6.0, w: 58.0, h: 22.0 };
+        painter.fill_round_rect_rgba_pub(
+            pr_btn,
+            6.0,
+            if is_hovered(&WsHit::PauseOrResumeGoal) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
+            } else {
+                ThemeTokens::rgba(T.bg_card, 220)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(pr_btn, 6.0, T.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: pr_btn,
+            text: if is_paused { "Resume".into() } else { "Pause".into() },
+            rgb: if is_paused { T.accent_amber } else { T.text_secondary },
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 11.0,
+            bold: is_paused,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((pr_btn, WsHit::PauseOrResumeGoal));
+
+        let gw = (pr_btn.x - badge.x - badge.w - 16.0).max(40.0);
+        let goal_display = if is_paused && !self.goal_note.trim().is_empty() {
+            format!("{} — {}", self.goal, self.goal_note.trim())
+        } else {
+            self.goal.clone()
+        };
+        texts.push(StyledTextDraw {
+            rect: Rect { x: badge.x + badge.w + 10.0, y: y + 7.0, w: gw, h: 20.0 },
+            text: compact_line(&goal_display, (gw / 7.0).max(12.0) as usize),
+            rgb: T.text_primary,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 12.5,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
     }
-}
 
-struct BlockRow {
-    rel_y: f32,
-    indent: f32,
-    text: String,
-    rgb: [u8; 3],
-    bg: Option<[u8; 3]>,
-    centred: bool,
-    hit: Option<WsHit>,
-}
+    fn paint_welcome_canvas(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        area: Rect,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let col_w = (area.w - 48.0).min(680.0).max(260.0);
+        let col_x = area.x + (area.w - col_w) * 0.5;
+        let top_y = area.y + ((area.h - 280.0) * 0.42).max(18.0);
 
-struct BlockButton {
-    rel_x: f32,
-    rel_y: f32,
-    w: f32,
-    h: f32,
-    label: String,
-    border: [u8; 3],
-    hit: WsHit,
-}
+        // Centered welcome badge `▲`
+        let badge = Rect { x: col_x + col_w * 0.5 - 22.0, y: top_y, w: 44.0, h: 44.0 };
+        painter.fill_round_rect_rgba_pub(badge, 12.0, ThemeTokens::rgba(T.bg_card, 255), Some(area));
+        painter.stroke_round_rect_rgba_pub(badge, 12.0, T.border_card, Some(area));
+        painter.fill_triangle_aa_pub(
+            (badge.x + 22.0, badge.y + 12.0),
+            (badge.x + 12.0, badge.y + 31.0),
+            (badge.x + 32.0, badge.y + 31.0),
+            T.text_primary,
+        );
 
-struct StreamBlock {
-    height: f32,
-    bg: Option<[u8; 3]>,
-    border: Option<[u8; 3]>,
-    left_accent: Option<[u8; 3]>,
-    hit: Option<WsHit>,
-    header_hit_h: Option<f32>,
-    rows: Vec<BlockRow>,
-    buttons: Vec<BlockButton>,
-}
+        texts.push(StyledTextDraw {
+            rect: Rect { x: col_x, y: top_y + 56.0, w: col_w, h: 30.0 },
+            text: "What would you like to build?".into(),
+            rgb: T.text_primary,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 19.0,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: Some(area),
+        });
 
-fn build_stream_blocks(items: &[TranscriptItem], wrap_cols: usize) -> Vec<StreamBlock> {
-    let mut out = Vec::with_capacity(items.len());
-    for (item_idx, item) in items.iter().enumerate() {
-        match item {
-            TranscriptItem::User { text, .. } => {
-                let lines = wrap_text(text, wrap_cols.saturating_sub(2).max(16));
-                let mut rows = Vec::new();
-                for (i, l) in lines.iter().enumerate() {
-                    rows.push(BlockRow {
-                        rel_y: 6.0 + i as f32 * LINE_H,
-                        indent: 6.0,
-                        text: l.clone(),
-                        rgb: TEXT_PRIMARY,
-                        bg: None,
-                        centred: false,
-                        hit: None,
-                    });
+        // 2x2 starter prompt cards matching index.html
+        let gap = 12.0;
+        let card_w = (col_w - gap) * 0.5;
+        let card_h = 74.0;
+        let grid_y = top_y + 104.0;
+        for (i, spec) in STARTER_PROMPTS.iter().enumerate() {
+            let row = i / 2;
+            let col = i % 2;
+            let cr = Rect {
+                x: col_x + col as f32 * (card_w + gap),
+                y: grid_y + row as f32 * (card_h + gap),
+                w: card_w,
+                h: card_h,
+            };
+            if cr.y + cr.h > area.y + area.h {
+                continue;
+            }
+            let hit = WsHit::StarterPrompt(i);
+            let hov = is_hovered(&hit);
+            painter.fill_round_rect_rgba_pub(
+                cr,
+                L.radius_md,
+                ThemeTokens::rgba(if hov { T.bg_card_hover } else { T.bg_card }, 255),
+                Some(area),
+            );
+            painter.stroke_round_rect_rgba_pub(
+                cr,
+                L.radius_md,
+                if hov { T.border_hover } else { T.border_subtle },
+                Some(area),
+            );
+            let tag_r = Rect { x: cr.x + 14.0, y: cr.y + 13.0, w: 36.0, h: 18.0 };
+            painter.fill_round_rect_rgba_pub(tag_r, 5.0, ThemeTokens::rgba(T.accent_blue, 36), Some(area));
+            texts.push(StyledTextDraw {
+                rect: tag_r,
+                text: spec.tag.into(),
+                rgb: T.accent_blue,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Mono,
+                size_px: 10.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: Some(area),
+            });
+            texts.push(StyledTextDraw {
+                rect: Rect { x: cr.x + 58.0, y: cr.y + 11.0, w: cr.w - 70.0, h: 22.0 },
+                text: spec.title.into(),
+                rgb: T.text_primary,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 13.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: Some(area),
+            });
+            texts.push(StyledTextDraw {
+                rect: Rect { x: cr.x + 14.0, y: cr.y + 38.0, w: cr.w - 28.0, h: 24.0 },
+                text: spec.subtitle.into(),
+                rgb: T.text_muted,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(area),
+            });
+            self.hits.push((cr, hit));
+        }
+    }
+
+    fn paint_stream_canvas(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        area: Rect,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let col_w = (area.w - 36.0).min(L.stream_max_w).max(240.0);
+        let col_x = area.x + (area.w - col_w) * 0.5;
+
+        // First pass: measure laid-out card heights cleanly using cached cosmic-text!
+        struct CardPlacement {
+            idx: usize,
+            y: f32,
+            h: f32,
+            md_blocks: Vec<MarkdownBlock>,
+        }
+        let mut cards: Vec<CardPlacement> = Vec::with_capacity(self.items.len());
+        let mut total_h = 12.0f32;
+
+        // Measure only snapshot items (avoid holding mutable borrow across item loop)
+        for idx in 0..self.items.len() {
+            let item = self.items[idx].clone();
+            let (card_h, md_blocks) = match &item {
+                TranscriptItem::User { text, .. } => {
+                    let th = painter.measure_wrapped_height_pub(text, col_w - 32.0, FontKind::Sans, 13.5, false, false);
+                    (th + 20.0, Vec::new())
                 }
-                let h = 12.0 + lines.len().max(1) as f32 * LINE_H;
-                out.push(StreamBlock {
-                    height: h,
-                    bg: Some(BG_USER_CARD),
-                    border: Some([0x2c, 0x3b, 0x56]),
-                    left_accent: Some(ACCENT_MINT),
-                    hit: None,
-                    header_hit_h: None,
-                    rows,
-                    buttons: Vec::new(),
-                });
-            }
-            TranscriptItem::SystemBanner { label, args, .. } => {
-                let line = if args.trim().is_empty() {
-                    format!("[Command] {label}")
-                } else {
-                    format!("[Command] {label}: {}", compact_line(args, wrap_cols))
-                };
-                out.push(StreamBlock {
-                    height: 28.0,
-                    bg: Some([0x15, 0x1b, 0x28]),
-                    border: Some(BORDER_SUBTLE),
-                    left_accent: Some(ACCENT_BLUE),
-                    hit: None,
-                    header_hit_h: None,
-                    rows: vec![BlockRow {
-                        rel_y: 4.0,
-                        indent: 6.0,
-                        text: fit_chars(&line, wrap_cols),
-                        rgb: ACCENT_BLUE,
-                        bg: None,
-                        centred: false,
-                        hit: None,
-                    }],
-                    buttons: Vec::new(),
-                });
-            }
-            TranscriptItem::ActivityGroup {
-                running,
-                expanded,
-                reasoning,
-                tools,
-                ..
-            } => {
-                let summary = format_activity_summary(*running, reasoning, tools, *expanded);
-                let has_err = tools.iter().any(|t| t.success == Some(false));
-                let mut rows = Vec::new();
-                let summary_h = 28.0;
-                rows.push(BlockRow {
-                    rel_y: 4.0,
-                    indent: 6.0,
-                    text: fit_chars(&summary, wrap_cols.saturating_sub(1)),
-                    rgb: if *running {
-                        ACCENT_BLUE
-                    } else if has_err {
-                        ACCENT_RED
-                    } else {
-                        TEXT_SECONDARY
-                    },
-                    bg: None,
-                    centred: false,
-                    hit: None,
-                });
-
-                let mut cy = summary_h + 2.0;
-                if *expanded {
-                    if !reasoning.trim().is_empty() {
-                        let r_preview = compact_line(reasoning.trim(), wrap_cols.saturating_sub(4) * 3);
-                        for line in wrap_text(&format!("Thought: {r_preview}"), wrap_cols.saturating_sub(4))
-                            .into_iter()
-                            .take(4)
-                        {
-                            rows.push(BlockRow {
-                                rel_y: cy,
-                                indent: 12.0,
-                                text: line,
-                                rgb: TEXT_MUTED,
-                                bg: None,
-                                centred: false,
-                                hit: None,
-                            });
-                            cy += LINE_H;
+                TranscriptItem::SystemBanner { label, args, .. } => {
+                    let s = if args.is_empty() { label.clone() } else { format!("{label} — {args}") };
+                    let th = painter.measure_wrapped_height_pub(&s, col_w - 32.0, FontKind::Mono, 11.5, false, false);
+                    (th + 14.0, Vec::new())
+                }
+                TranscriptItem::ActivityGroup {
+                    reasoning,
+                    tools,
+                    expanded,
+                    ..
+                } => {
+                    let mut gh = 26.0;
+                    if *expanded {
+                        if !reasoning.trim().is_empty() {
+                            let clip_r = compact_line(reasoning.trim(), 280);
+                            gh += painter.measure_wrapped_height_pub(&clip_r, col_w - 32.0, FontKind::Sans, 12.0, false, true) + 6.0;
+                        }
+                        for t in tools {
+                            gh += 24.0;
+                            if t.expanded && !t.output_preview.trim().is_empty() {
+                                gh += painter.measure_wrapped_height_pub(&t.output_preview, col_w - 44.0, FontKind::Mono, 12.0, false, false) + 24.0;
+                            }
+                        }
+                        gh += 4.0;
+                    }
+                    (gh, Vec::new())
+                }
+                TranscriptItem::Assistant { text, .. } => {
+                    let blocks = parse_markdown_blocks(text);
+                    let mut ah = 4.0f32;
+                    for b in &blocks {
+                        match b {
+                            MarkdownBlock::Heading { level, text } => {
+                                let sz = if *level == 1 { 17.5 } else if *level == 2 { 15.5 } else { 14.0 };
+                                ah += painter.measure_wrapped_height_pub(text, col_w - 8.0, FontKind::Sans, sz, true, false) + 8.0;
+                            }
+                            MarkdownBlock::Bullet { text } => {
+                                ah += painter.measure_wrapped_height_pub(text, col_w - 28.0, FontKind::Sans, 13.5, false, false) + 6.0;
+                            }
+                            MarkdownBlock::CodeBlock { lines, .. } => {
+                                let ch = (lines.len().max(1) as f32) * 18.0 + 36.0;
+                                ah += ch + 8.0;
+                            }
+                            MarkdownBlock::Paragraph { text } => {
+                                ah += painter.measure_wrapped_height_pub(text, col_w - 8.0, FontKind::Sans, 13.5, false, false) + 8.0;
+                            }
+                            MarkdownBlock::Rule => ah += 12.0,
                         }
                     }
+                    (ah, blocks)
+                }
+                TranscriptItem::Permission { description, .. } => {
+                    let th = painter.measure_wrapped_height_pub(description, col_w - 32.0, FontKind::Sans, 12.5, false, false);
+                    (th + 66.0, Vec::new())
+                }
+                TranscriptItem::Notice { text, .. } => {
+                    let th = painter.measure_wrapped_height_pub(text, col_w - 28.0, FontKind::Sans, 12.5, false, false);
+                    (th + 16.0, Vec::new())
+                }
+            };
+            cards.push(CardPlacement {
+                idx,
+                y: total_h,
+                h: card_h,
+                md_blocks,
+            });
+            total_h += card_h + 12.0;
+        }
 
-                    for (tool_idx, tool) in tools.iter().enumerate() {
-                        let mark = match tool.success {
-                            None => "...",
-                            Some(true) => "ok",
-                            Some(false) => "ERR",
-                        };
-                        let dur = if tool.duration_ms > 0 {
-                            format!(" {}ms", tool.duration_ms)
-                        } else {
-                            String::new()
-                        };
-                        let label = format!(
-                            "[{}] {} {} ({}{})",
-                            if tool.expanded { "v" } else { ">" },
-                            tool.tool,
-                            tool.arg_summary,
-                            mark,
-                            dur
-                        );
-                        rows.push(BlockRow {
-                            rel_y: cy,
-                            indent: 12.0,
-                            text: fit_chars(&label, wrap_cols.saturating_sub(3)),
-                            rgb: match tool.success {
-                                Some(false) => ACCENT_RED,
-                                Some(true) => TEXT_PRIMARY,
-                                None => ACCENT_BLUE,
+        let max_scroll = (total_h - area.h).max(0.0).ceil() as usize;
+        self.last_max_stream_scroll = max_scroll;
+        if self.auto_follow {
+            self.stream_scroll = max_scroll;
+        } else if self.stream_scroll > max_scroll {
+            self.stream_scroll = max_scroll;
+        }
+        let scroll_y = self.stream_scroll as f32;
+
+        // Second pass: paint only cards intersecting `area`!
+        for card in cards {
+            let cy = area.y + card.y - scroll_y;
+            if cy + card.h < area.y || cy > area.y + area.h {
+                continue;
+            }
+            let item = &self.items[card.idx];
+            let card_r = Rect { x: col_x, y: cy, w: col_w, h: card.h };
+            match item {
+                TranscriptItem::User { text, .. } => {
+                    painter.fill_round_rect_rgba_pub(card_r, L.radius_lg, ThemeTokens::rgba(T.bg_elevated, 255), Some(area));
+                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_lg, T.border_card, Some(area));
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + 16.0, y: card_r.y + 10.0, w: card_r.w - 32.0, h: card.h - 16.0 },
+                        text: text.clone(),
+                        rgb: T.text_primary,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 13.5,
+                        bold: false,
+                        italic: false,
+                        wrap: true,
+                        clip: Some(area),
+                    });
+                }
+                TranscriptItem::SystemBanner { label, args, .. } => {
+                    painter.fill_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(T.accent_blue, 24), Some(area));
+                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(T.accent_blue, 70), Some(area));
+                    let s = if args.is_empty() { label.clone() } else { format!("{label} — {args}") };
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + 12.0, y: card_r.y + 6.0, w: card_r.w - 24.0, h: card.h - 8.0 },
+                        text: s,
+                        rgb: T.accent_blue,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Mono,
+                        size_px: 11.5,
+                        bold: true,
+                        italic: false,
+                        wrap: true,
+                        clip: Some(area),
+                    });
+                }
+                TranscriptItem::ActivityGroup {
+                    reasoning,
+                    tools,
+                    running,
+                    expanded,
+                    ..
+                } => {
+                    // Images 3 & 4 style: zero thick nested boxes — borderless disclosure row + thin left hairline rail
+                    let hit = WsHit::ActivityGroup(card.idx);
+                    let hov = is_hovered(&hit);
+                    let summary = format_activity_summary(*running, reasoning, tools, *expanded);
+                    let total_ms: u64 = tools.iter().map(|t| t.duration_ms).sum();
+                    let time_str = if *running {
+                        "live".to_string()
+                    } else if total_ms >= 1000 {
+                        format!("{:.1}s", total_ms as f64 / 1000.0)
+                    } else if total_ms > 0 {
+                        format!("{total_ms}ms")
+                    } else {
+                        String::new()
+                    };
+                    let hdr = Rect { x: card_r.x, y: card_r.y, w: card_r.w, h: 24.0 };
+                    let meta_str = if time_str.is_empty() {
+                        if *expanded { "v".to_string() } else { ">".to_string() }
+                    } else {
+                        format!("{time_str}  {}", if *expanded { "v" } else { ">" })
+                    };
+                    let meta_w = (meta_str.len() as f32 * 6.8 + 12.0).max(28.0);
+                    let lbl_rgb = if *running || hov {
+                        T.text_primary
+                    } else {
+                        T.text_muted
+                    };
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + 2.0, y: card_r.y + 3.0, w: card_r.w - meta_w - 8.0, h: 20.0 },
+                        text: compact_line(&summary, ((card_r.w - meta_w - 12.0) / 7.0).max(16.0) as usize),
+                        rgb: lbl_rgb,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.5,
+                        bold: *expanded || *running,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(area),
+                    });
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + card_r.w - meta_w, y: card_r.y + 3.0, w: meta_w, h: 20.0 },
+                        text: meta_str,
+                        rgb: T.text_dim,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.0,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(area),
+                    });
+                    self.hits.push((hdr, hit));
+
+                    if *expanded {
+                        let rail_top = card_r.y + 28.0;
+                        let rail_h = (card.h - 30.0).max(8.0);
+                        painter.fill_rect_pub(
+                            Rect {
+                                x: card_r.x + 6.0,
+                                y: rail_top.max(area.y),
+                                w: 1.0,
+                                h: (rail_top + rail_h).min(area.y + area.h) - rail_top.max(area.y),
                             },
-                            bg: Some(BG_TOOL_ROW),
-                            centred: false,
-                            hit: Some(WsHit::ToolRow { item_idx, tool_idx }),
-                        });
-                        cy += LINE_H + 2.0;
-
-                        if tool.expanded && !tool.output_preview.trim().is_empty() {
-                            for out_line in
-                                wrap_text(&tool.output_preview, wrap_cols.saturating_sub(6))
-                                    .into_iter()
-                                    .take(4)
-                            {
-                                rows.push(BlockRow {
-                                    rel_y: cy,
-                                    indent: 20.0,
-                                    text: out_line,
-                                    rgb: TEXT_MUTED,
-                                    bg: None,
+                            [0x26, 0x29, 0x35],
+                        );
+                        let mut iy = rail_top;
+                        if !reasoning.trim().is_empty() {
+                            let clip_r = compact_line(reasoning.trim(), 280);
+                            let rh = painter.measure_wrapped_height_pub(&clip_r, col_w - 32.0, FontKind::Sans, 12.0, false, true);
+                            texts.push(StyledTextDraw {
+                                rect: Rect { x: card_r.x + 20.0, y: iy, w: col_w - 32.0, h: rh + 2.0 },
+                                text: clip_r,
+                                rgb: T.text_muted,
+                                centred: false,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 12.0,
+                                bold: false,
+                                italic: true,
+                                wrap: true,
+                                clip: Some(area),
+                            });
+                            iy += rh + 6.0;
+                        }
+                        for (tidx, t) in tools.iter().enumerate() {
+                            let tr = Rect { x: card_r.x + 20.0, y: iy, w: card_r.w - 22.0, h: 22.0 };
+                            let thit = WsHit::ToolRow { item_idx: card.idx, tool_idx: tidx };
+                            let icon = match t.success {
+                                Some(true) => "OK",
+                                Some(false) => "ERR",
+                                None => "...",
+                            };
+                            let icon_c = match t.success {
+                                Some(true) => T.accent_green,
+                                Some(false) => T.accent_red,
+                                None => T.accent_amber,
+                            };
+                            let line = if t.arg_summary.is_empty() {
+                                format!("{}  {}", t.tool, if t.expanded { "v" } else { ">" })
+                            } else {
+                                format!("{}  {}  {}", t.tool, t.arg_summary, if t.expanded { "v" } else { ">" })
+                            };
+                            texts.push(StyledTextDraw {
+                                rect: Rect { x: tr.x, y: tr.y + 2.0, w: tr.w - 68.0, h: 18.0 },
+                                text: compact_line(&line, 68),
+                                rgb: if is_hovered(&thit) { T.text_primary } else { T.text_secondary },
+                                centred: false,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 12.0,
+                                bold: true,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(area),
+                            });
+                            texts.push(StyledTextDraw {
+                                rect: Rect { x: tr.x + tr.w - 64.0, y: tr.y + 2.0, w: 60.0, h: 18.0 },
+                                text: format!("{icon} {}ms", t.duration_ms),
+                                rgb: icon_c,
+                                centred: false,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Mono,
+                                size_px: 10.5,
+                                bold: false,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(area),
+                            });
+                            self.hits.push((tr, thit));
+                            iy += 24.0;
+                            if t.expanded && !t.output_preview.trim().is_empty() {
+                                let oh = painter.measure_wrapped_height_pub(&t.output_preview, col_w - 44.0, FontKind::Mono, 12.0, false, false);
+                                let or = Rect { x: card_r.x + 22.0, y: iy, w: card_r.w - 26.0, h: oh + 18.0 };
+                                painter.fill_round_rect_rgba_pub(or, 8.0, ThemeTokens::rgba([0x0d, 0x0e, 0x13], 255), Some(area));
+                                painter.stroke_round_rect_rgba_pub(or, 8.0, T.border_subtle, Some(area));
+                                texts.push(StyledTextDraw {
+                                    rect: Rect { x: or.x + 10.0, y: or.y + 8.0, w: or.w - 20.0, h: oh + 6.0 },
+                                    text: t.output_preview.clone(),
+                                    rgb: T.text_secondary,
                                     centred: false,
-                                    hit: None,
+                                    left_pad: 0.0,
+                                    caret_chars: None,
+                                    font: FontKind::Mono,
+                                    size_px: 12.0,
+                                    bold: false,
+                                    italic: false,
+                                    wrap: true,
+                                    clip: Some(area),
                                 });
-                                cy += LINE_H;
+                                iy += oh + 24.0;
                             }
                         }
                     }
-                    cy += 4.0;
                 }
+                TranscriptItem::Assistant { .. } => {
+                    let mut ay = card_r.y;
+                    for b in card.md_blocks {
+                        match b {
+                            MarkdownBlock::Heading { level, text } => {
+                                let sz = if level == 1 { 17.5 } else if level == 2 { 15.5 } else { 14.0 };
+                                let bh = painter.measure_wrapped_height_pub(&text, col_w - 8.0, FontKind::Sans, sz, true, false);
+                                texts.push(StyledTextDraw {
+                                    rect: Rect { x: col_x + 4.0, y: ay, w: col_w - 8.0, h: bh + 2.0 },
+                                    text,
+                                    rgb: T.text_primary,
+                                    centred: false,
+                                    left_pad: 0.0,
+                                    caret_chars: None,
+                                    font: FontKind::Sans,
+                                    size_px: sz,
+                                    bold: true,
+                                    italic: false,
+                                    wrap: true,
+                                    clip: Some(area),
+                                });
+                                ay += bh + 8.0;
+                            }
+                            MarkdownBlock::Bullet { text } => {
+                                let bh = painter.measure_wrapped_height_pub(&text, col_w - 28.0, FontKind::Sans, 13.5, false, false);
+                                texts.push(StyledTextDraw {
+                                    rect: Rect { x: col_x + 10.0, y: ay, w: 12.0, h: 20.0 },
+                                    text: "•".into(),
+                                    rgb: T.accent_blue,
+                                    centred: false,
+                                    left_pad: 0.0,
+                                    caret_chars: None,
+                                    font: FontKind::Sans,
+                                    size_px: 14.0,
+                                    bold: true,
+                                    italic: false,
+                                    wrap: false,
+                                    clip: Some(area),
+                                });
+                                texts.push(StyledTextDraw {
+                                    rect: Rect { x: col_x + 24.0, y: ay, w: col_w - 28.0, h: bh + 2.0 },
+                                    text,
+                                    rgb: T.text_primary,
+                                    centred: false,
+                                    left_pad: 0.0,
+                                    caret_chars: None,
+                                    font: FontKind::Sans,
+                                    size_px: 13.5,
+                                    bold: false,
+                                    italic: false,
+                                    wrap: true,
+                                    clip: Some(area),
+                                });
+                                ay += bh + 6.0;
+                            }
+                            MarkdownBlock::CodeBlock { lang, lines } => {
+                                let ch = (lines.len().max(1) as f32) * 18.0 + 36.0;
+                                let cr = Rect { x: col_x + 4.0, y: ay, w: col_w - 8.0, h: ch };
+                                painter.fill_round_rect_rgba_pub(cr, L.radius_md, ThemeTokens::rgba(T.bg_nav, 255), Some(area));
+                                painter.stroke_round_rect_rgba_pub(cr, L.radius_md, T.border_card, Some(area));
+                                painter.fill_round_rect_rgba_pub(
+                                    Rect { x: cr.x, y: cr.y, w: cr.w, h: 24.0 },
+                                    L.radius_md,
+                                    ThemeTokens::rgba(T.bg_card, 255),
+                                    Some(area),
+                                );
+                                texts.push(StyledTextDraw {
+                                    rect: Rect { x: cr.x + 12.0, y: cr.y + 4.0, w: 140.0, h: 16.0 },
+                                    text: if lang.is_empty() { "code".into() } else { lang },
+                                    rgb: T.accent_cyan,
+                                    centred: false,
+                                    left_pad: 0.0,
+                                    caret_chars: None,
+                                    font: FontKind::Mono,
+                                    size_px: 10.5,
+                                    bold: true,
+                                    italic: false,
+                                    wrap: false,
+                                    clip: Some(area),
+                                });
+                                for (li, code_line) in lines.iter().enumerate() {
+                                    texts.push(StyledTextDraw {
+                                        rect: Rect { x: cr.x + 12.0, y: cr.y + 28.0 + li as f32 * 18.0, w: cr.w - 24.0, h: 18.0 },
+                                        text: code_line.clone(),
+                                        rgb: T.text_primary,
+                                        centred: false,
+                                        left_pad: 0.0,
+                                        caret_chars: None,
+                                        font: FontKind::Mono,
+                                        size_px: 12.0,
+                                        bold: false,
+                                        italic: false,
+                                        wrap: false,
+                                        clip: Some(area),
+                                    });
+                                }
+                                ay += ch + 8.0;
+                            }
+                            MarkdownBlock::Paragraph { text } => {
+                                let bh = painter.measure_wrapped_height_pub(&text, col_w - 8.0, FontKind::Sans, 13.5, false, false);
+                                texts.push(StyledTextDraw {
+                                    rect: Rect { x: col_x + 4.0, y: ay, w: col_w - 8.0, h: bh + 2.0 },
+                                    text,
+                                    rgb: T.text_primary,
+                                    centred: false,
+                                    left_pad: 0.0,
+                                    caret_chars: None,
+                                    font: FontKind::Sans,
+                                    size_px: 13.5,
+                                    bold: false,
+                                    italic: false,
+                                    wrap: true,
+                                    clip: Some(area),
+                                });
+                                ay += bh + 8.0;
+                            }
+                            MarkdownBlock::Rule => {
+                                if ay + 6.0 >= area.y && ay + 6.0 <= area.y + area.h {
+                                    painter.fill_rect_pub(
+                                        Rect { x: col_x + 4.0, y: ay + 5.0, w: col_w - 8.0, h: 1.0 },
+                                        [0x24, 0x28, 0x34],
+                                    );
+                                }
+                                ay += 12.0;
+                            }
+                        }
+                    }
+                }
+                TranscriptItem::Permission {
+                    perm_id,
+                    tool,
+                    description,
+                    decided,
+                } => {
+                    painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba([0x21, 0x18, 0x10], 255), Some(area));
+                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(T.accent_amber, 160), Some(area));
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + 14.0, y: card_r.y + 8.0, w: card_r.w - 28.0, h: 20.0 },
+                        text: format!("Approval Required: {tool}"),
+                        rgb: T.accent_amber,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 13.0,
+                        bold: true,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(area),
+                    });
+                    let dh = painter.measure_wrapped_height_pub(description, col_w - 32.0, FontKind::Sans, 12.5, false, false);
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + 14.0, y: card_r.y + 30.0, w: card_r.w - 28.0, h: dh + 2.0 },
+                        text: description.clone(),
+                        rgb: T.text_secondary,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.5,
+                        bold: false,
+                        italic: false,
+                        wrap: true,
+                        clip: Some(area),
+                    });
+                    let by = card_r.y + card.h - 32.0;
+                    if let Some(ans) = decided {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: card_r.x + 14.0, y: by, w: 200.0, h: 22.0 },
+                            text: if *ans { "Approved".into() } else { "Denied".into() },
+                            rgb: if *ans { T.accent_green } else { T.accent_red },
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 12.0,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(area),
+                        });
+                    } else {
+                        let a_r = Rect { x: card_r.x + 14.0, y: by, w: 84.0, h: 24.0 };
+                        let aa_r = Rect { x: a_r.x + 92.0, y: by, w: 108.0, h: 24.0 };
+                        let d_r = Rect { x: aa_r.x + 116.0, y: by, w: 72.0, h: 24.0 };
+                        for (r, lbl, c, hit) in [
+                            (a_r, "Approve", T.accent_green, WsHit::PermApprove { perm_id: perm_id.clone(), always: false }),
+                            (aa_r, "Always Allow", T.accent_blue, WsHit::PermApprove { perm_id: perm_id.clone(), always: true }),
+                            (d_r, "Deny", T.accent_red, WsHit::PermDeny(perm_id.clone())),
+                        ] {
+                            painter.fill_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 38), Some(area));
+                            painter.stroke_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 150), Some(area));
+                            texts.push(StyledTextDraw {
+                                rect: r,
+                                text: lbl.into(),
+                                rgb: c,
+                                centred: true,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 11.5,
+                                bold: true,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(area),
+                            });
+                            self.hits.push((r, hit));
+                        }
+                    }
+                }
+                TranscriptItem::Notice { is_error, text } => {
+                    let c = if *is_error { T.accent_red } else { T.accent_amber };
+                    painter.fill_round_rect_rgba_pub(card_r, 8.0, ThemeTokens::rgba(c, 22), Some(area));
+                    painter.stroke_round_rect_rgba_pub(card_r, 8.0, ThemeTokens::rgba(c, 90), Some(area));
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: card_r.x + 12.0, y: card_r.y + 7.0, w: card_r.w - 24.0, h: card.h - 10.0 },
+                        text: text.clone(),
+                        rgb: c,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.5,
+                        bold: false,
+                        italic: false,
+                        wrap: true,
+                        clip: Some(area),
+                    });
+                }
+            }
+        }
 
-                out.push(StreamBlock {
-                    height: if *expanded { cy } else { summary_h },
-                    bg: Some(if *expanded {
-                        BG_GROUP_OPEN
-                    } else {
-                        BG_GROUP_CARD
-                    }),
-                    border: Some(if has_err { ACCENT_RED } else { BORDER_SUBTLE }),
-                    left_accent: Some(if *running {
-                        ACCENT_BLUE
-                    } else if has_err {
-                        ACCENT_RED
-                    } else {
-                        ACCENT_GREEN
-                    }),
-                    hit: Some(WsHit::ActivityGroup(item_idx)),
-                    header_hit_h: Some(summary_h),
-                    rows,
-                    buttons: Vec::new(),
+        // Floating pill scrollbar + "Latest" jump button when scrolled up
+        if max_scroll > 0 {
+            let track_h = area.h - 12.0;
+            let thumb_h = (area.h / total_h * track_h).clamp(28.0, track_h);
+            let frac = self.stream_scroll as f32 / max_scroll as f32;
+            let thumb_y = area.y + 6.0 + frac * (track_h - thumb_h);
+            painter.fill_round_rect_rgba_pub(
+                Rect { x: area.x + area.w - 8.0, y: thumb_y, w: 5.0, h: thumb_h },
+                3.0,
+                ThemeTokens::rgba(T.text_muted, 70),
+                Some(area),
+            );
+            if !self.auto_follow && self.stream_scroll + 24 < max_scroll {
+                let jump = Rect { x: col_x + col_w * 0.5 - 42.0, y: area.y + area.h - 34.0, w: 84.0, h: 26.0 };
+                painter.fill_round_rect_rgba_pub(jump, 13.0, ThemeTokens::rgba(T.bg_elevated, 245), Some(area));
+                painter.stroke_round_rect_rgba_pub(jump, 13.0, T.border_hover, Some(area));
+                texts.push(StyledTextDraw {
+                    rect: jump,
+                    text: "v Latest".into(),
+                    rgb: T.text_primary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(area),
                 });
-            }
-            TranscriptItem::Assistant { text, .. } => {
-                let lines = wrap_text(text, wrap_cols.saturating_sub(2).max(16));
-                let mut rows = Vec::new();
-                for (i, l) in lines.iter().enumerate() {
-                    let is_heading = l.trim_start().starts_with('#');
-                    rows.push(BlockRow {
-                        rel_y: 4.0 + i as f32 * LINE_H,
-                        indent: 6.0,
-                        text: l.clone(),
-                        rgb: if is_heading {
-                            ACCENT_MINT
-                        } else {
-                            TEXT_PRIMARY
-                        },
-                        bg: None,
-                        centred: false,
-                        hit: None,
-                    });
-                }
-                let h = 10.0 + lines.len().max(1) as f32 * LINE_H;
-                out.push(StreamBlock {
-                    height: h,
-                    bg: None,
-                    border: None,
-                    left_accent: Some(ACCENT_BLUE),
-                    hit: None,
-                    header_hit_h: None,
-                    rows,
-                    buttons: Vec::new(),
-                });
-            }
-            TranscriptItem::Permission {
-                perm_id,
-                tool,
-                description,
-                decided,
-            } => {
-                let mut rows = vec![BlockRow {
-                    rel_y: 6.0,
-                    indent: 6.0,
-                    text: fit_chars(
-                        &format!("Approval required: {tool} — {description}"),
-                        wrap_cols.saturating_sub(2),
-                    ),
-                    rgb: ACCENT_AMBER,
-                    bg: None,
-                    centred: false,
-                    hit: None,
-                }];
-                let mut buttons = Vec::new();
-                let h = if let Some(approved) = decided {
-                    rows.push(BlockRow {
-                        rel_y: 6.0 + LINE_H,
-                        indent: 6.0,
-                        text: if *approved {
-                            "Decision: Approved".to_string()
-                        } else {
-                            "Decision: Denied".to_string()
-                        },
-                        rgb: if *approved { ACCENT_GREEN } else { ACCENT_RED },
-                        bg: None,
-                        centred: false,
-                        hit: None,
-                    });
-                    14.0 + LINE_H * 2.0
-                } else {
-                    let by = 10.0 + LINE_H;
-                    buttons.push(BlockButton {
-                        rel_x: 12.0,
-                        rel_y: by,
-                        w: 84.0,
-                        h: 22.0,
-                        label: "Approve".to_string(),
-                        border: ACCENT_GREEN,
-                        hit: WsHit::PermApprove {
-                            perm_id: perm_id.clone(),
-                            always: false,
-                        },
-                    });
-                    buttons.push(BlockButton {
-                        rel_x: 104.0,
-                        rel_y: by,
-                        w: 96.0,
-                        h: 22.0,
-                        label: "Always Allow".to_string(),
-                        border: ACCENT_BLUE,
-                        hit: WsHit::PermApprove {
-                            perm_id: perm_id.clone(),
-                            always: true,
-                        },
-                    });
-                    buttons.push(BlockButton {
-                        rel_x: 208.0,
-                        rel_y: by,
-                        w: 72.0,
-                        h: 22.0,
-                        label: "Deny".to_string(),
-                        border: ACCENT_RED,
-                        hit: WsHit::PermDeny(perm_id.clone()),
-                    });
-                    by + 30.0
-                };
-                out.push(StreamBlock {
-                    height: h,
-                    bg: Some(BG_PERM_CARD),
-                    border: Some(ACCENT_AMBER),
-                    left_accent: Some(ACCENT_AMBER),
-                    hit: None,
-                    header_hit_h: None,
-                    rows,
-                    buttons,
-                });
-            }
-            TranscriptItem::Notice { is_error, text } => {
-                let lines = wrap_text(text, wrap_cols.saturating_sub(2).max(16));
-                let mut rows = Vec::new();
-                for (i, l) in lines.iter().enumerate() {
-                    rows.push(BlockRow {
-                        rel_y: 4.0 + i as f32 * LINE_H,
-                        indent: 6.0,
-                        text: l.clone(),
-                        rgb: if *is_error { ACCENT_RED } else { ACCENT_AMBER },
-                        bg: None,
-                        centred: false,
-                        hit: None,
-                    });
-                }
-                out.push(StreamBlock {
-                    height: 10.0 + lines.len().max(1) as f32 * LINE_H,
-                    bg: Some(if *is_error {
-                        [0x24, 0x14, 0x18]
-                    } else {
-                        [0x1e, 0x1a, 0x12]
-                    }),
-                    border: Some(if *is_error { ACCENT_RED } else { ACCENT_AMBER }),
-                    left_accent: None,
-                    hit: None,
-                    header_hit_h: None,
-                    rows,
-                    buttons: Vec::new(),
-                });
+                self.hits.push((jump, WsHit::JumpLatest));
             }
         }
     }
-    out
+
+    fn compute_composer_height(&self, center_w: f32) -> f32 {
+        let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
+        let cols = ((dock_w - 32.0) / 7.5).max(16.0) as usize;
+        let lines = wrap_text(&self.composer, cols).len().clamp(1, 5);
+        let slash_h = if self.composer.trim_start().starts_with('/') { 26.0 } else { 0.0 };
+        56.0 + (lines as f32) * 20.0 + slash_h
+    }
+
+    fn paint_floating_composer(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        shell_x: f32,
+        center_w: f32,
+        y: f32,
+        h: f32,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
+        let dock_x = shell_x + (center_w - dock_w) * 0.5;
+        let card = Rect { x: dock_x, y, w: dock_w, h };
+
+        painter.fill_round_rect_rgba_pub(card, L.radius_xl, ThemeTokens::rgba(T.bg_input, 255), None);
+        painter.stroke_round_rect_rgba_pub(
+            card,
+            L.radius_xl,
+            if self.focus == WsFocus::Composer { T.border_focus } else { T.border_card },
+            None,
+        );
+        self.hits.push((card, WsHit::ComposerBox));
+
+        let mut text_top = y + 12.0;
+        if let Some(cmd_raw) = self.composer.trim_start().strip_prefix('/') {
+            let cmd_name = cmd_raw.split_whitespace().next().unwrap_or("command");
+            let chip = Rect { x: dock_x + 14.0, y: text_top, w: (cmd_name.len() as f32 * 7.5 + 32.0).min(200.0), h: 20.0 };
+            painter.fill_round_rect_rgba_pub(chip, 6.0, ThemeTokens::rgba(T.accent_blue, 36), None);
+            texts.push(StyledTextDraw {
+                rect: chip,
+                text: format!("/{cmd_name}"),
+                rgb: T.accent_blue,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Mono,
+                size_px: 11.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            text_top += 26.0;
+        }
+
+        let input_r = Rect {
+            x: dock_x + 14.0,
+            y: text_top,
+            w: dock_w - 28.0,
+            h: (h - 48.0 - (text_top - (y + 12.0))).max(22.0),
+        };
+        if self.composer.is_empty() {
+            texts.push(StyledTextDraw {
+                rect: input_r,
+                text: "Ask anything, @ to mention tools, / for skills & commands".into(),
+                rgb: T.text_dim,
+                centred: false,
+                left_pad: 2.0,
+                caret_chars: if self.focus == WsFocus::Composer { Some(0) } else { None },
+                font: FontKind::Sans,
+                size_px: 13.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(input_r),
+            });
+        } else {
+            texts.push(StyledTextDraw {
+                rect: input_r,
+                text: self.composer.clone(),
+                rgb: T.text_primary,
+                centred: false,
+                left_pad: 2.0,
+                caret_chars: if self.focus == WsFocus::Composer { Some(self.caret) } else { None },
+                font: FontKind::Sans,
+                size_px: 13.5,
+                bold: false,
+                italic: false,
+                wrap: true,
+                clip: Some(input_r),
+            });
+        }
+
+        // Bottom toolbar row inside prompt card
+        let tb_y = y + h - 38.0;
+        let model_lbl = format!("{}  ·  {}", compact_line(&self.model, 22), self.reasoning_effort);
+        let model_w = (model_lbl.len() as f32 * 6.8 + 26.0).clamp(110.0, 260.0);
+        let model_pill = Rect { x: dock_x + 14.0, y: tb_y, w: model_w, h: 26.0 };
+        painter.fill_round_rect_rgba_pub(
+            model_pill,
+            13.0,
+            if is_hovered(&WsHit::CycleReasoning) {
+                ThemeTokens::rgba(T.bg_elevated, 255)
+            } else {
+                ThemeTokens::rgba(T.bg_card, 255)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(model_pill, 13.0, T.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: model_pill,
+            text: model_lbl,
+            rgb: T.text_secondary,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 11.5,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((model_pill, WsHit::CycleReasoning));
+
+        // Right toolbar: circular Send/Stop button + Permission Mode pill
+        let send_r = Rect { x: dock_x + dock_w - 42.0, y: tb_y - 2.0, w: 30.0, h: 30.0 };
+        if self.session_running {
+            painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(T.accent_red, 255));
+            texts.push(StyledTextDraw {
+                rect: send_r,
+                text: "■".into(),
+                rgb: T.text_primary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((send_r, WsHit::StopOrContinue));
+        } else {
+            let can_send = !self.composer.trim().is_empty();
+            let circle_c = if can_send { T.text_primary } else { T.bg_elevated };
+            painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(circle_c, 255));
+            texts.push(StyledTextDraw {
+                rect: send_r,
+                text: "^".into(),
+                rgb: if can_send { T.text_dark } else { T.text_muted },
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Mono,
+                size_px: 14.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((send_r, WsHit::SendPrompt));
+        }
+
+        let perm_txt = if self.permission_mode.eq_ignore_ascii_case("auto") {
+            "Auto Approve"
+        } else {
+            "Safe (Ask)"
+        };
+        let perm_r = Rect { x: send_r.x - 104.0, y: tb_y, w: 96.0, h: 26.0 };
+        if perm_r.x > model_pill.x + model_pill.w + 8.0 {
+            painter.fill_round_rect_rgba_pub(
+                perm_r,
+                13.0,
+                if is_hovered(&WsHit::TogglePermMode) {
+                    ThemeTokens::rgba(T.bg_elevated, 255)
+                } else {
+                    ThemeTokens::rgba(T.bg_card, 255)
+                },
+                None,
+            );
+            painter.stroke_round_rect_rgba_pub(perm_r, 13.0, T.border_subtle, None);
+            texts.push(StyledTextDraw {
+                rect: perm_r,
+                text: perm_txt.into(),
+                rgb: if self.permission_mode.eq_ignore_ascii_case("auto") {
+                    T.accent_amber
+                } else {
+                    T.text_secondary
+                },
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((perm_r, WsHit::TogglePermMode));
+        }
+    }
+
+    fn paint_inspector_drawer(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        area: Rect,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        painter.fill_rect_pub(area, T.bg_inspector);
+        painter.fill_rect_pub(Rect { x: area.x, y: area.y, w: 1.0, h: area.h }, [0x1d, 0x20, 0x2a]);
+
+        // Header Tabs: Swarm | Files | Tools + Close
+        let hdr_h = 40.0;
+        painter.fill_rect_pub(
+            Rect { x: area.x + 1.0, y: area.y + hdr_h, w: area.w - 1.0, h: 1.0 },
+            [0x1d, 0x20, 0x2a],
+        );
+        let close_r = Rect { x: area.x + area.w - 32.0, y: area.y + 8.0, w: 24.0, h: 24.0 };
+        texts.push(StyledTextDraw {
+            rect: close_r,
+            text: "x".into(),
+            rgb: T.text_muted,
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 12.0,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((close_r, WsHit::ToggleInspector));
+
+        for (i, tab) in [InspectorTab::Swarm, InspectorTab::Files, InspectorTab::Tools]
+            .into_iter()
+            .enumerate()
+        {
+            let tr = Rect { x: area.x + 10.0 + i as f32 * 86.0, y: area.y + 7.0, w: 80.0, h: 26.0 };
+            let active = self.inspector_tab == tab;
+            let hit = WsHit::SwitchInspectorTab(tab);
+            if active || is_hovered(&hit) {
+                painter.fill_round_rect_rgba_pub(
+                    tr,
+                    7.0,
+                    ThemeTokens::rgba(if active { T.bg_elevated } else { T.bg_card_hover }, 255),
+                    None,
+                );
+            }
+            texts.push(StyledTextDraw {
+                rect: tr,
+                text: tab.label().into(),
+                rgb: if active { T.text_primary } else { T.text_muted },
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.0,
+                bold: active,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((tr, hit));
+        }
+
+        let lines = match self.inspector_tab {
+            InspectorTab::Swarm => &self.inspector_swarm,
+            InspectorTab::Files => &self.inspector_files,
+            InspectorTab::Tools => &self.inspector_tools,
+        };
+        let body_clip = Rect {
+            x: area.x + 8.0,
+            y: area.y + hdr_h + 8.0,
+            w: area.w - 16.0,
+            h: (area.h - hdr_h - 16.0).max(20.0),
+        };
+        let mut ly = body_clip.y;
+        for line in lines {
+            if ly + 18.0 > body_clip.y + body_clip.h {
+                break;
+            }
+            texts.push(StyledTextDraw {
+                rect: Rect { x: body_clip.x + 4.0, y: ly, w: body_clip.w - 8.0, h: 18.0 },
+                text: compact_line(line, 40),
+                rgb: T.text_secondary,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: if self.inspector_tab == InspectorTab::Swarm { FontKind::Sans } else { FontKind::Mono },
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(body_clip),
+            });
+            ly += 20.0;
+        }
+    }
+
+    fn paint_overlay(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        w: f32,
+        h: f32,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        painter.fill_rect_alpha_pub(Rect { x: 0.0, y: 0.0, w, h }, [0, 0, 0], 150);
+        let mw = (w - 48.0).min(540.0).max(280.0);
+        let mh = (h - 60.0).min(380.0).max(200.0);
+        let mr = Rect {
+            x: (w - mw) * 0.5,
+            y: (h - mh) * 0.4,
+            w: mw,
+            h: mh,
+        };
+        if self.overlay != OverlayKind::Providers {
+            painter.fill_round_rect_rgba_pub(mr, L.radius_lg, ThemeTokens::rgba(T.bg_card, 255), None);
+            painter.stroke_round_rect_rgba_pub(mr, L.radius_lg, T.border_hover, None);
+
+            let close = Rect { x: mr.x + mr.w - 36.0, y: mr.y + 12.0, w: 24.0, h: 24.0 };
+            texts.push(StyledTextDraw {
+                rect: close,
+                text: "x".into(),
+                rgb: T.text_muted,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Mono,
+                size_px: 12.5,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((close, WsHit::CloseOverlay));
+        }
+
+        match self.overlay {
+            OverlayKind::CommandPalette => {
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
+                    text: "Command Palette (Ctrl+K)".into(),
+                    rgb: T.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                let search_r = Rect { x: mr.x + 16.0, y: mr.y + 44.0, w: mw - 32.0, h: 32.0 };
+                painter.fill_round_rect_rgba_pub(search_r, 8.0, ThemeTokens::rgba(T.bg_input, 255), None);
+                painter.stroke_round_rect_rgba_pub(search_r, 8.0, T.border_focus, None);
+                let q_text = if self.palette_query.is_empty() {
+                    "Type to filter conversations...".to_string()
+                } else {
+                    self.palette_query.clone()
+                };
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: search_r.x + 10.0, y: search_r.y + 6.0, w: search_r.w - 20.0, h: 20.0 },
+                    text: q_text,
+                    rgb: if self.palette_query.is_empty() { T.text_dim } else { T.text_primary },
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: if !self.palette_query.is_empty() { Some(self.palette_query.chars().count()) } else { Some(0) },
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                let q = self.palette_query.trim().to_ascii_lowercase();
+                let mut iy = mr.y + 88.0;
+                for s in self.sessions.iter().filter(|s| q.is_empty() || s.task.to_ascii_lowercase().contains(&q)).take(8) {
+                    let row = Rect { x: mr.x + 16.0, y: iy, w: mw - 32.0, h: 30.0 };
+                    let hit = WsHit::CommandPalettePickSession(s.id.clone());
+                    if is_hovered(&hit) {
+                        painter.fill_round_rect_rgba_pub(row, 6.0, ThemeTokens::rgba(T.bg_elevated, 255), None);
+                    }
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: row.x + 10.0, y: row.y + 5.0, w: row.w - 20.0, h: 20.0 },
+                        text: if s.task.is_empty() { s.id.clone() } else { compact_line(&s.task, 56) },
+                        rgb: T.text_primary,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.5,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    self.hits.push((row, hit));
+                    iy += 32.0;
+                }
+            }
+            OverlayKind::Settings => {
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
+                    text: "Settings  &  Telemetry".into(),
+                    rgb: T.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                // Display Verbosity selector moved into Settings
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 18.0, y: mr.y + 52.0, w: 150.0, h: 20.0 },
+                    text: "Display Verbosity".into(),
+                    rgb: T.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                let seg_w = 72.0;
+                let pill_rect = Rect { x: mr.x + mw - 238.0, y: mr.y + 47.0, w: seg_w * 3.0 + 6.0, h: 28.0 };
+                painter.fill_round_rect_rgba_pub(pill_rect, 8.0, ThemeTokens::rgba(T.bg_input, 255), None);
+                painter.stroke_round_rect_rgba_pub(pill_rect, 8.0, T.border_subtle, None);
+                for (i, mode) in [VerbosityMode::Compact, VerbosityMode::Balanced, VerbosityMode::Verbose]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let sr = Rect { x: pill_rect.x + 3.0 + i as f32 * seg_w, y: pill_rect.y + 3.0, w: seg_w, h: 22.0 };
+                    let active = self.verbosity == mode;
+                    if active || is_hovered(&WsHit::SetVerbosity(mode)) {
+                        painter.fill_round_rect_rgba_pub(
+                            sr,
+                            6.0,
+                            ThemeTokens::rgba(if active { T.bg_elevated } else { T.bg_card_hover }, 255),
+                            None,
+                        );
+                    }
+                    texts.push(StyledTextDraw {
+                        rect: sr,
+                        text: mode.label().into(),
+                        rgb: if active { T.text_primary } else { T.text_muted },
+                        centred: true,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 11.5,
+                        bold: active,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    self.hits.push((sr, WsHit::SetVerbosity(mode)));
+                }
+
+                // Condensed Settings Actions: Manage Providers + Compact Context side-by-side
+                let half_w = (mw - 46.0) * 0.5;
+                let add_prov_r = Rect { x: mr.x + 18.0, y: mr.y + 90.0, w: half_w, h: 32.0 };
+                painter.fill_round_rect_rgba_pub(
+                    add_prov_r,
+                    8.0,
+                    ThemeTokens::rgba(
+                        if is_hovered(&WsHit::OpenOverlay(OverlayKind::Providers)) { T.bg_card_hover } else { T.bg_elevated },
+                        255,
+                    ),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(add_prov_r, 8.0, T.border_card, None);
+                texts.push(StyledTextDraw {
+                    rect: add_prov_r,
+                    text: "+  AI Providers".into(),
+                    rgb: T.text_primary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((add_prov_r, WsHit::OpenOverlay(OverlayKind::Providers)));
+
+                let cmp_r = Rect { x: add_prov_r.x + half_w + 10.0, y: mr.y + 90.0, w: half_w, h: 32.0 };
+                painter.fill_round_rect_rgba_pub(
+                    cmp_r,
+                    8.0,
+                    ThemeTokens::rgba(
+                        if is_hovered(&WsHit::CompactContext) { T.bg_card_hover } else { T.bg_elevated },
+                        255,
+                    ),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(cmp_r, 8.0, T.border_card, None);
+                texts.push(StyledTextDraw {
+                    rect: cmp_r,
+                    text: "Compact Context".into(),
+                    rgb: T.text_primary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((cmp_r, WsHit::CompactContext));
+
+                let total_shapes = self.last_shape_hits + self.last_shape_misses;
+                let shape_pct = if total_shapes > 0 {
+                    (self.last_shape_hits as f64 / total_shapes as f64) * 100.0
+                } else {
+                    100.0
+                };
+                let rows = [
+                    format!("Server: Local Server | Model: {} ({})", self.model, self.reasoning_effort),
+                    format!("Mode: {} | Workspace: {}", self.permission_mode, self.sandbox_label),
+                    format!("Native Surface: {:.2} MB | Glyph Cache: {} ({:.1}%)", self.last_painter_bytes as f64 / (1024.0 * 1024.0), self.last_shape_cache_len, shape_pct),
+                    format!("Prompt Cache: {:.1}% | Cost: ${:.4}", self.cache_hit_pct, self.cost_usd),
+                ];
+                let mut iy = mr.y + 138.0;
+                for r in rows {
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: mr.x + 18.0, y: iy, w: mw - 36.0, h: 22.0 },
+                        text: r,
+                        rgb: T.text_secondary,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Mono,
+                        size_px: 11.5,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    iy += 26.0;
+                }
+            }
+            OverlayKind::Providers => {
+                // Image-2 flat searchable Providers list with Custom OpenAI Compatible on top
+                let ph = (h - 48.0).min(540.0).max(320.0);
+                let pr = Rect { x: (w - mw) * 0.5, y: (h - ph) * 0.42, w: mw, h: ph };
+                painter.fill_round_rect_rgba_pub(pr, L.radius_lg, ThemeTokens::rgba([0x14, 0x15, 0x18], 255), None);
+                painter.stroke_round_rect_rgba_pub(pr, L.radius_lg, T.border_card, None);
+
+                let close_p = Rect { x: pr.x + pr.w - 34.0, y: pr.y + 12.0, w: 24.0, h: 24.0 };
+                texts.push(StyledTextDraw {
+                    rect: close_p,
+                    text: "x".into(),
+                    rgb: T.text_muted,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Mono,
+                    size_px: 12.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((close_p, WsHit::CloseOverlay));
+
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: pr.x + 18.0, y: pr.y + 14.0, w: mw - 64.0, h: 22.0 },
+                    text: "Providers".into(),
+                    rgb: T.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: pr.x + 18.0, y: pr.y + 36.0, w: mw - 64.0, h: 18.0 },
+                    text: "Connect services so Harness can use them.".into(),
+                    rgb: T.text_muted,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                // Search bar row
+                let sr = Rect { x: pr.x + 16.0, y: pr.y + 62.0, w: mw - 32.0, h: 30.0 };
+                painter.fill_rect_pub(Rect { x: sr.x, y: sr.y + sr.h, w: mw - 32.0, h: 1.0 }, [0x26, 0x28, 0x30]);
+                texts.push(StyledTextDraw {
+                    rect: sr,
+                    text: if self.provider_search.is_empty() {
+                        "Search".into()
+                    } else {
+                        self.provider_search.clone()
+                    },
+                    rgb: if self.provider_search.is_empty() { T.text_dim } else { T.text_primary },
+                    centred: false,
+                    left_pad: 4.0,
+                    caret_chars: if self.provider_edit_field == 0 { Some(self.provider_search.chars().count()) } else { None },
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((sr, WsHit::FocusProviderField(0)));
+
+                let q = self.provider_search.trim().to_ascii_lowercase();
+                let show_form = self.provider_selected_idx.is_some() || !self.provider_edit_id.is_empty();
+                let list_bottom = if show_form { pr.y + ph - 146.0 } else { pr.y + ph - 12.0 };
+                let list_clip = Rect { x: pr.x + 10.0, y: pr.y + 98.0, w: mw - 20.0, h: (list_bottom - (pr.y + 98.0)).max(60.0) };
+                let mut iy = pr.y + 102.0;
+
+                if !self.connected_providers.is_empty() {
+                    let matched_conn: Vec<_> = self
+                        .connected_providers
+                        .iter()
+                        .filter(|p| q.is_empty() || p.name.to_ascii_lowercase().contains(&q))
+                        .collect();
+                    if !matched_conn.is_empty() && iy + 22.0 <= list_bottom {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: pr.x + 18.0, y: iy, w: 120.0, h: 18.0 },
+                            text: "Connected".into(),
+                            rgb: T.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 11.0,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(list_clip),
+                        });
+                        iy += 22.0;
+                        for p in matched_conn {
+                            if iy + 28.0 > list_bottom {
+                                break;
+                            }
+                            let row = Rect { x: pr.x + 12.0, y: iy, w: mw - 24.0, h: 28.0 };
+                            let hit = WsHit::SelectConnectedProvider(p.id.clone());
+                            if is_hovered(&hit) {
+                                painter.fill_round_rect_rgba_pub(row, 7.0, ThemeTokens::rgba([0x24, 0x26, 0x2c], 255), Some(list_clip));
+                            }
+                            texts.push(StyledTextDraw {
+                                rect: Rect { x: row.x + 12.0, y: row.y + 4.0, w: mw - 120.0, h: 20.0 },
+                                text: p.name.clone(),
+                                rgb: T.text_primary,
+                                centred: false,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 13.0,
+                                bold: true,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(list_clip),
+                            });
+                            let badge = Rect { x: row.x + row.w - 76.0, y: row.y + 5.0, w: 66.0, h: 18.0 };
+                            painter.fill_round_rect_rgba_pub(badge, 4.0, ThemeTokens::rgba([0x2c, 0x2e, 0x36], 255), Some(list_clip));
+                            texts.push(StyledTextDraw {
+                                rect: badge,
+                                text: compact_line(&p.name, 9),
+                                rgb: T.text_secondary,
+                                centred: true,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 10.5,
+                                bold: false,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(list_clip),
+                            });
+                            self.hits.push((row, hit));
+                            iy += 30.0;
+                        }
+                    }
+                }
+
+                // Custom OpenAI Compatible at the top, followed by Popular
+                for (section_title, cat) in [("Custom", "custom"), ("Popular", "popular")] {
+                    let entries: Vec<_> = PROVIDER_CATALOG
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.category == cat && (q.is_empty() || p.name.to_ascii_lowercase().contains(&q)))
+                        .collect();
+                    if entries.is_empty() || iy + 22.0 > list_bottom {
+                        continue;
+                    }
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: pr.x + 18.0, y: iy, w: 140.0, h: 18.0 },
+                        text: section_title.into(),
+                        rgb: T.text_dim,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 11.0,
+                        bold: true,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(list_clip),
+                    });
+                    iy += 22.0;
+                    for (idx, p) in entries {
+                        if iy + 28.0 > list_bottom {
+                            break;
+                        }
+                        let row = Rect { x: pr.x + 12.0, y: iy, w: mw - 24.0, h: 28.0 };
+                        let hit = WsHit::SelectProviderPreset(idx);
+                        let sel = self.provider_selected_idx == Some(idx);
+                        if sel || is_hovered(&hit) {
+                            painter.fill_round_rect_rgba_pub(row, 7.0, ThemeTokens::rgba([0x24, 0x26, 0x2c], 255), Some(list_clip));
+                        }
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: row.x + 12.0, y: row.y + 4.0, w: row.w - 86.0, h: 20.0 },
+                            text: p.name.into(),
+                            rgb: T.text_primary,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 13.0,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(list_clip),
+                        });
+                        if cat == "custom" {
+                            let badge = Rect { x: row.x + row.w - 64.0, y: row.y + 5.0, w: 54.0, h: 18.0 };
+                            painter.fill_round_rect_rgba_pub(badge, 4.0, ThemeTokens::rgba(T.accent_blue, 36), Some(list_clip));
+                            texts.push(StyledTextDraw {
+                                rect: badge,
+                                text: p.badge.into(),
+                                rgb: T.accent_blue,
+                                centred: true,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 10.0,
+                                bold: true,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(list_clip),
+                            });
+                        }
+                        self.hits.push((row, hit));
+                        iy += 29.0;
+                    }
+                }
+
+                if show_form {
+                    let fy = list_bottom + 6.0;
+                    painter.fill_rect_pub(Rect { x: pr.x + 16.0, y: fy, w: mw - 32.0, h: 1.0 }, [0x26, 0x28, 0x30]);
+                    for (fi, label, val, mask) in [
+                        (1usize, "Base URL", self.provider_edit_base.clone(), false),
+                        (2usize, "API Key", self.provider_edit_key.clone(), true),
+                        (3usize, "Model", self.provider_edit_model.clone(), false),
+                    ] {
+                        let row_y = fy + 8.0 + (fi - 1) as f32 * 30.0;
+                        let fr = Rect { x: pr.x + 110.0, y: row_y, w: mw - 128.0, h: 24.0 };
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: pr.x + 18.0, y: row_y + 3.0, w: 86.0, h: 18.0 },
+                            text: label.into(),
+                            rgb: T.text_muted,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 11.5,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: None,
+                        });
+                        painter.fill_round_rect_rgba_pub(fr, 6.0, ThemeTokens::rgba(T.bg_input, 255), None);
+                        painter.stroke_round_rect_rgba_pub(
+                            fr,
+                            6.0,
+                            if self.provider_edit_field == fi { T.border_focus } else { T.border_subtle },
+                            None,
+                        );
+                        let shown = if mask && !val.is_empty() {
+                            "*".repeat(val.chars().count().min(28))
+                        } else {
+                            val.clone()
+                        };
+                        texts.push(StyledTextDraw {
+                            rect: fr,
+                            text: shown.clone(),
+                            rgb: T.text_primary,
+                            centred: false,
+                            left_pad: 8.0,
+                            caret_chars: if self.provider_edit_field == fi { Some(shown.chars().count()) } else { None },
+                            font: FontKind::Mono,
+                            size_px: 11.5,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: None,
+                        });
+                        self.hits.push((fr, WsHit::FocusProviderField(fi)));
+                    }
+
+                    let save_r = Rect { x: pr.x + mw - 166.0, y: pr.y + ph - 38.0, w: 148.0, h: 28.0 };
+                    painter.fill_round_rect_rgba_pub(save_r, 7.0, ThemeTokens::rgba(T.accent_blue, 220), None);
+                    texts.push(StyledTextDraw {
+                        rect: save_r,
+                        text: "Save & Set Active".into(),
+                        rgb: T.text_primary,
+                        centred: true,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.0,
+                        bold: true,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    self.hits.push((save_r, WsHit::SaveProvider));
+                }
+            }
+            OverlayKind::Automations => {
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
+                    text: "Scheduled Automations".into(),
+                    rgb: T.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                let mut iy = mr.y + 52.0;
+                for line in self.automations.iter().take(10) {
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: mr.x + 18.0, y: iy, w: mw - 36.0, h: 20.0 },
+                        text: compact_line(line, 62),
+                        rgb: T.text_secondary,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.5,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    iy += 26.0;
+                }
+            }
+            OverlayKind::None => {}
+        }
+    }
 }
 
-fn format_activity_summary(
-    running: bool,
-    reasoning: &str,
-    tools: &[ActivityTool],
-    expanded: bool,
-) -> String {
-    let caret = if expanded { "v" } else { ">" };
+fn format_activity_summary(running: bool, reasoning: &str, tools: &[ActivityTool], expanded: bool) -> String {
     if running {
-        if let Some(active_tool) = tools.iter().rev().find(|t| t.success.is_none()) {
-            return format!(
-                "[{caret}] {} ({} steps)",
-                format_focus_verb(&active_tool.tool, &active_tool.arg_summary),
-                tools.len()
-            );
+        if let Some(active) = tools.iter().rev().find(|t| t.success.is_none()) {
+            return format_focus_verb(&active.tool, &active.arg_summary);
         }
-        return format!("[{caret}] Thinking...");
-    }
-
-    let mut reads = 0usize;
-    let mut searches = 0usize;
-    let mut edits = 0usize;
-    let mut cmds = 0usize;
-    let mut others = 0usize;
-    let mut errs = 0usize;
-    let mut total_ms = 0u64;
-
-    for t in tools {
-        total_ms += t.duration_ms;
-        if t.success == Some(false) {
-            errs += 1;
+        if !reasoning.trim().is_empty() {
+            return compact_line(reasoning.trim(), 78);
         }
-        match t.tool.as_str() {
-            "read_file" | "list_dir" => reads += 1,
-            "grep_search" | "web_search" | "web_fetch" => searches += 1,
-            "edit_file" | "write_file" => edits += 1,
-            "bash" => cmds += 1,
-            _ => others += 1,
+        return "Thinking...".to_string();
+    }
+    if expanded && !tools.is_empty() {
+        let noun = if tools.len() == 1 { tools[0].tool.as_str() } else { "actions" };
+        return format!("Used {} {noun}", tools.len());
+    }
+    if tools.is_empty() {
+        return "Thought".to_string();
+    }
+    if let Some(last) = tools.last() {
+        let verb = format_focus_verb(&last.tool, &last.arg_summary);
+        if tools.len() == 1 {
+            return verb;
         }
+        return format!("{verb} (+{} more)", tools.len() - 1);
     }
-
-    let mut parts = Vec::new();
-    if !reasoning.trim().is_empty() {
-        parts.push("Thought".to_string());
-    }
-    if reads > 0 {
-        parts.push(format!("Read {reads}"));
-    }
-    if searches > 0 {
-        parts.push(format!("Searched {searches}x"));
-    }
-    if edits > 0 {
-        parts.push(format!("Edited {edits}"));
-    }
-    if cmds > 0 {
-        parts.push(format!("Ran {cmds}"));
-    }
-    if others > 0 {
-        parts.push(format!("{others} tools"));
-    }
-    let body = if parts.is_empty() {
-        "Agent activity".to_string()
-    } else {
-        parts.join(" · ")
-    };
-    let tail = if errs > 0 {
-        format!("{errs} failed")
-    } else if total_ms >= 1000 {
-        format!("{:.1}s ok", total_ms as f64 / 1000.0)
-    } else if total_ms > 0 {
-        format!("{total_ms}ms ok")
-    } else {
-        "ok".to_string()
-    };
-    format!("[{caret}] {body}  ({tail})")
+    format!("Worked on {} actions", tools.len())
 }
 
 fn format_focus_verb(tool: &str, arg: &str) -> String {
-    match tool {
-        "read_file" => format!("Reading {arg}"),
-        "edit_file" => format!("Editing {arg}"),
-        "write_file" => format!("Writing {arg}"),
-        "grep_search" => format!("Searching {arg}"),
-        "list_dir" => format!("Listing {arg}"),
-        "bash" => format!("Running {arg}"),
-        "browser_ui" => format!("Browsing {arg}"),
-        _ => format!("Running {tool}"),
+    let label = match tool {
+        "read_file" => "Reading",
+        "edit_file" | "write_file" => "Editing",
+        "grep_search" => "Searching",
+        "list_dir" => "Listing",
+        "bash" => "Running command",
+        "web_search" | "web_fetch" => "Researching",
+        "browser_ui" => "Inspecting browser",
+        _ => tool,
+    };
+    if arg.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} {arg}")
     }
 }
 
 fn summarize_tool_args(tool: &str, args: &serde_json::Value) -> String {
-    let pick = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
-    let raw = match tool {
-        "read_file" | "edit_file" | "write_file" => {
-            let p = pick("path");
-            if p.is_empty() {
-                pick("file_path").to_string()
-            } else {
-                p.to_string()
+    if let Some(obj) = args.as_object() {
+        for key in ["path", "command", "query", "url", "pattern", "action", "role", "name"] {
+            if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+                return compact_line(val, 42);
             }
         }
-        "bash" => pick("command").to_string(),
-        "grep_search" => format!("/{}/ in {}", pick("pattern"), pick("path")),
-        "list_dir" => {
-            let p = pick("path");
-            if p.is_empty() {
-                ".".to_string()
-            } else {
-                p.to_string()
-            }
-        }
-        "web_search" => format!("\"{}\"", pick("query")),
-        "web_fetch" | "browser_ui" => pick("url").to_string(),
-        _ => {
-            if let Some(obj) = args.as_object() {
-                obj.iter()
-                    .take(2)
-                    .map(|(k, v)| format!("{k}: {}", compact_line(&v.to_string(), 24)))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                String::new()
-            }
-        }
-    };
-    compact_line(&raw, 64)
+    }
+    compact_line(tool, 24)
 }
 
 fn compact_line(s: &str, max_chars: usize) -> String {
-    let flat = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     fit_chars(&flat, max_chars)
 }
 
@@ -2799,87 +4508,40 @@ fn fit_chars(s: &str, max_chars: usize) -> String {
     }
     let count = s.chars().count();
     if count <= max_chars {
-        s.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+        return s.to_string();
     }
-}
-
-fn wrap_text(s: &str, cols: usize) -> Vec<String> {
-    let cols = cols.max(8);
-    let mut out = Vec::new();
-    for raw_line in s.split('\n') {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0usize;
-        while i < chars.len() {
-            let remaining = chars.len() - i;
-            if remaining <= cols {
-                out.push(chars[i..].iter().collect());
-                break;
-            }
-            let end = i + cols;
-            let split = chars[i..end]
-                .iter()
-                .rposition(|c| c.is_whitespace())
-                .filter(|pos| *pos > cols / 3)
-                .map(|pos| i + pos + 1)
-                .unwrap_or(end);
-            out.push(chars[i..split].iter().collect());
-            i = split;
-        }
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
+    let take = max_chars.saturating_sub(3);
+    let mut out: String = s.chars().take(take).collect();
+    out.push_str("...");
     out
 }
 
-fn wrap_with_caret(s: &str, cols: usize, caret_chars: usize) -> (Vec<String>, usize, usize) {
-    let cols = cols.max(8);
-    let mut lines = Vec::new();
-    let mut consumed_chars = 0usize;
-    let mut caret_line = 0usize;
-    let mut caret_col = 0usize;
-    let mut placed = false;
-
-    for raw_line in s.split('\n') {
-        let line_len = raw_line.chars().count();
-        let line_end_global = consumed_chars + line_len;
-        let sub_lines = wrap_text(raw_line, cols);
-        let mut local_start = 0usize;
-        for sub in sub_lines {
-            let sub_len = sub.chars().count();
-            let sub_global_start = consumed_chars + local_start;
-            let sub_global_end = sub_global_start + sub_len;
-            let line_idx = lines.len();
-            if !placed && caret_chars >= sub_global_start && caret_chars <= sub_global_end {
-                caret_line = line_idx;
-                caret_col = caret_chars - sub_global_start;
-                placed = true;
+fn wrap_text(s: &str, cols: usize) -> Vec<String> {
+    let width = cols.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for para in s.split('\n') {
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        for word in para.split(' ') {
+            let wlen = word.chars().count();
+            if cur_len > 0 && cur_len + 1 + wlen > width {
+                lines.push(cur);
+                cur = String::new();
+                cur_len = 0;
             }
-            lines.push(sub);
-            local_start += sub_len;
+            if cur_len > 0 {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            cur.push_str(word);
+            cur_len += wlen;
         }
-        if !placed && caret_chars == line_end_global {
-            caret_line = lines.len().saturating_sub(1);
-            caret_col = lines.last().map(|l| l.chars().count()).unwrap_or(0);
-            placed = true;
-        }
-        consumed_chars = line_end_global + 1;
+        lines.push(cur);
     }
     if lines.is_empty() {
         lines.push(String::new());
     }
-    (lines, caret_line, caret_col)
+    lines
 }
 
 fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
@@ -2890,48 +4552,50 @@ fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
 }
 
 fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
-    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
 
 fn paste_from_clip() -> Result<String, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("powershell")
-            .arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-Command")
-            .arg("Get-Clipboard")
-            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
             .output()
-            .map_err(|e| format!("clipboard failed: {e}"))?;
-        if !out.status.success() {
-            return Err("Get-Clipboard exited non-zero".to_string());
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
         }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches(&['\r', '\n'][..])
-            .to_string())
     }
-    #[cfg(not(windows))]
-    {
-        Err("clipboard paste is only implemented on Windows".to_string())
-    }
+    Err("Clipboard paste unavailable".to_string())
 }
 
-/// Read the requested cache/hits state for `WorkspaceApp`.
+/// Read `--wgpu` / `--workspace` launch flag.
 pub fn workspace_requested(args: &[String]) -> bool {
     args.iter().any(|a| a == "--wgpu" || a == "--workspace")
 }
 
-/// Render a deterministic multi-state headless screenshot suite of the native
-/// wgpu Harness Workspace (Compact, Expanded Activity Group, Verbose + Goal)
-/// into `dir` using the exact CPU RGBA + glyphon rasterizer the window uses.
+/// Render a deterministic headless Web-parity screenshot suite (`01-welcome.png`,
+/// `02-compact.png`, `03-verbose-inspector.png`) into `dir` using the exact same
+/// `Painter` and `ThemeTokens` the live window presents.
 pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
     if let Err(e) = std::fs::create_dir_all(dir) {
         eprintln!("[wgpu-harness] failed to create {}: {e}", dir.display());
         return 2;
     }
+    let mut painter = Painter::new(WORKSPACE_WIDTH as u32, WORKSPACE_HEIGHT as u32, 1.0);
+
+    // 1. Welcome state
+    let mut welcome_app = WorkspaceApp::new();
+    welcome_app.model = "qwen4-35b-a3b".into();
+    welcome_app.sandbox_label = "Harness".into();
+    welcome_app.paint(&mut painter);
+    let p0 = dir.join("01-welcome.png");
+    if let Err(e) = crate::tray_harness::write_png(&p0, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p0.display());
+        return 1;
+    }
+
+    // 2. Compact conversation with markdown + code block + activity group
     let mut app = WorkspaceApp::new();
     app.sessions = vec![
         SessionInfo {
@@ -2939,7 +4603,7 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
             task: "Overhaul Web UI & wgpu Workspace".into(),
             status: "idle".into(),
             updated_at: "2026-12-06T14:55:00Z".into(),
-            model: "deepseek-chat".into(),
+            model: "qwen4-35b-a3b".into(),
             reasoning_effort: "high".into(),
         },
         SessionInfo {
@@ -2947,13 +4611,14 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
             task: "Benchmark KV-cache reuse".into(),
             status: "running".into(),
             updated_at: "2026-12-06T14:40:00Z".into(),
-            model: "claude-sonnet-4".into(),
+            model: "deepseek-chat".into(),
             reasoning_effort: "medium".into(),
         },
     ];
     app.active_session_id = Some("ses_demo_1".into());
-    app.goal = "Achieve 90%+ KV cache reuse & verify all UI surfaces".into();
-    app.model = "deepseek-chat".into();
+    app.goal = "Achieve 90%+ KV cache reuse & Web-parity WGPU UI".into();
+    app.model = "qwen4-35b-a3b".into();
+    app.sandbox_label = "Harness".into();
     app.ctx_tokens = 28_400;
     app.max_ctx_tokens = 128_000;
     app.cache_hit_pct = 91.4;
@@ -2962,7 +4627,7 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
     app.apply_event(
         HarnessEvent::UserMessage {
             turn_id: 1,
-            content: "Inspect openai_client.rs and optimize cache metrics + native wgpu view.".into(),
+            content: "Make the wgpu surface match the Web UI with minimal RAM & shared infra.".into(),
             attachments: vec![],
             timestamp: String::new(),
         },
@@ -2970,7 +4635,7 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
     );
     app.apply_event(
         HarnessEvent::ThoughtDelta {
-            delta: "Analyzing usage parsing and building Antigravity activity groups.".into(),
+            delta: "Inspecting ui_infra tokens, AA vector fills, and cached glyph shapes.".into(),
         },
         false,
     );
@@ -2978,7 +4643,7 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
         HarnessEvent::ToolCallStarted {
             call_id: "t1".into(),
             tool: "read_file".into(),
-            args: serde_json::json!({ "path": "src/models/openai_client.rs" }),
+            args: serde_json::json!({ "path": "src/ui_infra.rs" }),
         },
         false,
     );
@@ -2987,35 +4652,15 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
             call_id: "t1".into(),
             tool: "read_file".into(),
             success: true,
-            output: "parsed prompt_cache_hit_tokens & cache_read_input_tokens".into(),
-            duration_ms: 38,
-            truncated: false,
-        },
-        false,
-    );
-    app.apply_event(
-        HarnessEvent::ToolCallStarted {
-            call_id: "t2".into(),
-            tool: "bash".into(),
-            args: serde_json::json!({ "command": "cargo test --lib" }),
-        },
-        false,
-    );
-    app.apply_event(
-        HarnessEvent::ToolCallFinished {
-            call_id: "t2".into(),
-            tool: "bash".into(),
-            success: true,
-            output: "test result: ok. 507 passed; 0 failed".into(),
-            duration_ms: 1420,
+            output: "ThemeTokens::DARK aligned 1:1 with style.css".into(),
+            duration_ms: 24,
             truncated: false,
         },
         false,
     );
     app.apply_event(
         HarnessEvent::MessageDelta {
-            delta: "# Summary\nUpdated SSE cached token extraction for DeepSeek and Anthropic, stabilized long-horizon compaction headroom, and shipped the native wgpu workspace."
-                .into(),
+            delta: "## Summary\n\n- Unified Web & WGPU tokens in `src/ui_infra.rs`\n- Enabled dirty-scanline GPU uploads & glyph caching\n\n```rust\npub const T: ThemeTokens = ThemeTokens::DARK;\n```".into(),
         },
         false,
     );
@@ -3028,39 +4673,51 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
         },
         false,
     );
-    app.insert_str("/goal keep tests green");
 
-    let mut painter = Painter::new(WORKSPACE_WIDTH as u32, WORKSPACE_HEIGHT as u32, 1.0);
     app.paint(&mut painter);
-    let p1 = dir.join("01-compact.png");
-    if let Err(e) = crate::tray_harness::write_png(
-        &p1,
-        painter.width(),
-        painter.height(),
-        painter.pixels(),
-    ) {
+    let p1 = dir.join("02-compact.png");
+    if let Err(e) = crate::tray_harness::write_png(&p1, painter.width(), painter.height(), painter.pixels()) {
         eprintln!("[wgpu-harness] failed writing {}: {e}", p1.display());
         return 1;
     }
 
+    // 3. Verbose + Right Inspector open
     app.set_verbosity(VerbosityMode::Verbose, false);
+    app.inspector_open = true;
+    app.inspector_tab = InspectorTab::Files;
+    app.inspector_files = vec![
+        "> src/".into(),
+        "  ui_infra.rs".into(),
+        "  wgpu_workspace.rs".into(),
+        "  tray.rs".into(),
+        "> web/static/".into(),
+        "  style.css".into(),
+    ];
     app.paint(&mut painter);
-    let p2 = dir.join("02-verbose.png");
-    if let Err(e) = crate::tray_harness::write_png(
-        &p2,
-        painter.width(),
-        painter.height(),
-        painter.pixels(),
-    ) {
+    let p2 = dir.join("03-verbose-inspector.png");
+    if let Err(e) = crate::tray_harness::write_png(&p2, painter.width(), painter.height(), painter.pixels()) {
         eprintln!("[wgpu-harness] failed writing {}: {e}", p2.display());
         return 1;
     }
 
-    println!(
-        "[wgpu-harness] wrote {} and {}",
-        p1.display(),
-        p2.display()
-    );
+    // 4. Image-2 style Providers overlay (Custom OpenAI Compatible on top + Anthropic etc.)
+    app.connected_providers = vec![
+        ConnectedProviderInfo {
+            id: "nvidia".into(),
+            name: "Nvidia".into(),
+            api_base: "https://integrate.api.nvidia.com/v1".into(),
+            default_model: "nvidia/nemotron-3-nano".into(),
+        },
+    ];
+    app.overlay = OverlayKind::Providers;
+    app.paint(&mut painter);
+    let p3 = dir.join("04-providers.png");
+    if let Err(e) = crate::tray_harness::write_png(&p3, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p3.display());
+        return 1;
+    }
+
+    println!("[wgpu-harness] wrote {}, {}, {}, {}", p0.display(), p1.display(), p2.display(), p3.display());
     0
 }
 
@@ -3129,7 +4786,7 @@ mod tests {
         );
         app.apply_event(
             HarnessEvent::MessageDelta {
-                delta: "Added support for prompt_cache_hit_tokens and cache_read_input_tokens."
+                delta: "## Done\n\nAdded support for `prompt_cache_hit_tokens` and `cache_read_input_tokens`."
                     .into(),
             },
             false,
@@ -3149,7 +4806,6 @@ mod tests {
     #[test]
     fn activity_group_collapses_on_answer_in_compact_and_expands_on_click() {
         let mut app = sample_app();
-        // Activity group at index 1 should be auto-collapsed in Compact mode
         assert!(matches!(
             app.items.get(1),
             Some(TranscriptItem::ActivityGroup {
@@ -3160,8 +4816,8 @@ mod tests {
         ));
         let mut painter = Painter::new(WORKSPACE_WIDTH as u32, WORKSPACE_HEIGHT as u32, 1.0);
         app.paint(&mut painter);
-        assert!(painter.count_rgb(ACCENT_MINT) > 0);
-        assert!(painter.count_rgb(TEXT_PRIMARY) > 0);
+        assert!(painter.count_rgb(T.accent_green) > 0);
+        assert!(painter.count_rgb(T.text_primary) > 0);
 
         let group_hit = app
             .hits
@@ -3215,25 +4871,47 @@ mod tests {
     }
 
     #[test]
+    fn welcome_starter_cards_and_shape_cache_work_with_bounded_ram() {
+        let mut welcome = WorkspaceApp::new();
+        let mut painter = Painter::new(WORKSPACE_WIDTH as u32, WORKSPACE_HEIGHT as u32, 1.0);
+        welcome.paint(&mut painter);
+        let starter_hit = welcome
+            .hits
+            .iter()
+            .find(|(_, id)| matches!(id, WsHit::StarterPrompt(0)))
+            .map(|(r, _)| (r.x + 12.0, r.y + 12.0))
+            .expect("starter prompt hit target");
+        assert!(welcome.handle_click(starter_hit.0, starter_hit.1));
+        assert!(matches!(
+            welcome.pending_cmds.last(),
+            Some(WorkspaceCmd::CreateAndSelect { initial_prompt: Some(_) })
+        ));
+
+        // Repaint same frame and confirm shape cache hit rate & pixel buffer RAM cap
+        let mut app = sample_app();
+        app.paint(&mut painter);
+        let first_misses = app.last_shape_misses;
+        app.paint(&mut painter);
+        assert!(
+            app.last_shape_hits > 0 && app.last_shape_misses == first_misses,
+            "second paint should reuse cached shapes: hits={} misses={}",
+            app.last_shape_hits,
+            app.last_shape_misses
+        );
+        assert!(app.last_painter_bytes <= 1280 * 800 * 4);
+    }
+
+    #[test]
     fn paint_renders_distinct_regions_without_panicking_at_narrow_and_wide_sizes() {
         let mut app = sample_app();
         let mut painter = Painter::new(620, 420, 1.0);
         app.paint(&mut painter);
-        assert!(!painter.hits_is_empty_dummy(&app));
+        assert!(!app.hits.is_empty());
 
         let mut wide = Painter::new(1280, 800, 1.0);
         app.paint(&mut wide);
-        assert!(wide.count_rgb(BG_CANVAS) > 0);
-        assert!(wide.count_rgb(BG_SIDEBAR) > 0);
-        assert!(wide.count_rgb(ACCENT_GREEN) > 0);
-    }
-
-    trait DummyAssert {
-        fn hits_is_empty_dummy(&self, app: &WorkspaceApp) -> bool;
-    }
-    impl DummyAssert for Painter {
-        fn hits_is_empty_dummy(&self, app: &WorkspaceApp) -> bool {
-            app.hits.is_empty()
-        }
+        assert!(wide.count_rgb(T.bg_base) > 0);
+        assert!(wide.count_rgb(T.bg_sidebar) > 0);
+        assert!(wide.count_rgb(T.accent_green) > 0);
     }
 }

@@ -310,23 +310,18 @@ pub fn build_slash_command_directive(
                 args_suffix
             ),
         ),
-"goal" => {
-            // The standing objective. Two very different jobs, one command:
-            //
-            // WITH an argument it SETS the goal, and the directive is an
-            // instruction to work toward it across turns rather than only this one -
-            // which is the whole point of persisting it in the config. A goal that
-            // only applied to the turn that set it would be a sticky note.
-            //
-            // WITHOUT one it REPORTS the current goal, or says plainly that none is
-            // set. Reading is the more common invocation in practice, because the
-            // operator wants to check the model is still pointed at the right thing.
+        "goal" => {
             if trimmed_args.is_empty() {
                 let goal = conf.goal.trim();
                 let body = if goal.is_empty() {
                     "No goal is set. State one with `/goal <what you want done>` and it \
                      will be remembered across turns until it is met."
                         .to_string()
+                } else if conf.goal_status.eq_ignore_ascii_case("paused") {
+                    format!(
+                        "The standing goal is PAUSED: {goal} (Reason: {})",
+                        if conf.goal_note.trim().is_empty() { "Awaiting user action." } else { conf.goal_note.trim() }
+                    )
                 } else {
                     format!("The standing goal is: {goal}")
                 };
@@ -335,9 +330,8 @@ pub fn build_slash_command_directive(
                     "Standing Goal".to_string(),
                     format!(
                         "[SYSTEM COMMAND DIRECTIVE /goal] {body}\n\n\
-                         Restate the goal in your own words, say in one sentence where the \
-                         current work sits against it, and continue from there. Do not ask \
-                         the user to restate it."
+                         Restate the goal in your own words, say where current work stands against it, \
+                         and continue executing (or call `goal_control{{action:\"pause\"|\"complete\"|\"clear\"}}` as appropriate)."
                     ),
                 )
             } else if is_goal_clear_arg(trimmed_args) {
@@ -349,60 +343,58 @@ pub fn build_slash_command_directive(
                      active and continue with the user's current request."
                         .to_string(),
                 )
+            } else if trimmed_args.eq_ignore_ascii_case("complete") || trimmed_args.eq_ignore_ascii_case("done") {
+                (
+                    "goal".to_string(),
+                    "Standing Goal".to_string(),
+                    "[SYSTEM COMMAND DIRECTIVE /goal] The standing goal has been marked COMPLETE and cleared. \
+                     Provide a concise final verification summary."
+                        .to_string(),
+                )
+            } else if trimmed_args.eq_ignore_ascii_case("resume") {
+                (
+                    "goal".to_string(),
+                    "Standing Goal".to_string(),
+                    format!(
+                        "[SYSTEM COMMAND DIRECTIVE /goal] Standing goal RESUMED: {}\n\n\
+                         Pick up immediately from the next unfinished step until verified finished.",
+                        conf.goal.trim()
+                    ),
+                )
+            } else if let Some(rest) = trimmed_args.strip_prefix("pause").map(str::trim).filter(|_| trimmed_args.eq_ignore_ascii_case("pause") || trimmed_args.to_ascii_lowercase().starts_with("pause ")) {
+                (
+                    "goal".to_string(),
+                    "Standing Goal".to_string(),
+                    format!(
+                        "[SYSTEM COMMAND DIRECTIVE /goal] Standing goal PAUSED{}. \
+                         Explain clearly what user action is required before continuing.",
+                        if rest.is_empty() { String::new() } else { format!(": {rest}") }
+                    ),
+                )
             } else {
                 (
                     "goal".to_string(),
                     "Standing Goal".to_string(),
                     format!(
-                        "[SYSTEM COMMAND DIRECTIVE /goal] The operator has set the standing \
-                         objective:\n\n{trimmed_args}\n\n\
-                         Work toward this across turns until it is met, not only in this turn. \
-                         At the start of each later turn, and after any interruption, re-read \
-                         the goal and pick up at the first unfinished step rather than asking \
-                         what to do. When it IS met, say so explicitly and stop; if it cannot \
-                         be met, say that too, with what is blocking it. Never silently drop \
-                         the goal and do something else."
+                        "[SYSTEM COMMAND DIRECTIVE /goal] Standing objective set:\n\n{trimmed_args}\n\n\
+                         Work toward this across turns until it is met, picking up at the first unfinished step.\n\
+                         - Call `goal_control{{action:\"pause\", reason:\"<exact user action needed>\"}}` if strictly blocked waiting for user action.\n\
+                         - Call `goal_control{{action:\"complete\", reason:\"<summary>\"}}` when verified complete to mark done and clear the goal."
                     ),
                 )
             }
         }
         "rsi" => {
-            // Self-deciding, bounded, and required to report a NUMBER.
-            //
-            // Three changes, each answering something the old directive got wrong:
-            //
-            // 1. IT PICKS ITS OWN LENS. The user's input is optional and only
-            //    narrows the choice. `/rsi` alone used to send a generic directive
-            //    and let the model pick unguided - the most common invocation
-            //    and the least predictable. The model must now name its lens and
-            //    why it beats the others, so the choice is auditable.
-            //
-            // 2. IT IS BOUNDED. There was no ceiling before, and the engine's
-            //    own step bound is off by default (`max_iterations: 0`), so a
-            //    single `/rsi` could run unbounded round-trips, each re-sending
-            //    the full tool schema. The budget is a stated constant the model
-            //    must respect and the user can see.
-            //
-            // 3. IT MUST REPORT A METRIC. The old report was prose, so "faster"
-            //    and "fewer reads" were unfalsifiable. Every wave now ends with
-            //    a machine-readable block of numbers - what the RSI Report panel
-            //    in the sidebar renders, and what makes wave 12 comparable to
-            //    wave 3.
             let wave_hint = trimmed_args
                 .split_whitespace()
                 .find_map(|t| t.parse::<u32>().ok())
                 .filter(|n| *n >= 1 && *n <= 100);
             let wave_line = match wave_hint {
                 Some(n) => format!(
-                    "\nThe user pinned wave {n}. Run THAT wave number, not the next one."
+                    "\nPinned wave {n}: execute THAT wave number cleanly."
                 ),
-                // A non-numeric argument is a focus, not a wave number. The old
-                // code embedded whatever the user typed into the focus sentence
-                // without parsing it, so `/rsi ; rm -rf /` was prose to the
-                // model. It still is - but it is now explicitly prose, and a
-                // wave number is only ever taken from a clean integer.
                 None if !trimmed_args.is_empty() => {
-                    format!("\nThe user's focus (prose, not a wave number): {}", trimmed_args)
+                    format!("\nFocus: {}", trimmed_args)
                 }
                 None => String::new(),
             };
@@ -410,34 +402,22 @@ pub fn build_slash_command_directive(
                 "rsi".to_string(),
                 "Recursive Self-Improvement".to_string(),
                 format!(
-                    "[SYSTEM COMMAND DIRECTIVE /rsi] Recursive self-improvement wave for this project.\n\n\
-                     DECIDE THE LENS YOURSELF. Choose the ONE wave with the highest expected value right now, from:\n\
-                     \u{2022} UI / UX   \u{2022} red team & security   \u{2022} new features & capability gaps\n\
-                     \u{2022} architecture   \u{2022} end-to-end QA   \u{2022} code quality\n\
-                     \u{2022} speed & performance   \u{2022} resource usage (memory, CPU, disk)\n\
-                     \u{2022} database & I/O amplification   \u{2022} test coverage\n\
-                     A wave is a lens applied to the CURRENT tree with evidence, not a wish list. Name your lens and \
-                     why it beats the others, in one sentence.{wave_line}\n\n\
-                     WAVE BUDGET: you may run AT MOST {max_waves} waves in this turn. When you reach the budget, stop \
-                     and report - do not start another. If the project has no finding left worth a wave, stop early and \
-                     say so rather than inventing work.\n\n\
-                     Procedure for one wave:\n\
-                     1. SURVEY - read the real code and the live behaviour. Evidence beats intuition; cite files and lines.\n\
-                     2. Pick the highest-value findings for THIS wave only. Two or three real fixes beat ten shallow ones.\n\
-                     3. FIX - minimal correct changes to the root cause. Do not rewrite working code or widen scope.\n\
-                     4. VERIFY - every fix live (a running server, the real UI, the real binary) before it counts, plus \
-                     `cargo test`. Never silence a check to make it pass. State the test counts.\n\
-                     5. CLEAN UP - remove your scratch files, probe binaries, temp workspaces and stray processes; \
-                     `git status` must be clean at the end of every wave except the files you deliberately changed.\n\
-                     6. REPORT - what changed, what you verified live, what you could NOT verify, and the wave number you ran.\n\n\
-                     EVERY WAVE MUST END WITH THIS BLOCK, AND THE BLOCK MUST CONTAIN NUMBERS:\n\n\
+                    "[SYSTEM COMMAND DIRECTIVE /rsi] MANDATORY ORCHESTRATOR + SWARM MODE enabled.\n\n\
+                     Lenses: UI / UX | red team & security | new features & capability gaps | \
+                     architecture | end-to-end QA | code quality | speed & performance | \
+                     resource usage (memory, CPU, disk) | database & I/O | test coverage.\n\
+                     Choose the ONE highest-leverage lens and state why in 1 sentence.{wave_line}\n\n\
+                     WAVE BUDGET: run AT MOST {max_waves} waves in this turn. Delegate disjoint survey, \
+                     implementation, and verification tasks to parallel subagents via `invoke_subagent` \
+                     and coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, \
+                     `send_message`, `wait` with `wait_all:true`, `complete_job`).\n\n\
+                     Per wave: 1. SURVEY via parallel `read_only:true` scouts (`file:line` + baseline numbers) -> \
+                     2. FIX root causes cleanly in disjoint files (`undo_read` stale reads) -> \
+                     3. VERIFY live + `cargo test` -> 4. CLEAN UP scratch files (`git status` clean) -> \
+                     5. REPORT the wave number and exact measured numbers in:\n\n\
                      ```rsi-report\n\
-                     {{\"wave\":<number>,\"lens\":\"<one of the lenses above>\",\"metric\":{{\n\
-                       \"name\":\"<what you measured>\",\"before\":<number>,\"after\":<number>,\"unit\":\"<unit>\"\n                     }},\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
-                     ```\n\n\
-                     The metric field is the whole point. \"Faster\" is not a metric; \"read path 2523us -> 2265us over a \
-                     100-turn session\" is. If a change cannot be measured, say so in `metric.name` and report both numbers \
-                     as null - but never fabricate one. A wave with no number is not finished.",
+                     {{\"wave\":<number>,\"lens\":\"<lens>\",\"metric\":{{\"name\":\"<measured>\",\"before\":<num|null>,\"after\":<num|null>,\"unit\":\"<unit>\"}},\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
+                     ```",
                     max_waves = RSI_MAX_WAVES
                 ),
             )
@@ -709,6 +689,8 @@ pub struct AppState {
     /// and resets when a turn finally succeeds. Session-scoped, never persisted:
     /// a restart means a human is looking at it anyway.
     pub auto_continue_attempts: Arc<RwLock<HashMap<String, u32>>>,
+    /// Session IDs that were `running` before shutdown/restart and recovered on boot.
+    pub interrupted_on_boot: Arc<RwLock<Vec<String>>>,
 }
 
 impl AppState {
@@ -734,6 +716,7 @@ impl AppState {
             )),
             update_status: Arc::new(RwLock::new(crate::updater::UpdateStatus::default())),
             auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
+            interrupted_on_boot: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -821,6 +804,7 @@ if !saved_conf.onboarded {
         let registry = PluginRegistry::new(&config);
         let mut sessions_map = HashMap::new();
         let mut boards_map = HashMap::new();
+        let mut interrupted_ids = Vec::new();
 
         match db.list_conversations() {
             Err(e) => eprintln!("[harness-db] failed to list conversations at startup: {e}"),
@@ -841,8 +825,8 @@ if !saved_conf.onboarded {
                     updated_at: c.updated_at,
                 };
                 if record.status == "running" {
-                    // Recovered zombie rows: correct in memory AND write back so the DB no longer
-                    // claims the session is running.
+                    // Recovered zombie rows: mark stopped in memory/DB AND record id for automatic recovery hook.
+                    interrupted_ids.push(record.id.clone());
                     record.status = "stopped".to_string();
                     if let Err(e) = db.upsert_conversation(&record) {
                         eprintln!(
@@ -900,6 +884,7 @@ if !saved_conf.onboarded {
             )),
             update_status: Arc::new(RwLock::new(crate::updater::UpdateStatus::default())),
             auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
+            interrupted_on_boot: Arc::new(RwLock::new(interrupted_ids)),
         }
     }
 
@@ -2044,32 +2029,49 @@ if !saved_conf.onboarded {
 
         let resolved_cmd = if let Some(cmd) = clean_cmd {
             let sandbox = self.resolve_session_sandbox(session_id).await;
-            let conf = self.config.read().await.clone();
             // `/goal <text>` is the ONE builtin whose directive is not the whole
             // job: it has to persist what it was told, or the goal dies with the
             // turn that set it and every later turn has to be reminded. Written
             // back through the config's own path, so the revision counter moves and
             // a stale snapshot from another tab cannot rewind it.
             if cmd == "goal" && !clean_args.is_empty() {
-                let goal_text = if is_goal_clear_arg(&clean_args) {
-                    String::new()
-                } else {
-                    clean_args.clone()
-                };
-                // Set the live value FIRST, then bump the revision, then persist.
-                // The order matters: a bump before the write would let a reader
-                // observe the new revision with the old goal, and a persist before
-                // the bump would store a row whose revision is behind the one the
-                // API will reject the next `POST /api/config` against.
+                let low = clean_args.to_ascii_lowercase();
                 {
                     let mut live = self.config.write().await;
-                    live.goal = goal_text;
+                    if is_goal_clear_arg(&clean_args) {
+                        live.goal.clear();
+                        live.goal_status.clear();
+                        live.goal_note.clear();
+                        live.goal_session_id.clear();
+                    } else if low == "complete" || low == "done" {
+                        live.goal.clear();
+                        live.goal_status = "completed".to_string();
+                        live.goal_note = "Completed.".to_string();
+                        live.goal_session_id.clear();
+                    } else if low == "resume" {
+                        if !live.goal.trim().is_empty() {
+                            live.goal_status = "active".to_string();
+                            live.goal_note.clear();
+                            live.goal_session_id = session_id.to_string();
+                        }
+                    } else if low == "pause" || low.starts_with("pause ") {
+                        if !live.goal.trim().is_empty() {
+                            live.goal_status = "paused".to_string();
+                            live.goal_note = clean_args[5..].trim().to_string();
+                        }
+                    } else {
+                        live.goal = clean_args.clone();
+                        live.goal_status = "active".to_string();
+                        live.goal_note.clear();
+                        live.goal_session_id = session_id.to_string();
+                    }
                 }
                 self.bump_config_revision().await;
                 self.persist_config().await;
             }
+            let fresh_conf = self.config.read().await.clone();
             let (icon, label, directive) =
-                build_slash_command_directive(&conf, &sandbox, &cmd, &clean_args);
+                build_slash_command_directive(&fresh_conf, &sandbox, &cmd, &clean_args);
             Some((cmd, clean_args, icon, label, directive))
         } else {
             None
@@ -2090,6 +2092,9 @@ if !saved_conf.onboarded {
 
         let mut lock = self.sessions.write().await;
         let session = lock.get_mut(session_id)?;
+        if resolved_cmd.as_ref().is_some_and(|(cmd, _, _, _, _)| cmd == "rsi") {
+            session.orchestrator_mode = true;
+        }
 
         session.next_turn_id += 1;
         let turn_id = session.next_turn_id;
@@ -2137,14 +2142,18 @@ if !saved_conf.onboarded {
         // is the first thing the model reads and the last thing it can claim it
         // did not know. One short line per turn, and it disappears entirely when no
         // goal is set.
-        if !self.config.read().await.goal.trim().is_empty() {
-            let goal = self.config.read().await.goal.trim().to_string();
-            session.llm_messages.push(ChatMessage::system(format!(
-                "[STANDING GOAL] The operator set this objective, and it holds across \
-                 turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
-                 first unfinished step rather than asking what to do, and say so \
-                 explicitly when it is met or when it cannot be."
-            )));
+        {
+            let cfg_guard = self.config.read().await;
+            if !cfg_guard.goal.trim().is_empty() && !cfg_guard.goal_status.eq_ignore_ascii_case("paused") {
+                let goal = cfg_guard.goal.trim().to_string();
+                let banner = format!(
+                    "[STANDING GOAL] The operator set this objective, and it holds across \
+                     turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
+                     first unfinished step rather than asking what to do; use `goal_control` \
+                     to `pause` if user action is needed or `complete` when verified done."
+                );
+                session.llm_messages.push(ChatMessage::system(banner));
+            }
         }
         if let Some((command, args, icon, label, directive)) = resolved_cmd {
             let sys_evt = HarnessEvent::SystemCommand {

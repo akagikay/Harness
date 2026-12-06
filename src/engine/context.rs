@@ -7,7 +7,17 @@ const WORKING_MEMORY_PREFIX: &str = "[COMPRESSED WORKING MEMORY]";
 const ALT_WORKING_MEMORY_PREFIX: &str = "[COMPACTED WORKING MEMORY]";
 const WORKING_MEMORY_MAX_CHARS: usize = 2400;
 const SUPERSEDED_TOMBSTONE: &str = "[Superseded by later identical call]";
+const MODIFIED_READ_TOMBSTONE: &str = "[Superseded read: file subsequently modified cleanly]";
+const EVICTED_READ_PREFIX: &str = "[EVICTED via undo_read:";
 const MESSAGE_TOKEN_OVERHEAD: usize = 6;
+
+#[derive(Debug, Clone, Default)]
+pub struct ContextEvictionRequest {
+    pub mode: String,
+    pub call_ids: Vec<String>,
+    pub paths: Vec<String>,
+    pub note: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -251,6 +261,103 @@ impl ConversationContext {
     pub fn estimate_tokens(&self) -> usize {
         estimate_messages_tokens(&self.messages)
     }
+
+    /// Reclaim context immediately by replacing matching read-only `tool` message
+    /// outputs with a concise tombstone while keeping assistant/tool pairing intact.
+    /// Returns `(evicted_count, freed_bytes)`.
+    pub fn apply_evictions(&mut self, reqs: &[ContextEvictionRequest]) -> (usize, usize) {
+        if reqs.is_empty() || self.messages.is_empty() {
+            return (0, 0);
+        }
+        // Build lookup map from tool_call_id -> (msg_index, tool_name, target_path)
+        let mut call_meta: HashMap<String, (usize, String, Option<String>)> = HashMap::new();
+        let mut last_tool_msg_idx = 0usize;
+        for (idx, msg) in self.messages.iter().enumerate() {
+            if msg.role == "assistant" {
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        let path_opt = extract_path_arg(&tc.function.arguments);
+                        call_meta.insert(tc.id.clone(), (idx, tc.function.name.clone(), path_opt));
+                    }
+                }
+            } else if msg.role == "tool" {
+                last_tool_msg_idx = idx;
+            }
+        }
+
+        // Preserve at least the most recent 4 messages intact for `"stale"` mode so
+        // the turn-in-progress never loses what it just inspected unless asked
+        // explicitly by `call_ids` or `paths`.
+        let stale_cutoff = self.messages.len().saturating_sub(4);
+        let mut evicted = 0usize;
+        let mut freed = 0usize;
+
+        for req in reqs {
+            let mode = req.mode.trim().to_ascii_lowercase();
+            let note_suffix = if req.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", cap_chars(&collapse_ws(&req.note), 80))
+            };
+            let norm_paths: Vec<String> = req
+                .paths
+                .iter()
+                .map(|p| normalize_rel_path(p))
+                .filter(|p| !p.is_empty())
+                .collect();
+
+            for (idx, msg) in self.messages.iter_mut().enumerate() {
+                if msg.role != "tool" {
+                    continue;
+                }
+                let Some(call_id) = msg.tool_call_id.as_deref() else {
+                    continue;
+                };
+                let Some(ref mut content) = msg.content else {
+                    continue;
+                };
+                if content.starts_with(EVICTED_READ_PREFIX) || content == SUPERSEDED_TOMBSTONE {
+                    continue;
+                }
+                let meta = call_meta.get(call_id);
+                let tool_name = meta.map(|(_, n, _)| n.as_str()).unwrap_or("");
+                let call_path = meta.and_then(|(_, _, p)| p.as_deref());
+                let is_readonly = matches!(
+                    tool_name,
+                    "read_file" | "grep_search" | "list_dir" | "web_fetch" | "web_search"
+                );
+
+                let should_evict = match mode.as_str() {
+                    "call_ids" => req.call_ids.iter().any(|id| id == call_id),
+                    "paths" => {
+                        if let Some(cp) = call_path {
+                            let ncp = normalize_rel_path(cp);
+                            norm_paths.iter().any(|want| ncp == *want || ncp.ends_with(want))
+                        } else {
+                            false
+                        }
+                    }
+                    "all_reads" => is_readonly && idx < last_tool_msg_idx && content.len() > 256,
+                    _ => is_readonly && idx < stale_cutoff && content.len() > 512,
+                };
+
+                if should_evict {
+                    let orig_len = content.len();
+                    let label = call_path.unwrap_or(if tool_name.is_empty() { call_id } else { tool_name });
+                    let replacement = format!(
+                        "{} {}{} - freed {} bytes]",
+                        EVICTED_READ_PREFIX, label, note_suffix, orig_len
+                    );
+                    if replacement.len() < orig_len {
+                        freed += orig_len - replacement.len();
+                        *content = replacement;
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        (evicted, freed)
+    }
 }
 
 fn trigger_tokens_for(memory_config: &MemoryConfig) -> usize {
@@ -370,16 +477,18 @@ pub fn compact_messages_with_extra(
     let mut pruned_outputs = 0usize;
     let prune_limit = memory_config.prune_tool_outputs_over_bytes;
 
-    // Tier 0: clear old reasoning traces in the prunable zone.
+    // Phase 0: clear old reasoning traces + tombstone trivial / superseded reads in [start_idx, recent_start).
     for msg in &mut messages[start_idx..recent_start] {
         if msg.reasoning_content.is_some() {
             msg.reasoning_content = None;
         }
     }
 
-    // Tier 1: deduplicate stale repeated read-only tool calls superseded by a later identical call.
-    let mut call_info_by_id: HashMap<String, (String, String, usize)> = HashMap::new();
+    // Tier 1: deduplicate stale repeated read-only tool calls superseded by a later
+    // identical call OR a later write/edit to the same normalized path.
+    let mut call_info_by_id: HashMap<String, (String, String, Option<String>, usize)> = HashMap::new();
     let mut latest_readonly_seq: HashMap<(String, String), usize> = HashMap::new();
+    let mut latest_write_path_seq: HashMap<String, usize> = HashMap::new();
     let mut seq_order = 0usize;
 
     for msg in &messages[start_idx..] {
@@ -387,12 +496,19 @@ pub fn compact_messages_with_extra(
             if let Some(ref tcs) = msg.tool_calls {
                 for tc in tcs {
                     seq_order += 1;
+                    let norm_path = extract_path_arg(&tc.function.arguments).map(|p| normalize_rel_path(&p));
                     if is_deduplicatable_readonly_call(&tc.function.name, &tc.function.arguments) {
                         let canon = canonical_tool_args(&tc.function.arguments);
                         let key = (tc.function.name.clone(), canon.clone());
                         latest_readonly_seq.insert(key, seq_order);
-                        call_info_by_id
-                            .insert(tc.id.clone(), (tc.function.name.clone(), canon, seq_order));
+                        call_info_by_id.insert(
+                            tc.id.clone(),
+                            (tc.function.name.clone(), canon, norm_path, seq_order),
+                        );
+                    } else if matches!(tc.function.name.as_str(), "edit_file" | "write_file" | "patch_file") {
+                        if let Some(p) = norm_path {
+                            latest_write_path_seq.insert(p, seq_order);
+                        }
                     }
                 }
             }
@@ -404,7 +520,7 @@ pub fn compact_messages_with_extra(
             continue;
         }
         if let Some(call_id) = msg.tool_call_id.as_deref() {
-            if let Some((name, canon_args, call_seq)) = call_info_by_id.get(call_id) {
+            if let Some((name, canon_args, norm_path_opt, call_seq)) = call_info_by_id.get(call_id) {
                 if latest_readonly_seq
                     .get(&(name.clone(), canon_args.clone()))
                     .is_some_and(|&latest| latest > *call_seq)
@@ -417,12 +533,35 @@ pub fn compact_messages_with_extra(
                         }
                     }
                 }
+                if name == "read_file" {
+                    if let Some(ref p) = norm_path_opt {
+                        if latest_write_path_seq
+                            .get(p)
+                            .is_some_and(|&wseq| wseq > *call_seq)
+                        {
+                            if let Some(ref mut c) = msg.content {
+                                if c != MODIFIED_READ_TOMBSTONE
+                                    && !c.starts_with(EVICTED_READ_PREFIX)
+                                    && c.len() > MODIFIED_READ_TOMBSTONE.len()
+                                {
+                                    *c = MODIFIED_READ_TOMBSTONE.to_string();
+                                    pruned_outputs += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Tier 2: smart line-aware head+tail pruning for oversized older tool outputs.
+        // Phase 1: soft line/anchor-aware pruning for oversized older tool outputs.
         if let Some(ref mut c) = msg.content {
-            if c != SUPERSEDED_TOMBSTONE && c.len() > prune_limit {
+            if c != SUPERSEDED_TOMBSTONE
+                && c != MODIFIED_READ_TOMBSTONE
+                && !c.starts_with(EVICTED_READ_PREFIX)
+                && c.len() > prune_limit
+            {
                 if let Some(compacted) = smart_prune_tool_output(c, prune_limit) {
                     *c = compacted;
                     pruned_outputs += 1;
@@ -431,13 +570,52 @@ pub fn compact_messages_with_extra(
         }
     }
 
-    // Re-estimate ONLY the mutated zone: tiers 0-2 touch nothing outside
-    // [start_idx, recent_start), so the prefix and the recent window keep
-    // their old per-message numbers (wave 8E part 2).
+    // Re-estimate ONLY the mutated zone [start_idx, recent_start).
     for i in start_idx..recent_start {
         per_msg[i] = estimate_message_tokens(&messages[i]);
     }
-    let post_stage1_tokens: usize = per_msg.iter().sum();
+    let mut post_stage1_tokens: usize = per_msg.iter().sum();
+
+    // Phase 2 (Progressive pre-fold compression): before discarding turns into
+    // working memory, compress medium-zone & oldest-middle tool outputs cleanly so
+    // decisions, files, and recent context stay verbatim longer.
+    let target_budget_check = if force {
+        conv_budget
+    } else {
+        trigger_tokens.saturating_sub(extra_tokens)
+    };
+    if post_stage1_tokens > target_budget_check && recent_start > middle_start {
+        let phase2_limit = (prune_limit / 2).clamp(180, 480);
+        let old_cutoff = middle_start + ((recent_start - middle_start) * 60) / 100;
+        let phase2b_limit = (prune_limit / 4).clamp(120, 240);
+        let mut p2_changed = false;
+
+        for i in middle_start..recent_start {
+            let msg = &mut messages[i];
+            if msg.role != "tool" {
+                continue;
+            }
+            let Some(ref mut c) = msg.content else { continue };
+            if c == SUPERSEDED_TOMBSTONE
+                || c == MODIFIED_READ_TOMBSTONE
+                || c.starts_with(EVICTED_READ_PREFIX)
+            {
+                continue;
+            }
+            let cap = if i < old_cutoff { phase2b_limit } else { phase2_limit };
+            if c.len() > cap {
+                if let Some(compacted) = smart_prune_tool_output(c, cap) {
+                    *c = compacted;
+                    per_msg[i] = estimate_message_tokens(&messages[i]);
+                    pruned_outputs += 1;
+                    p2_changed = true;
+                }
+            }
+        }
+        if p2_changed {
+            post_stage1_tokens = per_msg.iter().sum();
+        }
+    }
 
     // Stage 2 (Merge working memory + pair-safe atomic group fold).
     //
@@ -474,6 +652,12 @@ pub fn compact_messages_with_extra(
     let groups = partition_atomic_group_ranges(&middle_idx, messages);
     let mut messages_folded = 0usize;
 
+    let fold_target_budget = if force {
+        conv_budget
+    } else {
+        // Reclaim ~25% headroom on auto-compaction to preserve KV prefix cache across turns.
+        ((conv_budget as u128 * 75) / 100) as usize
+    };
     let should_fold = !groups.is_empty()
         && (post_stage1_tokens.saturating_add(extra_tokens) > trigger_tokens
             || (force && groups.len() > 2));
@@ -516,43 +700,43 @@ pub fn compact_messages_with_extra(
             group_suffix_sums[g] = group_suffix_sums[g + 1] + group_sums[g];
         }
 
+        // Phase 3: O(G) fold count jump — find the exact minimum `fold_count` using
+        // prefix sums + constant WM overhead estimate BEFORE calling
+        // `build_working_memory_block`, so we build the summary string AT MOST ONCE
+        // (or twice if exact WM size pushes slightly over target).
+        let approx_wm_tokens = if memory_config.enable_working_memory { 360 } else { 0 };
         let mut fold_count = min_fold.min(groups.len());
-        // The working-memory block built for the CURRENT fold candidate; kept
-        // so the rebuild below reuses it instead of building it a second time.
+        while fold_count < groups.len() {
+            let est = system_sum + group_suffix_sums[fold_count] + suffix_sum + approx_wm_tokens;
+            if est <= fold_target_budget {
+                break;
+            }
+            fold_count += 1;
+        }
+
         let mut candidate: Option<ChatMessage> = None;
-
-        let fold_target_budget = if force {
-            conv_budget
-        } else {
-            // Reclaim ~25% headroom on auto-compaction to preserve KV prefix cache across turns.
-            ((conv_budget as u128 * 75) / 100) as usize
-        };
-
-        while fold_count <= groups.len() {
-            if memory_config.enable_working_memory {
+        if memory_config.enable_working_memory {
+            loop {
                 let folded: Vec<&ChatMessage> = groups[..fold_count]
                     .iter()
                     .flat_map(|&(ga, gb)| middle_idx[ga..gb].iter())
                     .map(|&mi| &messages[mi])
                     .collect();
-                candidate = Some(ChatMessage::user(build_working_memory_block(
+                let wm = ChatMessage::user(build_working_memory_block(
                     merged_existing_wm.as_deref(),
                     &folded,
                     memory_config.summarize_compacted_turns,
-                )));
+                ));
+                let est = system_sum
+                    + group_suffix_sums[fold_count]
+                    + suffix_sum
+                    + estimate_message_tokens(&wm);
+                candidate = Some(wm);
+                if est <= fold_target_budget || fold_count >= groups.len() {
+                    break;
+                }
+                fold_count += 1;
             }
-
-            let est = system_sum
-                + group_suffix_sums[fold_count]
-                + suffix_sum
-                + candidate
-                    .as_ref()
-                    .map(estimate_message_tokens)
-                    .unwrap_or(0);
-            if est <= fold_target_budget || fold_count == groups.len() {
-                break;
-            }
-            fold_count += 1;
         }
 
         messages_folded = groups[..fold_count].iter().map(|&(ga, gb)| gb - ga).sum();
@@ -674,15 +858,12 @@ pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
         units += weighted_text_units(id);
     }
     if let Some(ref tcs) = msg.tool_calls {
-        if let Ok(json) = serde_json::to_string(tcs) {
-            units += weighted_text_units(&json);
-        } else {
-            for tc in tcs {
-                units += weighted_text_units(&tc.id)
-                    + weighted_text_units(&tc.r#type)
-                    + weighted_text_units(&tc.function.name)
-                    + weighted_text_units(&tc.function.arguments);
-            }
+        for tc in tcs {
+            units += weighted_text_units(&tc.id)
+                + weighted_text_units(&tc.r#type)
+                + weighted_text_units(&tc.function.name)
+                + weighted_text_units(&tc.function.arguments)
+                + 28;
         }
     }
     units.saturating_mul(2).div_ceil(7) + media_tokens + MESSAGE_TOKEN_OVERHEAD
@@ -713,13 +894,33 @@ fn weighted_text_units(s: &str) -> usize {
     if bytes == 0 {
         return 0;
     }
-    let chars = s.chars().count();
-    if bytes == chars {
-        chars
+    if s.is_ascii() {
+        bytes
     } else {
-        // Multi-byte UTF-8 (e.g. CJK/emoji) tokenizes closer to byte density than pure char count.
+        let chars = s.chars().count();
         (chars + bytes).div_ceil(2)
     }
+}
+
+fn extract_path_arg(raw_args: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw_args).ok()?;
+    let obj = val.as_object()?;
+    for key in ["path", "file", "target_file", "url"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_rel_path(p: &str) -> String {
+    p.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
 }
 
 fn is_working_memory_msg(msg: &ChatMessage) -> bool {
@@ -817,6 +1018,7 @@ fn smart_prune_tool_output(raw: &str, prune_limit: usize) -> Option<String> {
 
         let mut tail_lines_rev: Vec<&str> = Vec::new();
         let mut tail_bytes = 0usize;
+        let mut tail_start_line = total_lines;
         for (idx, line) in lines.iter().enumerate().rev() {
             if idx < head_end_line {
                 break;
@@ -826,18 +1028,57 @@ fn smart_prune_tool_output(raw: &str, prune_limit: usize) -> Option<String> {
                 if line.len() > tail_budget && tail_lines_rev.is_empty() {
                     let start = snap_clean_start(line, line.len().saturating_sub(tail_budget));
                     tail_lines_rev.push(&line[start..]);
+                    tail_start_line = idx;
                     break;
                 }
                 tail_lines_rev.push(line);
                 tail_bytes += needed;
+                tail_start_line = idx;
             } else {
                 break;
             }
         }
         tail_lines_rev.reverse();
 
-        let kept = head_lines.len() + tail_lines_rev.len();
-        (head_lines.join("\n"), tail_lines_rev.join("\n"), kept)
+        let mut kept = head_lines.len() + tail_lines_rev.len();
+        let mut head_str = head_lines.join("\n");
+        if head_end_line + 4 < tail_start_line {
+            let mut anchors: Vec<String> = Vec::new();
+            let mut anchor_bytes = 0usize;
+            for (idx, line) in lines[head_end_line..tail_start_line].iter().enumerate() {
+                let lt = line.trim();
+                if lt.is_empty() || lt.starts_with("//") || lt.starts_with('#') {
+                    continue;
+                }
+                let is_anchor = lt.starts_with("pub fn ")
+                    || lt.starts_with("fn ")
+                    || lt.starts_with("async fn ")
+                    || lt.starts_with("pub async fn ")
+                    || lt.starts_with("pub struct ")
+                    || lt.starts_with("struct ")
+                    || lt.starts_with("impl ")
+                    || lt.starts_with("def ")
+                    || lt.starts_with("class ")
+                    || lt.starts_with("export ")
+                    || lt.contains("error[")
+                    || lt.contains("FAILED")
+                    || lt.contains("panicked");
+                if is_anchor {
+                    let item = format!("  L{}: {}", head_end_line + idx + 1, cap_chars(lt, 96));
+                    if anchor_bytes + item.len() > 260 || anchors.len() >= 4 {
+                        break;
+                    }
+                    anchor_bytes += item.len() + 1;
+                    anchors.push(item);
+                    kept += 1;
+                }
+            }
+            if !anchors.is_empty() {
+                head_str.push_str("\n[Key anchors in omitted middle:]\n");
+                head_str.push_str(&anchors.join("\n"));
+            }
+        }
+        (head_str, tail_lines_rev.join("\n"), kept)
     } else {
         // Single huge line or very few lines (e.g. minified JSON or long line + header/footer)
         let mut head_end = snap_clean_end(raw, head_budget.min(raw.len()));
@@ -1119,10 +1360,18 @@ fn build_working_memory_block(
     let mut goals: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
+    let mut decisions: Vec<String> = Vec::new();
     let mut open_context: Vec<String> = Vec::new();
 
     if let Some(prev) = existing_wm {
-        parse_existing_working_memory(prev, &mut goals, &mut files, &mut tools, &mut open_context);
+        parse_existing_working_memory(
+            prev,
+            &mut goals,
+            &mut files,
+            &mut tools,
+            &mut decisions,
+            &mut open_context,
+        );
     }
 
     for msg in folded {
@@ -1156,15 +1405,28 @@ fn build_working_memory_block(
                     if let Some(ref c) = msg.content {
                         let clean = collapse_ws(c);
                         if !clean.is_empty() {
-                            push_unique(&mut open_context, cap_chars(&clean, 180));
+                            if is_decision_or_outcome(&clean) {
+                                push_unique(&mut decisions, cap_chars(&clean, 160));
+                            } else {
+                                push_unique(&mut open_context, cap_chars(&clean, 180));
+                            }
                         }
                     }
                 }
                 "tool" => {
                     if let Some(ref c) = msg.content {
                         let clean = collapse_ws(c);
-                        if !clean.is_empty() && clean != SUPERSEDED_TOMBSTONE && !is_low_signal_tool_ack(&clean) {
-                            push_unique(&mut open_context, cap_chars(&clean, 180));
+                        if !clean.is_empty()
+                            && clean != SUPERSEDED_TOMBSTONE
+                            && clean != MODIFIED_READ_TOMBSTONE
+                            && !clean.starts_with(EVICTED_READ_PREFIX)
+                            && !is_low_signal_tool_ack(&clean)
+                        {
+                            if is_decision_or_outcome(&clean) {
+                                push_unique(&mut decisions, cap_chars(&clean, 160));
+                            } else {
+                                push_unique(&mut open_context, cap_chars(&clean, 180));
+                            }
                         }
                     }
                 }
@@ -1172,18 +1434,10 @@ fn build_working_memory_block(
         }
     }
 
-    // Keep the origin plus the most recent items in each bucket.
-    //
-    // The old wholesale `trim_vec_tail` kept the last N and dropped the FIRST:
-    // for goals that was the user's original request - the statement of intent
-    // every folded turn was serving - and for files the first file opened,
-    // which is normally the file still open. Both identity buckets now keep
-    // their origin and spend the rest of the budget on the most recent state.
-    // `open_context` is a stream of observations rather than an identity, so it
-    // stays most-recent-only.
     trim_bucket_keep_origin(&mut goals, 4);
     trim_bucket_keep_origin(&mut files, 10);
     trim_bucket_keep_origin(&mut tools, 10);
+    trim_vec_tail(&mut decisions, 6);
     trim_vec_tail(&mut open_context, 8);
 
     if !goals.is_empty() {
@@ -1198,14 +1452,20 @@ fn build_working_memory_block(
         out.push_str("\nTools: ");
         out.push_str(&tools.join(", "));
     }
+    if !decisions.is_empty() {
+        out.push_str("\nDecisions: ");
+        out.push_str(&decisions.join(" | "));
+    }
     if !open_context.is_empty() {
         out.push_str("\nOpen Context: ");
         out.push_str(&open_context.join(" | "));
     }
-    if goals.is_empty() && files.is_empty() && tools.is_empty() && open_context.is_empty() {
-        // Nothing meaningful survived; the fold line already written at the top
-        // of the block is the whole summary, so the reader is not left with a
-        // bare header that says nothing happened.
+    if goals.is_empty()
+        && files.is_empty()
+        && tools.is_empty()
+        && decisions.is_empty()
+        && open_context.is_empty()
+    {
         out.push_str("\n(no goals, files, tools or results were captured from the folded turns)");
     }
 
@@ -1236,6 +1496,7 @@ fn parse_existing_working_memory(
     goals: &mut Vec<String>,
     files: &mut Vec<String>,
     tools: &mut Vec<String>,
+    decisions: &mut Vec<String>,
     open_context: &mut Vec<String>,
 ) {
     for line in prev.lines() {
@@ -1272,6 +1533,13 @@ fn parse_existing_working_memory(
                     push_unique(tools, s.to_string());
                 }
             }
+        } else if let Some(rest) = t.strip_prefix("Decisions:") {
+            for item in rest.split(" | ") {
+                let s = item.trim();
+                if !s.is_empty() {
+                    push_unique(decisions, s.to_string());
+                }
+            }
         } else if let Some(rest) = t
             .strip_prefix("Open Context:")
             .or_else(|| t.strip_prefix("Results:"))
@@ -1286,6 +1554,18 @@ fn parse_existing_working_memory(
             push_unique(open_context, cap_chars(t, 120));
         }
     }
+}
+
+fn is_decision_or_outcome(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    lower.contains("passed")
+        || lower.contains("failed")
+        || lower.contains("fixed")
+        || lower.contains("verified")
+        || lower.contains("created ")
+        || lower.contains("updated ")
+        || lower.contains("decision:")
+        || lower.contains("error:")
 }
 
 fn extract_tool_arg_hint(raw_args: &str) -> String {
@@ -1978,5 +2258,84 @@ mod tests {
             !open_line.contains("earlier messages"),
             "the metadata line must not be re-parsed as conversation, got:\n{open_line}"
         );
+    }
+
+    #[test]
+    fn undo_read_evicts_selected_paths_while_preserving_pairing() {
+        let mut ctx = ConversationContext::new(4096);
+        let big_body = "fn alpha() {}\n".repeat(120);
+        ctx.messages.push(ChatMessage::user("inspect src/alpha.rs"));
+        ctx.messages.push(ChatMessage::assistant(
+            None,
+            None,
+            Some(vec![ToolCall {
+                id: "call_r1".into(),
+                r#type: "function".into(),
+                function: ToolFunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"src/alpha.rs"}"#.into(),
+                },
+            }]),
+        ));
+        ctx.messages.push(ChatMessage::tool("call_r1", big_body.clone()));
+        ctx.messages.push(ChatMessage::user("recent question"));
+
+        let before = ctx.estimate_tokens();
+        let (evicted, freed) = ctx.apply_evictions(&[ContextEvictionRequest {
+            mode: "paths".into(),
+            call_ids: vec![],
+            paths: vec!["src/alpha.rs".into()],
+            note: "alpha checked".into(),
+        }]);
+        assert_eq!(evicted, 1);
+        assert!(freed > 800);
+        assert!(ctx.estimate_tokens() < before);
+        assert_eq!(ctx.messages[2].tool_call_id.as_deref(), Some("call_r1"));
+        assert!(ctx.messages[2]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("[EVICTED via undo_read: src/alpha.rs (alpha checked)"));
+    }
+
+    #[test]
+    fn write_supersession_compacts_prior_read_output() {
+        let mut msgs = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("edit foo.rs"),
+            ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![ToolCall {
+                    id: "c_read".into(),
+                    r#type: "function".into(),
+                    function: ToolFunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/foo.rs"}"#.into(),
+                    },
+                }]),
+            ),
+            ChatMessage::tool("c_read", "old content line\n".repeat(80)),
+            ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![ToolCall {
+                    id: "c_edit".into(),
+                    r#type: "function".into(),
+                    function: ToolFunctionCall {
+                        name: "edit_file".into(),
+                        arguments: r#"{"path":"src/foo.rs","target":"a","replacement":"b"}"#.into(),
+                    },
+                }]),
+            ),
+            ChatMessage::tool("c_edit", "edited ok"),
+            ChatMessage::user("latest 1"),
+            ChatMessage::assistant(Some("ok".into()), None, None),
+        ];
+        let mut cfg = MemoryConfig::default();
+        cfg.preserve_recent_messages = 2;
+        let rep = compact_messages_with_config(&mut msgs, &cfg, true).unwrap();
+        assert!(rep.pruned_outputs >= 1);
+        assert_eq!(msgs[3].content.as_deref(), Some(MODIFIED_READ_TOMBSTONE));
     }
 }

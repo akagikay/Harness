@@ -1523,7 +1523,7 @@ impl ToolPlugin for SwarmBoardPlugin {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["post", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "create_specialist", "list_specialists", "assign_job"]
+                    "enum": ["post", "send_message", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "create_specialist", "list_specialists", "assign_job"]
                 },
                 "target": { "type": "string", "description": "Agent role/id, 'all', or subagent id for 'cancel'." },
                 "content": { "type": "string", "description": "Message body for 'post' (supports @mentions and #seq)." },
@@ -1541,7 +1541,7 @@ impl ToolPlugin for SwarmBoardPlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Collaborate with background subagents, wait zero-CPU for updates, set swarm title, cancel workers, and manage `(job)` & `(member specialist)` tags via the shared session Swarm Message Board (`post`, `read`, `wait`, `status`, `list_agents`, `set_title`, `cancel`, `clear`, `create_job`, `complete_job`, `list_jobs`, `create_specialist`, `list_specialists`, `assign_job`)."
+        "Collaborate with background subagents and peers, send direct messages to peers or 'coordinator', wait zero-CPU for updates, set swarm title, cancel workers, and manage `(job)` & `(member specialist)` tags via the shared session Swarm Message Board (`post`, `send_message`, `read`, `wait`, `status`, `list_agents`, `set_title`, `cancel`, `clear`, `create_job`, `complete_job`, `list_jobs`, `create_specialist`, `list_specialists`, `assign_job`)."
     }
 
     fn contract(&self) -> ToolContract {
@@ -1554,10 +1554,11 @@ impl ToolPlugin for SwarmBoardPlugin {
                 ToolFieldSpec::required_string(
                     "action",
                     "Operation to perform on the session swarm board.",
-                    "Choose one of: post, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job.",
+                    "Choose one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job.",
                 )
                 .with_enum([
                     "post",
+                    "send_message",
                     "read",
                     "wait",
                     "list_agents",
@@ -1702,13 +1703,13 @@ impl ToolPlugin for SwarmBoardPlugin {
             .ok_or_else(|| "Missing required parameter 'action'".to_string())?;
 
         match action {
-            "post" => {
+            "post" | "send_message" => {
                 let content = args
                     .get("content")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Missing non-empty 'content' for swarm_board post.".to_string())?;
+                    .ok_or_else(|| "Missing non-empty 'content' for swarm_board message.".to_string())?;
                 let target = args
                     .get("target")
                     .and_then(|v| v.as_str())
@@ -1756,10 +1757,7 @@ impl ToolPlugin for SwarmBoardPlugin {
             }
             "list_agents" => {
                 let agents = swarm.list_subagents().await;
-                if agents.is_empty() {
-                    return Ok("No subagents registered in this session yet.".to_string());
-                }
-                let mut out = String::new();
+                let mut out = String::from("- coordinator (role: orchestrator, status: running, target alias for main orchestrator)\n");
                 for a in agents {
                     let tags = format_tag_suffix(a.job_tag.as_deref(), a.specialist.as_deref());
                     let summary_text = if a.summary.is_empty() {

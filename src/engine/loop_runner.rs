@@ -559,7 +559,8 @@ impl AgentLoopRunner {
         let subagent_note = if self.depth > 0 {
             format!(
                 "\nSubagent Identity: id='{}', role='{}', parent='{}', depth={}/{}.\n\
-                 Focus strictly on your assigned slice and return a concise, verified result.",
+                 Focus strictly on your assigned slice and return a concise, verified result.\n\
+                 Peer & Orchestrator Communication: To message the orchestrator (`coordinator`) or another subagent peer directly, call `swarm_board{{action:\"send_message\", target:\"coordinator\"|\"<peer_id>\"|\"all\", content:\"...\"}}` (use `list_agents` to discover peer IDs). Incoming directed board messages arrive automatically before your next turn.",
                 self.agent_id,
                 self.role.as_deref().unwrap_or("worker"),
                 self.parent_id.as_deref().unwrap_or("coordinator"),
@@ -674,8 +675,10 @@ impl AgentLoopRunner {
              2. Modular Tool Contracts & Custom Tools (`manage_tools`):\n\
              - Every tool enforces a typed Tool Contract (required/optional fields, constraints, permission tier, expected output, failure modes).\n\
              - Use `manage_tools` (`list`, `inspect`) to inspect tool contracts, or (`create`, `remove`) to register/remove modular custom tools in `.harness/tools/` (shell command templates or HTTP requests) when specialized repeatable workflows are needed — newly created tools hot-reload on the next turn.\n\
+             - Save Context Tokens (`undo_read`): After extracting key lines/facts from large file reads or searches, call `undo_read{{mode:\"stale\"|\"paths\"}}` to evict unneeded reads.\n\
+             - Standing Goal Lifecycle (`goal_control`): When a `[STANDING GOAL]` is active, work toward it consistently; call `goal_control{{action:\"pause\"}}` if strictly blocked awaiting user action, or `goal_control{{action:\"complete\"}}` once verified done.\n\
              3. Collaboration & Orchestration:\n\
-             {}- Swarm Message Board (`swarm_board`): Coordinate across background agents (`set_title`, `create_job`, `create_specialist`, `assign_job`, `wait`, `post`, `read`, `list_agents`, `status`, `cancel`) using `@mentions`, `#seq` references, and concise summaries.\n\
+             {}- Swarm Message Board (`swarm_board`): Coordinate across background agents (`set_title`, `create_job`, `create_specialist`, `assign_job`, `send_message`, `post`, `wait`, `read`, `list_agents`, `status`, `cancel`) using `@mentions`, `#seq` references, and direct peer/orchestrator messaging.\n\
              - Artifacts (`create_artifact`): Save plans, walkthroughs, specs, and reports into `.harness_artifacts/` for the UI Artifact Inspector.\n\
              4. Autonomous Browser & Web Verification:\n\
              {}- Whenever you build or modify a web app, HTML page, game, UI, or HTTP server, you MUST interactively verify it in a real browser using `browser_ui` (`navigate`, `snapshot`, `debug_audit`, multi-step `interact` testing UI controls/gameplay/state, and `screenshot`, plus `storage`/`inspect_dom`/`http_check` as needed) with zero console or runtime errors BEFORE finishing — NEVER substitute `node -e` or regex checks and claim browser verification.\n\
@@ -811,6 +814,7 @@ impl AgentLoopRunner {
             Some(ref st) => Some(st.get_or_create_swarm(&self.session_id).await),
             None => None,
         };
+        let pending_context_evictions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let tool_ctx = SessionToolContext {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
@@ -841,6 +845,7 @@ impl AgentLoopRunner {
                 }
                 roots
             },
+            pending_context_evictions: Some(pending_context_evictions.clone()),
         };
 
         let mut final_answer = String::new();
@@ -858,6 +863,7 @@ impl AgentLoopRunner {
         let mut session_prompt_tokens = 0usize;
         let mut session_completion_tokens = 0usize;
         let mut session_cached_tokens = 0usize;
+        let mut board_inbox_seq = swarm.as_ref().map(|s| s.latest_seq()).unwrap_or(0usize);
 
         // System monitor for live lightweight metrics
         let mut sys = System::new();
@@ -885,8 +891,26 @@ impl AgentLoopRunner {
                 max_steps: self.config.max_iterations,
             }).await;
 
-            // Drain any mid-run user steering before the LLM turn
+            // Drain any mid-run user steering and incoming swarm board messages before the LLM turn
             self.drain_steer_inbox(&mut context, &event_tx).await;
+            if let Some(ref sw) = swarm {
+                let (inbox, next_seq) = sw
+                    .read_inbox_for(&self.agent_id, self.depth == 0, board_inbox_seq)
+                    .await;
+                board_inbox_seq = next_seq;
+                if !inbox.is_empty() {
+                    let mut note = String::from("[SWARM BOARD INBOX]\n");
+                    for m in inbox {
+                        let tgt = m
+                            .target
+                            .as_deref()
+                            .map(|t| format!(" -> @{}", t))
+                            .unwrap_or_default();
+                        note.push_str(&format!("#{} [{}{}]: {}\n", m.seq, m.sender, tgt, m.content));
+                    }
+                    context.messages.push(ChatMessage::user(note.trim_end().to_string()));
+                }
+            }
 
             // Hot-reload tool registry each turn so agent-created/removed tools appear immediately
             let active_registry = if let Some(ref st) = self.state {
@@ -1805,6 +1829,25 @@ impl AgentLoopRunner {
 
             if let Some(alert) = pending_circuit_breaker_alert {
                 context.messages.push(ChatMessage::system(alert));
+            }
+
+            // Apply any queued `undo_read` context evictions immediately before the next LLM call
+            {
+                let reqs: Vec<crate::engine::context::ContextEvictionRequest> = pending_context_evictions
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                if !reqs.is_empty() {
+                    let (evicted, freed) = context.apply_evictions(&reqs);
+                    if evicted > 0 {
+                        let _ = event_tx.send(HarnessEvent::MemoryCompacted {
+                            before_tokens: freed / 4,
+                            after_tokens: context.estimate_tokens(),
+                            messages_folded: evicted,
+                            reason: "undo_read".into(),
+                        }).await;
+                    }
+                }
             }
 
             // Drain any mid-run user steering after all tool responses for this turn are recorded

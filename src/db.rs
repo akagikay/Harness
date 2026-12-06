@@ -202,6 +202,44 @@ pub struct DbConversationRecord {
     pub updated_at: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SessionWriteStamp {
+    conv_hash: u64,
+    events_len: usize,
+    events_hash: u64,
+    msgs_len: usize,
+    msgs_hash: u64,
+    cps_len: usize,
+    cps_hash: u64,
+    next_turn_id: usize,
+}
+
+struct JsonFnvWriter(u64);
+impl JsonFnvWriter {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+    fn digest<T: serde::Serialize + ?Sized>(val: &T) -> u64 {
+        let mut w = Self::new();
+        let _ = serde_json::to_writer(&mut w, val);
+        w.0
+    }
+}
+impl std::io::Write for JsonFnvWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &b in buf {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct HarnessDb {
     conn: Arc<Mutex<Connection>>,
@@ -212,6 +250,10 @@ pub struct HarnessDb {
     /// databases in one process must not be able to read each other's code.
     /// Empty means either 'no code minted here' or 'nothing to show'.
     owner_code_shown: Arc<Mutex<String>>,
+    /// Bounded in-memory write digests to avoid redundant SQLite round-trips on unchanged snapshots.
+    session_write_cache: Arc<Mutex<std::collections::HashMap<String, SessionWriteStamp>>>,
+    /// Last persisted `(config_hash, secrets_hash)` so repeated unchanged `save_config` calls are free.
+    last_config_hash: Arc<Mutex<Option<(u64, u64)>>>,
 }
 
 /// SQLite error text that means the database *file* is unusable, as opposed to
@@ -412,6 +454,9 @@ impl HarnessDb {
     /// the key that was handed in.
     #[cfg(test)]
     pub fn raw_account_provider_key_column(&self, account_id: &str) -> String {
+        if let Ok(mut lc) = self.last_config_hash.lock() {
+            *lc = None;
+        }
         let conn = self.conn.lock().expect("lock conn");
         conn.query_row(
             "SELECT api_key_enc FROM account_providers WHERE account_id = ?1",
@@ -426,6 +471,9 @@ impl HarnessDb {
     #[cfg(test)]
     pub fn inject_raw_config_for_test(&self, raw_json: &str) {
         let now = chrono::Local::now().to_rfc3339();
+        if let Ok(mut lc) = self.last_config_hash.lock() {
+            *lc = None;
+        }
         let conn = self.conn.lock().expect("lock conn");
         conn.execute(
             "INSERT INTO app_config (id, config_json, updated_at) VALUES (1, ?1, ?2)
@@ -906,6 +954,8 @@ impl HarnessDb {
             conn: Arc::new(Mutex::new(conn)),
             key: Arc::new(key),
             owner_code_shown,
+            session_write_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            last_config_hash: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -919,6 +969,13 @@ impl HarnessDb {
         let blob = plain.extract_secrets();
         let json = serde_json::to_string(&plain).map_err(|e| e.to_string())?;
         let blob_json = serde_json::to_string(&blob).map_err(|e| e.to_string())?;
+        let cfg_hash = JsonFnvWriter::digest(&json);
+        let sec_hash = JsonFnvWriter::digest(&blob_json);
+        if let Ok(guard) = self.last_config_hash.lock() {
+            if *guard == Some((cfg_hash, sec_hash)) {
+                return Ok(());
+            }
+        }
         let ciphertext = if blob.is_empty() {
             String::new()
         } else {
@@ -949,6 +1006,9 @@ impl HarnessDb {
             .map_err(|e| format!("Failed to save credentials: {}", e))?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = self.last_config_hash.lock() {
+            *guard = Some((cfg_hash, sec_hash));
+        }
         Ok(())
     }
 
@@ -1102,6 +1162,9 @@ impl HarnessDb {
     }
 
     pub fn upsert_conversation(&self, conv: &DbConversationRecord) -> Result<(), String> {
+        if let Ok(mut cache) = self.session_write_cache.lock() {
+            cache.remove(&conv.id);
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at)
@@ -2553,6 +2616,9 @@ impl HarnessDb {
     }
 
     pub fn delete_conversation(&self, id: &str) -> Result<bool, String> {
+        if let Ok(mut cache) = self.session_write_cache.lock() {
+            cache.remove(id);
+        }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM conversation_events WHERE session_id = ?1", params![id])
@@ -2625,6 +2691,9 @@ impl HarnessDb {
     }
 
     pub fn replace_events(&self, session_id: &str, events: &[HarnessEvent]) -> Result<(), String> {
+        if let Ok(mut cache) = self.session_write_cache.lock() {
+            cache.remove(session_id);
+        }
         let now = chrono::Local::now().to_rfc3339();
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -2796,7 +2865,7 @@ impl HarnessDb {
             };
             if boundary_matches {
                 let mut stmt = tx
-                    .prepare(
+                    .prepare_cached(
                         "INSERT INTO conversation_events (session_id, seq, event_json, created_at)
                          VALUES (?1, ?2, ?3, ?4)",
                     )
@@ -2809,6 +2878,8 @@ impl HarnessDb {
                 return Ok(());
             }
             // Fall through to the rewrite below.
+        } else if want == 0 && stored == 0 {
+            return Ok(());
         } else if want < stored {
             // The caller's history is shorter than what is stored: drop the tail.
             // `seq` is the caller's index, so everything at or past `want` is gone.
@@ -2820,21 +2891,18 @@ impl HarnessDb {
             if want == 0 {
                 return Ok(());
             }
-            // Fall through so the kept prefix is rewritten in place: a shorter
-            // list may ALSO have changed a row it kept, and a delete alone would
-            // not express that.
         }
 
         // Same length, a truncation with a changed kept prefix, or a failed
-        // boundary check: replace in place. `ON CONFLICT` keeps the rows' ids and
-        // the ordering, so `load_events` still returns them in `seq` order.
+        // boundary check: replace in place only when `event_json` actually changed.
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO conversation_events (session_id, seq, event_json, created_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(session_id, seq) DO UPDATE SET
                    event_json = excluded.event_json,
-                   created_at = excluded.created_at",
+                   created_at = excluded.created_at
+                 WHERE conversation_events.event_json != excluded.event_json",
             )
             .map_err(|e| e.to_string())?;
         for (idx, evt) in events.iter().enumerate() {
@@ -2862,15 +2930,24 @@ impl HarnessDb {
         messages: &[ChatMessage],
         now: &str,
     ) -> Result<(), String> {
-        let stored: usize = tx
+        let max_seq: Option<i64> = tx
             .query_row(
-                "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = ?1",
+                "SELECT MAX(seq) FROM conversation_message_rows WHERE session_id = ?1",
                 params![session_id],
-                |r| r.get::<_, i64>(0),
+                |r| r.get::<_, Option<i64>>(0),
             )
+            .optional()
             .map_err(|e| e.to_string())?
-            .max(0) as usize;
+            .flatten();
+        let stored: usize = match max_seq {
+            Some(m) => m.max(0) as usize + 1,
+            None => 0,
+        };
         let want = messages.len();
+
+        if want == 0 && stored == 0 {
+            return Ok(());
+        }
 
         if want > stored {
             let boundary_matches = if stored == 0 {
@@ -2890,7 +2967,7 @@ impl HarnessDb {
             };
             if boundary_matches {
                 let mut stmt = tx
-                    .prepare(
+                    .prepare_cached(
                         "INSERT INTO conversation_message_rows
                          (session_id, seq, item_json, created_at)
                          VALUES (?1, ?2, ?3, ?4)",
@@ -2916,14 +2993,15 @@ impl HarnessDb {
         }
 
         // Same length, a truncation with a changed kept prefix, or a failed
-        // boundary check: upsert in place.
+        // boundary check: upsert only rows whose JSON changed.
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO conversation_message_rows (session_id, seq, item_json, created_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(session_id, seq) DO UPDATE SET
                    item_json = excluded.item_json,
-                   created_at = excluded.created_at",
+                   created_at = excluded.created_at
+                 WHERE conversation_message_rows.item_json != excluded.item_json",
             )
             .map_err(|e| e.to_string())?;
         for (idx, m) in messages.iter().enumerate() {
@@ -2994,9 +3072,12 @@ impl HarnessDb {
                 (None, _) => false,
             };
 
+        if want == 0 && stored == 0 {
+            return Ok(());
+        }
         if append_only {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO conversation_checkpoint_rows
                      (session_id, turn_id, item_json, created_at)
                      VALUES (?1, ?2, ?3, ?4)",
@@ -3035,12 +3116,13 @@ impl HarnessDb {
         // Anything else is a rewrite in place: the same number of checkpoints
         // with different contents, or a boundary that does not line up.
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO conversation_checkpoint_rows (session_id, turn_id, item_json, created_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(session_id, turn_id) DO UPDATE SET
                    item_json = excluded.item_json,
-                   created_at = excluded.created_at",
+                   created_at = excluded.created_at
+                 WHERE conversation_checkpoint_rows.item_json != excluded.item_json",
             )
             .map_err(|e| e.to_string())?;
         for cp in checkpoints.iter() {
@@ -3059,75 +3141,120 @@ impl HarnessDb {
         checkpoints: &[TurnCheckpoint],
         next_turn_id: usize,
     ) -> Result<(), String> {
+        let conv_hash = JsonFnvWriter::digest(&(
+            &conv.id,
+            &conv.project_id,
+            &conv.title,
+            &conv.status,
+            &conv.model,
+            &conv.provider_id,
+            &conv.reasoning_effort,
+            &conv.server_id,
+            conv.orchestrator_mode,
+        ));
+        let events_hash = JsonFnvWriter::digest(events);
+        let msgs_hash = JsonFnvWriter::digest(messages);
+        let cps_hash = JsonFnvWriter::digest(checkpoints);
+
+        let prev = self
+            .session_write_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&conv.id).copied());
+
+        if let Some(p) = prev {
+            if p.conv_hash == conv_hash
+                && p.events_len == events.len()
+                && p.events_hash == events_hash
+                && p.msgs_len == messages.len()
+                && p.msgs_hash == msgs_hash
+                && p.cps_len == checkpoints.len()
+                && p.cps_hash == cps_hash
+                && p.next_turn_id == next_turn_id
+            {
+                return Ok(());
+            }
+        }
+
         let now = chrono::Local::now().to_rfc3339();
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-        tx.execute(
-            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(id) DO UPDATE SET
-               project_id = excluded.project_id,
-               title = excluded.title,
-               status = excluded.status,
-               model = excluded.model,
-               provider_id = excluded.provider_id,
-               reasoning_effort = excluded.reasoning_effort,
-               server_id = excluded.server_id,
-               orchestrator_mode = excluded.orchestrator_mode,
-               updated_at = excluded.updated_at",
-            params![
-                conv.id,
-                conv.project_id,
-                conv.title,
-                conv.status,
-                conv.model,
-                conv.provider_id,
-                conv.reasoning_effort,
-                conv.server_id,
-                i32::from(conv.orchestrator_mode),
-                conv.created_at,
-                conv.updated_at
-            ],
-        )
-        .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
+        if prev.map_or(true, |p| p.conv_hash != conv_hash) {
+            tx.execute(
+                "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                   project_id = excluded.project_id,
+                   title = excluded.title,
+                   status = excluded.status,
+                   model = excluded.model,
+                   provider_id = excluded.provider_id,
+                   reasoning_effort = excluded.reasoning_effort,
+                   server_id = excluded.server_id,
+                   orchestrator_mode = excluded.orchestrator_mode,
+                   updated_at = excluded.updated_at",
+                params![
+                    conv.id,
+                    conv.project_id,
+                    conv.title,
+                    conv.status,
+                    conv.model,
+                    conv.provider_id,
+                    conv.reasoning_effort,
+                    conv.server_id,
+                    i32::from(conv.orchestrator_mode),
+                    conv.created_at,
+                    conv.updated_at
+                ],
+            )
+            .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
+        }
 
-        Self::reconcile_events(&tx, &conv.id, events, &now)?;
+        if prev.map_or(true, |p| p.events_len != events.len() || p.events_hash != events_hash) {
+            Self::reconcile_events(&tx, &conv.id, events, &now)?;
+        }
 
-        // Messages go to their OWN rows, appending only what is new. This is the
-        // RSI round-3 fix: they used to be serialized whole into one JSON column
-        // and rewritten on every turn, which a benchmark measured at 3,392 KB
-        // written to carry 23 KB of new data over a 100-turn session.
-        // Checkpoints still ride the blob column - they are one small row per
-        // turn, so the amplification there is bounded by the checkpoint count
-        // rather than by the conversation's text.
-        Self::reconcile_message_rows(&tx, &conv.id, messages, &now)?;
-        // Checkpoints join them as rows (RSI round 4). The blob column is kept
-        // and set to `[]` so a database written by an older build stays readable;
-        // it is never written again.
-        Self::reconcile_checkpoint_rows(&tx, &conv.id, checkpoints, &now)?;
+        if prev.map_or(true, |p| p.msgs_len != messages.len() || p.msgs_hash != msgs_hash) {
+            Self::reconcile_message_rows(&tx, &conv.id, messages, &now)?;
+        }
+        if prev.map_or(true, |p| p.cps_len != checkpoints.len() || p.cps_hash != cps_hash) {
+            Self::reconcile_checkpoint_rows(&tx, &conv.id, checkpoints, &now)?;
+        }
 
-        tx.execute(
-            // The blob columns are RESET, not just left alone. The ON CONFLICT
-            // clause used to touch only the turn id, so a legacy blob survived
-            // beside the rows forever - and because the load falls back to the
-            // blob when the rows come back empty, emptying a session resurrected
-            // every message a previous build had left in it. Writing `[]` on every
-            // upsert is what makes "the rows are the source of truth" true rather
-            // than merely intended, and it is what the comment below always
-            // claimed. A one-row-per-session table, so this costs nothing.
-            "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
-             VALUES (?1, '[]', '[]', ?2, ?3)
-             ON CONFLICT(session_id) DO UPDATE SET
-               messages_json = '[]',
-               checkpoints_json = '[]',
-               next_turn_id = excluded.next_turn_id,
-               updated_at = excluded.updated_at",
-            params![conv.id, next_turn_id as i64, now],
-        )
-        .map_err(|e| e.to_string())?;
+        if prev.map_or(true, |p| p.next_turn_id != next_turn_id) {
+            tx.execute(
+                "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
+                 VALUES (?1, '[]', '[]', ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   messages_json = '[]',
+                   checkpoints_json = '[]',
+                   next_turn_id = excluded.next_turn_id,
+                   updated_at = excluded.updated_at",
+                params![conv.id, next_turn_id as i64, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         tx.commit().map_err(|e| e.to_string())?;
+        if let Ok(mut cache) = self.session_write_cache.lock() {
+            if cache.len() > 256 {
+                cache.clear();
+            }
+            cache.insert(
+                conv.id.clone(),
+                SessionWriteStamp {
+                    conv_hash,
+                    events_len: events.len(),
+                    events_hash,
+                    msgs_len: messages.len(),
+                    msgs_hash,
+                    cps_len: checkpoints.len(),
+                    cps_hash,
+                    next_turn_id,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -3138,6 +3265,9 @@ impl HarnessDb {
         checkpoints: &[TurnCheckpoint],
         next_turn_id: usize,
     ) -> Result<(), String> {
+        if let Ok(mut cache) = self.session_write_cache.lock() {
+            cache.remove(session_id);
+        }
         let now = chrono::Local::now().to_rfc3339();
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;

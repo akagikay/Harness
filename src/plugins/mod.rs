@@ -44,6 +44,8 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "swarm_board",
     "create_artifact",
     "manage_tools",
+    "undo_read",
+    "goal_control",
     "create_skill",
     "manage_automations",
     "request_path_access",
@@ -108,6 +110,8 @@ pub struct SessionToolContext {
     /// Every workspace folder the session may access (project folders, primary
     /// first). Falls back to the single `sandbox` argument when empty.
     pub sandbox_roots: Vec<std::path::PathBuf>,
+    /// Queue of context eviction requests scheduled by `undo_read` during a tool batch.
+    pub pending_context_evictions: Option<Arc<std::sync::Mutex<Vec<crate::engine::context::ContextEvictionRequest>>>>,
 }
 
 #[async_trait]
@@ -254,6 +258,8 @@ impl PluginRegistry {
         self.register(Arc::new(swarm_tools::SwarmBoardPlugin));
         self.register(Arc::new(swarm_tools::CreateArtifactPlugin));
         self.register(Arc::new(meta_tools::ManageToolsPlugin));
+        self.register(Arc::new(meta_tools::UndoReadPlugin));
+        self.register(Arc::new(meta_tools::GoalControlPlugin));
         self.register(Arc::new(skill_tool::CreateSkillPlugin));
         self.register(Arc::new(automation_tool::ManageAutomationsPlugin));
         self.register(Arc::new(path_access_tool::RequestPathAccessPlugin));

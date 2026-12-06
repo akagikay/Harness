@@ -1384,6 +1384,15 @@ pub struct HarnessConfig {
     /// number, so `/goal ; rm -rf /` sets a goal that says that in words.
     #[serde(default)]
     pub goal: String,
+    /// Standing goal execution state: `""` / `"active"` | `"paused"` | `"completed"`.
+    #[serde(default)]
+    pub goal_status: String,
+    /// Optional status note (e.g. why a goal is paused waiting for user action, or completion summary).
+    #[serde(default)]
+    pub goal_note: String,
+    /// Session id last driving the standing goal, enabling automatic recovery on restart.
+    #[serde(default)]
+    pub goal_session_id: String,
 }
 
 
@@ -1529,6 +1538,9 @@ impl Default for HarnessConfig {
             // the same behaviour as one where the command does not exist, so the
             // default is the empty string and not a placeholder nobody typed.
             goal: String::new(),
+            goal_status: String::new(),
+            goal_note: String::new(),
+            goal_session_id: String::new(),
         }
     }
 }

@@ -367,3 +367,305 @@ async fn handle_remove(
     }))
     .map_err(|e| format!("Failed to serialize remove result: {}", e))
 }
+
+/// Evict/unpin previous large read-only tool outputs (`read_file`, `grep_search`,
+/// `list_dir`, `web_fetch`) from live conversation context to reclaim tokens
+/// while preserving assistant/tool pairing.
+pub struct UndoReadPlugin;
+
+#[async_trait]
+impl ToolPlugin for UndoReadPlugin {
+    fn name(&self) -> &str {
+        "undo_read"
+    }
+
+    fn description(&self) -> &str {
+        "Reclaim context tokens immediately by evicting stale, superseded, or unwanted earlier read outputs (read_file, grep_search, list_dir, web_fetch) while preserving conversation pairing."
+    }
+
+    fn contract(&self) -> ToolContract {
+        ToolContract {
+            name: "undo_read".to_string(),
+            description: self.description().to_string(),
+            category: "meta".to_string(),
+            permission_level: ToolPermission::Meta,
+            fields: vec![
+                ToolFieldSpec::optional_string(
+                    "mode",
+                    "Eviction scope: 'stale' (older >512B reads), 'paths' (matching file/url paths), 'call_ids' (exact tool_call_id list), or 'all_reads' (all prior >256B reads except latest).",
+                )
+                .with_enum(["stale", "paths", "call_ids", "all_reads"])
+                .with_default(json!("stale")),
+                ToolFieldSpec::optional_array(
+                    "paths",
+                    "Optional file or URL paths whose prior read outputs should be evicted (used with mode='paths').",
+                ),
+                ToolFieldSpec::optional_array(
+                    "call_ids",
+                    "Optional exact tool_call_id values whose outputs should be evicted (used with mode='call_ids').",
+                ),
+                ToolFieldSpec::optional_string(
+                    "note",
+                    "Short reminder retained in the eviction tombstone (e.g. key symbol names or conclusion).",
+                ),
+            ],
+            expected_output: OutputContract::new(
+                "json",
+                "Confirmation that the eviction request was queued and will reclaim tokens before the next turn.",
+                r#"{"status":"queued","mode":"stale"}"#,
+            ),
+            failure_modes: vec![
+                ToolFailureMode::new(
+                    "missing_session_context",
+                    "undo_read called outside an active session context",
+                    "undo_read requires an active session context.",
+                    "Call undo_read only inside an active session turn.",
+                ),
+                ToolFailureMode::new(
+                    "missing_selector",
+                    "mode='paths' or mode='call_ids' supplied without paths/call_ids",
+                    "mode requires a non-empty 'paths' or 'call_ids' array.",
+                    "Provide non-empty paths/call_ids or use mode='stale'.",
+                ),
+            ],
+            timeout_secs: 10,
+            is_custom: false,
+        }
+    }
+
+    async fn execute(&self, _args: Value, _sandbox: &Path) -> Result<String, String> {
+        Err("undo_read requires an active session context.".to_string())
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        _sandbox: &Path,
+        ctx: Option<&SessionToolContext>,
+    ) -> Result<String, String> {
+        let ctx = ctx.ok_or_else(|| "undo_read requires an active session context.".to_string())?;
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("stale")
+            .to_ascii_lowercase();
+        let paths: Vec<String> = args
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let call_ids: Vec<String> = args
+            .get("call_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let note = args
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        if mode == "paths" && paths.is_empty() {
+            return Err("mode='paths' requires a non-empty 'paths' array.".to_string());
+        }
+        if mode == "call_ids" && call_ids.is_empty() {
+            return Err("mode='call_ids' requires a non-empty 'call_ids' array.".to_string());
+        }
+
+        if let Some(ref queue) = ctx.pending_context_evictions {
+            if let Ok(mut guard) = queue.lock() {
+                guard.push(crate::engine::context::ContextEvictionRequest {
+                    mode: mode.clone(),
+                    call_ids: call_ids.clone(),
+                    paths: paths.clone(),
+                    note: note.clone(),
+                });
+            }
+        }
+        serde_json::to_string(&json!({
+            "status": "scheduled",
+            "mode": mode,
+            "paths_count": paths.len(),
+            "call_ids_count": call_ids.len(),
+            "note": note
+        }))
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Inspect, pause (when user action is needed), resume, complete, or clear the standing `/goal`.
+pub struct GoalControlPlugin;
+
+#[async_trait]
+impl ToolPlugin for GoalControlPlugin {
+    fn name(&self) -> &str {
+        "goal_control"
+    }
+
+    fn description(&self) -> &str {
+        "Inspect, pause (when blocked waiting for user input/action), resume, complete (marks finished and clears active goal), or clear the standing /goal."
+    }
+
+    fn contract(&self) -> ToolContract {
+        ToolContract {
+            name: "goal_control".to_string(),
+            description: self.description().to_string(),
+            category: "meta".to_string(),
+            permission_level: ToolPermission::Meta,
+            fields: vec![
+                ToolFieldSpec::required_string(
+                    "action",
+                    "Lifecycle action: status, pause, resume, complete, or clear.",
+                    "Use one of: status, pause, resume, complete, clear.",
+                )
+                .with_enum(["status", "pause", "resume", "complete", "clear"])
+                .non_empty(),
+                ToolFieldSpec::optional_string(
+                    "reason",
+                    "Required for 'pause' (exact user action needed) or concise verification note for 'complete'.",
+                ),
+            ],
+            expected_output: OutputContract::new(
+                "json",
+                "Current standing goal text, status (active|paused|completed|none), and note.",
+                r#"{"goal":"Ship v2","status":"paused","note":"Need API token"}"#,
+            ),
+            failure_modes: vec![
+                ToolFailureMode::new(
+                    "missing_session_context",
+                    "goal_control called outside an active session with AppState",
+                    "goal_control requires an active session context and AppState.",
+                    "Call goal_control inside an active session turn.",
+                ),
+                ToolFailureMode::new(
+                    "no_active_goal",
+                    "pause or resume requested when no standing /goal is set",
+                    "No standing goal is currently set.",
+                    "Set a goal first via `/goal <objective>` before pausing or resuming.",
+                ),
+            ],
+            timeout_secs: 10,
+            is_custom: false,
+        }
+    }
+
+    async fn execute(&self, _args: Value, _sandbox: &Path) -> Result<String, String> {
+        Err("goal_control requires an active session context.".to_string())
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        _sandbox: &Path,
+        ctx: Option<&SessionToolContext>,
+    ) -> Result<String, String> {
+        let ctx = ctx.ok_or_else(|| "goal_control requires an active session context.".to_string())?;
+        let state = ctx
+            .state
+            .as_ref()
+            .ok_or_else(|| "goal_control requires live AppState.".to_string())?;
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Missing required 'action' field.".to_string())?;
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        if action == "status" {
+            let conf = state.config.read().await;
+            let eff_status = if conf.goal.trim().is_empty() {
+                "none"
+            } else if conf.goal_status.trim().is_empty() {
+                "active"
+            } else {
+                conf.goal_status.trim()
+            };
+            return serde_json::to_string(&json!({
+                "goal": conf.goal,
+                "status": eff_status,
+                "note": conf.goal_note,
+            }))
+            .map_err(|e| e.to_string());
+        }
+
+        let (goal_after, status_after, note_after) = {
+            let mut conf = state.config.write().await;
+            match action {
+                "pause" => {
+                    if conf.goal.trim().is_empty() {
+                        return Err("No standing goal is currently set to pause.".to_string());
+                    }
+                    conf.goal_status = "paused".to_string();
+                    conf.goal_note = if reason.is_empty() {
+                        "Paused awaiting user action.".to_string()
+                    } else {
+                        reason
+                    };
+                }
+                "resume" => {
+                    if conf.goal.trim().is_empty() {
+                        return Err("No standing goal is currently set to resume.".to_string());
+                    }
+                    conf.goal_status = "active".to_string();
+                    conf.goal_note = reason;
+                    conf.goal_session_id = ctx.session_id.clone();
+                }
+                "complete" => {
+                    conf.goal.clear();
+                    conf.goal_status = "completed".to_string();
+                    conf.goal_note = if reason.is_empty() {
+                        "Completed and cleared.".to_string()
+                    } else {
+                        reason
+                    };
+                    conf.goal_session_id.clear();
+                }
+                "clear" => {
+                    conf.goal.clear();
+                    conf.goal_status.clear();
+                    conf.goal_note.clear();
+                    conf.goal_session_id.clear();
+                }
+                other => {
+                    return Err(format!(
+                        "Unknown goal_control action '{}'. Use: status, pause, resume, complete, clear.",
+                        other
+                    ));
+                }
+            }
+            (
+                conf.goal.clone(),
+                conf.goal_status.clone(),
+                conf.goal_note.clone(),
+            )
+        };
+        state.bump_config_revision().await;
+        state.persist_config().await;
+
+        serde_json::to_string(&json!({
+            "status": status_after,
+            "goal": goal_after,
+            "note": note_after,
+        }))
+        .map_err(|e| e.to_string())
+    }
+}

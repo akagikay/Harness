@@ -1214,25 +1214,25 @@ a.md-url-link:hover {
    INTERACTIVE TOOL EXECUTION CARDS (Bash, Diff, Browser UI, Generic)
    ========================================================================== */
 .tool-card {
-    background: #10121a;
-    border: 1px solid var(--border-card);
-    border-radius: 10px;
-    overflow: hidden;
-    transition: border-color 0.15s;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    overflow: visible;
+    transition: color 0.15s;
 }
 
 .tool-card:hover {
-    border-color: var(--border-hover);
+    border-color: transparent;
 }
 
 .tool-card-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 6px 10px;
-    min-height: 36px;
-    background: #141620;
+    gap: 8px;
+    padding: 3px 4px;
+    min-height: 26px;
+    background: transparent;
     border-bottom: none;
     font-size: 0.78rem;
     cursor: pointer;
@@ -1240,7 +1240,7 @@ a.md-url-link:hover {
 }
 
 .tool-card.expanded .tool-card-header {
-    border-bottom: 1px solid var(--border-subtle);
+    border-bottom: none;
 }
 
 .tool-card-title-group {
@@ -1322,6 +1322,11 @@ a.md-url-link:hover {
 
 .tool-card.expanded .tool-card-details {
     display: block;
+    background: #0d0e14;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    margin: 4px 0 6px 2px;
+    overflow: hidden;
 }
 
 .tool-input-section {
@@ -7170,9 +7175,9 @@ body[data-verbosity="compact"] .tool-card:hover {
 }
 
 body[data-verbosity="compact"] .tool-card.expanded {
-    background: #10121a;
-    border-color: var(--border-card);
-    border-radius: 8px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
     margin: 2px 0;
 }
 
@@ -8079,25 +8084,18 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 
 .ag-activity-group {
-    border: 1px solid rgba(148, 163, 184, 0.14);
-    border-radius: 10px;
-    background: rgba(15, 18, 28, 0.56);
-    margin: 2px 0 4px 0;
-    overflow: hidden;
-    transition: border-color 0.15s ease, background 0.15s ease;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    margin: 2px 0 6px 0;
+    overflow: visible;
 }
 
-.ag-activity-group:hover {
-    border-color: rgba(148, 163, 184, 0.28);
-}
-
-.ag-activity-group[open] {
-    background: rgba(13, 16, 25, 0.84);
-    border-color: rgba(96, 165, 250, 0.24);
-}
-
+.ag-activity-group:hover,
+.ag-activity-group[open],
 .ag-activity-group[data-has-error="true"] {
-    border-color: rgba(248, 113, 113, 0.34);
+    background: transparent;
+    border: none;
 }
 
 .ag-activity-summary {
@@ -8106,12 +8104,16 @@ body[data-verbosity="compact"] .msg-footer-bar {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 6px 11px;
-    min-height: 30px;
+    padding: 4px 2px;
+    min-height: 26px;
     cursor: pointer;
     user-select: none;
-    font-size: 0.76rem;
-    color: var(--text-secondary);
+    font-size: 0.80rem;
+    color: var(--text-muted);
+}
+
+.ag-activity-summary:hover {
+    color: var(--text-primary);
 }
 
 .ag-activity-summary::-webkit-details-marker {
@@ -8180,26 +8182,110 @@ body[data-verbosity="compact"] .msg-footer-bar {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 4px 10px 8px 18px;
-    border-top: 1px solid rgba(148, 163, 184, 0.11);
-    border-left: 2px solid rgba(96, 165, 250, 0.22);
-    margin-left: 11px;
+    padding: 4px 0 6px 14px;
+    border-top: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    margin-left: 6px;
 }
 
 body[data-verbosity="compact"] .ag-activity-group {
-    border-radius: 8px;
-    background: rgba(15, 18, 28, 0.36);
+    border-radius: 0;
+    background: transparent;
 }
 
 body[data-verbosity="compact"] .ag-activity-summary {
-    padding: 4px 9px;
-    min-height: 26px;
-    font-size: 0.73rem;
+    padding: 3px 2px;
+    min-height: 24px;
+    font-size: 0.78rem;
 }
 
 body[data-verbosity="compact"] .ag-activity-steps {
-    padding: 3px 8px 6px 14px;
+    padding: 3px 0 4px 12px;
     gap: 3px;
+}
+
+/* Image-2 flat searchable Provider Picker list */
+.provider-picker-panel {
+    background: #141518;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 16px;
+}
+.provider-picker-sub {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+.provider-search-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-muted);
+    margin-bottom: 8px;
+}
+.provider-search-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    outline: none;
+}
+.provider-catalog-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 290px;
+    overflow-y: auto;
+    margin-bottom: 12px;
+}
+.provider-section-label {
+    font-size: 0.74rem;
+    font-weight: 500;
+    color: var(--text-dim);
+    padding: 8px 8px 4px;
+}
+.provider-pick-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 7px 10px;
+    color: var(--text-primary);
+    font-size: 0.86rem;
+    cursor: pointer;
+    transition: background 0.12s ease;
+}
+.provider-pick-row:hover,
+.provider-pick-row.selected {
+    background: rgba(255, 255, 255, 0.07);
+}
+.provider-pick-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.provider-pick-badge {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 4px;
+    padding: 1px 6px;
+}
+.provider-editor-fields {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    padding-top: 12px;
+}
+.standing-goal-badge.paused {
+    background: rgba(245, 158, 11, 0.18);
+    color: var(--accent-amber, #f59e0b);
+    border-color: rgba(245, 158, 11, 0.35);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -271,6 +271,39 @@ impl SwarmBoard {
             .collect()
     }
 
+    /// Drain unread directed messages on the swarm board addressed to `agent_id`
+    /// (by `target`, `@mention`, `"all"`, or for the root orchestrator
+    /// `"coordinator"`/`"orchestrator"`/`"root"`), skipping messages sent by `agent_id` itself.
+    /// Returns `(matched_messages, highest_seen_seq)`.
+    pub async fn read_inbox_for(
+        &self,
+        agent_id: &str,
+        is_root_orchestrator: bool,
+        since: usize,
+    ) -> (Vec<SwarmMessage>, usize) {
+        let lock = self.inner.messages.read().await;
+        let mut max_seq = since;
+        let mut inbox = Vec::new();
+        for m in lock.iter() {
+            if m.seq > max_seq {
+                max_seq = m.seq;
+            }
+            if m.seq <= since || m.sender.eq_ignore_ascii_case(agent_id) {
+                continue;
+            }
+            let for_me = message_mentions(m, agent_id)
+                || (is_root_orchestrator
+                    && (message_mentions(m, "coordinator")
+                        || message_mentions(m, "orchestrator")
+                        || message_mentions(m, "root")
+                        || message_mentions(m, "harness")));
+            if for_me {
+                inbox.push(m.clone());
+            }
+        }
+        (inbox, max_seq)
+    }
+
     /// Return all currently retained messages on the board.
     pub async fn all_messages(&self) -> Vec<SwarmMessage> {
         self.read_messages(0).await
@@ -853,4 +886,33 @@ fn contains_at_mention(content: &str, name: &str) -> bool {
         search_from = start + 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subagent_and_coordinator_receive_directed_board_inbox() {
+        let board = SwarmBoard::new();
+        board
+            .post_message("sub_worker_1", Some("sub_worker_2".into()), "Found bug in parser")
+            .await;
+        board
+            .post_message("sub_worker_2", Some("coordinator".into()), "Ready for final review")
+            .await;
+
+        let (sub2_msgs, seq2) = board.read_inbox_for("sub_worker_2", false, 0).await;
+        assert_eq!(sub2_msgs.len(), 1);
+        assert_eq!(sub2_msgs[0].sender, "sub_worker_1");
+        assert_eq!(seq2, 2);
+
+        let (orch_msgs, _) = board.read_inbox_for("harness", true, 0).await;
+        assert_eq!(orch_msgs.len(), 1);
+        assert_eq!(orch_msgs[0].sender, "sub_worker_2");
+
+        // Cursor advances so previously drained messages are not delivered twice.
+        let (empty_msgs, _) = board.read_inbox_for("sub_worker_2", false, seq2).await;
+        assert!(empty_msgs.is_empty());
+    }
 }

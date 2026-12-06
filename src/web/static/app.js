@@ -110,9 +110,10 @@ const btnRenameSession = document.getElementById('btn-rename-session');
 const queuedPromptsTray = document.getElementById('queued-prompts-tray');
 const settingsSendMode = document.getElementById('settings-send-mode');
 const settingsDisplayVerbosity = document.getElementById('settings-display-verbosity');
-const topVerbosityCtrl = document.getElementById('top-verbosity-ctrl');
 const standingGoalBanner = document.getElementById('standing-goal-banner');
+const standingGoalBadge = document.getElementById('standing-goal-badge');
 const standingGoalText = document.getElementById('standing-goal-text');
+const btnPauseStandingGoal = document.getElementById('btn-pause-standing-goal');
 const btnEditStandingGoal = document.getElementById('btn-edit-standing-goal');
 const btnClearStandingGoal = document.getElementById('btn-clear-standing-goal');
 const composerSlashRow = document.getElementById('composer-slash-row');
@@ -147,6 +148,7 @@ const btnExpandSidebar = document.getElementById('btn-expand-sidebar');
 const btnMobileSidebar = document.getElementById('btn-mobile-sidebar');
 const btnNewChat = document.getElementById('btn-new-chat');
 const btnOpenSettings = document.getElementById('btn-open-settings');
+const btnOpenSettingsTop = document.getElementById('btn-open-settings-top');
 const btnOpenToolsNav = document.getElementById('btn-open-tools-nav');
 const btnMoreOptions = document.getElementById('btn-more-options');
 const btnPromptAttach = document.getElementById('btn-prompt-attach');
@@ -2395,14 +2397,30 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         });
     }
-    [topVerbosityCtrl].forEach(ctrl => {
-        if (!ctrl) return;
-        ctrl.querySelectorAll('[data-verbosity]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                setDisplayVerbosity(btn.getAttribute('data-verbosity') || 'compact', true);
-            });
+    if (btnPauseStandingGoal) {
+        btnPauseStandingGoal.addEventListener('click', async () => {
+            const curStatus = (currentConfig && currentConfig.goal_status) ? String(currentConfig.goal_status).toLowerCase() : 'active';
+            const nextAction = curStatus === 'paused' ? 'resume' : 'pause';
+            try {
+                const res = await fetch('/api/goal', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: nextAction })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+                if (currentConfig) {
+                    currentConfig.goal = String(data.goal || '');
+                    currentConfig.goal_status = String(data.goal_status || nextAction);
+                    currentConfig.goal_note = String(data.note || '');
+                }
+                syncStandingGoalBanner(data.goal || '', data.goal_status || '', data.note || '');
+                showToast(nextAction === 'pause' ? 'Standing goal paused.' : 'Standing goal resumed.', 'info');
+            } catch (e) {
+                showToast('Goal update failed: ' + e.message, 'error');
+            }
         });
-    });
+    }
     if (btnEditStandingGoal) {
         btnEditStandingGoal.addEventListener('click', async () => {
             const currentGoal = (currentConfig && currentConfig.goal) ? currentConfig.goal : '';
@@ -3357,6 +3375,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Unified Tabbed Settings Hub
     if (btnOpenSettings) btnOpenSettings.addEventListener('click', () => openSettingsModal('memory'));
+    if (btnOpenSettingsTop) btnOpenSettingsTop.addEventListener('click', () => openSettingsModal('memory'));
     if (btnCloseConfig) btnCloseConfig.addEventListener('click', () => configModal.classList.add('hidden'));
     if (btnCancelConfig) btnCancelConfig.addEventListener('click', () => configModal.classList.add('hidden'));
     if (btnSaveConfig) btnSaveConfig.addEventListener('click', saveConfig);
@@ -7336,7 +7355,7 @@ function normalizeDisplayVerbosity(val) {
     return 'compact';
 }
 
-function syncStandingGoalBanner(goalText) {
+function syncStandingGoalBanner(goalText, goalStatus = '', goalNote = '') {
     if (!standingGoalBanner || !standingGoalText) return;
     const trimmed = String(goalText || '').trim();
     if (!trimmed) {
@@ -7344,8 +7363,17 @@ function syncStandingGoalBanner(goalText) {
         standingGoalBanner.classList.add('hidden');
         return;
     }
-    standingGoalText.textContent = trimmed;
-    standingGoalText.title = trimmed;
+    const st = String(goalStatus || '').trim().toLowerCase();
+    const isPaused = st === 'paused';
+    if (standingGoalBadge) {
+        standingGoalBadge.textContent = isPaused ? 'PAUSED' : 'GOAL';
+        standingGoalBadge.classList.toggle('paused', isPaused);
+    }
+    if (btnPauseStandingGoal) {
+        btnPauseStandingGoal.textContent = isPaused ? 'Resume' : 'Pause';
+    }
+    standingGoalText.textContent = isPaused && goalNote ? `${trimmed} — ${goalNote}` : trimmed;
+    standingGoalText.title = standingGoalText.textContent;
     standingGoalBanner.classList.remove('hidden');
 }
 
@@ -7355,8 +7383,14 @@ async function refreshStandingGoalFromServer() {
         if (!res.ok) return;
         const data = await res.json();
         const goal = String(data.goal || '').trim();
-        if (currentConfig) currentConfig.goal = goal;
-        syncStandingGoalBanner(goal);
+        const st = String(data.status || '').trim();
+        const note = String(data.note || '').trim();
+        if (currentConfig) {
+            currentConfig.goal = goal;
+            currentConfig.goal_status = st;
+            currentConfig.goal_note = note;
+        }
+        syncStandingGoalBanner(goal, st, note);
     } catch (_) {}
 }
 
@@ -7420,11 +7454,6 @@ function applyDisplayVerbosityToStream(resetUserToggles = false) {
             group.open = false;
         }
     });
-    if (topVerbosityCtrl) {
-        topVerbosityCtrl.querySelectorAll('[data-verbosity]').forEach(btn => {
-            btn.classList.toggle('active', btn.getAttribute('data-verbosity') === activeDisplayVerbosity);
-        });
-    }
 
     streamContainer.querySelectorAll('.reasoning-accordion').forEach(drawer => {
         if (resetUserToggles) delete drawer.dataset.userToggled;
@@ -8810,31 +8839,32 @@ function refreshActivityGroupSummary(group) {
             labelEl.textContent = latestRunningLabel;
         } else if (isRunning && cards.length === 0) {
             labelEl.textContent = 'Thinking…';
+        } else if (group.open && cards.length > 0) {
+            const firstTool = cards[0].querySelector('.tool-kind-badge')?.textContent || 'action';
+            labelEl.textContent = cards.length === 1 ? `Used 1 ${firstTool}` : `Used ${cards.length} actions`;
+        } else if (cards.length > 0) {
+            const lastCard = cards[cards.length - 1];
+            const callId = lastCard.id.replace(/^tool-/, '');
+            const rec = toolCallsMap.get(callId);
+            const toolName = rec ? rec.tool : (lastCard.querySelector('.tool-kind-badge')?.textContent || '');
+            const verb = formatToolFocusVerb(toolName, rec ? rec.args : {});
+            labelEl.textContent = cards.length === 1 ? verb : `${verb} (+${cards.length - 1} more)`;
+        } else if (reasonings > 0) {
+            labelEl.textContent = 'Thought';
         } else {
-            const parts = [];
-            if (reasonings > 0 && cards.length === 0) parts.push(`Thought (${reasonings})`);
-            else if (reasonings > 0) parts.push('Thought');
-            if (readCount > 0) parts.push(`Read ${readCount} ${readCount === 1 ? 'item' : 'items'}`);
-            if (searchCount > 0) parts.push(`Searched ${searchCount}×`);
-            if (editCount > 0) parts.push(`Edited ${editCount} ${editCount === 1 ? 'file' : 'files'}`);
-            if (cmdCount > 0) parts.push(`Ran ${cmdCount} ${cmdCount === 1 ? 'command' : 'commands'}`);
-            if (otherCount > 0) parts.push(`${otherCount} tool ${otherCount === 1 ? 'call' : 'calls'}`);
-            labelEl.textContent = parts.length > 0 ? parts.join(' · ') : 'Agent activity';
+            labelEl.textContent = 'Agent activity';
         }
     }
 
     const metaEl = group.querySelector('.ag-activity-meta');
     if (metaEl) {
-        const stepCount = cards.length;
         const timeStr = totalMs >= 1000 ? `${(totalMs / 1000).toFixed(1)}s` : (totalMs > 0 ? `${totalMs}ms` : '');
         if (isRunning) {
-            metaEl.textContent = stepCount > 0 ? `${stepCount} step${stepCount === 1 ? '' : 's'}` : 'live';
+            metaEl.textContent = 'live';
         } else if (errCount > 0) {
-            metaEl.textContent = `${stepCount} step${stepCount === 1 ? '' : 's'} · ✕ ${errCount} failed`;
+            metaEl.textContent = `${errCount} failed${timeStr ? ` · ${timeStr}` : ''}`;
         } else {
-            metaEl.textContent = [stepCount > 0 ? `${stepCount} step${stepCount === 1 ? '' : 's'}` : '', timeStr, '✓']
-                .filter(Boolean)
-                .join(' · ');
+            metaEl.textContent = timeStr;
         }
     }
 }
@@ -11381,6 +11411,81 @@ configuredProvidersContainer.addEventListener('click', (ev) => {
     }
 });
 
+const PROVIDER_INTEGRATION_CATALOG = [
+    { id: 'custom-openai', name: 'Custom OpenAI Compatible', category: 'custom', badge: 'Custom', api_base: 'https://api.example.com/v1', default_model: '' },
+    { id: 'anthropic', name: 'Anthropic', category: 'popular', badge: 'Claude', api_base: 'https://api.anthropic.com/v1', default_model: 'claude-sonnet-4-20250514' },
+    { id: 'openai', name: 'OpenAI', category: 'popular', badge: 'OpenAI', api_base: 'https://api.openai.com/v1', default_model: 'gpt-4o' },
+    { id: 'google', name: 'Google', category: 'popular', badge: 'Gemini', api_base: 'https://generativelanguage.googleapis.com/v1beta/openai', default_model: 'gemini-2.5-flash' },
+    { id: 'openrouter', name: 'OpenRouter', category: 'popular', badge: 'Router', api_base: 'https://openrouter.ai/api/v1', default_model: 'deepseek/deepseek-r1' },
+    { id: 'deepseek', name: 'DeepSeek', category: 'popular', badge: 'DeepSeek', api_base: 'https://api.deepseek.com/v1', default_model: 'deepseek-chat' },
+    { id: 'nvidia', name: 'Nvidia', category: 'popular', badge: 'Nvidia', api_base: 'https://integrate.api.nvidia.com/v1', default_model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' },
+    { id: 'github-copilot', name: 'GitHub Copilot', category: 'popular', badge: 'Copilot', api_base: 'https://models.inference.ai.azure.com', default_model: 'gpt-4o' },
+    { id: 'vercel-ai-gateway', name: 'Vercel AI Gateway', category: 'popular', badge: 'Vercel', api_base: 'https://ai-gateway.vercel.sh/v1', default_model: 'openai/gpt-4o' }
+];
+
+function renderProviderCatalogPicker(filterText = '') {
+    const listEl = document.getElementById('provider-catalog-list');
+    if (!listEl) return;
+    const q = (filterText || '').trim().toLowerCase();
+    listEl.innerHTML = '';
+
+    const connected = (currentConfig && currentConfig.custom_providers) || [];
+    const matchingConnected = connected.filter(p => !q || (p.name || '').toLowerCase().includes(q) || (p.id || '').toLowerCase().includes(q));
+    if (matchingConnected.length > 0) {
+        const lbl = document.createElement('div');
+        lbl.className = 'provider-section-label';
+        lbl.textContent = 'Connected';
+        listEl.appendChild(lbl);
+        matchingConnected.forEach(p => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'provider-pick-row';
+            btn.innerHTML = `<span class="provider-pick-left"><span>●</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.name)}</span>`;
+            btn.addEventListener('click', () => editCustomProvider(p.id));
+            listEl.appendChild(btn);
+        });
+    }
+
+    const customItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'custom' && (!q || p.name.toLowerCase().includes(q)));
+    if (customItems.length > 0) {
+        const lbl = document.createElement('div');
+        lbl.className = 'provider-section-label';
+        lbl.textContent = 'Custom';
+        listEl.appendChild(lbl);
+        customItems.forEach(p => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'provider-pick-row';
+            btn.dataset.preset = p.id;
+            btn.innerHTML = `<span class="provider-pick-left"><span>◈</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.badge)}</span>`;
+            listEl.appendChild(btn);
+        });
+    }
+
+    const popularItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'popular' && (!q || p.name.toLowerCase().includes(q) || p.badge.toLowerCase().includes(q)));
+    if (popularItems.length > 0) {
+        const lbl = document.createElement('div');
+        lbl.className = 'provider-section-label';
+        lbl.textContent = 'Popular';
+        listEl.appendChild(lbl);
+        popularItems.forEach(p => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'provider-pick-row';
+            btn.dataset.preset = p.id;
+            btn.innerHTML = `<span class="provider-pick-left"><span>◇</span><span>${escapeHtml(p.name)}</span></span>`;
+            listEl.appendChild(btn);
+        });
+    }
+}
+
+const providerCatalogSearchInput = document.getElementById('provider-catalog-search');
+if (providerCatalogSearchInput) {
+    providerCatalogSearchInput.addEventListener('input', () => {
+        renderProviderCatalogPicker(providerCatalogSearchInput.value);
+    });
+}
+
 function showAddProviderForm() {
     providerEditorCard.classList.remove('hidden');
     editProviderName.value = '';
@@ -11389,8 +11494,11 @@ function showAddProviderForm() {
     editProviderKey.value = '';
     editProviderModel.value = '';
     providerTestStatus.classList.add('hidden');
-    document.getElementById('provider-editor-title').textContent = 'Add Custom AI Provider';
-    editProviderName.focus();
+    document.getElementById('provider-editor-title').textContent = 'Providers';
+    if (providerCatalogSearchInput) providerCatalogSearchInput.value = '';
+    renderProviderCatalogPicker('');
+    if (providerCatalogSearchInput) providerCatalogSearchInput.focus();
+    else editProviderName.focus();
 }
 
 function hideAddProviderForm() {
@@ -11628,25 +11736,17 @@ async function testProviderConnection() {
 }
 
 window.applyProviderPreset = function(type) {
-    if (type === 'nvidia') {
-        editProviderName.value = 'NVIDIA NIM';
-        editProviderId.value = 'nvidia';
-        editProviderBase.value = 'https://integrate.api.nvidia.com/v1';
-        editProviderKey.value = DEFAULT_NVIDIA_KEY;
-        editProviderModel.value = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
-    } else if (type === 'deepseek') {
-        editProviderName.value = 'DeepSeek Official';
-        editProviderId.value = 'deepseek';
-        editProviderBase.value = 'https://api.deepseek.com/v1';
-        editProviderKey.value = '';
-        editProviderModel.value = 'deepseek-chat';
-    } else if (type === 'openrouter') {
-        editProviderName.value = 'OpenRouter';
-        editProviderId.value = 'openrouter';
-        editProviderBase.value = 'https://openrouter.ai/api/v1';
-        editProviderKey.value = '';
-        editProviderModel.value = 'deepseek/deepseek-r1';
-    } else if (type === 'groq') {
+    const match = PROVIDER_INTEGRATION_CATALOG.find(p => p.id === type);
+    if (match) {
+        editProviderName.value = match.name;
+        editProviderId.value = match.id;
+        editProviderBase.value = match.api_base;
+        editProviderKey.value = match.id === 'nvidia' ? DEFAULT_NVIDIA_KEY : '';
+        editProviderModel.value = match.default_model;
+        if (editProviderKey) editProviderKey.focus();
+        return;
+    }
+    if (type === 'groq') {
         editProviderName.value = 'Groq Cloud';
         editProviderId.value = 'groq';
         editProviderBase.value = 'https://api.groq.com/openai/v1';

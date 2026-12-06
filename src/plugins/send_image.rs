@@ -565,6 +565,7 @@ mod contract_tests {
             sandbox_roots: vec![primary.clone(), secondary.clone()],
             model: std::sync::Arc::new(crate::models::mock_client::MockClient),
             cancel_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            pending_context_evictions: None,
         };
 
         // Relative to a secondary root: it is not in the primary.

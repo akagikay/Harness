@@ -1853,6 +1853,10 @@ pub struct MetricsResponse {
     pub cost_over_budget: bool,
 }
 
+pub async fn get_ui_tokens() -> Json<crate::ui_infra::UiManifest> {
+    Json(crate::ui_infra::UiManifest::current())
+}
+
 pub async fn get_metrics(State(state): State<AppState>) -> Json<MetricsResponse> {
     let pid = Pid::from_u32(std::process::id());
     let (process_rss_mb, process_cpu_pct, host_total_ram_mb, host_used_ram_mb, cpu_cores) = {
@@ -5622,17 +5626,36 @@ pub async fn send_session_message(
                 let args_str = slash_args.as_deref().unwrap_or("");
                 if cmd == "goal" && !args_str.trim().is_empty() {
                     let trimmed = args_str.trim();
-                    let next_goal = if matches!(
-                        trimmed.to_ascii_lowercase().as_str(),
-                        "clear" | "off" | "reset" | "none"
-                    ) {
-                        String::new()
-                    } else {
-                        trimmed.to_string()
-                    };
+                    let low = trimmed.to_ascii_lowercase();
                     {
                         let mut live = state.config.write().await;
-                        live.goal = next_goal;
+                        if crate::state::is_goal_clear_arg(trimmed) {
+                            live.goal.clear();
+                            live.goal_status.clear();
+                            live.goal_note.clear();
+                            live.goal_session_id.clear();
+                        } else if low == "complete" || low == "done" {
+                            live.goal.clear();
+                            live.goal_status = "completed".to_string();
+                            live.goal_note = "Completed.".to_string();
+                            live.goal_session_id.clear();
+                        } else if low == "resume" {
+                            if !live.goal.trim().is_empty() {
+                                live.goal_status = "active".to_string();
+                                live.goal_note.clear();
+                                live.goal_session_id = id.clone();
+                            }
+                        } else if low == "pause" || low.starts_with("pause ") {
+                            if !live.goal.trim().is_empty() {
+                                live.goal_status = "paused".to_string();
+                                live.goal_note = trimmed[5..].trim().to_string();
+                            }
+                        } else {
+                            live.goal = trimmed.to_string();
+                            live.goal_status = "active".to_string();
+                            live.goal_note.clear();
+                            live.goal_session_id = id.clone();
+                        }
                     }
                     state.bump_config_revision().await;
                     state.persist_config().await;
@@ -8660,34 +8683,46 @@ pub struct RotateTokenRequest {
 /// through a `/goal` slash command, which needs a model turn to say one word. An
 /// operator who wants to read or change the objective on the machine that holds it
 /// should not have to run an agent to do it. Hence these three.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct SetGoalRequest {
     /// The objective. Empty clears it.
     #[serde(default)]
     pub goal: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-/// `GET /api/goal` - the standing objective, or nothing when none is set.
+/// `GET /api/goal` - the standing objective, status, note, and boot-interrupted sessions.
 pub async fn get_goal(State(state): State<AppState>) -> Json<serde_json::Value> {
     let conf = state.config.read().await;
     let goal = conf.goal.trim().to_string();
-    Json(serde_json::json!({ "goal": goal, "set": !goal.is_empty() }))
+    let status = if goal.is_empty() {
+        if conf.goal_status == "completed" { "completed" } else { "none" }
+    } else if conf.goal_status.trim().is_empty() {
+        "active"
+    } else {
+        conf.goal_status.trim()
+    };
+    let interrupted = state.interrupted_on_boot.read().await.clone();
+    Json(serde_json::json!({
+        "goal": goal,
+        "status": status,
+        "note": conf.goal_note,
+        "session_id": conf.goal_session_id,
+        "set": !goal.is_empty(),
+        "interrupted_sessions": interrupted,
+    }))
 }
 
-/// `POST /api/goal` - set the objective, or clear it with an empty body.
-///
-/// Takes effect on the NEXT TURN, not the next restart: the standing goal is
-/// injected per turn from the live config, so a turn that starts after this returns
-/// sees it immediately. That is what makes it a live control rather than a setting.
+/// `POST /api/goal` - set, pause, resume, complete, or clear the objective.
 pub async fn set_goal(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<SetGoalRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let goal = payload.goal.trim().to_string();
-    // Bounded, and bounded for the same reason the goal is a config field rather
-    // than a document: a 40,000-word objective is not an objective, and it is
-    // injected into EVERY turn - a long one is a token bill on every turn.
     const MAX_GOAL_CHARS: usize = 2_000;
     if goal.chars().count() > MAX_GOAL_CHARS {
         return Err(ApiError::from((
@@ -8698,10 +8733,59 @@ pub async fn set_goal(
             ),
         )));
     }
-    {
+    let action = payload
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let reason = payload.reason.as_deref().map(str::trim).unwrap_or("").to_string();
+
+    let (saved_goal, saved_status, saved_note) = {
         let mut conf = state.config.write().await;
-        conf.goal = goal.clone();
-    }
+        match action.as_deref() {
+            Some("pause") => {
+                if !conf.goal.trim().is_empty() {
+                    conf.goal_status = "paused".to_string();
+                    conf.goal_note = if reason.is_empty() {
+                        "Paused awaiting user action.".to_string()
+                    } else {
+                        reason
+                    };
+                }
+            }
+            Some("resume") => {
+                if !conf.goal.trim().is_empty() {
+                    conf.goal_status = "active".to_string();
+                    conf.goal_note.clear();
+                }
+            }
+            Some("complete") => {
+                conf.goal.clear();
+                conf.goal_status = "completed".to_string();
+                conf.goal_note = reason;
+                conf.goal_session_id.clear();
+            }
+            Some("clear") => {
+                conf.goal.clear();
+                conf.goal_status.clear();
+                conf.goal_note.clear();
+                conf.goal_session_id.clear();
+            }
+            _ => {
+                conf.goal = goal.clone();
+                if goal.is_empty() {
+                    conf.goal_status.clear();
+                    conf.goal_note.clear();
+                    conf.goal_session_id.clear();
+                } else {
+                    conf.goal_status = "active".to_string();
+                    conf.goal_note.clear();
+                }
+            }
+        }
+        (conf.goal.clone(), conf.goal_status.clone(), conf.goal_note.clone())
+    };
     state.bump_config_revision().await;
     state.persist_config().await;
     audit(
@@ -8709,9 +8793,80 @@ pub async fn set_goal(
         &audit_actor(&state, &headers),
         "goal_changed",
         "",
-        if goal.is_empty() { "cleared" } else { "set" },
+        if saved_goal.is_empty() { "cleared" } else { "set" },
     );
-    Ok(Json(serde_json::json!({ "status": "set", "goal": goal })))
+    Ok(Json(serde_json::json!({
+        "status": "set",
+        "goal": saved_goal,
+        "goal_status": saved_status,
+        "note": saved_note,
+    })))
+}
+
+/// Automatically recover interrupted active sessions or active non-paused `/goal`
+/// sessions after a harness restart/update.
+pub fn spawn_boot_recovery(state: AppState) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let (interrupted, conf) = {
+            let ids = state.interrupted_on_boot.read().await.clone();
+            let cfg = state.config.read().await.clone();
+            (ids, cfg)
+        };
+        let has_active_goal = !conf.goal.trim().is_empty()
+            && !conf.goal_status.eq_ignore_ascii_case("paused")
+            && !conf.goal_status.eq_ignore_ascii_case("completed");
+
+        let mut target_id = interrupted.first().cloned();
+        if target_id.is_none() && has_active_goal && !conf.goal_session_id.trim().is_empty() {
+            target_id = Some(conf.goal_session_id.clone());
+        }
+        let Some(sid) = target_id else {
+            return;
+        };
+        if !state.ensure_session_loaded(&sid).await {
+            return;
+        }
+        let notice = if !interrupted.is_empty() {
+            "Recovered session after harness restart — resuming interrupted work."
+        } else {
+            "Recovered active standing goal session after harness restart — resuming."
+        };
+        state
+            .emit_session_event(
+                &sid,
+                HarnessEvent::Warning {
+                    message: notice.to_string(),
+                },
+            )
+            .await;
+
+        let can_run_model = conf.mock_mode
+            || (!conf.api_base.trim().is_empty() && !conf.api_key.trim().is_empty());
+        if !can_run_model {
+            return;
+        }
+        if let Some((bcast_tx, cancel_notify, project_id)) = state.reset_cancel_notify(&sid).await {
+            if let Some((_, prior_messages, steer_inbox)) = state
+                .begin_turn_with_command_and_attachments(&sid, "", Vec::new(), Some("continue"), None)
+                .await
+            {
+                spawn_session_turn(
+                    state,
+                    sid,
+                    "Continue from the automatic harness restart recovery checkpoint.".to_string(),
+                    Vec::new(),
+                    project_id,
+                    prior_messages,
+                    steer_inbox,
+                    bcast_tx,
+                    cancel_notify,
+                    conf.mock_mode,
+                    None,
+                );
+            }
+        }
+    });
 }
 
 

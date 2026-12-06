@@ -10,6 +10,7 @@ pub mod skill_router;
 pub mod state;
 pub mod tray;
 pub mod tray_harness;
+pub mod ui_infra;
 pub mod wgpu_workspace;
 pub mod web;
 

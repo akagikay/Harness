@@ -189,38 +189,17 @@
                         <button type="button" class="btn-top-stop" id="btn-top-stop-session" title="Stop current task and subagents">⏹ Stop</button>
                     </div>
 
-                    <!-- Active Server Node Pill -->
-                    <div class="telemetry-pill server-picker-pill" id="btn-server-dropdown" title="Select Primary Execution Server">
-                        <span class="dot-live" id="server-status-dot"></span>
-                        <span id="label-active-server">Local Server</span>
-                        <span class="arrow-down">⌵</span>
-                    </div>
-
-                    <!-- The live RAM pill used to sit in the top nav. Moved to Settings
-                         (round 12): it is a runtime statistic, not a control, and the top
-                         bar is where the model, the server and the token budget belong.
-                         The same numbers, still live, are in Settings ▸ Memory & Runtime. -->
-
-                    <!-- Display Verbosity Quick Switcher (Antigravity-style density) -->
-                    <div class="top-verbosity-pill" id="top-verbosity-ctrl" role="group" aria-label="Display Verbosity" title="Control how much reasoning and tool detail stays expanded">
-                        <button type="button" class="top-verb-btn active" data-verbosity="compact">Compact</button>
-                        <button type="button" class="top-verb-btn" data-verbosity="balanced">Balanced</button>
-                        <button type="button" class="top-verb-btn" data-verbosity="verbose">Verbose</button>
-                    </div>
-
-                    <!-- Context Utilization & Token Analytics Pill (Compact) -->
-                    <div class="telemetry-pill ctx-token-pill" id="btn-token-analytics" title="Token Breakdown, Cache Hit Rate & Context Compaction">
+                    <!-- Compact Context Utilization Pill -->
+                    <div class="telemetry-pill ctx-token-pill" id="btn-token-analytics" title="Context Usage, Cache Hit Rate & Compaction">
                         <span class="token-glyph">◈</span>
                         <span id="stat-ctx-tokens">ctx ?</span>
                         <span class="telemetry-sep">·</span>
                         <span class="token-pct-badge" id="stat-ctx-pct">0%</span>
                     </div>
 
-                    <button class="top-icon-btn" id="btn-open-tools-nav" title="Registered Plugin Tools">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-                    </button>
-                    <button class="top-icon-btn" id="btn-more-options" title="More Options">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"/><circle cx="12" cy="5" r="1"/><circle cx="12" cy="19" r="1"/></svg>
+                    <!-- Condensed Settings Trigger (Server, Tools, Verbosity, Permissions, Providers) -->
+                    <button type="button" class="top-icon-btn" id="btn-open-settings-top" title="Settings &amp; Controls (Server, Verbosity, Providers, Tools)">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
                     </button>
 
                     <!-- Inspector Panel Toggle -->
@@ -237,10 +216,11 @@
                 <main class="main-workspace">
                     <div class="standing-goal-banner hidden" id="standing-goal-banner" role="region" aria-label="Standing Goal">
                         <div class="standing-goal-left">
-                            <span class="standing-goal-badge">GOAL</span>
+                            <span class="standing-goal-badge" id="standing-goal-badge">GOAL</span>
                             <span class="standing-goal-text" id="standing-goal-text"></span>
                         </div>
                         <div class="standing-goal-actions">
+                            <button type="button" class="standing-goal-btn" id="btn-pause-standing-goal" title="Pause or resume standing goal">Pause</button>
                             <button type="button" class="standing-goal-btn" id="btn-edit-standing-goal" title="Edit standing goal">Edit</button>
                             <button type="button" class="standing-goal-btn danger" id="btn-clear-standing-goal" title="Clear standing goal (/goal clear)">Clear</button>
                         </div>
@@ -1187,40 +1167,40 @@
                             </div>
                         </div>
 
-                        <div id="provider-editor-card" class="provider-editor-card hidden">
-                            <div class="editor-header">
-                                <strong id="provider-editor-title">Add Custom AI Provider</strong>
+                        <div id="provider-editor-card" class="provider-editor-card provider-picker-panel hidden">
+                            <div class="editor-header provider-picker-head">
+                                <div>
+                                    <strong id="provider-editor-title">Providers</strong>
+                                    <div class="provider-picker-sub">Connect services so Harness can use them.</div>
+                                </div>
                                 <button type="button" class="close-icon-small" id="btn-cancel-provider-editor">✕</button>
                             </div>
-                            <div class="mcp-quick-presets">
-                                <span class="preset-label">Template:</span>
-                                <button type="button" class="preset-chip-btn" data-preset="nvidia">NVIDIA NIM</button>
-                                <button type="button" class="preset-chip-btn" data-preset="deepseek">DeepSeek</button>
-                                <button type="button" class="preset-chip-btn" data-preset="openrouter">OpenRouter</button>
-                                <button type="button" class="preset-chip-btn" data-preset="groq">Groq</button>
-                                <button type="button" class="preset-chip-btn" data-preset="ollama">Ollama</button>
-                                <button type="button" class="preset-chip-btn" data-preset="vllm">vLLM</button>
+                            <div class="provider-search-bar">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                                <input type="text" id="provider-catalog-search" class="provider-search-input" placeholder="Search" autocomplete="off">
                             </div>
-                            <div class="form-grid">
-                                <div class="form-group">
-                                    <label for="edit-provider-name">Display Name</label>
-                                    <input type="text" id="edit-provider-name" class="form-input" placeholder="e.g. OpenRouter, Groq, My vLLM">
+                            <div id="provider-catalog-list" class="provider-catalog-list"></div>
+                            <div class="provider-editor-fields" id="provider-editor-fields">
+                                <div class="form-grid">
+                                    <div class="form-group">
+                                        <label for="edit-provider-name">Display Name</label>
+                                        <input type="text" id="edit-provider-name" class="form-input" placeholder="e.g. Custom OpenAI, Anthropic, OpenAI">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="edit-provider-id">Provider ID</label>
+                                        <input type="text" id="edit-provider-id" class="form-input" placeholder="e.g. custom-openai, anthropic, openai">
+                                    </div>
                                 </div>
-                                <div class="form-group">
-                                    <label for="edit-provider-id">Provider ID</label>
-                                    <input type="text" id="edit-provider-id" class="form-input" placeholder="e.g. openrouter, groq, my-vllm">
+                                <div class="form-grid">
+                                    <div class="form-group">
+                                        <label for="edit-provider-base">API Base URL</label>
+                                        <input type="text" id="edit-provider-base" class="form-input" placeholder="https://api.openai.com/v1">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="edit-provider-key">API Key (optional for local)</label>
+                                        <input type="password" id="edit-provider-key" class="form-input" placeholder="sk-...">
+                                    </div>
                                 </div>
-                            </div>
-                            <div class="form-grid">
-                                <div class="form-group">
-                                    <label for="edit-provider-base">API Base URL</label>
-                                    <input type="text" id="edit-provider-base" class="form-input" placeholder="https://api.groq.com/openai/v1">
-                                </div>
-                                <div class="form-group">
-                                    <label for="edit-provider-key">API Key (optional for local)</label>
-                                    <input type="password" id="edit-provider-key" class="form-input" placeholder="sk-...">
-                                </div>
-                            </div>
                             <div class="form-group">
                                 <div class="label-with-action">
                                     <label for="edit-provider-model">Default Model</label>
@@ -1244,6 +1224,7 @@
                                 </div>
                             </div>
                             <div id="provider-test-status" class="provider-test-status hidden"></div>
+                            </div>
                         </div>
 
                         <div class="configured-providers-list" id="configured-providers-container"></div>

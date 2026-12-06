@@ -721,6 +721,7 @@ async fn test_custom_tool_lifecycle_and_agent_creation() {
         model: Arc::new(MockClient),
         cancel_notify: Arc::new(Notify::new()),
         sandbox_roots: Vec::new(),
+        pending_context_evictions: None,
     };
 
     let manage = ManageToolsPlugin;
@@ -2743,6 +2744,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
         model: Arc::new(MockClient),
         cancel_notify,
         sandbox_roots: Vec::new(),
+        pending_context_evictions: None,
     };
     let _ = bcast_tx;
 
@@ -3935,6 +3937,7 @@ async fn test_background_swarm_default_wait_title_and_coordinator_metadata() {
         model: Arc::new(MockClient),
         cancel_notify,
         sandbox_roots: Vec::new(),
+        pending_context_evictions: None,
     };
 
     // 1. Set swarm title via swarm_board
@@ -4311,6 +4314,7 @@ async fn test_swarm_wait_all_complete_job_and_parallel_readonly_batch() {
         model: Arc::new(MockClient),
         cancel_notify,
         sandbox_roots: Vec::new(),
+        pending_context_evictions: None,
     };
 
     // Create a job, post a board decision, spawn worker with wait_all + complete_job
@@ -6529,6 +6533,7 @@ async fn test_automation_tool_creates_and_runs() {
         model: Arc::new(MockClient),
         cancel_notify: Arc::new(Notify::new()),
         sandbox_roots: Vec::new(),
+        pending_context_evictions: None,
     };
 
     let plugin = deepseek_harness_rs::plugins::automation_tool::ManageAutomationsPlugin;
@@ -10158,6 +10163,7 @@ async fn test_a_trimmed_advertised_schema_is_still_the_whole_tool() {
         model: Arc::new(MockClient),
         cancel_notify: Arc::new(tokio::sync::Notify::new()),
         sandbox_roots: vec![temp_dir.clone()],
+        pending_context_evictions: None,
     };
     let out = ManageToolsPlugin
         .execute_with_context(

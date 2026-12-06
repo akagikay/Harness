@@ -347,9 +347,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AppState::with_db(config.clone(), db)
     };
 
-    // Start the automation scheduler (not in pure execution-server mode).
+    // Start the automation scheduler and automatic restart recovery (not in pure execution-server mode).
     if !is_server_only {
         deepseek_harness_rs::automation_runner::spawn_scheduler(std::sync::Arc::new(state.clone()));
+        deepseek_harness_rs::web::handlers::spawn_boot_recovery(state.clone());
     }
 
     let router = if is_server_only {
