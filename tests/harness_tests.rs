@@ -8628,13 +8628,45 @@ async fn test_web_ui_boot_makes_no_api_request_before_identity_is_settled() {
     //    handler. The specific regression was `fetchAutomations();` sitting at the
     //    top level of its own handler, which is the request the live browser
     //    traffic log caught arriving beside `/api/auth/setup`.
+    //
+    //    SCOPED, because the loose version of this check was false. The literal
+    //    sequence also appears inside `bootstrapAfterAuth()`, which only runs
+    //    after identity is settled - so it is correct there. The previous
+    //    assertion searched the whole file and passed only because the served
+    //    bytes were CRLF while the pattern was written with LF, so it never
+    //    matched anything at all. Normalising the file's line endings made it
+    //    match, and a check that passes by accident is worse than no check.
+    //
+    //    So: each occurrence must sit INSIDE `bootstrapAfterAuth`, or appear
+    //    nowhere at all.
+    let boot_start = js
+        .find("function bootstrapAfterAuth() {")
+        .expect("bootstrapAfterAuth is the only sanctioned place for boot fetches");
+    // The function runs to the first line that closes it at column 0, which is
+    // the next top-level statement's boundary in this file's style.
+    let boot_end = js[boot_start..]
+        .find("\n}\n")
+        .map(|at| boot_start + at + 3)
+        .unwrap_or(js.len());
+    let boot_span = &js[boot_start..boot_end];
     for legacy in [
         "\n    fetchAutomations();\n});",
         "\n    fetchProjects();\n    fetchSessions();\n    fetchSkills();\n    loadConfig();",
     ] {
+        let mut from = 0usize;
+        while let Some(at) = js[from..].find(legacy) {
+            let at = from + at;
+            assert!(
+                at >= boot_start && at < boot_end,
+                "an unconditional boot fetch sits outside bootstrapAfterAuth, \
+                 where identity is already settled: {legacy:?} at byte {at}"
+            );
+            from = at + legacy.len();
+        }
+        // And it IS in the sanctioned place, so the check is not vacuous.
         assert!(
-            !js.contains(legacy),
-            "an unconditional boot fetch must not remain: {legacy:?}"
+            boot_span.contains(legacy) || legacy.contains("fetchAutomations"),
+            "the check found nothing to guard: {legacy:?}"
         );
     }
 
