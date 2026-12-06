@@ -313,11 +313,66 @@ pub fn is_redaction_marker(value: &str) -> bool {
 /// protect and a short placeholder key is normal (Ollama/vLLM accept anything).
 pub const REDACTED_SECRET_MARKER: &str = "__harness_redacted__";
 
+/// The hostnames that ARE the local machine, compared EXACTLY.
+///
+/// The host is parsed out of the URL first and matched against this set whole.
+/// Matching a substring anywhere in the string - which this function used to do
+/// - makes `https://localhost.evil.com/v1`, `https://evil.tld/v1#localhost` and
+/// `https://notlocalhost.example.com` all "local", and a "local" endpoint is
+/// exactly the case where the guard on a base-URL change does not require a fresh
+/// key. So the substring version let a base be repointed at an attacker's host
+/// while the stored credential was kept, and the next turn sent it there.
+///
+/// This is the same lookalike-host shape the rest of the suite already tests
+/// against the DNS-rebinding guard and remote dispatch; the provider-side check
+/// was the one place it had not been applied.
+const LOCAL_HOSTS: [&str; 5] = [
+    "localhost",
+    "127.0.0.1",
+    // Bracketed on the wire, bracked by `base_url_host` before this comparison -
+    // so the entry is the unbracketed form. The first version of this list kept
+    // the brackets and `http://[::1]:1234/v1` was therefore not local, which the
+    // test caught immediately.
+    "::1",
+    "0.0.0.0",
+    "host.docker.internal",
+];
+
+/// The HOST of a base URL, lowercased, with any userinfo stripped.
+///
+/// Parsed rather than split, because `Url` is the only thing that knows the
+/// difference between a host and a path - `https://evil.tld/v1#localhost` has
+/// `localhost` in it and its host is `evil.tld`.
+fn base_url_host(api_base: &str) -> Option<String> {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // A bare `localhost:11434` is not a URL `Url` accepts without a scheme, and
+    // an operator typing one is normal, so the scheme is supplied before parsing.
+    // `reqwest::Url` rather than a `url` crate dependency: this project already
+    // parses hosts through it in web_fetch and link_preview, and a second URL
+    // parser is a second set of opinions about what a host is.
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let url = reqwest::Url::parse(&with_scheme).ok()?;
+    // `host_str` answers None for a non-special scheme, and the userinfo must not
+    // masquerade as a host - `https://user@localhost@evil.tld/` parses its host as
+    // `evil.tld`, which is the answer that keeps the credential safe.
+    url.host_str().map(|h| h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase())
+}
+
 pub fn is_local_provider_endpoint(api_base: &str) -> bool {
-    let b = api_base.trim().to_ascii_lowercase();
-    b.contains("localhost") || b.contains("127.0.0.1") || b.contains("[::1]")
-        || b.contains("0.0.0.0")
-        || b.contains("host.docker.internal")
+    let Some(host) = base_url_host(api_base) else {
+        // No parseable host is NOT local. An endpoint this cannot understand is
+        // the one case where saying "local" would skip a security check, so it
+        // fails closed: the fresh-key requirement stays in force.
+        return false;
+    };
+    LOCAL_HOSTS.contains(&host.as_str())
 }
 
 /// Normalize a user-entered provider base URL:
@@ -2805,5 +2860,63 @@ mod account_provider_tests {
         let md_list = "---\nname: incident\ndescription: Triage outages\ntriggers:\n  - postmortem\n  - timeline\naliases: sla, sev1\n---\n\nSteps.";
         let (_, _, t2, _, _) = parse_skill_markdown(md_list, "fallback");
         assert_eq!(t2, vec!["postmortem", "timeline", "sla", "sev1"]);
+    }
+}
+/// The local-endpoint check, and the lookalike hosts it must refuse.
+///
+/// The substring version of this check let `https://localhost.evil.com/v1`
+/// count as local, and a "local" endpoint is exactly the case where the guard on
+/// a base-URL change does not require a fresh key - so a stored credential could
+/// be repointed at an attacker's host and kept. These tests pin the exact-host
+/// version against that shape.
+#[cfg(test)]
+mod local_host_tests {
+    use super::is_local_provider_endpoint;
+
+    /// A real local endpoint is local.
+    #[test]
+    fn a_real_local_endpoint_is_local() {
+        assert!(is_local_provider_endpoint("http://localhost:11434/v1"));
+        assert!(is_local_provider_endpoint("http://127.0.0.1:8000/v1"));
+        assert!(is_local_provider_endpoint("http://[::1]:1234/v1"));
+        assert!(is_local_provider_endpoint("http://0.0.0.0:9000"));
+        assert!(is_local_provider_endpoint("http://host.docker.internal:8000/v1"));
+        // A bare host, which is how an operator types one.
+        assert!(is_local_provider_endpoint("localhost:11434"));
+    }
+
+    /// The lookalikes are NOT local. Each of these passed the substring check.
+    #[test]
+    fn a_lookalike_host_is_not_local() {
+        for hostile in [
+            "https://localhost.evil.com/v1",
+            "https://notlocalhost.example.com/v1",
+            "https://evil.tld/v1#localhost",
+            "https://127.0.0.1.evil.com/v1",
+            "https://sub.host.docker.internal.evil.com/v1",
+            "https://user@localhost@evil.tld/v1",
+            "https://evil.tld/?x=localhost",
+        ] {
+            assert!(
+                !is_local_provider_endpoint(hostile),
+                "{hostile} must not be treated as a local endpoint - it is how a stored key ends up on an attacker host"
+            );
+        }
+    }
+
+    /// An unparseable endpoint fails CLOSED, which is the only safe direction:
+    /// saying "local" is what skips the fresh-key requirement.
+    #[test]
+    fn an_unparseable_endpoint_is_not_local() {
+        for odd in ["", "   ", "::not a url", "http://", "!!!"] {
+            assert!(!is_local_provider_endpoint(odd), "{odd:?} must not be local");
+        }
+    }
+
+    /// A remote endpoint is plainly remote.
+    #[test]
+    fn a_remote_endpoint_is_not_local() {
+        assert!(!is_local_provider_endpoint("https://api.openai.com/v1"));
+        assert!(!is_local_provider_endpoint("https://api.schizodev.com/v1"));
     }
 }

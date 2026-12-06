@@ -1,4 +1,5 @@
 pub mod config;
+pub mod crash_report;
 pub mod db;
 pub mod accounts;
 pub mod api;

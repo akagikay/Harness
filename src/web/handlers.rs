@@ -4267,25 +4267,61 @@ pub async fn test_provider_connection(
     }
 
     let supplied_key = payload.api_key.trim().to_string();
+    // A stored key may be attached ONLY when the caller is probing the base
+    // that key already belongs to.
+    //
+    // This used to match a stored provider by the CALLER-SUPPLIED `provider_id`
+    // as well as by base, which made the probe a credential-dispatch primitive:
+    // any caller - and a credential-less loopback caller is LocalTrusted, so
+    // "any caller" includes a process with no key at all - could POST
+    // `{api_base: "https://attacker.tld/v1", provider_id: "openai", api_key: ""}`
+    // and the harness would send `Authorization: Bearer <the stored key>` to
+    // attacker.tld. Provider ids are readable by any Viewer, and `GET
+    // /api/providers` deliberately returns no key field, so this was the only
+    // way to obtain one - and it handed it to an attacker's server.
+    //
+    // So the id arm is gone. A stored key is used when, and only when, the base
+    // the caller asked for normalises to the base that key is stored against -
+    // the rule `resolve_models` already follows. A caller probing an unknown host
+    // gets no credential and an honest answer from that host, which is exactly
+    // what probing an unknown host should produce.
     let effective_key = if !supplied_key.is_empty()
         && supplied_key != crate::config::REDACTED_SECRET_MARKER
     {
-        supplied_key
+        supplied_key.clone()
     } else {
         let conf = state.config.read().await;
         conf.custom_providers
             .iter()
             .find(|p| {
-                payload
-                    .provider_id
-                    .as_deref()
-                    .is_some_and(|pid| p.id.eq_ignore_ascii_case(pid.trim()))
-                    || crate::config::normalize_provider_base_url(&p.api_base)
-                        .eq_ignore_ascii_case(&normalized_base)
+                crate::config::normalize_provider_base_url(&p.api_base)
+                    .eq_ignore_ascii_case(&normalized_base)
             })
             .map(|p| p.api_key.clone())
             .unwrap_or_default()
     };
+    // Belt and braces: never dispatch a stored key to a non-local base that no
+    // stored provider owns. If the loop above somehow matched, this refuses; if it
+    // did not, this is a no-op.
+    if supplied_key.is_empty()
+        && !crate::config::is_local_provider_endpoint(&payload.api_base)
+        && !effective_key.is_empty()
+    {
+        let conf = state.config.read().await;
+        let owned = conf.custom_providers.iter().any(|p| {
+            crate::config::normalize_provider_base_url(&p.api_base)
+                .eq_ignore_ascii_case(&normalized_base)
+        });
+        if !owned {
+            return Json(serde_json::json!({
+                "ok": false,
+                "latency_ms": 0,
+                "status_code": 400,
+                "models": [],
+                "hint": "That base is not one of this install's providers. Test it with your own key, or add it as a provider first."
+            }));
+        }
+    }
 
     let pid = payload
         .provider_id

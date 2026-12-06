@@ -2471,11 +2471,46 @@ if !saved_conf.onboarded {
             let user_evt = HarnessEvent::UserMessage {
                 turn_id,
                 content: prompt.to_string(),
-                attachments,
+                attachments: attachments.clone(),
                 timestamp,
             };
             session.history.push(user_evt.clone());
             let _ = session.event_tx.send(user_evt);
+
+            // AND into `llm_messages`, at turn start, not only in the runner.
+            //
+            // This is the fix for "recovery on restart is buggy - the agent doesn't
+            // seem to see the user's message." The prompt used to be pushed here ONLY
+            // as a UI event into `session.history`. The corresponding `ChatMessage::user`
+            // was built later, inside the runner's own `ConversationContext`
+            // (loop_runner.rs, on `self.task`), and reached `session.llm_messages` only
+            // through the mid-turn checkpoint sink - which fires after the FIRST model
+            // round-trip.
+            //
+            // Meanwhile the `status = "running"` row that makes a session count as
+            // interrupted is persisted by the turn-start write, i.e. BEFORE that. So a
+            // restart inside that window - an update-and-relaunch, a hard kill, or a
+            // hanging first call - left message rows with NO user request in them.
+            //
+            // `ensure_session_loaded` hydrates the history (which has the user's event,
+            // UI-only) and the messages (which do not), never converting one into the
+            // other, so the recovery turn was built from a list that lacked the task.
+            // Its synthetic prompt became the only user-role message, and `/continue`
+            // told the model to "re-read the last user request in the conversation above"
+            // - a message that was not there. It then answered something else, or
+            // continued with no task at all.
+            //
+            // This is the same message the runner would have pushed, written at the
+            // source instead, so it is present for the runner AND for a recovery. The
+            // runner's own push is guarded on the same condition; on a resumed session
+            // the context is rebuilt from these rows, so this is the one place the
+            // duplicate has to be avoided rather than the one place it has to be created.
+            if !prompt.trim().is_empty() || !attachments.is_empty() {
+                session.llm_messages.push(ChatMessage::user_with_attachments(
+                    prompt,
+                    attachments,
+                ));
+            }
         }
 
         session.status = "running".to_string();
