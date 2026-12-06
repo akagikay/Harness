@@ -273,7 +273,8 @@ impl UiHarness {
     /// Just capture.
     pub fn capture(&mut self, name: &str) {
         let frame = self.frame();
-        self.painter.paint(&frame);
+        let hints = self.app.paint_hints();
+        self.painter.paint_with_hints(&frame, &hints);
         let index = self.steps;
         self.steps += 1;
         let png = self.dir.join(format!("{index:02}-{name}.png"));

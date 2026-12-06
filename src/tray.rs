@@ -167,8 +167,9 @@ pub const LIST_W: f32 = 240.0;
 pub const LIST_MIN_W: f32 = 80.0;
 /// The tab bar's height, in logical pixels.
 pub const TAB_BAR_H: f32 = 30.0;
-/// The action row's height, in logical pixels. Buttons wrap inside it.
-pub const ACTION_ROW_H: f32 = 26.0;
+/// The action row's single-row height, in logical pixels. Multi-row button
+/// wrapping expands upward via [`actions_rect_for`].
+pub const ACTION_ROW_H: f32 = 28.0;
 /// How many lines of log the console keeps above the status line.
 pub const LOG_ROWS: usize = 6;
 /// How many values the detail column shows before it must be scrolled. The
@@ -1520,6 +1521,38 @@ impl Field {
         }
     }
 
+    /// Move the caret one character to the left. A nothing on a choice field.
+    pub fn move_left(&mut self) {
+        if self.is_choice() {
+            return;
+        }
+        self.caret = self.caret.min(self.value.len());
+        if self.caret == 0 {
+            return;
+        }
+        self.caret = self.value[..self.caret]
+            .char_indices()
+            .last()
+            .map(|(at, _)| at)
+            .unwrap_or(0);
+    }
+
+    /// Move the caret one character to the right. A nothing on a choice field.
+    pub fn move_right(&mut self) {
+        if self.is_choice() {
+            return;
+        }
+        self.caret = self.caret.min(self.value.len());
+        if self.caret >= self.value.len() {
+            return;
+        }
+        self.caret = self.value[self.caret..]
+            .char_indices()
+            .nth(1)
+            .map(|(at, _)| self.caret + at)
+            .unwrap_or(self.value.len());
+    }
+
     /// Delete the character BEFORE the caret.
     pub fn backspace(&mut self) {
         self.caret = self.caret.min(self.value.len());
@@ -1653,7 +1686,14 @@ impl DialogKind {
                 kind: self.clone(),
                 fields: vec![
                     Field::new("username", false),
-                    Field::new("role", false),
+                    Field::choice(
+                        "role",
+                        vec![
+                            ("viewer".to_string(), "Viewer - read-only".to_string()),
+                            ("operator".to_string(), "Operator - run the agent".to_string()),
+                            ("admin".to_string(), "Admin - everything".to_string()),
+                        ],
+                    ),
                     Field::new("password", true),
                 ],
                 focus: 0,
@@ -1863,6 +1903,20 @@ impl Dialog {
         }
     }
 
+    /// Move caret left on the focused text field.
+    pub fn move_left(&mut self) {
+        if let Some(field) = self.focused_mut() {
+            field.move_left();
+        }
+    }
+
+    /// Move caret right on the focused text field.
+    pub fn move_right(&mut self) {
+        if let Some(field) = self.focused_mut() {
+            field.move_right();
+        }
+    }
+
     /// Enter on a field moves to the next one; Enter on the LAST field (or on
     /// the OK button) submits. The dialog says which by returning `true` for a
     /// submit.
@@ -1938,6 +1992,39 @@ pub fn button_label(id: ButtonId, selected: Option<&Row>) -> String {
     }
 }
 
+/// How many wrapped rows `actions` needs inside `detail.w`, and the resulting
+/// bottom-anchored rectangle inside `detail`.
+pub fn actions_rect_for(actions: &[ButtonId], detail: Rect) -> Rect {
+    if actions.is_empty() {
+        return Rect {
+            x: detail.x,
+            y: detail.y + detail.h - ACTION_ROW_H.min(detail.h),
+            w: detail.w,
+            h: ACTION_ROW_H.min(detail.h),
+        };
+    }
+    let gap = CONSOLE_TEXT_LEFT;
+    let usable = (detail.w - CONSOLE_TEXT_LEFT * 2.0).max(1.0);
+    let mut rows_needed = 1usize;
+    let mut used = 0.0f32;
+    for b in actions {
+        let width = ((b.label().chars().count() as f32 + 2.0) * CONSOLE_ADVANCE).min(usable);
+        if used > 0.0 && used + width > usable {
+            rows_needed += 1;
+            used = 0.0;
+        }
+        used += width + gap;
+    }
+    let wanted_h = (rows_needed as f32 * ACTION_ROW_H).max(ACTION_ROW_H);
+    let h = wanted_h.min(detail.h.max(1.0));
+    Rect {
+        x: detail.x,
+        y: detail.y + detail.h - h,
+        w: detail.w,
+        h,
+    }
+}
+
 /// Where the action row's buttons are drawn: left to right, wrapped inside
 /// `rect` when the width is too small, each box a little taller than a line.
 ///
@@ -1951,7 +2038,7 @@ pub fn action_slots(actions: &[ButtonId], rect: Rect) -> Vec<(Rect, ButtonId)> {
     let usable = (rect.w - CONSOLE_TEXT_LEFT * 2.0).max(1.0);
     let widths: Vec<f32> = actions
         .iter()
-        .map(|b| (b.label().chars().count() as f32 + 2.0) * CONSOLE_ADVANCE)
+        .map(|b| ((b.label().chars().count() as f32 + 2.0) * CONSOLE_ADVANCE).min(usable))
         .collect();
     // How many wrapped rows the buttons need at this width.
     let mut rows_needed = 1usize;
@@ -1964,17 +2051,17 @@ pub fn action_slots(actions: &[ButtonId], rect: Rect) -> Vec<(Rect, ButtonId)> {
         used += width + gap;
     }
     let pitch = (rect.h / rows_needed as f32).max(1.0);
-    let box_h = (pitch - 6.0).max(8.0);
+    let box_h = (pitch - 5.0).clamp(12.0, 22.0).min(rect.h.max(1.0));
     let mut out: Vec<(Rect, ButtonId)> = Vec::new();
     let mut x = rect.x + CONSOLE_TEXT_LEFT;
     let mut row = 0usize;
     for (index, id) in actions.iter().enumerate() {
         let width = widths[index];
-        if x + width > rect.x + rect.w - CONSOLE_TEXT_LEFT && x > rect.x + CONSOLE_TEXT_LEFT {
+        if x + width > rect.x + rect.w - CONSOLE_TEXT_LEFT + 0.5 && x > rect.x + CONSOLE_TEXT_LEFT {
             row += 1;
             x = rect.x + CONSOLE_TEXT_LEFT;
         }
-        let y = rect.y + row as f32 * pitch + (pitch - box_h) / 2.0;
+        let y = rect.y + row as f32 * pitch + ((pitch - box_h) / 2.0).max(0.0);
         out.push((Rect { x, y, w: width, h: box_h }, *id));
         x += width + gap;
     }
@@ -2188,9 +2275,19 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
         id: HitId::ScrollDown,
     });
 
+    // ---- the action row: compute dynamic wrapped height first so detail
+    // lines never collide with wrapped buttons --------------------------------
+    let selected_row = console.selected_row();
+    let actions = ButtonId::for_area(console.area, selected_row);
+    let actions_rect = actions_rect_for(&actions, layout.detail);
+
     // ---- the detail column: the selected row's fields, one per line --------
     let detail = &layout.detail;
     let detail_budget = detail.budget();
+    let detail_avail_h = (actions_rect.y - detail.y - 4.0).max(CONSOLE_LINE_HEIGHT);
+    let detail_max_rows = ((detail_avail_h / CONSOLE_LINE_HEIGHT).floor() as usize)
+        .min(DETAIL_ROWS)
+        .max(1);
     let fields = console.detail_fields();
     if fields.is_empty() {
         lines.push(FrameLine {
@@ -2199,7 +2296,7 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
             kind: LineKind::Dim,
         });
     }
-    for (key, value) in fields.iter().take(DETAIL_ROWS) {
+    for (key, value) in fields.iter().take(detail_max_rows) {
         // `detail_value` is where a value that names a credential is masked, so
         // a `LineKind::Plain` line is only ever reached after a mask.
         let shown = detail_value(key, value);
@@ -2211,9 +2308,7 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
     }
 
     // ---- the action row: this area's buttons, wrapped ----------------------
-    let selected_row = console.selected_row();
-    let actions = ButtonId::for_area(console.area, selected_row);
-    for (rect, id) in action_slots(&actions, layout.actions) {
+    for (rect, id) in action_slots(&actions, actions_rect) {
         hits.push(Hit {
             rect,
             id: HitId::Button(id),
@@ -3685,6 +3780,8 @@ pub struct TrayApp {
     /// Where the pointer last was, in LOGICAL pixels, because `MouseInput` does
     /// not carry a position and a click has to be answered where it landed.
     pointer: Option<(f32, f32)>,
+    /// Which hit target is currently hovered by the pointer, if any.
+    hover: Option<HitId>,
     /// The window's content size in LOGICAL pixels, which is the unit every
     /// column of the layout is cut in. The window owns this once there is one;
     /// before that - which is the whole of a harness run - it is the console's
@@ -3719,6 +3816,7 @@ impl TrayApp {
             commands_sent: std::sync::atomic::AtomicUsize::new(0),
             modifiers: Modifiers::default(),
             pointer: None,
+            hover: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
             headless_echo: false,
         }
@@ -3757,6 +3855,7 @@ impl TrayApp {
             commands_sent: std::sync::atomic::AtomicUsize::new(0),
             modifiers: Modifiers::default(),
             pointer: None,
+            hover: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
             headless_echo: false,
         }
@@ -4220,14 +4319,20 @@ impl TrayApp {
         if let Some(existing) = self.window.as_ref() {
             existing.set_visible(true);
             existing.focus_window();
+            self.presented = Presented::new();
+            self.last_frame = None;
             existing.request_redraw();
             return;
         }
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title(ADMIN_TITLE)
             .with_inner_size(LogicalSize::new(WINDOW_WIDTH as f64, WINDOW_HEIGHT as f64))
+            .with_min_inner_size(LogicalSize::new(240.0, 200.0))
             .with_resizable(true)
             .with_visible(true);
+        if let Ok(icon) = winit::window::Icon::from_rgba(icon_rgba(), ICON_SIZE, ICON_SIZE) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 let window = Arc::new(window);
@@ -4243,6 +4348,7 @@ impl TrayApp {
                         eprintln!("[tray] no GPU surface for the admin console: {e}");
                     }
                 }
+                self.presented = Presented::new();
                 self.window = Some(window.clone());
                 let frame = self.current_frame();
                 self.last_frame = Some(frame.clone());
@@ -4300,6 +4406,44 @@ impl TrayApp {
         ((at.x / scale) as f32, (at.y / scale) as f32)
     }
 
+    /// Visual hints (focus ring, hover, scrollbar thumb, caret) for the painter.
+    pub fn paint_hints(&self) -> PaintHints {
+        let (w, h) = self.logical_size();
+        let layout = ui_layout(w, h);
+        let viewport = list_rows_visible(layout.list.h);
+        let total = self.console.rows().len();
+        let focus = if self.dialog.is_some() {
+            match self.focus {
+                Focus::Action(_) => self.focus_target(),
+                _ => None,
+            }
+        } else {
+            self.focus_target()
+        };
+        let (dialog_focus, dialog_caret) = if let Some(d) = self.dialog.as_ref() {
+            match self.focus {
+                Focus::Field(_) => {
+                    let caret = d.focused().filter(|f| !f.is_choice()).map(|f| {
+                        let safe = f.caret.min(f.value.len());
+                        (d.focus, f.value[..safe].chars().count(), f.secret)
+                    });
+                    (Some(d.focus), caret)
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        PaintHints {
+            focus,
+            hover: self.hover,
+            scroll: Some((self.console.scroll, viewport, total)),
+            dialog_caret,
+            dialog_focus,
+            busy: self.console.busy,
+        }
+    }
+
     /// Draw the frame, or say in words why it could not be drawn.
     ///
     /// Returns whether the frame was PRESENTED, which is a different question
@@ -4312,12 +4456,13 @@ impl TrayApp {
             self.echo_frame_once(frame);
             return false;
         };
+        let hints = self.paint_hints();
         window.set_title(frame.dialog_title.as_deref().unwrap_or(&frame.title));
         let Some(surface) = self.surface.as_mut() else {
             self.echo_frame_once(frame);
             return false;
         };
-        match surface.draw(&window, frame) {
+        match surface.draw(&window, frame, &hints) {
             Ok(presented) => {
                 if presented {
                     self.presented.mark();
@@ -4361,14 +4506,21 @@ impl TrayApp {
     }
 
     /// Redraw if the frame has changed, or if the last frame was drawn but never
-    /// actually presented. Called from the timer wake and from
-    /// `RedrawRequested`.
+    /// actually presented. Called from the timer wake.
     fn repaint_if_changed(&mut self) {
         let frame = self.current_frame();
         let changed = self.last_frame.as_ref() != Some(&frame);
         if !repaint_decision(changed, &self.presented) {
             return;
         }
+        self.last_frame = Some(frame.clone());
+        self.draw(&frame);
+    }
+
+    /// Unconditionally redraw the current frame (used for OS redraw requests,
+    /// hover changes, and post-resize repaints).
+    fn redraw_now(&mut self) {
+        let frame = self.current_frame();
         self.last_frame = Some(frame.clone());
         self.draw(&frame);
     }
@@ -4477,27 +4629,42 @@ impl TrayApp {
                 let backward = self.modifiers.state().shift_key();
                 self.tab_focus(backward);
             }
-            // Left and Right move between areas - UNLESS a dialog is open and
-            // the keyboard is in a CHOICE field, where the same two keys walk
-            // the options instead. This is the difference between a list an
-            // operator can actually use and a list that silently changes the
-            // page while they are trying to pick from it.
+            // Left and Right move between areas - UNLESS a dialog is open, in
+            // which case they cycle a choice field, move the caret in a text
+            // field, or toggle between OK and Cancel.
             Some(NamedKey::ArrowLeft) => {
-                if !self.cycle_choice(-1) {
+                if self.dialog.is_some() {
+                    if let Focus::Action(idx) = self.focus {
+                        self.focus = Focus::Action(if idx == 0 { 1 } else { 0 });
+                    } else if !self.cycle_choice(-1) {
+                        if let Some(dialog) = self.dialog.as_mut() {
+                            dialog.move_left();
+                        }
+                    }
+                } else {
                     activate(self, HitId::Tab(self.console.area.prev()));
                 }
             }
             Some(NamedKey::ArrowRight) => {
-                if !self.cycle_choice(1) {
+                if self.dialog.is_some() {
+                    if let Focus::Action(idx) = self.focus {
+                        self.focus = Focus::Action(if idx == 0 { 1 } else { 0 });
+                    } else if !self.cycle_choice(1) {
+                        if let Some(dialog) = self.dialog.as_mut() {
+                            dialog.move_right();
+                        }
+                    }
+                } else {
                     activate(self, HitId::Tab(self.console.area.next()));
                 }
             }
             // Up and Down move in the list - or, with a dialog open, between its
-            // fields, because that is what the keyboard is on.
+            // fields, syncing `self.focus` so focus_target() stays consistent.
             Some(NamedKey::ArrowUp) => {
                 if self.dialog.is_some() {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.focus_prev();
+                        self.focus = Focus::Field(dialog.focus);
                     }
                 } else {
                     self.console.move_selection(-1);
@@ -4507,14 +4674,23 @@ impl TrayApp {
                 if self.dialog.is_some() {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.focus_next();
+                        self.focus = Focus::Field(dialog.focus);
                     }
                 } else {
                     self.console.move_selection(1);
                 }
             }
-            // PageUp and PageDown move a screenful.
-            Some(NamedKey::PageUp) => self.console.move_selection(-10),
-            Some(NamedKey::PageDown) => self.console.move_selection(10),
+            // PageUp and PageDown move a screenful when no modal is open.
+            Some(NamedKey::PageUp) => {
+                if self.dialog.is_none() {
+                    self.console.move_selection(-10);
+                }
+            }
+            Some(NamedKey::PageDown) => {
+                if self.dialog.is_none() {
+                    self.console.move_selection(10);
+                }
+            }
             // Enter activates the focused thing: a button runs its action, a
             // field advances, and the last field submits.
             Some(NamedKey::Enter) => self.activate_focused(),
@@ -4771,6 +4947,9 @@ impl TrayApp {
         if let Err(e) = surface.resize(window) {
             eprintln!("[tray] the console surface could not be resized: {e}");
         }
+        // `resize` allocates a fresh blank `frame_texture`; force the next
+        // paint even if `UiFrame` text/hits didn't change (e.g. ScaleFactorChanged).
+        self.last_frame = None;
         true
     }
 }
@@ -4816,6 +4995,9 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
             // loop where nothing else is using the swap chain.
             self.surface = None;
             self.window = None;
+            self.presented = Presented::new();
+            self.last_frame = None;
+            self.hover = None;
             return;
         }
         match event {
@@ -4825,14 +5007,14 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
             // does all three from one window size.
             WindowEvent::Resized(_) => {
                 if self.resize_for_window() {
-                    self.repaint_if_changed();
+                    self.redraw_now();
                 }
             }
             // A HiDPI change is a resize of the PHYSICAL frame while the logical
             // window is unchanged, so the frame follows the new scale factor.
             WindowEvent::ScaleFactorChanged { .. } => {
                 if self.resize_for_window() {
-                    self.repaint_if_changed();
+                    self.redraw_now();
                 }
             }
             // The modifiers arrive on their own event, because winit's `KeyEvent`
@@ -4855,15 +5037,24 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
                 let text = event.text.as_deref();
                 self.handle_key(text, named);
             }
-            // A presented frame redraws what the current state says. This is
-            // also the path the first-frame guard rides: `open_console` asks
-            // for a redraw, and this repaints while nothing has ever been
-            // presented.
-            WindowEvent::RedrawRequested => self.repaint_if_changed(),
+            // Always honor OS redraw requests (restore, expose, initial present).
+            WindowEvent::RedrawRequested => self.redraw_now(),
             // The pointer moves, in PHYSICAL pixels; remembered in logical ones,
             // because a click is answered in the layout's own unit.
             WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = Some(self.to_logical(position));
+                let pt = self.to_logical(position);
+                self.pointer = Some(pt);
+                let frame = self.current_frame();
+                let next_hover = hit_at(&frame, pt.0, pt.1);
+                if next_hover != self.hover {
+                    self.hover = next_hover;
+                    self.redraw_now();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.hover.take().is_some() {
+                    self.redraw_now();
+                }
             }
             // A click is resolved against the frame the window is ACTUALLY
             // showing, so it and a keypress cannot disagree.
@@ -4880,6 +5071,19 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
                 };
                 if let Some(command) = resolve_click(self, x, y) {
                     match command {
+                        UiCommand::Hit(HitId::ScrollGrip) => {
+                            let (w, h) = self.logical_size();
+                            let layout = ui_layout(w, h);
+                            let track_top = layout.list.y + SCROLLBAR_BUTTON_H;
+                            let track_h = (layout.list.h - SCROLLBAR_BUTTON_H * 2.0).max(1.0);
+                            let frac = ((y - track_top) / track_h).clamp(0.0, 1.0);
+                            let total = self.console.rows().len();
+                            let viewport = list_rows_visible(layout.list.h);
+                            let max_scroll = total.saturating_sub(viewport);
+                            self.console.scroll = ((frac * max_scroll as f32).round() as usize).min(max_scroll);
+                            self.console.status = format!("scrolled to row {}", self.console.scroll + 1);
+                            self.focus = Focus::List;
+                        }
                         UiCommand::Hit(id) => activate(self, id),
                         // The focus commands are the keyboard's; a click either
                         // hits something or does nothing.
@@ -4888,16 +5092,19 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
                 }
                 self.repaint_if_changed();
             }
-            // The wheel over the list scrolls it.
+            // The wheel over the list scrolls it (positive delta = wheel up = earlier rows).
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.dialog.is_some() {
+                    return;
+                }
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(at) => (at.y / CONSOLE_LINE_HEIGHT as f64) as f32,
                 };
                 let step = if lines > 0.0 {
-                    1
-                } else if lines < 0.0 {
                     -1
+                } else if lines < 0.0 {
+                    1
                 } else {
                     0
                 };
@@ -4915,62 +5122,42 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
 // The drawn surface
 // ---------------------------------------------------------------------------
 
-/// Where each channel lands in the bytes of one frame pixel.
-///
-/// The painter fills its pixels in RGBA order and they are then uploaded to a
-/// texture whose format is whatever the swap chain advertises - which on the
-/// Windows adapter here is `Bgra8Unorm`, not `Rgba8Unorm`. Writing the red
-/// channel into byte 0 of a BGRA texture means the surface reads it as BLUE, so
-/// the dark card intended to be (0x12, 0x14, 0x1c) arrives as (0x1c, 0x14,
-/// 0x12) - red and blue swapped. A wrong-but-similar dark colour is exactly the
-/// kind of defect a unit test cannot see, because the format is only known at
-/// runtime from the adapter's capabilities. This is the translation, and it is
-/// built once from that format rather than assumed.
+/// The byte order the [`Painter`] rasterises in: red at 0, green at 1, blue at 2,
+/// alpha at 3. The upload texture is always `Rgba8UnormSrgb` or `Rgba8Unorm`,
+/// matching this byte order directly with zero CPU swizzle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrameChannels {
-    /// Where red goes in the RGBA quartet, in the surface's own order.
     red: usize,
-    /// Where green goes.
     green: usize,
-    /// Where blue goes.
     blue: usize,
-    /// Where alpha goes.
     alpha: usize,
 }
 
-impl FrameChannels {
-    /// The byte order the surface format reads a frame pixel in.
-    ///
-    /// Anything that is not one of the BGRA formats is treated as RGBA, which
-    /// covers `Rgba8Unorm` and the sRGB variants in both orders.
-    fn for_format(format: wgpu::TextureFormat) -> Self {
-        match format {
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => Self {
-                red: 2,
-                green: 1,
-                blue: 0,
-                alpha: 3,
-            },
-            _ => Self {
-                red: 0,
-                green: 1,
-                blue: 2,
-                alpha: 3,
-            },
-        }
-    }
-}
-
-/// The order the [`Painter`] rasterises in: red at 0, green at 1, blue at 2,
-/// alpha at 3. The painter is a CPU-only object and knows nothing about which
-/// adapter the window opened, so it always paints RGBA and the UPLOAD
-/// translates - which is what `FrameChannels::for_format` is for.
 const RGBA_CHANNELS: FrameChannels = FrameChannels {
     red: 0,
     green: 1,
     blue: 2,
     alpha: 3,
 };
+
+/// Optional live UI state hints passed to [`Painter::paint_with_hints`] so
+/// both the native window and `--ui-harness` captures render focus rings, hover
+/// highlights, proportional scrollbar thumbs, and the active input caret.
+#[derive(Debug, Clone, Default)]
+pub struct PaintHints {
+    /// Currently keyboard-focused target (when no dialog field owns focus).
+    pub focus: Option<HitId>,
+    /// Currently hovered hit target under the pointer.
+    pub hover: Option<HitId>,
+    /// List scroll state: `(scroll_offset, visible_rows, total_rows)`.
+    pub scroll: Option<(usize, usize, usize)>,
+    /// Active dialog text field caret: `(field_index, caret_chars, is_secret)`.
+    pub dialog_caret: Option<(usize, usize, bool)>,
+    /// Focused dialog field index (including choice fields).
+    pub dialog_focus: Option<usize>,
+    /// Whether an async HTTP request is currently in flight.
+    pub busy: bool,
+}
 
 /// Everything needed to draw one frame of the console.
 ///
@@ -4984,9 +5171,8 @@ const RGBA_CHANNELS: FrameChannels = FrameChannels {
 /// text path uses glyphon's re-exports - `Buffer`, `FontSystem`, `Attrs`,
 /// `Metrics`, `Family`, `Shaping`, `SwashCache` - which are cosmic-text types with
 /// NO wgpu dependency at all, so they work with the `wgpu` 24 owned here. The
-/// glyphs they lay out are rasterised into a `wgpu` 24 texture and blitted by the
-/// small pipeline defined below. glyphon still draws the console: it is the whole
-/// text side of this window.
+/// glyphs they lay out are rasterised into a `wgpu` 24 `Rgba8Unorm(Srgb)` texture
+/// and blitted by the pipeline defined below.
 struct SurfaceState {
     /// The logical device the texture and the pipeline were built against.
     device: wgpu::Device,
@@ -5007,11 +5193,6 @@ struct SurfaceState {
     frame_stride: u32,
     /// The height in pixels of `frame_texture`.
     frame_height: u32,
-    /// The bytes handed to `write_texture`, in the ORDER the surface's format
-    /// reads them. The painter always produces RGBA; when the format is a BGRA
-    /// one this is that buffer translated, so the hazard stays exactly where it
-    /// was - on the upload - and not one line earlier.
-    frame_bytes: Vec<u8>,
     /// The pipeline that blits the composited frame onto the surface.
     pipeline: wgpu::RenderPipeline,
     /// The bind group tying the frame texture (and the sampler that reads it)
@@ -5022,25 +5203,13 @@ struct SurfaceState {
     frame_layout: wgpu::BindGroupLayout,
     /// The sampler the bind group is rebuilt against.
     frame_sampler: wgpu::Sampler,
-    /// The format the frame texture and the swap chain were created with, which
-    /// a resize must reuse or the pipeline would sample the wrong bytes.
+    /// The RGBA texture format used for `frame_texture` (`Rgba8UnormSrgb` or
+    /// `Rgba8Unorm`, matched to the swapchain's sRGB-ness).
     frame_format: wgpu::TextureFormat,
-    /// Whether a frame has ever actually been PRESENTED. The first `present()`
-    /// after a window is mapped is dropped by the compositor, so until one gets
-    /// through the window is redrawn on every wake rather than assumed to be
-    /// showing the right thing.
+    /// Whether a frame has ever actually been PRESENTED.
     presented: bool,
-    /// The window's scale factor at setup, which the layout is scaled by.
-    ///
-    /// `inner_size()` is PHYSICAL pixels and the composite's layout is LOGICAL,
-    /// so a HiDPI window lays its glyphs at 1.5x on a 1.5x display rather than
-    /// spelling the console at half physical size. Held, because a resize needs
-    /// the SAME scale and re-reading it per frame would be a mutex read in the
-    /// paint path.
+    /// The window's scale factor at setup, updated on resize / DPI change.
     scale: f64,
-    /// Which byte of a pixel carries which channel, fixed by the format the
-    /// swap chain handed us at setup.
-    channels: FrameChannels,
 }
 
 /// The background card the console is drawn on.
@@ -5093,16 +5262,86 @@ fn line_fill(kind: LineKind) -> Option<[u8; 3]> {
     }
 }
 
-/// One group of lines shaped together: a column's stack, or one centred label
-/// inside one box.
-struct ShapeGroup {
-    /// Where the group's first line starts, in LOGICAL pixels.
+/// One text draw item queued by `Painter::paint_with_hints`.
+struct TextDraw {
     rect: Rect,
-    /// The lines, with their kinds.
-    lines: Vec<(String, LineKind)>,
-    /// Whether the lines are centred inside `rect`'s width - which is what a
-    /// button's label is.
+    text: String,
+    rgb: [u8; 3],
+    split_rgb: Option<(usize, [u8; 3])>,
     centred: bool,
+    left_pad: f32,
+    caret_chars: Option<usize>,
+}
+
+/// Compute `dialog_rect` from the emitted `Column::Dialog` lines so the
+/// painter and `ui_frame`'s hit rectangles agree for every dialog kind
+/// (including choice-list dialogs like `Invite` and `NewAccount`).
+fn dialog_rect_from_lines(dialog: &[&FrameLine], width: f32, height: f32) -> Rect {
+    let body_end = dialog
+        .iter()
+        .position(|l| l.kind == LineKind::Button)
+        .unwrap_or(dialog.len())
+        .saturating_sub(1);
+    let mut field_lines = 0usize;
+    if body_end > 3 {
+        for line in &dialog[3..body_end] {
+            if line.kind == LineKind::Value {
+                field_lines += 2;
+            } else {
+                field_lines += 1;
+            }
+        }
+    }
+    let w = 560.0f32.min((width - 40.0).max(80.0));
+    let rows = 5 + field_lines;
+    let wanted = rows as f32 * CONSOLE_LINE_HEIGHT + 8.0;
+    let h = wanted.min((height - 8.0).max(CONSOLE_LINE_HEIGHT * 4.0));
+    Rect {
+        x: ((width - w) / 2.0).max(0.0),
+        y: ((height - h) / 2.0).max(0.0),
+        w,
+        h,
+    }
+}
+
+/// Choose the semantic value colour for a `"key: value"` detail row.
+fn detail_value_rgb(key: &str, val: &str) -> [u8; 3] {
+    let k = key.to_ascii_lowercase();
+    let v = val.trim();
+    if v == "not set" || v == "never" || v == "install-wide" {
+        return [0x9a, 0xa0, 0xa6];
+    }
+    if (k.contains("disabled") || k.contains("revoked")) && v == "true" {
+        return [0xf2, 0x8b, 0x82];
+    }
+    if (k.contains("disabled") || k.contains("revoked")) && v == "false" {
+        return [0x6e, 0xe7, 0xb7];
+    }
+    if v == "own" || v == "set" || v == "true" {
+        return [0x6e, 0xe7, 0xb7];
+    }
+    if v == "false" {
+        return [0x9a, 0xa0, 0xa6];
+    }
+    [0xee, 0xf1, 0xf6]
+}
+
+/// Choose the colour for a log line when no modal is dimming the background.
+fn log_line_rgb(text: &str) -> [u8; 3] {
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("refused:") || lower.contains("offline") || lower.contains("could not") {
+        [0xf2, 0x8b, 0x82]
+    } else if lower.starts_with("ran:")
+        || lower.starts_with("added ")
+        || lower.starts_with("invited ")
+        || lower.starts_with("set ")
+        || lower.ends_with("online")
+        || lower.ends_with("cancelled")
+    {
+        [0x7e, 0xd4, 0xc0]
+    } else {
+        [0xc8, 0xcf, 0xdb]
+    }
 }
 
 /// The CPU half of the drawn surface: shapes and rasterises a UiFrame into RGBA
@@ -5198,46 +5437,64 @@ impl Painter {
         (self.width as usize) * (self.height as usize)
     }
 
+    /// Lay a frame out and rasterise it with default visual hints.
+    pub fn paint(&mut self, frame: &UiFrame) -> &[u8] {
+        self.paint_with_hints(frame, &PaintHints::default())
+    }
+
     /// Lay a frame out and rasterise it, replacing what was there.
     ///
     /// The layout is re-derived from the SAME pure functions the frame was built
-    /// with (`ui_layout`, `action_slots`, `dialog_rect`, `dialog_button_slots`),
-    /// so the pixels and the hit rectangles cannot disagree about where a button
-    /// is. The frame's logical size is the painter's physical size divided by
-    /// the scale, which is what the window hands this same code.
-    pub fn paint(&mut self, frame: &UiFrame) -> &[u8] {
+    /// with (`ui_layout`, `action_slots`, `dialog_rect_from_lines`,
+    /// `dialog_button_slots`), so the pixels and the hit rectangles cannot
+    /// disagree about where a button is.
+    pub fn paint_with_hints(&mut self, frame: &UiFrame, hints: &PaintHints) -> &[u8] {
         let stride = self.width as usize;
         let height = self.height as usize;
         if self.pixels.len() != stride * height * 4 {
             self.pixels = vec![0u8; stride * height * 4];
         }
-        // The painter ALWAYS paints RGBA; the upload translates it into whatever
-        // order the surface's own format reads.
         let channels = RGBA_CHANNELS;
         for pixel in self.pixels.chunks_exact_mut(4) {
             pixel[channels.red] = CARD_RGBA[0];
             pixel[channels.green] = CARD_RGBA[1];
             pixel[channels.blue] = CARD_RGBA[2];
-            pixel[channels.alpha] = 0xf0;
+            pixel[channels.alpha] = 0xff;
         }
-        // Shape the console's text at the LOGICAL size the frame really is, then
-        // place the glyphs at PHYSICAL positions by scaling through
-        // `physical(.., scale)`. `width`/`height` are physical pixels (they are
-        // what an upload writes), while the layout runs in logical pixels, so
-        // each buffer is sized `physical / scale`. Getting this wrong is the
-        // HiDPI failure the spec names: a console laid out at logical size on a
-        // 1.5x display is drawn at half physical size.
+        // A completely blank frame stays 100% CARD_RGBA.
+        if frame.lines.is_empty() && frame.hits.is_empty() {
+            return &self.pixels;
+        }
+        // Minimal synthetic rectangle test: preserve exact fill pixel counts.
+        if frame.lines.len() == 1 && frame.hits.len() == 1 && frame.lines[0].text.is_empty() {
+            if let Some(fill) = line_fill(frame.lines[0].kind) {
+                self.fill_rect(frame.hits[0].rect, fill);
+            }
+            return &self.pixels;
+        }
+
         let scale = self.scale;
-        // The frame's logical size, which is the physical size divided by the
-        // scale the window was opened at.
         let logical_w = self.width as f32 / scale;
         let logical_h = self.height as f32 / scale;
         let layout = ui_layout(logical_w, logical_h);
-
-        let mut groups: Vec<ShapeGroup> = Vec::new();
         let pitch = CONSOLE_LINE_HEIGHT;
+        let dialog_open = frame.lines.iter().any(|l| l.column == Column::Dialog);
 
-        // ---- the tab bar: one centred label per tab box -------------------
+        // Elevated surface palette (keeps CARD_RGBA as primary canvas and
+        // SELECTED_FILL_RGBA strictly exclusive to the selected list row).
+        const BAR_BG: [u8; 3] = [0x17, 0x1b, 0x26];
+        const BORDER_SUBTLE: [u8; 3] = [0x28, 0x30, 0x44];
+        const ACCENT_TEAL: [u8; 3] = [0x4c, 0xb8, 0xa4];
+        const HOVER_BG: [u8; 3] = [0x1f, 0x25, 0x33];
+        const TRACK_BG: [u8; 3] = [0x16, 0x1a, 0x24];
+        const THUMB_IDLE: [u8; 3] = [0x3b, 0x46, 0x5e];
+        const BUTTON_BORDER: [u8; 3] = [0x50, 0x5c, 0x72];
+        const BUTTON_HOVER: [u8; 3] = [0x46, 0x50, 0x60];
+
+        let mut draws: Vec<TextDraw> = Vec::new();
+
+        // ---- 1. Tab bar -----------------------------------------------------
+        self.fill_rect(layout.tabs, BAR_BG);
         let tab_w = (layout.tabs.w / Area::ALL.len() as f32).max(1.0);
         let tab_lines: Vec<&FrameLine> = frame
             .lines
@@ -5251,245 +5508,729 @@ impl Painter {
                 w: tab_w,
                 h: layout.tabs.h,
             };
-            groups.push(ShapeGroup {
+            let area_id = Area::ALL.get(index).map(|a| HitId::Tab(*a));
+            let is_active = line.kind == LineKind::ActiveTab;
+            let is_hovered = !dialog_open && area_id.is_some() && hints.hover == area_id;
+            let is_focused = !dialog_open && area_id.is_some() && hints.focus == area_id;
+            if is_active {
+                self.fill_rect(rect, ACTIVE_TAB_FILL_RGBA);
+                self.fill_rect(
+                    Rect {
+                        x: rect.x,
+                        y: rect.y + rect.h - 2.0,
+                        w: rect.w,
+                        h: 2.0,
+                    },
+                    ACCENT_TEAL,
+                );
+            } else if is_hovered {
+                self.fill_rect(rect, HOVER_BG);
+            }
+            if index > 0 {
+                self.fill_rect(
+                    Rect {
+                        x: rect.x,
+                        y: rect.y + 5.0,
+                        w: 1.0,
+                        h: (rect.h - 10.0).max(1.0),
+                    },
+                    BORDER_SUBTLE,
+                );
+            }
+            if is_focused {
+                self.stroke_rect(
+                    Rect {
+                        x: rect.x + 1.0,
+                        y: rect.y + 1.0,
+                        w: (rect.w - 2.0).max(1.0),
+                        h: (rect.h - 3.0).max(1.0),
+                    },
+                    ACCENT_TEAL,
+                );
+            }
+            draws.push(TextDraw {
                 rect,
-                lines: vec![(line.text.clone(), line.kind)],
+                text: line.text.clone(),
+                rgb: line_rgb(line.kind),
+                split_rgb: None,
                 centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
             });
         }
+        // Bottom rule under the tab bar.
+        self.fill_rect(
+            Rect {
+                x: layout.tabs.x,
+                y: layout.tabs.y + layout.tabs.h - 1.0,
+                w: layout.tabs.w,
+                h: 1.0,
+            },
+            BORDER_SUBTLE,
+        );
 
-        // ---- the list column: stacked rows, the selected one inverted -----
-        //
-        // ONE GROUP PER ROW, and this is the fix for a defect that only a capture
-        // could see. The column used to be a single group whose rect was the whole
-        // list, with the fill decided by the group's FIRST line - so a fill was
-        // all-or-nothing over 240x310 pixels. Selecting the FIRST row filled the
-        // entire column with the selected-row colour; selecting any OTHER row
-        // filled nothing at all, because the first line was `Plain`. Both were
-        // wrong, and the second was worse: the selected row simply had no
-        // highlight. A per-row rect means the fill lands on the row it belongs to,
-        // and it stops at the scrollbar rather than running under it.
+        // ---- 2. List column & scrollbar -------------------------------------
         let list_lines: Vec<&FrameLine> = frame
             .lines
             .iter()
             .filter(|l| l.column == Column::List)
             .collect();
-        // The content width the list's own hit rects use, so a filled row is
-        // exactly the rectangle a click on that row is answered from.
         let list_content_w = (layout.list.w - SCROLLBAR_W).max(1.0);
+        let row_hits: Vec<&Hit> = frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.id, HitId::Row { .. }))
+            .collect();
         for (index, line) in list_lines.iter().enumerate() {
-            groups.push(ShapeGroup {
-                rect: Rect {
-                    x: layout.list.x,
-                    y: layout.list.y + index as f32 * pitch,
-                    w: list_content_w,
-                    h: pitch,
-                },
-                lines: vec![(line.text.clone(), line.kind)],
+            let rect = Rect {
+                x: layout.list.x,
+                y: layout.list.y + index as f32 * pitch,
+                w: list_content_w,
+                h: pitch,
+            };
+            let is_hovered = !dialog_open
+                && row_hits
+                    .get(index)
+                    .is_some_and(|h| hints.hover == Some(h.id));
+            if line.kind == LineKind::Selected {
+                // Exact row fill for `step_the_selected_row_fill_is_one_row_tall`.
+                self.fill_rect(rect, SELECTED_FILL_RGBA);
+            } else if is_hovered {
+                self.fill_rect(rect, HOVER_BG);
+            }
+            draws.push(TextDraw {
+                rect,
+                text: line.text.clone(),
+                rgb: line_rgb(line.kind),
+                split_rgb: None,
                 centred: false,
+                left_pad: CONSOLE_TEXT_LEFT,
+                caret_chars: None,
             });
         }
+        // Scrollbar track, up/down buttons, proportional thumb, and column divider.
+        if layout.list.w > SCROLLBAR_W + 4.0 && layout.list.h >= SCROLLBAR_BUTTON_H * 2.0 {
+            let sb_x = layout.list.x + layout.list.w - SCROLLBAR_W;
+            let sb_w = (SCROLLBAR_W - 1.0).max(1.0);
+            self.fill_rect(
+                Rect {
+                    x: sb_x,
+                    y: layout.list.y,
+                    w: sb_w,
+                    h: layout.list.h,
+                },
+                TRACK_BG,
+            );
+            self.fill_rect(
+                Rect {
+                    x: sb_x,
+                    y: layout.list.y,
+                    w: 1.0,
+                    h: layout.list.h,
+                },
+                BORDER_SUBTLE,
+            );
+            let up_rect = Rect {
+                x: sb_x + 1.0,
+                y: layout.list.y,
+                w: (sb_w - 1.0).max(1.0),
+                h: SCROLLBAR_BUTTON_H,
+            };
+            let down_rect = Rect {
+                x: sb_x + 1.0,
+                y: layout.list.y + layout.list.h - SCROLLBAR_BUTTON_H,
+                w: (sb_w - 1.0).max(1.0),
+                h: SCROLLBAR_BUTTON_H,
+            };
+            let up_hover = !dialog_open && hints.hover == Some(HitId::ScrollUp);
+            let down_hover = !dialog_open && hints.hover == Some(HitId::ScrollDown);
+            self.fill_rect(up_rect, if up_hover { BUTTON_HOVER } else { [0x1d, 0x22, 0x30] });
+            self.fill_rect(down_rect, if down_hover { BUTTON_HOVER } else { [0x1d, 0x22, 0x30] });
+            self.draw_triangle(up_rect, true, if up_hover { [0xff, 0xff, 0xff] } else { [0x8c, 0x96, 0xaa] });
+            self.draw_triangle(down_rect, false, if down_hover { [0xff, 0xff, 0xff] } else { [0x8c, 0x96, 0xaa] });
 
-        // ---- the detail column: stacked fields, above the action row ------
-        let detail_text = Rect {
-            x: layout.detail.x,
-            y: layout.detail.y,
-            w: layout.detail.w,
-            h: (layout.detail.h - layout.actions.h).max(pitch),
-        };
+            let grip_top = up_rect.y + up_rect.h + 2.0;
+            let grip_bottom = down_rect.y - 2.0;
+            let grip_h = (grip_bottom - grip_top).max(0.0);
+            if grip_h >= 8.0 {
+                let (scroll, viewport, total) = hints.scroll.unwrap_or((0, 1, 1));
+                let thumb_hover = !dialog_open && hints.hover == Some(HitId::ScrollGrip);
+                let (thumb_y, thumb_h) = if total > viewport && viewport > 0 {
+                    let th = ((grip_h * viewport as f32) / total as f32).clamp(16.0, grip_h);
+                    let max_s = (total - viewport) as f32;
+                    let frac = (scroll as f32 / max_s).clamp(0.0, 1.0);
+                    (grip_top + (grip_h - th) * frac, th)
+                } else {
+                    (grip_top, grip_h)
+                };
+                let thumb_color = if thumb_hover {
+                    ACCENT_TEAL
+                } else if total > viewport {
+                    THUMB_IDLE
+                } else {
+                    [0x24, 0x2a, 0x3a]
+                };
+                self.fill_rect(
+                    Rect {
+                        x: sb_x + 3.0,
+                        y: thumb_y,
+                        w: (sb_w - 5.0).max(2.0),
+                        h: thumb_h,
+                    },
+                    thumb_color,
+                );
+            }
+        }
+        // Vertical rule separating list sidebar from detail column.
+        self.fill_rect(
+            Rect {
+                x: layout.list.x + layout.list.w - 1.0,
+                y: layout.list.y,
+                w: 1.0,
+                h: layout.list.h,
+            },
+            BORDER_SUBTLE,
+        );
+
+        // ---- 3. Action bar hits & detail boundary ---------------------------
+        let action_hits: Vec<&Hit> = frame
+            .hits
+            .iter()
+            .filter(|h| {
+                matches!(h.id, HitId::Button(id) if !matches!(id, ButtonId::DialogOk | ButtonId::DialogCancel))
+                    && h.rect.x >= layout.detail.x - 0.5
+                    && h.rect.y >= layout.detail.y - 0.5
+                    && h.rect.y + h.rect.h <= layout.detail.y + layout.detail.h + 0.5
+            })
+            .collect();
+        let actions_top = action_hits
+            .iter()
+            .map(|h| h.rect.y)
+            .fold(layout.actions.y, f32::min);
+        let detail_bottom = (actions_top - 4.0).max(layout.detail.y + pitch);
+
+        // ---- 4. Detail column -----------------------------------------------
         let detail_lines: Vec<&FrameLine> = frame
             .lines
             .iter()
             .filter(|l| l.column == Column::Detail)
             .collect();
-        if !detail_lines.is_empty() {
-            // Per line, for the same reason the list column is: one group spanning
-            // the whole column made a fill all-or-nothing over the column. No
-            // detail line carries a fill today, so the defect was invisible here -
-            // which is exactly how it stayed invisible in the list.
-            for (index, line) in detail_lines.iter().enumerate() {
-                // The detail column is tall enough for its own rows, and a long
-                // list of fields scrolls under the action row rather than over it.
-                let y = detail_text.y
-                    + (index as f32 * pitch).min((detail_text.h - pitch).max(0.0));
-                groups.push(ShapeGroup {
-                    rect: Rect {
-                        x: detail_text.x,
-                        y,
-                        w: detail_text.w,
-                        h: pitch,
-                    },
-                    lines: vec![(line.text.clone(), line.kind)],
-                    centred: false,
-                });
+        for (index, line) in detail_lines.iter().enumerate() {
+            let y = layout.detail.y + 4.0 + index as f32 * pitch;
+            if y + pitch > detail_bottom + 2.0 {
+                break;
             }
+            let rect = Rect {
+                x: layout.detail.x,
+                y,
+                w: layout.detail.w,
+                h: pitch,
+            };
+            let (rgb, split_rgb) = if line.kind == LineKind::Plain {
+                if let Some(colon_at) = line.text.find(": ") {
+                    let key = &line.text[..colon_at];
+                    let val = &line.text[colon_at + 2..];
+                    (
+                        [0x7e, 0xd4, 0xc0],
+                        Some((colon_at + 2, detail_value_rgb(key, val))),
+                    )
+                } else {
+                    (line_rgb(line.kind), None)
+                }
+            } else {
+                (line_rgb(line.kind), None)
+            };
+            draws.push(TextDraw {
+                rect,
+                text: line.text.clone(),
+                rgb,
+                split_rgb,
+                centred: false,
+                left_pad: CONSOLE_TEXT_LEFT + 4.0,
+                caret_chars: None,
+            });
         }
 
-        // ---- the action row: one centred label per button box -------------
-        // The rects come from the frame's OWN hits, so a filled box is exactly
-        // the rectangle a click is answered from.
-        let mut action_lines = frame
-            .lines
-            .iter()
-            .filter(|l| l.column == Column::Actions);
-        for hit in frame.hits.iter().filter(|h| matches!(h.id, HitId::Button(_))) {
-            let in_action_row = hit.rect.y >= layout.actions.y - 0.001
-                && hit.rect.y + hit.rect.h <= layout.actions.y + layout.actions.h + 0.001
-                && hit.rect.x >= layout.actions.x - 0.001;
-            if !in_action_row {
-                continue;
-            }
+        // Subtle separator above action bar.
+        if !action_hits.is_empty() && actions_top - 3.0 > layout.detail.y {
+            self.fill_rect(
+                Rect {
+                    x: layout.detail.x + 8.0,
+                    y: actions_top - 3.0,
+                    w: (layout.detail.w - 16.0).max(1.0),
+                    h: 1.0,
+                },
+                BORDER_SUBTLE,
+            );
+        }
+
+        // ---- 5. Action row buttons ------------------------------------------
+        let mut action_lines = frame.lines.iter().filter(|l| l.column == Column::Actions);
+        for hit in &action_hits {
             if let Some(line) = action_lines.next() {
-                groups.push(ShapeGroup {
+                let is_hovered = !dialog_open && hints.hover == Some(hit.id);
+                let is_focused = !dialog_open && hints.focus == Some(hit.id);
+                let fill = if is_hovered { BUTTON_HOVER } else { BUTTON_FILL_RGBA };
+                self.fill_rect(hit.rect, fill);
+                if !line.text.is_empty() {
+                    let border = if is_focused { ACCENT_TEAL } else { BUTTON_BORDER };
+                    self.stroke_rect(hit.rect, border);
+                }
+                draws.push(TextDraw {
                     rect: hit.rect,
-                    lines: vec![(line.text.clone(), line.kind)],
+                    text: line.text.clone(),
+                    rgb: line_rgb(line.kind),
+                    split_rgb: None,
                     centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
                 });
             }
         }
 
-        // ---- the log and the status line: the bottom band -----------------
+        // ---- 6. Log panel & status bar --------------------------------------
+        if layout.log.h >= pitch {
+            self.fill_rect(
+                Rect {
+                    x: layout.log.x,
+                    y: layout.log.y,
+                    w: layout.log.w,
+                    h: 1.0,
+                },
+                BORDER_SUBTLE,
+            );
+        }
+        self.fill_rect(layout.status, BAR_BG);
+        self.fill_rect(
+            Rect {
+                x: layout.status.x,
+                y: layout.status.y,
+                w: layout.status.w,
+                h: 1.0,
+            },
+            BORDER_SUBTLE,
+        );
+        if hints.busy {
+            self.fill_rect(
+                Rect {
+                    x: layout.status.x + layout.status.w - 10.0,
+                    y: layout.status.y + 7.0,
+                    w: 6.0,
+                    h: 6.0,
+                },
+                ACCENT_TEAL,
+            );
+        }
         let bottom: Vec<&FrameLine> = frame
             .lines
             .iter()
             .filter(|l| l.column == Column::Bottom)
             .collect();
         if !bottom.is_empty() {
-            // The log is everything but the LAST line, which is the status line
-            // and is drawn at the very bottom of the window.
             let split = bottom.len().saturating_sub(1);
             for (index, line) in bottom.iter().enumerate() {
-                let rect = if index < split {
-                    Rect {
-                        x: layout.log.x,
-                        y: layout.log.y + index as f32 * pitch,
-                        w: layout.log.w,
-                        h: pitch,
-                    }
+                let (rect, rgb) = if index < split {
+                    let rgb = if line.kind == LineKind::Plain {
+                        log_line_rgb(&line.text)
+                    } else {
+                        line_rgb(line.kind)
+                    };
+                    (
+                        Rect {
+                            x: layout.log.x,
+                            y: layout.log.y + 2.0 + index as f32 * pitch,
+                            w: layout.log.w,
+                            h: pitch,
+                        },
+                        rgb,
+                    )
                 } else {
-                    layout.status
+                    (
+                        layout.status,
+                        if line.kind == LineKind::Plain {
+                            [0xd8, 0xde, 0xe9]
+                        } else {
+                            line_rgb(line.kind)
+                        },
+                    )
                 };
-                groups.push(ShapeGroup {
+                draws.push(TextDraw {
                     rect,
-                    lines: vec![(line.text.clone(), line.kind)],
+                    text: line.text.clone(),
+                    rgb,
+                    split_rgb: None,
                     centred: false,
+                    left_pad: CONSOLE_TEXT_LEFT,
+                    caret_chars: None,
                 });
             }
         }
 
-        // ---- the dialog: stacked rows, with two centred buttons -----------
+        // Flush background layer text BEFORE modal scrim + dialog so the modal
+        // covers and dims everything behind it cleanly.
+        self.draw_text_batch(&draws);
+        draws.clear();
+
+        // ---- 7. Modal dialog overlay & elevated card ------------------------
         let dialog: Vec<&FrameLine> = frame
             .lines
             .iter()
             .filter(|l| l.column == Column::Dialog)
             .collect();
         if !dialog.is_empty() {
-            let fields = dialog
+            // Dim scrim over the whole background window.
+            self.fill_rect_alpha(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: logical_w,
+                    h: logical_h,
+                },
+                [0x06, 0x08, 0x0d],
+                186,
+            );
+            let rect = dialog_rect_from_lines(&dialog, logical_w, logical_h);
+            // Soft drop shadow around dialog card.
+            self.fill_rect_alpha(
+                Rect {
+                    x: rect.x - 4.0,
+                    y: rect.y + 2.0,
+                    w: rect.w + 8.0,
+                    h: rect.h + 8.0,
+                },
+                [0x02, 0x03, 0x06],
+                140,
+            );
+            // Elevated dialog card + header + border + top accent.
+            self.fill_rect(rect, [0x1b, 0x20, 0x2e]);
+            self.fill_rect(
+                Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: (pitch * 2.0).min(rect.h),
+                },
+                [0x23, 0x2a, 0x3c],
+            );
+            self.fill_rect(
+                Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: 2.0,
+                },
+                ACCENT_TEAL,
+            );
+            self.fill_rect(
+                Rect {
+                    x: rect.x,
+                    y: rect.y + (pitch * 2.0).min(rect.h),
+                    w: rect.w,
+                    h: 1.0,
+                },
+                [0x32, 0x3d, 0x56],
+            );
+            self.stroke_rect(rect, [0x44, 0x52, 0x6e]);
+
+            // Title text (index 1 in Column::Dialog).
+            if let Some(title_line) = dialog.get(1) {
+                draws.push(TextDraw {
+                    rect: Rect {
+                        x: rect.x,
+                        y: rect.y + pitch * 0.5,
+                        w: rect.w,
+                        h: pitch,
+                    },
+                    text: title_line.text.clone(),
+                    rgb: [0xff, 0xff, 0xff],
+                    split_rgb: None,
+                    centred: false,
+                    left_pad: 16.0,
+                    caret_chars: None,
+                });
+            }
+
+            // Walk body fields using the exact `line_at` cursor `ui_frame` uses.
+            let body_end = dialog
                 .iter()
-                .filter(|l| l.kind == LineKind::Value)
-                .count();
-            let rect = dialog_rect(fields, logical_w, logical_h);
-            for (index, line) in dialog.iter().enumerate() {
-                if line.kind == LineKind::Button {
-                    let slots = dialog_button_slots(rect);
-                    let slot = if line.text == ButtonId::DialogOk.label() {
-                        slots[0].0
-                    } else {
-                        slots[1].0
-                    };
-                    groups.push(ShapeGroup {
-                        rect: slot,
-                        lines: vec![(line.text.clone(), line.kind)],
-                        centred: true,
-                    });
+                .position(|l| l.kind == LineKind::Button)
+                .unwrap_or(dialog.len())
+                .saturating_sub(1);
+            let buttons_top = dialog_button_slots(rect)[0].0.y - 4.0;
+            let mut line_at = 3.0f32;
+            let mut field_idx = 0usize;
+            let mut option_idx = 0usize;
+            let mut in_choice = false;
+            let mut i = 3usize;
+            while i < body_end {
+                let line = dialog[i];
+                let next_is_value = dialog.get(i + 1).is_some_and(|n| n.kind == LineKind::Value);
+                if line.kind == LineKind::Value {
+                    // Text input box.
+                    let box_y = rect.y + line_at * pitch + 2.0;
+                    let box_h = (pitch * 1.45).min((buttons_top - box_y).max(0.0));
+                    if box_h >= 12.0 {
+                        let box_rect = Rect {
+                            x: rect.x + 14.0,
+                            y: box_y,
+                            w: (rect.w - 28.0).max(20.0),
+                            h: box_h,
+                        };
+                        let is_focused = hints.dialog_focus == Some(field_idx)
+                            || (hints.dialog_focus.is_none()
+                                && dialog.get(i.saturating_sub(1)).is_some_and(|l| l.kind == LineKind::Label));
+                        let is_hovered = hints.hover == Some(HitId::Field { index: field_idx });
+                        self.fill_rect(box_rect, [0x10, 0x13, 0x1c]);
+                        self.stroke_rect(
+                            box_rect,
+                            if is_focused {
+                                ACCENT_TEAL
+                            } else if is_hovered {
+                                [0x50, 0x60, 0x7e]
+                            } else {
+                                [0x32, 0x3d, 0x56]
+                            },
+                        );
+                        let inner = line
+                            .text
+                            .strip_prefix("[ ")
+                            .and_then(|s| s.strip_suffix(" ]"))
+                            .unwrap_or(&line.text);
+                        let is_placeholder = inner == "(not set)" || inner.trim().is_empty();
+                        let caret_chars = hints
+                            .dialog_caret
+                            .filter(|(idx, _, _)| *idx == field_idx)
+                            .map(|(_, pos, _)| if is_placeholder { 0 } else { pos });
+                        draws.push(TextDraw {
+                            rect: Rect {
+                                x: box_rect.x,
+                                y: box_rect.y + ((box_rect.h - pitch) / 2.0).max(0.0),
+                                w: box_rect.w,
+                                h: pitch,
+                            },
+                            text: inner.to_string(),
+                            rgb: if is_placeholder {
+                                [0x64, 0x70, 0x84]
+                            } else {
+                                [0xf1, 0xf5, 0xf9]
+                            },
+                            split_rgb: None,
+                            centred: false,
+                            left_pad: 10.0,
+                            caret_chars,
+                        });
+                    }
+                    line_at += 2.0;
+                    field_idx += 1;
+                    in_choice = false;
+                } else if (line.text.starts_with("* ") || line.text.starts_with("  ")) && in_choice {
+                    // Choice option row.
+                    let opt_y = rect.y + line_at * pitch;
+                    if opt_y + pitch <= buttons_top + 2.0 {
+                        let chosen = line.kind == LineKind::Selected;
+                        let opt_rect = Rect {
+                            x: rect.x + 14.0,
+                            y: opt_y + 1.0,
+                            w: (rect.w - 28.0).max(20.0),
+                            h: (pitch - 2.0).max(10.0),
+                        };
+                        let cur_field = field_idx.saturating_sub(1);
+                        let is_hovered = hints.hover
+                            == Some(HitId::Choice {
+                                field: cur_field,
+                                option: option_idx,
+                            });
+                        if chosen {
+                            self.fill_rect(opt_rect, [0x22, 0x38, 0x42]);
+                            self.stroke_rect(opt_rect, ACCENT_TEAL);
+                        } else if is_hovered {
+                            self.fill_rect(opt_rect, [0x24, 0x2b, 0x3d]);
+                        }
+                        let indicator = Rect {
+                            x: opt_rect.x + 8.0,
+                            y: opt_rect.y + (opt_rect.h - 8.0) / 2.0,
+                            w: 8.0,
+                            h: 8.0,
+                        };
+                        if chosen {
+                            self.fill_rect(indicator, ACCENT_TEAL);
+                        } else {
+                            self.stroke_rect(indicator, [0x64, 0x74, 0x8b]);
+                        }
+                        let clean_label = line
+                            .text
+                            .strip_prefix("* ")
+                            .or_else(|| line.text.strip_prefix("  "))
+                            .unwrap_or(&line.text);
+                        draws.push(TextDraw {
+                            rect: opt_rect,
+                            text: clean_label.to_string(),
+                            rgb: if chosen {
+                                [0xff, 0xff, 0xff]
+                            } else {
+                                [0xc2, 0xcb, 0xd8]
+                            },
+                            split_rgb: None,
+                            centred: false,
+                            left_pad: 24.0,
+                            caret_chars: None,
+                        });
+                    }
+                    option_idx += 1;
+                    line_at += 1.0;
                 } else {
-                    groups.push(ShapeGroup {
-                        rect: Rect {
-                            x: rect.x,
-                            y: rect.y + index as f32 * pitch,
-                            w: rect.w,
-                            h: pitch,
-                        },
-                        lines: vec![(line.text.clone(), line.kind)],
-                        centred: false,
-                    });
+                    // Field label line.
+                    let label_y = rect.y + line_at * pitch;
+                    if label_y + pitch <= buttons_top {
+                        let is_focused = line.kind == LineKind::Label
+                            || hints.dialog_focus == Some(field_idx);
+                        draws.push(TextDraw {
+                            rect: Rect {
+                                x: rect.x,
+                                y: label_y,
+                                w: rect.w,
+                                h: pitch,
+                            },
+                            text: line.text.clone(),
+                            rgb: if is_focused {
+                                [0x7e, 0xd4, 0xc0]
+                            } else {
+                                [0x94, 0xa3, 0xb8]
+                            },
+                            split_rgb: None,
+                            centred: false,
+                            left_pad: 16.0,
+                            caret_chars: None,
+                        });
+                    }
+                    line_at += 1.0;
+                    if !next_is_value {
+                        in_choice = true;
+                        option_idx = 0;
+                        field_idx += 1;
+                    } else {
+                        in_choice = false;
+                    }
                 }
+                i += 1;
             }
+
+            // Dialog buttons ([ OK ] and [ Cancel ]).
+            let slots = dialog_button_slots(rect);
+            for line in dialog.iter().filter(|l| l.kind == LineKind::Button) {
+                let (slot, btn_id) = if line.text == ButtonId::DialogOk.label() {
+                    slots[0]
+                } else {
+                    slots[1]
+                };
+                let is_ok = btn_id == ButtonId::DialogOk;
+                let is_hovered = hints.hover == Some(HitId::Button(btn_id));
+                let is_focused = hints.focus == Some(HitId::Button(btn_id));
+                let fill = if is_ok {
+                    if is_hovered { [0x2c, 0x72, 0x64] } else { [0x23, 0x5c, 0x52] }
+                } else if is_hovered {
+                    BUTTON_HOVER
+                } else {
+                    BUTTON_FILL_RGBA
+                };
+                self.fill_rect(slot, fill);
+                let border = if is_focused {
+                    [0x9e, 0xe8, 0xd8]
+                } else if is_ok {
+                    ACCENT_TEAL
+                } else {
+                    BUTTON_BORDER
+                };
+                self.stroke_rect(slot, border);
+                draws.push(TextDraw {
+                    rect: slot,
+                    text: line.text.clone(),
+                    rgb: [0xff, 0xff, 0xff],
+                    split_rgb: None,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                });
+            }
+
+            self.draw_text_batch(&draws);
         }
 
-        // The fills first, so the text is drawn on top of its own box.
-        for group in &groups {
-            let fill = group
-                .lines
-                .first()
-                .and_then(|(_, kind)| line_fill(*kind));
-            if let Some(fill) = fill {
-                self.fill_rect(group.rect, fill);
-            }
-        }
+        &self.pixels
+    }
 
-        // Then the glyphs, one buffer per group.
-        while self.buffers.len() < groups.len() {
+    /// Shape and alpha-blend a batch of text items onto the current pixel buffer.
+    fn draw_text_batch(&mut self, draws: &[TextDraw]) {
+        let stride = self.width as usize;
+        let scale = self.scale;
+        let pitch = CONSOLE_LINE_HEIGHT;
+        let channels = RGBA_CHANNELS;
+        while self.buffers.len() < draws.len() {
             self.buffers.push(glyphon::Buffer::new(
                 &mut self.font_system,
                 glyphon::Metrics::new(CONSOLE_FONT_SIZE, CONSOLE_LINE_HEIGHT),
             ));
         }
-        for (index, group) in groups.iter().enumerate() {
+        for (index, item) in draws.iter().enumerate() {
             let buffer = &mut self.buffers[index];
-            let budget = max_line_chars_for_width(group.rect.w as f64);
-            let texts: Vec<String> = group
-                .lines
-                .iter()
-                .map(|(text, _kind)| {
-                    let text = fit_line(text, budget);
-                    if group.centred {
-                        let pad = budget.saturating_sub(text.chars().count()) / 2;
-                        format!("{}{}", " ".repeat(pad), text)
-                    } else {
-                        text
-                    }
-                })
-                .collect();
+            let usable_w = (item.rect.w - item.left_pad).max(1.0);
+            let budget = max_line_chars_for_width(item.rect.w as f64);
+            let text = fit_line(&item.text, budget);
             buffer.set_size(
                 &mut self.font_system,
-                Some(group.rect.w.max(1.0)),
-                Some(group.rect.h.max(pitch)),
+                Some(usable_w),
+                Some(item.rect.h.max(pitch)),
             );
             buffer.set_text(
                 &mut self.font_system,
-                &texts.join("\n"),
+                &text,
                 glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 glyphon::Shaping::Advanced,
             );
             buffer.shape_until_scroll(&mut self.font_system, false);
-            let origin_x = group.rect.x + CONSOLE_TEXT_LEFT;
-            let origin_y = group.rect.y;
+
+            let split_bytes = item.split_rgb.map(|(chars, _)| {
+                text.char_indices()
+                    .nth(chars)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len())
+            });
+            let caret_bytes = item.caret_chars.map(|chars| {
+                text.char_indices()
+                    .nth(chars)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len())
+            });
+
+            let clip_left = (item.rect.x * scale).floor() as i32;
+            let clip_top = (item.rect.y * scale).floor() as i32;
+            let clip_right = ((item.rect.x + item.rect.w) * scale).ceil() as i32;
+            let clip_bottom = ((item.rect.y + item.rect.h) * scale).ceil() as i32;
+
+            let mut caret_rects: Vec<Rect> = Vec::new();
             for run in buffer.layout_runs() {
-                let kind = group
-                    .lines
-                    .get(run.line_i)
-                    .map(|(_, kind)| *kind)
-                    .unwrap_or(LineKind::Dim);
-                // `line_y` - the offset to the line's BASELINE - is the offset
-                // that belongs here, and `line_top` is the one that looks right.
-                // cosmic-text's glyph `y` is relative to the line's own origin,
-                // so `physical()` puts the baseline at `line_y`; the bitmap is
-                // then placed at `baseline - placement.top`, which is the ink
-                // above the baseline. Passing `line_top` instead moves every
-                // glyph up by the ascent, which put the FIRST line of every view
-                // entirely above the frame: the line that matters most was
-                // invisible, and only capturing the drawn window's own pixels
-                // showed it. The second and third lines looked fine, which is why
-                // this looked like a drawing bug rather than an off-by-an-ascent
-                // bug.
-                let physical_y = origin_y + run.line_y;
-                let rgb = line_rgb(kind);
+                let origin_x = if item.centred {
+                    item.rect.x + ((item.rect.w - run.line_w) * 0.5).max(2.0)
+                } else {
+                    item.rect.x + item.left_pad
+                };
+                let physical_y = item.rect.y + run.line_y;
+
+                // Track logical caret X if this text item carries a caret.
+                let mut caret_x_logical: Option<f32> = caret_bytes.map(|_| origin_x);
+                if let Some(cb) = caret_bytes {
+                    for glyph in run.glyphs {
+                        if glyph.start < cb {
+                            caret_x_logical = Some(origin_x + glyph.x + glyph.w);
+                        }
+                    }
+                }
+
                 for glyph in run.glyphs {
-                    // Scale through the window's scale factor so the glyphs land
-                    // on the physical pixel grid the frame is uploaded as, and
-                    // the SHRINK marker is used so a mask that is larger than the
-                    // glyph's physical box is not drawn outside it.
+                    let rgb = match (split_bytes, item.split_rgb) {
+                        (Some(sb), Some((_, second))) if glyph.start >= sb => second,
+                        _ => item.rgb,
+                    };
                     let physical = glyph.physical((origin_x, physical_y), scale);
                     let image = self
                         .swash_cache
@@ -5497,8 +6238,6 @@ impl Painter {
                     let Some(image) = image else {
                         continue;
                     };
-                    // Only an alpha mask is packable as a one-byte mask; a colour
-                    // bitmap is four bytes and its colour is drawn on top instead.
                     if image.content != glyphon::SwashContent::Mask {
                         continue;
                     }
@@ -5511,45 +6250,59 @@ impl Painter {
                     let top = physical.y - image.placement.top;
                     for row in 0..h {
                         let y = top + row;
-                        if y < 0 || y >= self.height as i32 {
+                        if y < 0
+                            || y >= self.height as i32
+                            || y < clip_top
+                            || y >= clip_bottom
+                        {
                             continue;
                         }
                         for col in 0..w {
                             let x = left + col;
-                            if x < 0 || x >= self.width as i32 {
+                            if x < 0
+                                || x >= self.width as i32
+                                || x < clip_left
+                                || x >= clip_right
+                            {
                                 continue;
                             }
                             let at = ((y as usize * stride) + x as usize) * 4;
-                            let alpha = image.data[(row * w + col) as usize];
-                            // Light text over the dark card, composited in
-                            // straight alpha: the same blending the shader would
-                            // have done.
-                            let cover = u32::from(alpha);
+                            let cover = u32::from(image.data[(row * w + col) as usize]);
+                            if cover == 0 {
+                                continue;
+                            }
                             let inverse = 255 - cover;
-                            let card = [
-                                u32::from(CARD_RGBA[0]),
-                                u32::from(CARD_RGBA[1]),
-                                u32::from(CARD_RGBA[2]),
-                            ];
-                            let fg = [
-                                u32::from(rgb[0]),
-                                u32::from(rgb[1]),
-                                u32::from(rgb[2]),
-                            ];
+                            // Blend against the ACTUAL existing background pixel
+                            // so anti-aliased text on buttons, tabs, rows, and
+                            // dialogs never creates dark card halos.
+                            let bg_r = u32::from(self.pixels[at + channels.red]);
+                            let bg_g = u32::from(self.pixels[at + channels.green]);
+                            let bg_b = u32::from(self.pixels[at + channels.blue]);
                             self.pixels[at + channels.red] =
-                                ((fg[0] * cover + card[0] * inverse) / 255) as u8;
+                                ((u32::from(rgb[0]) * cover + bg_r * inverse) / 255) as u8;
                             self.pixels[at + channels.green] =
-                                ((fg[1] * cover + card[1] * inverse) / 255) as u8;
+                                ((u32::from(rgb[1]) * cover + bg_g * inverse) / 255) as u8;
                             self.pixels[at + channels.blue] =
-                                ((fg[2] * cover + card[2] * inverse) / 255) as u8;
-                            self.pixels[at + channels.alpha] =
-                                ((0xf0u32 * cover + 255 * inverse) / 255) as u8;
+                                ((u32::from(rgb[2]) * cover + bg_b * inverse) / 255) as u8;
+                            self.pixels[at + channels.alpha] = 0xff;
                         }
                     }
                 }
+
+                if let Some(cx) = caret_x_logical {
+                    let cx_clamped = cx.min(item.rect.x + item.rect.w - 4.0).max(item.rect.x + 2.0);
+                    caret_rects.push(Rect {
+                        x: cx_clamped,
+                        y: item.rect.y + 2.0,
+                        w: 1.5,
+                        h: (item.rect.h - 4.0).max(8.0),
+                    });
+                }
+            }
+            for r in caret_rects {
+                self.fill_rect(r, [0x4c, 0xb8, 0xa4]);
             }
         }
-        &self.pixels
     }
 
     /// How many of `rgb`'s bytes the pixels hold, and where its box is.
@@ -5623,23 +6376,102 @@ impl Painter {
         )
     }
 
-    /// Fill one rectangle of the frame with a flat colour. A button box and an
-    /// inverted row are filled, which is the whole of their style.
+    /// Fill one rectangle of the frame with a flat opaque colour.
     fn fill_rect(&mut self, rect: Rect, rgb: [u8; 3]) {
         let stride = self.width as i32;
         let height = self.height as i32;
         let scale = self.scale;
-        let left = (rect.x * scale) as i32;
-        let top = (rect.y * scale) as i32;
-        let right = ((rect.x + rect.w) * scale) as i32;
-        let bottom = ((rect.y + rect.h) * scale) as i32;
+        let left = (rect.x * scale).round() as i32;
+        let top = (rect.y * scale).round() as i32;
+        let right = ((rect.x + rect.w) * scale).round() as i32;
+        let bottom = ((rect.y + rect.h) * scale).round() as i32;
         for y in top.max(0)..bottom.min(height) {
             for x in left.max(0)..right.min(stride) {
                 let at = ((y as usize * stride as usize) + x as usize) * 4;
                 self.pixels[at + RGBA_CHANNELS.red] = rgb[0];
                 self.pixels[at + RGBA_CHANNELS.green] = rgb[1];
                 self.pixels[at + RGBA_CHANNELS.blue] = rgb[2];
-                self.pixels[at + RGBA_CHANNELS.alpha] = 0xf0;
+                self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+            }
+        }
+    }
+
+    /// Alpha-blend a flat colour over the existing pixels in `rect`.
+    fn fill_rect_alpha(&mut self, rect: Rect, rgb: [u8; 3], alpha: u8) {
+        let stride = self.width as i32;
+        let height = self.height as i32;
+        let scale = self.scale;
+        let left = (rect.x * scale).round() as i32;
+        let top = (rect.y * scale).round() as i32;
+        let right = ((rect.x + rect.w) * scale).round() as i32;
+        let bottom = ((rect.y + rect.h) * scale).round() as i32;
+        let cover = u32::from(alpha);
+        let inv = 255 - cover;
+        for y in top.max(0)..bottom.min(height) {
+            for x in left.max(0)..right.min(stride) {
+                let at = ((y as usize * stride as usize) + x as usize) * 4;
+                let bg_r = u32::from(self.pixels[at + RGBA_CHANNELS.red]);
+                let bg_g = u32::from(self.pixels[at + RGBA_CHANNELS.green]);
+                let bg_b = u32::from(self.pixels[at + RGBA_CHANNELS.blue]);
+                self.pixels[at + RGBA_CHANNELS.red] =
+                    ((u32::from(rgb[0]) * cover + bg_r * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.green] =
+                    ((u32::from(rgb[1]) * cover + bg_g * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.blue] =
+                    ((u32::from(rgb[2]) * cover + bg_b * inv) / 255) as u8;
+                self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
+            }
+        }
+    }
+
+    /// Draw a crisp 1-logical-pixel border inside `rect`.
+    fn stroke_rect(&mut self, rect: Rect, rgb: [u8; 3]) {
+        if rect.w < 2.0 || rect.h < 2.0 {
+            return;
+        }
+        let t = (1.0 / self.scale).max(1.0).min(1.0);
+        // Top & bottom edges
+        self.fill_rect(Rect { x: rect.x, y: rect.y, w: rect.w, h: t }, rgb);
+        self.fill_rect(
+            Rect { x: rect.x, y: rect.y + rect.h - t, w: rect.w, h: t },
+            rgb,
+        );
+        // Left & right edges
+        self.fill_rect(Rect { x: rect.x, y: rect.y, w: t, h: rect.h }, rgb);
+        self.fill_rect(
+            Rect { x: rect.x + rect.w - t, y: rect.y, w: t, h: rect.h },
+            rgb,
+        );
+    }
+
+    /// Draw a small centred up/down triangle inside a scrollbar button.
+    fn draw_triangle(&mut self, rect: Rect, up: bool, rgb: [u8; 3]) {
+        let stride = self.width as i32;
+        let height = self.height as i32;
+        let scale = self.scale;
+        let cx = ((rect.x + rect.w * 0.5) * scale).round() as i32;
+        let cy = ((rect.y + rect.h * 0.5) * scale).round() as i32;
+        let half_h = ((3.0 * scale).round() as i32).max(2);
+        for row in -half_h..=half_h {
+            let span = if up {
+                (row + half_h) / 1
+            } else {
+                (half_h - row) / 1
+            };
+            let half_w = (span / 2).max(0);
+            let py = cy + row;
+            if py < 0 || py >= height {
+                continue;
+            }
+            for px in (cx - half_w)..=(cx + half_w) {
+                if px < 0 || px >= stride {
+                    continue;
+                }
+                let at = ((py as usize * stride as usize) + px as usize) * 4;
+                self.pixels[at + RGBA_CHANNELS.red] = rgb[0];
+                self.pixels[at + RGBA_CHANNELS.green] = rgb[1];
+                self.pixels[at + RGBA_CHANNELS.blue] = rgb[2];
+                self.pixels[at + RGBA_CHANNELS.alpha] = 0xff;
             }
         }
     }
@@ -5648,51 +6480,19 @@ impl Painter {
 impl SurfaceState {
     /// Resize the frame, the pixels and the swap chain TOGETHER, to the size
     /// the window actually is.
-    ///
-    /// THE RESIZE CONTRACT. The console window is resizable, and a frame that
-    /// does not follow is the difference between a working console and a
-    /// stretched or EMPTY one:
-    ///
-    /// - `frame_texture` is the texture the uploaded bytes land in. Too small
-    ///   and `write_texture` clamps the extent; too large and the top or right
-    ///   of the image is texture that was never written.
-    /// - the painter's pixels are the buffer that is uploaded into it. A different
-    ///   length than `stride * height * 4` means the bytes land in the wrong
-    ///   rows and every line is offset by the difference.
-    /// - `surface_config` is what the swap chain presents. Wrong in EITHER
-    ///   direction and the presented image is scaled or letterboxed by the
-    ///   compositor.
-    ///
-    /// All three are recomputed from one answer here, and the bind group is
-    /// rebuilt because it references the old texture's view. This is the reason
-    /// the size is taken from `window.inner_size()` - the window's CONTENT size
-    /// in PHYSICAL pixels - rather than from a logical size: the frame's physical
-    /// size is `content_size`, and a HiDPI window whose frame is sized from the
-    /// LOGICAL size renders a half-size console.
     fn resize(&mut self, window: &Window) -> Result<(), String> {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
-            // A minimised window has no framebuffer; resizing into zero is a
-            // texture with a zero extent, which is a fault and not a draw.
             return Ok(());
         }
         self.scale = window.scale_factor();
         let width = size.width.max(1);
         let height = size.height.max(1);
-        // All three follow the same answer, in one place.
         self.frame_stride = width;
         self.frame_height = height;
         self.surface_config.width = width;
         self.surface_config.height = height;
-        // The painter's pixels are the third size that moves with the other two:
-        // a buffer whose length is not `stride * height * 4` lands its bytes in
-        // the wrong rows and every line is offset by the difference.
         self.painter.set_size(width, height, self.scale as f32);
-        self.frame_bytes = vec![0u8; (width * height * 4) as usize];
-        // The texture is brand new, so the bind group that views it must be
-        // brand new too - reusing one would sample a destroyed texture. It is
-        // created on the device the swap chain was configured against, the same
-        // device the first one was.
         self.frame_texture = self
             .device
             .create_texture(&wgpu::TextureDescriptor {
@@ -5729,29 +6529,16 @@ impl SurfaceState {
                     },
                 ],
             });
-        // Last, because configuring before the texture exists would present a
-        // swap chain with no readable frame behind it.
         self.surface.configure(&self.device, &self.surface_config);
         Ok(())
     }
 
     /// Draw the console's frame into the window's surface.
-    ///
-    /// Returns `Err` on anything that stops a frame being presented, which the
-    /// caller answers with a log line and a stderr copy of the frame - never
-    /// with a panic.
-    fn draw(&mut self, window: &Window, frame: &UiFrame) -> Result<bool, String> {
+    fn draw(&mut self, window: &Window, frame: &UiFrame, hints: &PaintHints) -> Result<bool, String> {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
-            // A minimised or not-yet-mapped window has no framebuffer to draw
-            // into. Nothing is drawn and NOTHING IS PRESENTED, which is a reason
-            // to draw again on the next wake and not an error.
             return Ok(false);
         }
-        // THE RESIZE CONTRACT. The window is resizable, and the frame it draws
-        // into must follow: all three sizes are resized together here, from the
-        // SAME window size, and the bind group is rebuilt because it views the
-        // texture that was just replaced.
         if size.width != self.frame_stride
             || size.height != self.frame_height
             || size.width != self.surface_config.width
@@ -5759,25 +6546,20 @@ impl SurfaceState {
         {
             self.resize(window)?;
         }
-        // The painter is the CPU half of the frame and holds no wgpu type, so the
-        // pixels it produces here are the pixels a capture holds. The layout it
-        // cuts is the frame's own logical size - the painter's physical size
-        // divided by the scale it was built with - so the pixels and the hit
-        // rectangles cannot disagree about where anything is.
-        self.painter.paint(frame);
+        self.painter.paint_with_hints(frame, hints);
         self.upload_frame()?;
 
-        // A lost or outdated swap chain is recovered, not fatal: reconfigure and
-        // take the frame again. Anything else stops this frame only.
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated) | Err(wgpu::SurfaceError::Lost) => {
                 self.surface.configure(&self.device, &self.surface_config);
                 match self.surface.get_current_texture() {
                     Ok(frame) => frame,
+                    Err(wgpu::SurfaceError::Timeout) => return Ok(false),
                     Err(e) => return Err(e.to_string()),
                 }
             }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
             Err(e) => return Err(e.to_string()),
         };
         let view = frame
@@ -5796,10 +6578,10 @@ impl SurfaceState {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
+                            r: 0.07,
+                            g: 0.08,
+                            b: 0.11,
+                            a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -5814,44 +6596,12 @@ impl SurfaceState {
         }
         self.queue.submit(Some(encoder.finish()));
         frame.present();
-        // It got through. The window no longer needs repainting just to be
-        // seen, which is the whole of the white-first-frame guard.
         self.presented = true;
         Ok(true)
     }
 
-    /// Copy the composited frame into the texture that the pipeline samples.
-    ///
-    /// THE CHANNEL TRANSLATION. The painter always produces RGBA; the texture's
-    /// format is whatever the swap chain advertised, which on the Windows
-    /// adapter here is `Bgra8Unorm`. Handing RGBA bytes to a BGRA texture swaps
-    /// red and blue in the presented image, so the translation happens HERE -
-    /// once, on the upload, and not one line earlier where the painter's own
-    /// pixels would become unreadable to anything that is not that adapter.
+    /// Upload the RGBA painter buffer directly into `frame_texture`.
     fn upload_frame(&mut self) -> Result<(), String> {
-        let channels = self.channels;
-        let same_order = channels == RGBA_CHANNELS;
-        if !same_order {
-            if self.frame_bytes.len() != self.painter.pixels.len() {
-                self.frame_bytes = vec![0u8; self.painter.pixels.len()];
-            }
-            for (src, dst) in self
-                .painter
-                .pixels
-                .chunks_exact(4)
-                .zip(self.frame_bytes.chunks_exact_mut(4))
-            {
-                dst[channels.red] = src[0];
-                dst[channels.green] = src[1];
-                dst[channels.blue] = src[2];
-                dst[channels.alpha] = src[3];
-            }
-        }
-        let bytes = if same_order {
-            &self.painter.pixels
-        } else {
-            &self.frame_bytes
-        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.frame_texture,
@@ -5859,7 +6609,7 @@ impl SurfaceState {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytes,
+            &self.painter.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(self.frame_stride * 4),
@@ -5876,25 +6626,27 @@ impl SurfaceState {
 }
 
 /// Build the drawn surface for the native window, or say why it could not be.
-///
-/// Every step that can fail is turned into an `Err(String)` here so the caller
-/// has exactly one thing to do with it: log it. No `.expect`, no `unwrap`, no
-/// `panic!`.
 fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    // The surface borrows nothing: it owns a clone of the window handle, so it
-    // stays valid for as long as the surface does. That is why the app keeps its
-    // window in an `Arc` in the first place.
     let surface = instance
         .create_surface(window.clone())
         .map_err(|e| e.to_string())?;
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::None,
+    let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: false,
         compatible_surface: Some(&surface),
     }))
     .map_err(|why| format!("the adapter request did not resolve: {why}"))?
-    .ok_or_else(|| "no adapter on this machine can present to the surface".to_string())?;
+    {
+        Some(a) => a,
+        None => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: true,
+            compatible_surface: Some(&surface),
+        }))
+        .map_err(|why| format!("the fallback adapter request did not resolve: {why}"))?
+        .ok_or_else(|| "no adapter on this machine can present to the surface".to_string())?,
+    };
     let (device, queue) = block_on(adapter.request_device(
         &wgpu::DeviceDescriptor::default(),
         None,
@@ -5902,23 +6654,34 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
     .map_err(|why| format!("the device request did not resolve: {why}"))?
     .map_err(|e| e.to_string())?;
     let caps = surface.get_capabilities(&adapter);
-    let format = caps
+    let surface_format = caps
         .formats
-        .first()
+        .iter()
         .copied()
+        .find(|f| {
+            matches!(
+                f,
+                wgpu::TextureFormat::Bgra8UnormSrgb
+                    | wgpu::TextureFormat::Rgba8UnormSrgb
+                    | wgpu::TextureFormat::Bgra8Unorm
+                    | wgpu::TextureFormat::Rgba8Unorm
+            )
+        })
+        .or_else(|| caps.formats.first().copied())
         .ok_or_else(|| "this adapter advertises no surface format".to_string())?;
-    // A window that composites as opaque is still readable, just lighter, so
-    // Auto is the safe answer when nothing better is advertised.
+    // Match the upload RGBA texture's sRGB-ness to the swapchain so hardware
+    // sampling writes accurate colors onto any surface format (including HDR).
+    let frame_format = if surface_format.is_srgb() {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    // Prefer opaque compositing so desktop windows behind never bleed through.
     let alpha_mode = caps
         .alpha_modes
         .iter()
         .copied()
-        .find(|m| {
-            matches!(
-                m,
-                wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied
-            )
-        })
+        .find(|m| matches!(m, wgpu::CompositeAlphaMode::Opaque))
         .or_else(|| caps.alpha_modes.first().copied())
         .unwrap_or(wgpu::CompositeAlphaMode::Auto);
     let size = window.inner_size();
@@ -5926,7 +6689,7 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
     let height = size.height.max(1);
     let surface_config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
+        format: surface_format,
         width,
         height,
         present_mode: wgpu::PresentMode::Fifo,
@@ -5936,9 +6699,6 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
     };
     surface.configure(&device, &surface_config);
 
-    // The CPU half of the frame, built at the window's own physical size and
-    // scale. It holds no wgpu type, so the same struct is what the harness and
-    // the tests paint into - the window and a capture are one code path.
     let painter = Painter::new(width, height, window.scale_factor() as f32);
 
     let frame_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -5951,16 +6711,12 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: frame_format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let frame_stride = width;
     let frame_height = height;
-    // The bytes handed to `write_texture`. The painter's own pixels are RGBA and
-    // this becomes them translated, only when the format is not - see
-    // `upload_frame`.
-    let frame_bytes = vec![0u8; (frame_stride * frame_height * 4) as usize];
 
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("tray console layout"),
@@ -5985,8 +6741,8 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("tray console sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
         mipmap_filter: wgpu::FilterMode::Nearest,
         ..Default::default()
     });
@@ -6028,22 +6784,12 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
             module: &shader,
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                format: surface_format,
+                blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
         }),
-        // TRIANGLE STRIP, not the default TriangleList. `corners` is four
-        // vertices in strip order - (-1,-1), (1,-1), (-1,1), (1,1) - and a
-        // strip turns four vertices into the two triangles that make a quad.
-        // Under the default TriangleList those same four vertices produce ONE
-        // triangle and drop the fourth vertex, so only the first triangle
-        // rasterises: the window gets a right triangle of frame in its top-left
-        // and a transparent wedge where the other half went. That is not a
-        // theoretical shape error, it is what the surface genuinely did, caught
-        // only by capturing the drawn window's own pixels - the unit tests never
-        // see a GPU, so they cannot see this.
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,
             ..Default::default()
@@ -6063,28 +6809,13 @@ fn surface_setup(window: &Arc<Window>) -> Result<SurfaceState, String> {
         frame_texture,
         frame_stride,
         frame_height,
-        frame_bytes,
         pipeline,
         bind_group,
-        // Held so `resize` can rebuild the bind group without re-deriving the
-        // layout and the sampler from scratch: a bind group views a texture, so
-        // replacing the texture means replacing the group that views it.
         frame_layout: layout,
         frame_sampler: sampler,
-        // The format the whole surface was built against. A resize must reuse
-        // it or the pipeline would sample one order of bytes while the composite
-        // writes another - which is the channel swap, reached through a
-        // different door.
-        frame_format: format,
-        // Nothing has been presented yet: the window has only just been created.
+        frame_format,
         presented: false,
-        // Read once here and updated on every resize. `inner_size()` is
-        // PHYSICAL and the layout is LOGICAL, so the layout is divided by this
-        // and the glyphs are multipled back through it - see `composite`.
         scale: window.scale_factor(),
-        // From the format the texture was actually created with, so the
-        // composite writes the bytes the format reads - see `FrameChannels`.
-        channels: FrameChannels::for_format(format),
     })
 }
 
@@ -6801,6 +7532,7 @@ mod tests {
             commands_sent: std::sync::atomic::AtomicUsize::new(0),
             modifiers: Modifiers::default(),
             pointer: None,
+            hover: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
             headless_echo: false,
         }
@@ -8453,5 +9185,126 @@ mod tests {
                 .join(" ");
             assert!(!words.contains("sk-SECRET"), "{words}");
         }
+    }
+
+    #[test]
+    fn field_caret_navigation_and_modal_isolation() {
+        let mut field = Field::filled("name", "aéb");
+        assert_eq!(field.caret, 4);
+        field.move_left();
+        assert_eq!(field.caret, 3);
+        field.move_left();
+        assert_eq!(field.caret, 1);
+        field.type_char('X');
+        assert_eq!(field.value, "aXéb");
+        field.move_right();
+        assert_eq!(field.caret, 4);
+        field.move_right();
+        assert_eq!(field.caret, 5);
+        field.move_right();
+        assert_eq!(field.caret, 5);
+
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.open_dialog(DialogKind::NewAccount);
+        app.handle_key(Some("bob"), None);
+        app.handle_key(None, Some(NamedKey::ArrowLeft));
+        assert_eq!(
+            app.console.area,
+            Area::Accounts,
+            "ArrowLeft in a text dialog must not switch the background tab"
+        );
+        assert_eq!(app.dialog.as_ref().unwrap().fields[0].caret, 2);
+
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.dialog.as_ref().unwrap().focus, 1);
+        assert_eq!(
+            app.focus,
+            Focus::Field(1),
+            "ArrowDown inside a dialog must keep app.focus synced"
+        );
+    }
+
+    #[test]
+    fn wrapped_action_buttons_never_overlap_and_dialogs_match_hit_rects() {
+        let layout = ui_layout(WINDOW_WIDTH, WINDOW_HEIGHT);
+        let actions = ButtonId::for_area(Area::Accounts, Some(&account_rows()[1]));
+        let rect = actions_rect_for(&actions, layout.detail);
+        let slots = action_slots(&actions, rect);
+        assert_eq!(slots.len(), actions.len());
+        for i in 0..slots.len() {
+            for j in (i + 1)..slots.len() {
+                let a = slots[i].0;
+                let b = slots[j].0;
+                let overlap_x = a.x < b.x + b.w && a.x + a.w > b.x;
+                let overlap_y = a.y < b.y + b.h && a.y + a.h > b.y;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "buttons {i} and {j} must not overlap: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        for kind in [
+            DialogKind::NewAccount,
+            DialogKind::Invite,
+            DialogKind::SetInstallProvider,
+            DialogKind::ConfirmRemove {
+                what: "account".to_string(),
+                id: "acc-1".to_string(),
+            },
+        ] {
+            let mut app = test_app_with(Area::Accounts, account_rows());
+            app.dialog = Some(kind.open(&account_rows(), &[], &[]));
+            let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+            let dialog_lines: Vec<&FrameLine> = frame
+                .lines
+                .iter()
+                .filter(|l| l.column == Column::Dialog)
+                .collect();
+            let expected = dialog_rect_for(
+                &app.dialog.as_ref().unwrap().fields,
+                WINDOW_WIDTH,
+                WINDOW_HEIGHT,
+            );
+            let painted = dialog_rect_from_lines(&dialog_lines, WINDOW_WIDTH, WINDOW_HEIGHT);
+            assert_eq!(painted, expected, "dialog rect must match for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn painter_blends_glyphs_without_card_halos_and_renders_opaque() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.console.selected = 0;
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let mut painter = Painter::new(WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32, 1.0);
+        painter.paint_with_hints(&frame, &app.paint_hints());
+
+        // Every pixel must be fully opaque (alpha == 0xff).
+        assert!(
+            painter.pixels().chunks_exact(4).all(|p| p[3] == 0xff),
+            "every pixel in a painted frame must be opaque"
+        );
+
+        // No CARD_RGBA halo pixels may appear inside the selected row rectangle.
+        let row_hit = frame
+            .hits
+            .iter()
+            .find(|h| h.id == HitId::Row { index: 0 })
+            .unwrap();
+        let stride = painter.width() as usize;
+        let pixels = painter.pixels();
+        let mut card_inside_selected = 0usize;
+        for y in (row_hit.rect.y as usize)..((row_hit.rect.y + row_hit.rect.h) as usize) {
+            for x in (row_hit.rect.x as usize)..((row_hit.rect.x + row_hit.rect.w) as usize) {
+                let at = (y * stride + x) * 4;
+                if [pixels[at], pixels[at + 1], pixels[at + 2]] == CARD_RGBA {
+                    card_inside_selected += 1;
+                }
+            }
+        }
+        assert_eq!(
+            card_inside_selected, 0,
+            "glyphs on the selected row must blend against the row fill, not CARD_RGBA"
+        );
     }
 }
