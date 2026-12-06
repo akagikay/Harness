@@ -201,6 +201,13 @@
                          bar is where the model, the server and the token budget belong.
                          The same numbers, still live, are in Settings ▸ Memory & Runtime. -->
 
+                    <!-- Display Verbosity Quick Switcher (Antigravity-style density) -->
+                    <div class="top-verbosity-pill" id="top-verbosity-ctrl" role="group" aria-label="Display Verbosity" title="Control how much reasoning and tool detail stays expanded">
+                        <button type="button" class="top-verb-btn active" data-verbosity="compact">Compact</button>
+                        <button type="button" class="top-verb-btn" data-verbosity="balanced">Balanced</button>
+                        <button type="button" class="top-verb-btn" data-verbosity="verbose">Verbose</button>
+                    </div>
+
                     <!-- Context Utilization & Token Analytics Pill (Compact) -->
                     <div class="telemetry-pill ctx-token-pill" id="btn-token-analytics" title="Token Breakdown, Cache Hit Rate & Context Compaction">
                         <span class="token-glyph">◈</span>
@@ -228,6 +235,16 @@
             <div class="workspace-split">
                 <!-- CENTRAL STREAM CANVAS -->
                 <main class="main-workspace">
+                    <div class="standing-goal-banner hidden" id="standing-goal-banner" role="region" aria-label="Standing Goal">
+                        <div class="standing-goal-left">
+                            <span class="standing-goal-badge">GOAL</span>
+                            <span class="standing-goal-text" id="standing-goal-text"></span>
+                        </div>
+                        <div class="standing-goal-actions">
+                            <button type="button" class="standing-goal-btn" id="btn-edit-standing-goal" title="Edit standing goal">Edit</button>
+                            <button type="button" class="standing-goal-btn danger" id="btn-clear-standing-goal" title="Clear standing goal (/goal clear)">Clear</button>
+                        </div>
+                    </div>
                     <div class="stream-scroll-area" id="stream-scroll-area">
                         <div class="stream-content" id="stream-container">
                             <div class="welcome-box" id="welcome-canvas">

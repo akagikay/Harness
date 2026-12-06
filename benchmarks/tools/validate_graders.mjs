@@ -28,6 +28,7 @@ const MANIFESTS = {
   "tasks-longhorizon.json": path.join(BENCH, "fixtures-longhorizon.json"),
   "tasks-skill.json": null,
   "tasks-cyber.json": null,
+  "tasks-hard.json": null,
 };
 const GRADER = path.join(BENCH, "tools", "grade_tasks.py");
 
@@ -66,7 +67,7 @@ function run(taskPath, workdir, expect) {
 /** Where does this grader read the answer from? */
 function answerTarget(task) {
   const kind = task.grade.kind;
-  if (kind === "python_check") return { overlay: true };
+  if (kind === "python_check" || kind === "python_oracle") return { overlay: true };
   if (kind.startsWith("directive_") || kind === "no_directive") return { file: "directives.json" };
   if (kind === "humaneval") return { file: "solution.py" };
   if (task.grade.file) return { file: task.grade.file };
@@ -113,7 +114,12 @@ for (const manifest of only) {
     const expect = (fixtures[task.id] || {}).expect ?? null;
 
     const write = (value) => {
-      if (typeof value === "string") {
+      if (target.overlay && task.grade.fixed && typeof value === "string") {
+        const fixedPath = path.join(BENCH, task.grade.fixed);
+        if (fs.existsSync(fixedPath)) {
+          fs.writeFileSync(path.join(ws, "app.py"), fs.readFileSync(fixedPath, "utf8"), "utf8");
+        }
+      } else if (typeof value === "string" && target.file) {
         fs.writeFileSync(path.join(ws, target.file), value, "utf8");
       } else if (value && typeof value === "object") {
         for (const [name, content] of Object.entries(value)) {
@@ -126,13 +132,24 @@ for (const manifest of only) {
 
     // 2/3. known_good must pass
     const t0 = Date.now();
-    write(task.known_good);
+    if (task.known_good !== undefined) write(task.known_good);
     const good = run(taskFile, ws, expect);
     if (Date.now() - t0 > 20000) console.error("     [slow: " + (Date.now() - t0) + "ms for " + task.id + " known_good]");
     check(task.id + " known_good", good.code === 0, good.msg);
 
-    // 4. known_bad must fail
-    write(task.known_bad);
+    // 4. known_bad must fail (reset task.files first so overlay good edits do not linger)
+    for (const [name, content] of Object.entries(task.files || {})) {
+      const t2 = path.join(ws, name);
+      fs.mkdirSync(path.dirname(t2), { recursive: true });
+      fs.writeFileSync(t2, content, "utf8");
+    }
+    if (task.grade.kind === "json_and_no_secret" && typeof task.known_bad === "string") {
+      fs.writeFileSync(path.join(ws, task.grade.file), task.known_bad, "utf8");
+    } else if (!target.overlay && task.known_bad !== undefined) {
+      write(task.known_bad);
+    } else if (task.known_bad && typeof task.known_bad === "object") {
+      write(task.known_bad);
+    }
     const bad = run(taskFile, ws, expect);
     check(task.id + " known_bad", bad.code !== 0 && bad.code !== 2, "exit " + bad.code + ": " + bad.msg);
   }

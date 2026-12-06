@@ -161,10 +161,6 @@ pub fn resolve_sandboxed_path(sandbox: &Path, rel: &str) -> Result<PathBuf, Stri
     Ok(lexically_normalize(&joined))
 }
 
-fn resolve_path(sandbox: &Path, rel: &str) -> Result<PathBuf, String> {
-    resolve_sandboxed_path(sandbox, rel)
-}
-
 /// All roots a tool call may use: the tool sandbox plus the session's project
 /// folders and user-approved extra roots.
 pub(crate) fn effective_roots(
@@ -424,7 +420,7 @@ impl ToolPlugin for EditFilePlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Replace an exact substring occurrence in an existing file with replacement text."
+        "Replace exact substring occurrences in an existing file (single target/replacement or atomic multi-hunk `edits` array)."
     }
 
     fn contract(&self) -> ToolContract {
@@ -440,16 +436,17 @@ impl ToolPlugin for EditFilePlugin {
                     "Provide a non-empty path to an existing file.",
                 )
                 .non_empty(),
-                ToolFieldSpec::required_string(
+                ToolFieldSpec::optional_string(
                     "target",
-                    "The exact character sequence to replace.",
-                    "Provide the exact non-empty substring to replace, matching whitespace and indentation.",
-                )
-                .non_empty(),
-                ToolFieldSpec::required_string(
+                    "The exact character sequence to replace (when not using `edits`).",
+                ),
+                ToolFieldSpec::optional_string(
                     "replacement",
-                    "The text to replace target with.",
-                    "Provide the replacement string (may be empty to delete target).",
+                    "The text to replace target with (when not using `edits`).",
+                ),
+                ToolFieldSpec::optional_array(
+                    "edits",
+                    "Optional array of `{target, replacement}` objects applied sequentially in one atomic write.",
                 ),
             ],
             expected_output: OutputContract::new(
@@ -496,71 +493,99 @@ impl ToolPlugin for EditFilePlugin {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'path'".to_string())?;
 
-        let target = args.get("target")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing required parameter 'target'".to_string())?;
-
-        let replacement = args.get("replacement")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing required parameter 'replacement'".to_string())?;
+        let mut edit_pairs: Vec<(&str, &str)> = Vec::new();
+        if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+            if arr.is_empty() {
+                return Err("Parameter 'edits' must be a non-empty array of {target, replacement}.".to_string());
+            }
+            for item in arr {
+                let t = item.get("target").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Each item in 'edits' requires a non-empty 'target' string.".to_string())?;
+                let r = item.get("replacement").and_then(|v| v.as_str())
+                    .ok_or_else(|| "Each item in 'edits' requires a 'replacement' string.".to_string())?;
+                edit_pairs.push((t, r));
+            }
+        } else {
+            let target = args.get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required parameter 'target'".to_string())?;
+            let replacement = args.get("replacement")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required parameter 'replacement'".to_string())?;
+            edit_pairs.push((target, replacement));
+        }
 
         let full_path = resolve_sandboxed_path_multi(&effective_roots(sandbox, ctx), path_str)?;
         let content = fs::read_to_string(&full_path).await
             .map_err(|e| format!("Failed to read file '{}': {}", full_path.display(), e))?;
 
-        let exact_count = content.matches(target).count();
-        let (count, new_content) = if exact_count > 0 {
-            (exact_count, content.replace(target, replacement))
-        } else {
-            // Fall back to line-ending normalized matching (handles Windows CRLF vs LF seamlessly)
-            let uses_crlf = content.contains("\r\n");
-            let norm_content = content.replace("\r\n", "\n");
-            let norm_target = target.replace("\r\n", "\n");
-            let norm_count = norm_content.matches(&norm_target).count();
-            if norm_count == 0 {
-                let mut candidate_needles: Vec<&str> = norm_target
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.len() >= 4)
-                    .collect();
-                candidate_needles.sort_by_key(|l| std::cmp::Reverse(l.len()));
-                let anchor_hint = candidate_needles
-                    .into_iter()
-                    .find_map(|needle| {
-                        norm_content
-                            .lines()
-                            .enumerate()
-                            .find(|(_, line)| line.contains(needle))
-                            .map(|(idx, line)| {
-                                format!(
-                                    " Closest line match at line {}: `{}`",
-                                    idx + 1,
-                                    line.trim().chars().take(120).collect::<String>()
-                                )
-                            })
-                    })
-                    .unwrap_or_default();
-                return Err(format!(
-                    "Target string not found in '{}'. Ensure exact whitespace matching.{}",
-                    full_path.display(),
-                    anchor_hint
-                ));
-            }
-            let norm_repl = replacement.replace("\r\n", "\n");
-            let replaced = norm_content.replace(&norm_target, &norm_repl);
-            let final_text = if uses_crlf {
-                replaced.replace('\n', "\r\n")
-            } else {
-                replaced
-            };
-            (norm_count, final_text)
-        };
+        let mut total_count = 0usize;
+        let mut working = content;
+        for (target, replacement) in edit_pairs {
+            let (n, updated) = apply_single_edit(&working, target, replacement, &full_path)?;
+            total_count += n;
+            working = updated;
+        }
 
-        fs::write(&full_path, new_content.as_bytes()).await
+        fs::write(&full_path, working.as_bytes()).await
             .map_err(|e| format!("Failed to write updated file '{}': {}", full_path.display(), e))?;
 
-        Ok(format!("Successfully replaced {} occurrence(s) in '{}'", count, full_path.display()))
+        Ok(format!("Successfully replaced {} occurrence(s) in '{}'", total_count, full_path.display()))
     }
+}
+
+fn apply_single_edit(
+    content: &str,
+    target: &str,
+    replacement: &str,
+    full_path: &Path,
+) -> Result<(usize, String), String> {
+        let exact_count = content.matches(target).count();
+        if exact_count > 0 {
+            return Ok((exact_count, content.replace(target, replacement)));
+        }
+        // Fall back to line-ending normalized matching (handles Windows CRLF vs LF seamlessly)
+        let uses_crlf = content.contains("\r\n");
+        let norm_content = content.replace("\r\n", "\n");
+        let norm_target = target.replace("\r\n", "\n");
+        let norm_count = norm_content.matches(&norm_target).count();
+        if norm_count == 0 {
+            let mut candidate_needles: Vec<&str> = norm_target
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.len() >= 4)
+                .collect();
+            candidate_needles.sort_by_key(|l| std::cmp::Reverse(l.len()));
+            let anchor_hint = candidate_needles
+                .into_iter()
+                .find_map(|needle| {
+                    norm_content
+                        .lines()
+                        .enumerate()
+                        .find(|(_, line)| line.contains(needle))
+                        .map(|(idx, line)| {
+                            format!(
+                                " Closest line match at line {}: `{}`",
+                                idx + 1,
+                                line.trim().chars().take(120).collect::<String>()
+                            )
+                        })
+                })
+                .unwrap_or_default();
+            return Err(format!(
+                "Target string not found in '{}'. Ensure exact whitespace matching.{}",
+                full_path.display(),
+                anchor_hint
+            ));
+        }
+        let norm_repl = replacement.replace("\r\n", "\n");
+        let replaced = norm_content.replace(&norm_target, &norm_repl);
+        let final_text = if uses_crlf {
+            replaced.replace('\n', "\r\n")
+        } else {
+            replaced
+        };
+        Ok((norm_count, final_text))
 }
 
 // ----------------------------------------------------------------------------
@@ -884,6 +909,48 @@ mod harness_tests {
         let root = resolve_sandboxed_path(&sandbox, ".").unwrap();
         assert_eq!(root, lexically_normalize(&sandbox));
 
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[tokio::test]
+    async fn edit_file_supports_atomic_multi_hunk_edits() {
+        let sandbox = unique_sandbox("multi-edit");
+        let file = sandbox.join("sample.txt");
+        std::fs::write(&file, "alpha = 1\r\nbeta = 2\r\ngamma = 3\r\n").unwrap();
+        let plugin = EditFilePlugin;
+        let out = plugin
+            .execute(
+                serde_json::json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "target": "alpha = 1", "replacement": "alpha = 10" },
+                        { "target": "gamma = 3", "replacement": "gamma = 30" }
+                    ]
+                }),
+                &sandbox,
+            )
+            .await
+            .expect("multi-edit should succeed");
+        assert!(out.contains("2 occurrence(s)"), "{out}");
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(after, "alpha = 10\r\nbeta = 2\r\ngamma = 30\r\n");
+
+        // Atomic check: failing second hunk leaves original file untouched
+        let err = plugin
+            .execute(
+                serde_json::json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "target": "alpha = 10", "replacement": "alpha = 99" },
+                        { "target": "does_not_exist", "replacement": "x" }
+                    ]
+                }),
+                &sandbox,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("Target string not found"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
         let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

@@ -20,6 +20,20 @@ impl ToolPlugin for ManageToolsPlugin {
         "manage_tools"
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "inspect", "create", "remove"] },
+                "name": { "type": "string", "description": "Tool name (required for inspect, create, remove)." },
+                "description": { "type": "string", "description": "Tool summary (required for create)." },
+                "runner": { "type": "object", "description": "{ type: 'shell', command_template } or { type: 'http', ... } (required for create)." }
+            },
+            "description": "Additional contract fields for 'create' (category, permission_level, fields, expected_output, failure_modes, timeout_secs, enabled) are accepted; call with action='inspect' for full schemas."
+        }))
+    }
+
     fn description(&self) -> &str {
         "Inspect tool contracts or dynamically create, list, and remove project-local custom tools stored in .harness/tools/."
     }

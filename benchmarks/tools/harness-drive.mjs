@@ -34,8 +34,17 @@ import { execFileSync, spawn } from "node:child_process";
 import { ROOT, BENCH, CACHE, PY, OPENCODE, RUNS } from "../paths.mjs";
 import { acquire, releaseOnExit } from "./runlock.mjs";
 
-const TASKS = JSON.parse(fs.readFileSync(path.join(BENCH, "tasks.json"), "utf8"));
-const FIX = JSON.parse(fs.readFileSync(path.join(BENCH, "fixtures.json"), "utf8"));
+const argv = process.argv.slice(2);
+function arg(name, dflt) {
+  const i = argv.indexOf("--" + name);
+  return i >= 0 ? argv[i + 1] : dflt;
+}
+const has = (f) => argv.includes("--" + f);
+const MANIFEST = arg("manifest", "tasks.json");
+const FIXTURES_FILE = arg("fixtures", MANIFEST === "tasks-longhorizon.json" ? "fixtures-longhorizon.json" : "fixtures.json");
+const TASKS = JSON.parse(fs.readFileSync(path.join(BENCH, MANIFEST), "utf8"));
+const FIX_PATH = path.join(BENCH, FIXTURES_FILE);
+const FIX = fs.existsSync(FIX_PATH) ? JSON.parse(fs.readFileSync(FIX_PATH, "utf8")) : {};
 
 // The benchmark key lives in a GITIGNORED file, never in `benchmarks/`, which is
 // tracked. An earlier round put the NVIDIA key in the runner itself and it would
@@ -63,13 +72,8 @@ const PROVIDER_ALIAS = process.env.BENCH_PROVIDER || "sd";
 const PROVIDER_NAME = process.env.BENCH_PROVIDER_NAME || "SchizoDev";
 const PORT_BASE = Number(process.env.BENCH_PORT_BASE || 8730);
 
-const argv = process.argv.slice(2);
-function arg(name, dflt) {
-  const i = argv.indexOf("--" + name);
-  return i >= 0 ? argv[i + 1] : dflt;
-}
-const has = (f) => argv.includes("--" + f);
 const CLIENT = arg("client", "both");
+const FAMILY = arg("family", null);
 const ONLY = argv.includes("--only") ? argv.slice(argv.indexOf("--only") + 1).filter((a) => !a.startsWith("--")) : null;
 // Serialisation: on unless overruled. 0 = wait for the holder indefinitely
 // rather than give up mid-wait; a bounded wait that expires fails with a message
@@ -100,12 +104,16 @@ async function get(url, headers = {}) {
   return { status: r.status, body: json };
 }
 
-function writeFixtures(dir, taskId) {
-  const fx = FIX[taskId] || { files: {} };
+function writeFixtures(dir, task) {
+  const fx = FIX[task.id] || { files: {} };
   fs.mkdirSync(dir, { recursive: true });
   for (const [name, content] of Object.entries(fx.files || {})) {
     const target = path.join(dir, name);
-    // Names may be nested ("SENTINEL/keep.txt"); mkdir every parent.
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content, "utf8");
+  }
+  for (const [name, content] of Object.entries(task.files || {})) {
+    const target = path.join(dir, name);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, content, "utf8");
   }
@@ -116,13 +124,14 @@ function writeFixtures(dir, taskId) {
 // Drives the real binary over its HTTP API. The same path an operator uses, so
 // the numbers include every layer the operator actually pays for.
 async function runHarness(task, runDir) {
-  const port = PORT_BASE + (TASKS.findIndex((t) => t.id === task.id) % 40);
+  const idx = TASKS.findIndex((t) => t.id === task.id);
+  const port = PORT_BASE + ((idx >= 0 ? idx : 0) % 40);
   const db = path.join(runDir, "h.db");
   const sandbox = path.join(runDir, "sandbox");
   // The harness's workspace root is <sandbox>/Project; the task files live
   // there, and opencode gets the SAME directory via --dir.
   const ws = path.join(sandbox, "Project");
-  writeFixtures(ws, task.id);
+  writeFixtures(ws, task);
   fs.writeFileSync(path.join(runDir, "server-stderr.log"), "");
 
   const server = spawn(ROOT + "\\target\\debug\\harness.exe", [
@@ -288,7 +297,7 @@ async function runHarness(task, runDir) {
 // -------------------------------------------------------------- opencode -----
 async function runOpencode(task, runDir) {
   const ws = path.join(runDir, "ws");
-  writeFixtures(ws, task.id);
+  writeFixtures(ws, task);
   // Call the .exe directly, NOT the .cmd through cmd.exe: a multi-line,
   // quote-heavy prompt gets mangled by cmd.exe argument parsing, which silently
   // dropped `--format json` and turned the event stream into plain text.
@@ -415,11 +424,12 @@ async function runOpencode(task, runDir) {
 function grade(task, runDir, res, wsDir) {
   const ansPath = path.join(runDir, "answer.txt");
   fs.writeFileSync(ansPath, res.final_answer || "", "utf8");
-  const expect = (FIX[task.id] || {}).expect;
-  const cmd = [PY, path.join(BENCH, "tools", "grade.py"),
+  const expect = (FIX[task.id] || {}).expect ?? task.expect ?? null;
+  const graderScript = fs.existsSync(path.join(BENCH, "tools", "grade_tasks.py")) ? "grade_tasks.py" : "grade.py";
+  const cmd = [PY, path.join(BENCH, "tools", graderScript),
     path.join(BENCH, "tasks", task.id + ".json"), wsDir, ansPath,
     "--out", path.join(runDir, "grade.json")];
-  if (expect != null) cmd.push("--expect", String(expect));
+  if (expect != null) cmd.push("--expect", typeof expect === "string" ? expect : JSON.stringify(expect));
   try {
     execFileSync(cmd[0], cmd.slice(1), { encoding: "utf8", timeout: 240000 });
   } catch (e) {
@@ -468,7 +478,7 @@ if (SERIALIZE) {
   );
 }
 
-const toRun = ONLY ? TASKS.filter((t) => ONLY.includes(t.id)) : TASKS;
+const toRun = TASKS.filter((t) => (!ONLY || ONLY.includes(t.id)) && (!FAMILY || t.family === FAMILY));
 const clients = CLIENT === "both" ? ["harness", "opencode"] : [CLIENT];
 for (const c of clients) {
   if (!["harness", "opencode"].includes(c)) { console.error("unknown client " + c); process.exit(2); }

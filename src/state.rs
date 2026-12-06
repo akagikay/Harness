@@ -175,6 +175,14 @@ pub fn canonical_slash_command(cmd: &str) -> String {
 /// so it can plan its budget, and it is the same number the UI advertises.
 pub const RSI_MAX_WAVES: u32 = 10;
 
+/// True when an argument passed to `/goal` explicitly asks to clear it.
+pub fn is_goal_clear_arg(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "clear" | "off" | "reset" | "none"
+    )
+}
+
 pub fn build_slash_command_directive(
     conf: &HarnessConfig,
     sandbox: &std::path::Path,
@@ -331,6 +339,15 @@ pub fn build_slash_command_directive(
                          current work sits against it, and continue from there. Do not ask \
                          the user to restate it."
                     ),
+                )
+            } else if is_goal_clear_arg(trimmed_args) {
+                (
+                    "goal".to_string(),
+                    "Standing Goal".to_string(),
+                    "[SYSTEM COMMAND DIRECTIVE /goal] The operator cleared the standing \
+                     objective. Acknowledge briefly that no standing goal is currently \
+                     active and continue with the user's current request."
+                        .to_string(),
                 )
             } else {
                 (
@@ -2034,7 +2051,11 @@ if !saved_conf.onboarded {
             // back through the config's own path, so the revision counter moves and
             // a stale snapshot from another tab cannot rewind it.
             if cmd == "goal" && !clean_args.is_empty() {
-                let goal_text = clean_args.clone();
+                let goal_text = if is_goal_clear_arg(&clean_args) {
+                    String::new()
+                } else {
+                    clean_args.clone()
+                };
                 // Set the live value FIRST, then bump the revision, then persist.
                 // The order matters: a bump before the write would let a reader
                 // observe the new revision with the old goal, and a persist before
@@ -2042,7 +2063,7 @@ if !saved_conf.onboarded {
                 // API will reject the next `POST /api/config` against.
                 {
                     let mut live = self.config.write().await;
-                    live.goal = goal_text.clone();
+                    live.goal = goal_text;
                 }
                 self.bump_config_revision().await;
                 self.persist_config().await;
@@ -2140,7 +2161,17 @@ if !saved_conf.onboarded {
         }
         // Auto-routed skills (no explicit slash command) are injected here, one
         // labelled directive per matched skill, at most `skill_router_max_skills`.
+        // Skip skills already active in live `llm_messages` so multi-turn
+        // conversations do not pay duplicate directive tokens on every message.
         for (command, label, directive) in auto_skill_directives {
+            let header = format!("[SYSTEM COMMAND DIRECTIVE /{}]", command);
+            let already_present = session.llm_messages.iter().any(|m| {
+                m.role == "system"
+                    && m.content.as_deref().is_some_and(|c| c.starts_with(&header))
+            });
+            if already_present {
+                continue;
+            }
             let sys_evt = HarnessEvent::SystemCommand {
                 turn_id,
                 command,
@@ -3758,6 +3789,14 @@ mod auto_skill_router_tests {
             build_slash_command_directive(&empty, std::path::Path::new("."), "/GOAL", "   ");
         assert!(directive.contains("No goal is set."), "{directive}");
         assert!(directive.contains("`/goal <what you want done>`"), "{directive}");
+
+        // Clear keywords map cleanly to clearing the standing goal.
+        let (_kind, _label, cleared) =
+            build_slash_command_directive(&conf, std::path::Path::new("."), "goal", "clear");
+        assert!(cleared.contains("cleared the standing"), "{cleared}");
+        assert!(is_goal_clear_arg("OFF"));
+        assert!(is_goal_clear_arg("reset"));
+        assert!(!is_goal_clear_arg("reach wave 20"));
     }
 
     /// A goal is prose. It is never parsed as a wave number, a file path or a

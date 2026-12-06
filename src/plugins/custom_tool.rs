@@ -552,40 +552,21 @@ fn placeholder_is_quoted(template: &str, placeholder: &str) -> bool {
     false
 }
 
-/// True when ANY `{{field}}` placeholder sits inside a quoted span.
-///
-/// The substitution path asks the per-placeholder question
-/// ([`placeholder_is_quoted`]) and does not use this; it survives only for
-/// operators inspecting a template's shape, so it is compiled out of release
-/// builds rather than left as a dead function.
-#[cfg(test)]
-fn template_has_quoted_placeholder(template: &str) -> bool {
-    let bytes = template.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c == '\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if (in_single || in_double) && c == '{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            return true;
-        }
-        i += 1;
+/// Read a bounded byte cap from an async child stream.
+async fn read_capped_custom<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, cap: usize) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let Some(r) = reader else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut limited = r.take(cap as u64 + 1);
+    let _ = limited.read_to_end(&mut buf).await;
+    if buf.len() > cap {
+        buf.truncate(cap);
+        (buf, true)
+    } else {
+        (buf, false)
     }
-    false
 }
 
 async fn execute_shell_runner(
@@ -606,11 +587,8 @@ async fn execute_shell_runner(
     // That is decided per placeholder inside `render_template`, so a template with
     // one quoted field and one bare field escapes each in the right way: the
     // quoted one is never wrapped again, and the bare one is always wrapped.
-    // `already_quoted` is false HERE on purpose - the whole-template answer
-    // (`template_has_quoted_placeholder`) would mark every field quoted the
-    // moment one of them was, which is the round-17 hole: a bare field spliced
-    // in unwrapped. The per-placeholder scan below is the precise version of
-    // the same question.
+    // `already_quoted` is false HERE on purpose - the per-placeholder scan marks
+    // each quoted placeholder individually rather than applying a whole-template flag.
     let command_str = render_template(
         command_template,
         resolved_args,
@@ -669,36 +647,44 @@ async fn execute_shell_runner(
     // so `kill_on_drop(true)` above reaps it on POSIX. On Windows there is no job
     // object, so the child is spawned and waited explicitly, and killed on the
     // timeout arm.
+    const MAX_CUSTOM_STREAM_BYTES: usize = 1_000_000;
     let mut spawned = cmd.spawn().map_err(|e| format!("Failed to spawn custom shell command: {}", e))?;
-    let mut out_pipe = spawned.stdout.take();
-    let mut err_pipe = spawned.stderr.take();
+    let out_pipe = spawned.stdout.take();
+    let err_pipe = spawned.stderr.take();
 
-    let waited = timeout(Duration::from_secs(timeout_secs), spawned.wait()).await;
-    let status = match waited {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(format!("Failed to wait on custom shell command: {}", e)),
-        Err(_) => {
-            let _ = spawned.kill().await;
-            let _ = spawned.wait().await;
-            return Err(format!(
-                "Custom shell tool timed out after {} seconds.",
-                timeout_secs
-            ));
-        }
+    // Drain stdout and stderr concurrently while waiting so >64KB output never
+    // deadlocks on OS pipe buffers, and cap each stream to bound memory.
+    let capture = async {
+        let (out_res, err_res, wait_res) = tokio::join!(
+            read_capped_custom(out_pipe, MAX_CUSTOM_STREAM_BYTES),
+            read_capped_custom(err_pipe, MAX_CUSTOM_STREAM_BYTES),
+            spawned.wait(),
+        );
+        (out_res, err_res, wait_res)
     };
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(p) = out_pipe.as_mut() {
-        use tokio::io::AsyncReadExt;
-        let _ = p.read_to_end(&mut stdout).await;
+    let ((stdout_bytes, out_trunc), (stderr_bytes, err_trunc), status) =
+        match timeout(Duration::from_secs(timeout_secs), capture).await {
+            Ok((o, e, Ok(s))) => (o, e, s),
+            Ok((_, _, Err(e))) => return Err(format!("Failed to wait on custom shell command: {}", e)),
+            Err(_) => {
+                let _ = spawned.kill().await;
+                let _ = spawned.wait().await;
+                return Err(format!(
+                    "Custom shell tool timed out after {} seconds.",
+                    timeout_secs
+                ));
+            }
+        };
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if out_trunc {
+        stdout.push_str("\n[truncated: stdout exceeded 1MB]");
     }
-    if let Some(p) = err_pipe.as_mut() {
-        use tokio::io::AsyncReadExt;
-        let _ = p.read_to_end(&mut stderr).await;
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if err_trunc {
+        stderr.push_str("\n[truncated: stderr exceeded 1MB]");
     }
-    let stdout = String::from_utf8_lossy(&stdout);
-    let stderr = String::from_utf8_lossy(&stderr);
     let code = status.code().unwrap_or(-1);
 
     if status.success() {

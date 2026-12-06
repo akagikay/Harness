@@ -212,6 +212,26 @@ impl ToolPlugin for ManageAutomationsPlugin {
         "manage_automations"
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "create", "update", "edit", "run", "enable", "disable", "remove", "logs", "status", "audit"]
+                },
+                "id": { "type": "string", "description": "Automation id." },
+                "name": { "type": "string", "description": "Display name (for create)." },
+                "prompt": { "type": "string", "description": "Prompt to execute on each run (for create)." },
+                "trigger": { "type": "string", "enum": ["manual", "interval", "cron", "always_on"] },
+                "every": { "type": "string", "description": "Human interval such as '30m' or '2h'." },
+                "cron": { "type": "string", "description": "5-field cron expression." }
+            },
+            "description": "Additional optional fields (every_secs, project_id, model, provider_id, description) are inspectable via manage_tools{\"action\":\"inspect\",\"name\":\"manage_automations\"}."
+        }))
+    }
+
     fn description(&self) -> &str {
         "Create, inspect, edit, run, enable/disable, or remove automations. An automation is a \
          saved prompt with a trigger (interval, cron, always-on, or manual) that runs as its own \

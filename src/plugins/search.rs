@@ -6,8 +6,22 @@ use tokio::fs;
 use super::contract::{
     OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
 };
-use super::file_ops::resolve_sandboxed_path;
+use super::file_ops::{effective_roots, is_reparse_point, resolve_sandboxed_path_multi};
 use super::ToolPlugin;
+
+const MAX_GREP_LINE_CHARS: usize = 400;
+
+fn clip_grep_line(trimmed: &str) -> String {
+    let mut count = 0usize;
+    for (idx, _) in trimmed.char_indices() {
+        if count == MAX_GREP_LINE_CHARS {
+            let omitted = trimmed[idx..].chars().count();
+            return format!("{}... [+{} chars]", &trimmed[..idx], omitted);
+        }
+        count += 1;
+    }
+    trimmed.to_string()
+}
 
 fn glob_match_pattern(pattern: &str, candidate: &str) -> bool {
     let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
@@ -129,6 +143,15 @@ impl ToolPlugin for GrepSearchPlugin {
     }
 
     async fn execute(&self, args: Value, sandbox: &Path) -> Result<String, String> {
+        self.execute_with_context(args, sandbox, None).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        sandbox: &Path,
+        ctx: Option<&super::SessionToolContext>,
+    ) -> Result<String, String> {
         let pattern = args.get("pattern")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'pattern'".to_string())?;
@@ -151,10 +174,13 @@ impl ToolPlugin for GrepSearchPlugin {
             String::new()
         };
 
-        // Route the starting path through the hardened sandbox containment check:
-        // absolute paths, '..' traversal and symlink escapes are rejected so a
-        // caller cannot disclose host files outside the workspace.
-        let start_dir = resolve_sandboxed_path(sandbox, rel_path)?;
+        let roots = effective_roots(sandbox, ctx);
+        let start_dir = resolve_sandboxed_path_multi(&roots, rel_path)?;
+        let matched_root = roots
+            .iter()
+            .find(|r| start_dir.starts_with(r))
+            .cloned()
+            .unwrap_or_else(|| sandbox.to_path_buf());
         let mut results = Vec::new();
         let mut stack = vec![start_dir.clone()];
         let mut files_scanned = 0usize;
@@ -162,27 +188,35 @@ impl ToolPlugin for GrepSearchPlugin {
             .split(['/', '\\'])
             .any(|seg| seg.starts_with('.') && seg != "." && seg != "..");
 
-        if let Ok(meta) = fs::metadata(&start_dir).await {
-            if meta.is_file() {
-                stack.clear();
-                files_scanned = 1;
-                if let Ok(content) = fs::read_to_string(&start_dir).await {
-                    let rel_display = start_dir.strip_prefix(sandbox).unwrap_or(&start_dir).display().to_string();
-                    for (line_no, line) in content.lines().enumerate() {
-                        let matched = if case_insensitive {
-                            line.to_ascii_lowercase().contains(&pattern_lower)
-                        } else {
-                            line.contains(pattern)
-                        };
-                        if matched {
-                            results.push(format!("{}:{}: {}", rel_display, line_no + 1, line.trim()));
-                            if results.len() >= max_results {
-                                break;
+        if !is_reparse_point(&start_dir) {
+            if let Ok(meta) = fs::symlink_metadata(&start_dir).await {
+                if meta.is_file() {
+                    stack.clear();
+                    files_scanned = 1;
+                    if let Ok(content) = fs::read_to_string(&start_dir).await {
+                        let rel_display = start_dir
+                            .strip_prefix(&matched_root)
+                            .unwrap_or(&start_dir)
+                            .display()
+                            .to_string();
+                        for (line_no, line) in content.lines().enumerate() {
+                            let matched = if case_insensitive {
+                                line.to_ascii_lowercase().contains(&pattern_lower)
+                            } else {
+                                line.contains(pattern)
+                            };
+                            if matched {
+                                results.push(format!("{}:{}: {}", rel_display, line_no + 1, clip_grep_line(line.trim())));
+                                if results.len() >= max_results {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             }
+        } else {
+            stack.clear();
         }
 
         while let Some(current) = stack.pop() {
@@ -195,25 +229,35 @@ impl ToolPlugin for GrepSearchPlugin {
                 Err(_) => continue,
             };
 
+            let mut entries = Vec::new();
             while let Ok(Some(entry)) = dir_reader.next_entry().await {
+                entries.push(entry);
+            }
+            entries.sort_by_key(|e| e.file_name());
+
+            for entry in entries {
                 let path = entry.path();
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
-                // Skip noisy/heavy directories
+                // Skip noisy/heavy directories and symlinks/reparse points outside the sandbox
                 if (!allow_explicit_hidden && file_name.starts_with('.'))
                     || file_name == "target"
                     || file_name == "node_modules"
                     || file_name == "dist"
+                    || is_reparse_point(&path)
                 {
                     continue;
                 }
 
-                if let Ok(meta) = entry.metadata().await {
+                if let Ok(meta) = fs::symlink_metadata(&path).await {
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
                     if meta.is_dir() {
                         stack.push(path);
                     } else if meta.is_file() && meta.len() < 1_000_000 {
                         let rel_display = path
-                            .strip_prefix(sandbox)
+                            .strip_prefix(&matched_root)
                             .unwrap_or(&path)
                             .display()
                             .to_string();
@@ -229,7 +273,7 @@ impl ToolPlugin for GrepSearchPlugin {
                                     line.contains(pattern)
                                 };
                                 if matched {
-                                    results.push(format!("{}:{}: {}", rel_display, line_no + 1, line.trim()));
+                                    results.push(format!("{}:{}: {}", rel_display, line_no + 1, clip_grep_line(line.trim())));
                                     if results.len() >= max_results {
                                         break;
                                     }

@@ -76,6 +76,10 @@ impl ToolPlugin for CreateSkillPlugin {
                     "Write complete, reusable instructions, not a summary of this conversation.",
                 )
                 .non_empty(),
+                ToolFieldSpec::optional_array(
+                    "triggers",
+                    "Optional high-signal lowercase trigger keywords/phrases for automatic routing of this skill.",
+                ),
             ],
             expected_output: OutputContract::new(
                 "json",
@@ -122,6 +126,24 @@ impl ToolPlugin for CreateSkillPlugin {
             .ok_or_else(|| "Missing required parameter 'content'.".to_string())?;
 
         let slug = slugify(name);
+        let mut triggers: Vec<String> = Vec::new();
+        if let Some(arr) = args.get("triggers").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = s.trim().to_ascii_lowercase();
+                    if !clean.is_empty() && !triggers.contains(&clean) {
+                        triggers.push(clean);
+                    }
+                }
+            }
+        } else if let Some(raw) = args.get("triggers").and_then(|v| v.as_str()) {
+            for part in raw.split(',') {
+                let clean = part.trim().to_ascii_lowercase();
+                if !clean.is_empty() && !triggers.contains(&clean) {
+                    triggers.push(clean);
+                }
+            }
+        }
         let skills_dir: PathBuf = sandbox.join(".harness").join("skills");
         tokio::fs::create_dir_all(&skills_dir)
             .await
@@ -135,6 +157,15 @@ impl ToolPlugin for CreateSkillPlugin {
         let trimmed_content = content.trim_end();
         let body = if trimmed_content.starts_with("---\n") || trimmed_content == "---" {
             trimmed_content.to_string()
+        } else if !triggers.is_empty() {
+            let joined = triggers.join(", ");
+            format!(
+                "---\nname: {name}\ndescription: {description}\ntriggers: [{joined}]\n---\n\n{trimmed_content}\n",
+                name = name,
+                description = description,
+                joined = joined,
+                trimmed_content = trimmed_content
+            )
         } else {
             format!(
                 "---\nname: {name}\ndescription: {description}\n---\n\n{trimmed_content}\n",
@@ -153,6 +184,7 @@ impl ToolPlugin for CreateSkillPlugin {
             "name": slug,
             "path": rel,
             "invoke": format!("/{slug}"),
+            "triggers": triggers,
         })
         .to_string())
     }
@@ -186,7 +218,8 @@ mod exec_tests {
                 serde_json::json!({
                     "name": "Condense Session",
                     "description": "Condense a session into a reusable workflow.",
-                    "content": "## Steps\n1. Review history.\n2. Save skill."
+                    "content": "## Steps\n1. Review history.\n2. Save skill.",
+                    "triggers": ["condense", "distill", "workflow"]
                 }),
                 &root,
             )
@@ -197,15 +230,21 @@ mod exec_tests {
         assert_eq!(v["name"], "condense-session");
         assert_eq!(v["path"], ".harness/skills/condense-session.md");
         assert_eq!(v["invoke"], "/condense-session");
+        assert_eq!(v["triggers"], serde_json::json!(["condense", "distill", "workflow"]));
         let written = std::fs::read_to_string(root.join(".harness/skills/condense-session.md")).unwrap();
         assert!(written.starts_with("---\nname: Condense Session\n"));
         assert!(written.contains("description: Condense a session into a reusable workflow."));
+        assert!(written.contains("triggers: [condense, distill, workflow]"));
         assert!(written.contains("## Steps"));
 
-        // The written skill is then discovered on the next turn.
+        // The written skill is then discovered on the next turn with parsed triggers.
         let cfg = crate::config::HarnessConfig::default();
         let found = cfg.discover_skills_in(&root);
-        assert!(found.iter().any(|s| s.path.ends_with("condense-session.md") && !s.path.starts_with("builtin://")));
+        let saved = found
+            .iter()
+            .find(|s| s.path.ends_with("condense-session.md") && !s.path.starts_with("builtin://"))
+            .expect("saved skill discovered");
+        assert_eq!(saved.triggers, vec!["condense", "distill", "workflow"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

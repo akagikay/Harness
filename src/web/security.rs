@@ -1405,7 +1405,6 @@ mod capability_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::AccountRole;
 
     #[test]
     fn ui_csp_forbids_inline_script_but_allows_layout_styles() {

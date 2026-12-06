@@ -1043,6 +1043,33 @@ pub struct InvokeSubagentPlugin;
 
 #[async_trait]
 impl ToolPlugin for InvokeSubagentPlugin {
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "role": { "type": "string", "description": "Short role for a single subagent." },
+                "prompt": { "type": "string", "description": "Task prompt and acceptance criteria." },
+                "tasks": {
+                    "type": "array",
+                    "description": "Parallel batch (1-8) of {role, prompt, read_only?, files?} objects.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "read_only": { "type": "boolean" },
+                            "files": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["role", "prompt"]
+                    }
+                },
+                "read_only": { "type": "boolean", "description": "Restrict worker to read-only inspection." },
+                "wait": { "type": "boolean", "description": "Default false (runs in background). Set true to wait synchronously." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace paths to highlight." }
+            },
+            "description": "Optional overrides (model, provider_id, thinking_effort, server_id, job_tag, specialist, include_board) are also accepted; inspect via manage_tools{\"action\":\"inspect\",\"name\":\"invoke_subagent\"}."
+        }))
+    }
     fn name(&self) -> &'static str {
         "invoke_subagent"
     }
@@ -1489,6 +1516,26 @@ fn format_tag_suffix(job_tag: Option<&str>, specialist: Option<&str>) -> String 
 
 #[async_trait]
 impl ToolPlugin for SwarmBoardPlugin {
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["post", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "create_specialist", "list_specialists", "assign_job"]
+                },
+                "target": { "type": "string", "description": "Agent role/id, 'all', or subagent id for 'cancel'." },
+                "content": { "type": "string", "description": "Message body for 'post' (supports @mentions and #seq)." },
+                "since": { "type": "integer", "description": "Return messages with seq > since (default 0)." },
+                "wait_all": { "type": "boolean", "description": "For 'wait': block until all active subagents finish." },
+                "timeout_secs": { "type": "integer", "description": "For 'wait': max sleep seconds (1-120)." },
+                "job_tag": { "type": "string", "description": "Job tag ID for job actions." },
+                "title": { "type": "string", "description": "Title for 'set_title', 'create_job', or 'create_specialist'." }
+            },
+            "description": "Additional fields (mentions_only, job_id, description, status, specialist, specialty, read_only) are inspectable via manage_tools{\"action\":\"inspect\",\"name\":\"swarm_board\"}."
+        }))
+    }
     fn name(&self) -> &'static str {
         "swarm_board"
     }

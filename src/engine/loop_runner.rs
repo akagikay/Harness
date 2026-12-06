@@ -174,12 +174,21 @@ fn tool_timeout_secs(
     config: &HarnessConfig,
     tool_name: &str,
     contract: Option<&ToolContract>,
+    parsed_args: &serde_json::Value,
 ) -> u64 {
     let contract_timeout = contract.map(|c| c.timeout_secs).unwrap_or(0);
     match tool_name {
         "invoke_subagent" => config.tool_timeout_secs.max(1800).max(contract_timeout),
         "swarm_board" => config.tool_timeout_secs.max(150).max(contract_timeout),
         "browser_ui" => config.tool_timeout_secs.max(90).max(contract_timeout),
+        "bash" => {
+            let req = parsed_args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .map(|t| t.clamp(1, 600))
+                .unwrap_or(30);
+            config.tool_timeout_secs.max(60).max(contract_timeout).max(req + 5)
+        }
         _ => config.tool_timeout_secs.max(60).max(contract_timeout),
     }
 }
@@ -583,12 +592,9 @@ impl AgentLoopRunner {
         };
 
         let host_env_line = if cfg!(windows) {
-            "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&', use PowerShell \
-             cmdlets / dir instead of Unix 'ls -la'; write files with `write_file`/`edit_file`, \
-             NOT with `Out-File`/`Set-Content`/here-strings, which prepend a UTF-8 BOM that \
-             breaks strict parsers)"
+            "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&', use `python` NOT `python3` [Windows Store stub fails]; use `write_file`/`edit_file` NOT PowerShell `Out-File`/`Set-Content`; for >4 independent shards/files use parallel `read_file` calls in one turn or a single `python -c` / script pass rather than serializing reads across turns)"
         } else {
-            "Host Environment: Unix (sh)"
+            "Host Environment: Unix (sh - use `python3` for scripted multi-file parsing; for >4 independent shards/files use parallel `read_file` calls in one turn or a single script pass rather than serializing reads across turns)"
         };
 
         // Advertise exactly the tools that are actually registered. `bash` is
@@ -675,7 +681,7 @@ impl AgentLoopRunner {
              {}- Whenever you build or modify a web app, HTML page, game, UI, or HTTP server, you MUST interactively verify it in a real browser using `browser_ui` (`navigate`, `snapshot`, `debug_audit`, multi-step `interact` testing UI controls/gameplay/state, and `screenshot`, plus `storage`/`inspect_dom`/`http_check` as needed) with zero console or runtime errors BEFORE finishing — NEVER substitute `node -e` or regex checks and claim browser verification.\n\
              - `browser_ui` directly supports workspace-relative paths (e.g. `\"index.html\"`) and workspace `file://` URLs via automatic local HTTP serving.\n\
              5. Self-Correction & Resource Efficiency:\n\
-             - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified.\n\
+             - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified (use `edit_file` with `edits` array to batch multiple hunks cleanly in one call; use `create_skill` with `triggers` when capturing repeatable project workflows).\n\
              5a. PARALLEL TOOL CALLS - use them, they are the difference between a fast run and a slow one:\n\
              - When you need several INDEPENDENT results, emit ALL of those tool calls in ONE response instead of one per turn. Reading ten files, checking five URLs, listing three directories: one message, ten calls.\n\
              - The runtime executes independent read-only calls in the same turn (see `is_concurrent_safe_tool_call`), so they run concurrently and only cost ONE turn of prompt. A chain of fifty reads issued one at a time re-bills the whole conversation fifty times.\n\
@@ -842,7 +848,8 @@ impl AgentLoopRunner {
         let mut last_failed_sig: Option<String> = None;
         let mut consecutive_tool_failures = 0usize;
         let mut last_failed_tool: Option<String> = None;
-        let mut repeated_readonly_sig: Option<(String, usize)> = None;
+        let mut repeated_readonly_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         let mut empty_answer_nudged = false;
         // Denied/timed-out permission requests across the WHOLE turn. This used
         // to live inside the per-step loop below, so the fail-fast cap reset on
@@ -1095,7 +1102,10 @@ impl AgentLoopRunner {
             } else {
                 0.0
             };
-            let cost_usd = (session_prompt_tokens as f64 * 0.00000015) + (session_completion_tokens as f64 * 0.00000060);
+            let uncached_prompt = session_prompt_tokens.saturating_sub(session_cached_tokens);
+            let cost_usd = (uncached_prompt as f64 * 0.00000015)
+                + (session_cached_tokens as f64 * 0.000000015)
+                + (session_completion_tokens as f64 * 0.00000060);
 
             let _ = event_tx.send(HarnessEvent::TokenUsageUpdate {
                 current_context_tokens: current_ctx,
@@ -1278,7 +1288,7 @@ impl AgentLoopRunner {
                         let sandbox_ref = self.sandbox.clone();
                         let cancel_ref = self.cancel_notify.clone();
                         let tx_ref = event_tx.clone();
-                        let t_secs = tool_timeout_secs(&self.config, &tname, contract.as_ref());
+                        let t_secs = tool_timeout_secs(&self.config, &tname, contract.as_ref(), &args_val);
                         async move {
                             execute_tool_with_retries(
                                 &reg,
@@ -1346,20 +1356,15 @@ impl AgentLoopRunner {
                                 consecutive_tool_failures = 0;
                                 last_failed_tool = None;
                                 let ro_sig = recovery::normalized_failure_signature(tool_name, &parsed);
-                                match repeated_readonly_sig {
-                                    Some((ref prev_sig, count)) if prev_sig == &ro_sig => {
-                                        let next = count + 1;
-                                        repeated_readonly_sig = Some((ro_sig, next));
-                                        if next >= 3 && pending_circuit_breaker_alert.is_none() {
-                                            pending_circuit_breaker_alert = Some(format!(
-                                                "Loop Guard: Read-only call '{}' was repeated {} times with identical arguments and no intervening changes. Reuse the existing result above and move on to editing or answering.",
-                                                tool_name, next
-                                            ));
-                                        }
-                                    }
-                                    _ => {
-                                        repeated_readonly_sig = Some((ro_sig, 1));
-                                    }
+                                let next = repeated_readonly_counts
+                                    .entry(ro_sig)
+                                    .and_modify(|c| *c += 1)
+                                    .or_insert(1);
+                                if *next >= 3 && pending_circuit_breaker_alert.is_none() {
+                                    pending_circuit_breaker_alert = Some(format!(
+                                        "Loop Guard: Read-only call '{}' was repeated {} times with identical arguments and no intervening changes. Reuse the existing result above and move on to editing or answering.",
+                                        tool_name, *next
+                                    ));
                                 }
                                 (true, out)
                             }
@@ -1674,7 +1679,7 @@ impl AgentLoopRunner {
                     args: parsed_args.clone(),
                 }).await;
 
-                let timeout_secs = tool_timeout_secs(&self.config, tool_name, tool_contract.as_ref());
+                let timeout_secs = tool_timeout_secs(&self.config, tool_name, tool_contract.as_ref(), &parsed_args);
                 let (duration_ms, final_exec) = match execute_tool_with_retries(
                     &exec_registry,
                     tool_contract.as_ref(),
@@ -1724,7 +1729,7 @@ impl AgentLoopRunner {
                         consecutive_tool_failures = 0;
                         last_failed_tool = None;
                         if is_mutating_tool_call(tool_name, &parsed_args) {
-                            repeated_readonly_sig = None;
+                            repeated_readonly_counts.clear();
                         } else if is_concurrent_safe_tool_call(
                             tool_name,
                             &parsed_args,
@@ -1732,20 +1737,15 @@ impl AgentLoopRunner {
                         ) {
                             let ro_sig =
                                 recovery::normalized_failure_signature(tool_name, &parsed_args);
-                            match repeated_readonly_sig {
-                                Some((ref prev_sig, count)) if prev_sig == &ro_sig => {
-                                    let next = count + 1;
-                                    repeated_readonly_sig = Some((ro_sig, next));
-                                    if next >= 3 && pending_circuit_breaker_alert.is_none() {
-                                        pending_circuit_breaker_alert = Some(format!(
-                                            "Loop Guard: Read-only call '{}' was repeated {} times with identical arguments and no intervening changes. Reuse the existing result above and move on to editing or answering.",
-                                            tool_name, next
-                                        ));
-                                    }
-                                }
-                                _ => {
-                                    repeated_readonly_sig = Some((ro_sig, 1));
-                                }
+                            let next = repeated_readonly_counts
+                                .entry(ro_sig)
+                                .and_modify(|c| *c += 1)
+                                .or_insert(1);
+                            if *next >= 3 && pending_circuit_breaker_alert.is_none() {
+                                pending_circuit_breaker_alert = Some(format!(
+                                    "Loop Guard: Read-only call '{}' was repeated {} times with identical arguments and no intervening changes. Reuse the existing result above and move on to editing or answering.",
+                                    tool_name, *next
+                                ));
                             }
                         }
                         (true, out)

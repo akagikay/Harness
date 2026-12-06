@@ -60,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `config.update_repo`, so removing the env var is not enough - the config
     // field has to be reset too, or the bad value is what the updater uses.
     let mut ui_harness: Option<PathBuf> = None;
+    let mut wgpu_harness: Option<PathBuf> = None;
     let bad_repo = std::env::var("HARNESS_UPDATE_REPO")
         .ok()
         .filter(|v| !v.trim().is_empty() && !is_valid_repo_slug(v));
@@ -96,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              \x20 --update                     Download, verify and install the latest release\n\
              \x20 --update-pin <VERSION>       Install (or roll back to) that exact release\n\
              \x20 --tray                       Open the tray + admin console (ON by default)\n\
+             \x20 --wgpu                       Open the native wgpu Harness Workspace on startup\n\
              \x20 --no-tray                    Do not open the tray\n\
              \x20 --version, -V                Print version and exit\n\
              \x20 --help, -h                   Print this help and exit\n\n\
@@ -178,6 +180,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // every build, and it exits with its own status.
             "--ui-harness" if i + 1 < args.len() => {
                 ui_harness = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--wgpu-harness" if i + 1 < args.len() => {
+                wgpu_harness = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--update-pin" if i + 1 < args.len() => {
@@ -271,6 +277,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // is NOT started for it - it is headless by design.
     if let Some(dir) = ui_harness {
         let status = deepseek_harness_rs::tray::run_ui_harness(&dir);
+        std::process::exit(status);
+    }
+    if let Some(dir) = wgpu_harness {
+        let status = deepseek_harness_rs::wgpu_workspace::run_wgpu_harness(&dir);
         std::process::exit(status);
     }
 
@@ -415,13 +425,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `harness-client` have their own binaries with no such call site, so the
         // headless halves cannot open a tray however they are launched.
         let base_url = format!("http://127.0.0.1:{}", config.port);
+        let open_wgpu = deepseek_harness_rs::wgpu_workspace::workspace_requested(&args);
         let tray_db = db_for_shutdown.clone().map(std::sync::Arc::new).unwrap_or_else(|| {
             // Server-only mode has no local database, and a tray that could not
             // read one would be useless: refuse loudly instead of half-opening.
             std::sync::Arc::new(HarnessDb::open_in_memory().expect("an in-memory tray db"))
         });
         std::thread::spawn(move || {
-            deepseek_harness_rs::tray::run_tray(base_url, tray_db);
+            deepseek_harness_rs::tray::run_tray_with_workspace(base_url, tray_db, open_wgpu);
         });
     }
 

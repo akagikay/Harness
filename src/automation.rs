@@ -1058,7 +1058,6 @@ mod tests {
         assert!(validate(&a).is_ok(), "an edited automation must still validate");
     }
 
-    #[test]
     /// An edit that does not mention the script, the notify or the handoff must NOT
     /// silently drop them.
     ///
@@ -1117,6 +1116,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn edit_absent_fields_keep_existing_values() {
         let mut a = sample("watcher");
         a.project_id = Some("proj".into());

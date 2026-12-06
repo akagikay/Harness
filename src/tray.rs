@@ -63,6 +63,8 @@ use crate::db::HarnessDb;
 pub const GENERATE_LABEL: &str = "Generate owner code";
 /// The prompt for copying the CURRENT outstanding code.
 pub const COPY_LABEL: &str = "Copy owner code";
+/// The prompt that opens the native wgpu Harness Workspace window.
+pub const WORKSPACE_LABEL: &str = "Open Harness Workspace";
 /// The prompt that opens the admin console window.
 pub const CONSOLE_LABEL: &str = "Open the admin console";
 /// The prompt that opens the loopback UI on this machine.
@@ -71,9 +73,10 @@ pub const OPEN_LABEL: &str = "Open the Harness UI";
 pub const QUIT_LABEL: &str = "Quit";
 
 /// The named menu labels, in the order they appear.
-pub const MENU_LABELS: [&str; 5] = [
+pub const MENU_LABELS: [&str; 6] = [
     GENERATE_LABEL,
     COPY_LABEL,
+    WORKSPACE_LABEL,
     CONSOLE_LABEL,
     OPEN_LABEL,
     QUIT_LABEL,
@@ -101,6 +104,8 @@ const BLOCK_ON_MAX_POLLS: u32 = 1_000_000;
 const GENERATE_ID: &str = "tray-generate";
 /// The id of the menu item that copies the outstanding code.
 const COPY_ID: &str = "tray-copy";
+/// The id of the menu item that opens the native wgpu Harness Workspace.
+const WORKSPACE_ID: &str = "tray-workspace";
 /// The id of the menu item that opens the admin console.
 const CONSOLE_ID: &str = "tray-console";
 /// The id of the menu item that opens the loopback UI.
@@ -3341,17 +3346,18 @@ fn mint_password() -> String {
 ///
 /// Returns the error from appending an item, which on Windows is effectively
 /// unreachable - it is here so a future platform cannot silently swallow it.
-pub fn build_menu() -> Result<(Menu, MenuItem, MenuItem, MenuItem, MenuItem, MenuItem), String> {
+pub fn build_menu() -> Result<(Menu, MenuItem, MenuItem, MenuItem, MenuItem, MenuItem, MenuItem), String> {
     let menu = Menu::new();
     let generate = MenuItem::with_id(GENERATE_ID, GENERATE_LABEL, true, None::<Accelerator>);
     let copy = MenuItem::with_id(COPY_ID, COPY_LABEL, true, None::<Accelerator>);
+    let workspace = MenuItem::with_id(WORKSPACE_ID, WORKSPACE_LABEL, true, None::<Accelerator>);
     let console = MenuItem::with_id(CONSOLE_ID, CONSOLE_LABEL, true, None::<Accelerator>);
     let open = MenuItem::with_id(OPEN_ID, OPEN_LABEL, true, None::<Accelerator>);
     let quit = MenuItem::with_id(QUIT_ID, QUIT_LABEL, true, None::<Accelerator>);
     let separator = PredefinedMenuItem::separator();
-    menu.append_items(&[&generate, &copy, &console, &open, &separator, &quit])
+    menu.append_items(&[&generate, &copy, &workspace, &console, &open, &separator, &quit])
         .map_err(|e| e.to_string())?;
-    Ok((menu, generate, copy, console, open, quit))
+    Ok((menu, generate, copy, workspace, console, open, quit))
 }
 
 /// The bytes of the icon, built pixel by pixel.
@@ -3424,7 +3430,7 @@ pub fn tray_requested(args: &[String], env_tray: Option<&str>) -> bool {
     // window and no GPU and exits. It must not open a tray no matter what the
     // default became, and asserting that here keeps the guarantee true even if
     // main.rs's argument ordering ever changes.
-    if args.iter().any(|a| a == "--ui-harness") {
+    if args.iter().any(|a| a == "--ui-harness" || a == "--wgpu-harness") {
         return false;
     }
     // The command line outranks the environment, in both directions, which is
@@ -3548,7 +3554,12 @@ pub fn notify(title: &str, body: &str) {
 /// loop wants to own the thread it runs on, and `#[tokio::main]` owns the main
 /// thread for the life of the process.
 pub fn run_tray(base_url: String, db: Arc<HarnessDb>) {
-    if let Err(e) = run_tray_inner(base_url, db) {
+    run_tray_with_workspace(base_url, db, false);
+}
+
+/// Start the tray, optionally opening the native wgpu Harness Workspace immediately.
+pub fn run_tray_with_workspace(base_url: String, db: Arc<HarnessDb>, open_workspace: bool) {
+    if let Err(e) = run_tray_inner(base_url, db, open_workspace) {
         eprintln!("[tray] the tray could not start: {e}");
     }
 }
@@ -3608,7 +3619,7 @@ pub fn run_ui_harness(dir: &std::path::Path) -> i32 {
 }
 
 /// The real body, split out so `run_tray` can log-and-return on any failure.
-fn run_tray_inner(base_url: String, db: Arc<HarnessDb>) -> Result<(), String> {
+fn run_tray_inner(base_url: String, db: Arc<HarnessDb>, open_workspace: bool) -> Result<(), String> {
     // The tray runs on a thread winit does not consider the main one - `#[tokio::main]`
     // owns that for the life of the process - so the builder MUST be told. Without
     // `with_any_thread`, winit panics at startup on the tray thread: nothing
@@ -3638,17 +3649,20 @@ fn run_tray_inner(base_url: String, db: Arc<HarnessDb>) -> Result<(), String> {
     });
 
     let mut app = TrayApp::new(base_url, db, proxy);
+    app.open_workspace_on_start = open_workspace;
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
 /// What the tray menu asks for. One variant per named item, plus the wake the
 /// HTTP thread sends when an answer lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrayCommand {
+pub enum TrayCommand {
     /// Mint a new code, copy it, and say so.
     Generate,
     /// Copy the current outstanding code.
     Copy,
+    /// Open the native wgpu Harness Workspace window.
+    Workspace,
     /// Open the admin console window.
     Console,
     /// Open the loopback UI.
@@ -3666,6 +3680,7 @@ impl TrayCommand {
         match id {
             GENERATE_ID => TrayCommand::Generate,
             COPY_ID => TrayCommand::Copy,
+            WORKSPACE_ID => TrayCommand::Workspace,
             CONSOLE_ID => TrayCommand::Console,
             OPEN_ID => TrayCommand::Open,
             _ => TrayCommand::Quit,
@@ -3793,6 +3808,11 @@ pub struct TrayApp {
     /// See [`Self::echo_frame_once`]. A flag rather than a counter, because the
     /// point is that it stops.
     headless_echo: bool,
+    workspace: crate::wgpu_workspace::WorkspaceApp,
+    workspace_surface: Option<SurfaceState>,
+    workspace_window: Option<Arc<Window>>,
+    workspace_presented: Presented,
+    open_workspace_on_start: bool,
 }
 
 impl TrayApp {
@@ -3819,6 +3839,11 @@ impl TrayApp {
             hover: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
             headless_echo: false,
+            workspace: crate::wgpu_workspace::WorkspaceApp::new(),
+            workspace_surface: None,
+            workspace_window: None,
+            workspace_presented: Presented::new(),
+            open_workspace_on_start: false,
         }
     }
 
@@ -3858,6 +3883,11 @@ impl TrayApp {
             hover: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
             headless_echo: false,
+            workspace: crate::wgpu_workspace::WorkspaceApp::new(),
+            workspace_surface: None,
+            workspace_window: None,
+            workspace_presented: Presented::new(),
+            open_workspace_on_start: false,
         }
     }
 
@@ -4283,6 +4313,7 @@ impl TrayApp {
                 }
                 None => notify(COPY_LABEL, "There is no outstanding owner code."),
             },
+            TrayCommand::Workspace => self.open_workspace(event_loop),
             TrayCommand::Console => self.open_console(event_loop),
             TrayCommand::Open => {
                 if let Err(e) = open_url(&self.base_url) {
@@ -4909,7 +4940,7 @@ impl TrayApp {
         if self.tray.is_some() {
             return;
         }
-        let (menu, _generate, _copy, _console, _open, _quit) = match build_menu() {
+        let (menu, _generate, _copy, _workspace, _console, _open, _quit) = match build_menu() {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("[tray] the menu could not be built: {e}");
@@ -4952,11 +4983,185 @@ impl TrayApp {
         self.last_frame = None;
         true
     }
+    /// Open the native wgpu Harness Workspace window (creating or re-showing it).
+    fn open_workspace(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(wake) = self.wake.as_ref().cloned() {
+            self.workspace.attach_link(self.base_url.clone(), wake);
+        }
+        if let Some(existing) = self.workspace_window.as_ref() {
+            existing.set_visible(true);
+            existing.focus_window();
+            self.workspace_presented = Presented::new();
+            self.workspace.dirty = true;
+            existing.request_redraw();
+            return;
+        }
+        let mut attrs = WindowAttributes::default()
+            .with_title(crate::wgpu_workspace::WORKSPACE_TITLE)
+            .with_inner_size(LogicalSize::new(
+                crate::wgpu_workspace::WORKSPACE_WIDTH as f64,
+                crate::wgpu_workspace::WORKSPACE_HEIGHT as f64,
+            ))
+            .with_min_inner_size(LogicalSize::new(620.0, 420.0))
+            .with_resizable(true)
+            .with_visible(true);
+        if let Ok(icon) = winit::window::Icon::from_rgba(icon_rgba(), ICON_SIZE, ICON_SIZE) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        match event_loop.create_window(attrs) {
+            Ok(window) => {
+                let window = Arc::new(window);
+                match surface_setup(&window) {
+                    Ok(surface) => {
+                        self.workspace_surface = Some(surface);
+                    }
+                    Err(e) => {
+                        eprintln!("[tray] no GPU surface for the Harness workspace: {e}");
+                    }
+                }
+                self.workspace_presented = Presented::new();
+                self.workspace.dirty = true;
+                self.workspace_window = Some(window.clone());
+                self.redraw_workspace_now();
+                window.request_redraw();
+            }
+            Err(e) => eprintln!("[tray] the Harness workspace window could not open: {e}"),
+        }
+    }
+
+    fn workspace_logical_size(&self) -> (f32, f32) {
+        let Some(window) = self.workspace_window.as_ref() else {
+            return (
+                crate::wgpu_workspace::WORKSPACE_WIDTH,
+                crate::wgpu_workspace::WORKSPACE_HEIGHT,
+            );
+        };
+        let size = window.inner_size();
+        let scale = window.scale_factor().max(0.01);
+        ((size.width as f64 / scale) as f32, (size.height as f64 / scale) as f32)
+    }
+
+    fn workspace_to_logical(&self, at: winit::dpi::PhysicalPosition<f64>) -> (f32, f32) {
+        let scale = self
+            .workspace_window
+            .as_ref()
+            .map(|w| w.scale_factor())
+            .unwrap_or(1.0)
+            .max(0.01);
+        ((at.x / scale) as f32, (at.y / scale) as f32)
+    }
+
+    fn resize_for_workspace_window(&mut self) -> bool {
+        let Some(window) = self.workspace_window.as_ref() else {
+            return false;
+        };
+        let Some(surface) = self.workspace_surface.as_mut() else {
+            return false;
+        };
+        if let Err(e) = surface.resize(window) {
+            eprintln!("[tray] workspace surface resize error: {e}");
+        }
+        self.workspace.dirty = true;
+        true
+    }
+
+    fn redraw_workspace_now(&mut self) {
+        let Some(window) = self.workspace_window.as_ref().cloned() else {
+            return;
+        };
+        let Some(surface) = self.workspace_surface.as_mut() else {
+            return;
+        };
+        let ws = &mut self.workspace;
+        match surface.draw_custom(&window, |painter| ws.paint(painter)) {
+            Ok(true) => self.workspace_presented.mark(),
+            Ok(false) => {}
+            Err(e) => eprintln!("[tray] workspace redraw error: {e}"),
+        }
+    }
+
+    fn repaint_workspace_if_needed(&mut self) {
+        if self.workspace_window.is_none() {
+            return;
+        }
+        if !repaint_decision(self.workspace.dirty, &self.workspace_presented) {
+            return;
+        }
+        self.redraw_workspace_now();
+    }
+
+    fn handle_workspace_window_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                // Drop surface BEFORE window so swapchain teardown is always safe.
+                self.workspace_surface = None;
+                self.workspace_window = None;
+                self.workspace_presented = Presented::new();
+                self.workspace.hover = None;
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if self.resize_for_workspace_window() {
+                    self.redraw_workspace_now();
+                }
+            }
+            WindowEvent::ModifiersChanged(next) => {
+                self.workspace.modifiers = next;
+            }
+            WindowEvent::KeyboardInput { ref event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let named = match &event.logical_key {
+                    Key::Named(n) => Some(*n),
+                    _ => None,
+                };
+                self.workspace.handle_key(event.text.as_deref(), named);
+                self.repaint_workspace_if_needed();
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw_workspace_now();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pt = self.workspace_to_logical(position);
+                self.workspace.size = self.workspace_logical_size();
+                if self.workspace.update_hover(pt.0, pt.1) {
+                    self.redraw_workspace_now();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.workspace.hover.take().is_some() {
+                    self.workspace.dirty = true;
+                    self.redraw_workspace_now();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state != ElementState::Pressed || button != MouseButton::Left {
+                    return;
+                }
+                if let Some((x, y)) = self.workspace.pointer {
+                    self.workspace.size = self.workspace_logical_size();
+                    if self.workspace.handle_click(x, y) {
+                        self.redraw_workspace_now();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.workspace.size = self.workspace_logical_size();
+                self.workspace.handle_wheel(delta);
+                self.repaint_workspace_if_needed();
+            }
+            _ => {}
+        }
+    }
 }
 
 impl ApplicationHandler<TrayCommand> for TrayApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.build_tray();
+        if self.open_workspace_on_start {
+            self.open_workspace_on_start = false;
+            self.open_workspace(event_loop);
+        }
         // A short timer, not an indefinite wait: the menu thread wakes us with a
         // user event, and the HTTP thread does the same when an answer lands.
         // The timer is what carries a resize and a data change into a repaint
@@ -4969,6 +5174,8 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
         self.handle(event_loop, event);
         self.drain_updates();
         self.repaint_if_changed();
+        self.workspace.drain_updates();
+        self.repaint_workspace_if_needed();
     }
 
     /// The timer wake. The loop NEVER blocks on a request: every request belongs
@@ -4980,14 +5187,24 @@ impl ApplicationHandler<TrayCommand> for TrayApp {
         self.drain_updates();
         let _ = event_loop;
         self.repaint_if_changed();
+        self.workspace.drain_updates();
+        self.repaint_workspace_if_needed();
     }
 
     fn window_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self
+            .workspace_window
+            .as_ref()
+            .is_some_and(|w| w.id() == window_id)
+        {
+            self.handle_workspace_window_event(event);
+            return;
+        }
         if let WindowEvent::CloseRequested = event {
             // Drop the surface BEFORE the window, never the other way around.
             // The order is also enforced by the field order in `TrayApp`; doing
@@ -5263,14 +5480,14 @@ fn line_fill(kind: LineKind) -> Option<[u8; 3]> {
 }
 
 /// One text draw item queued by `Painter::paint_with_hints`.
-struct TextDraw {
-    rect: Rect,
-    text: String,
-    rgb: [u8; 3],
-    split_rgb: Option<(usize, [u8; 3])>,
-    centred: bool,
-    left_pad: f32,
-    caret_chars: Option<usize>,
+pub(crate) struct TextDraw {
+    pub(crate) rect: Rect,
+    pub(crate) text: String,
+    pub(crate) rgb: [u8; 3],
+    pub(crate) split_rgb: Option<(usize, [u8; 3])>,
+    pub(crate) centred: bool,
+    pub(crate) left_pad: f32,
+    pub(crate) caret_chars: Option<usize>,
 }
 
 /// Compute `dialog_rect` from the emitted `Column::Dialog` lines so the
@@ -6159,6 +6376,33 @@ impl Painter {
         &self.pixels
     }
 
+    pub(crate) fn clear_rgb(&mut self, rgb: [u8; 3]) {
+        let stride = self.width as usize;
+        let height = self.height as usize;
+        if self.pixels.len() != stride * height * 4 {
+            self.pixels = vec![0u8; stride * height * 4];
+        }
+        let channels = RGBA_CHANNELS;
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            pixel[channels.red] = rgb[0];
+            pixel[channels.green] = rgb[1];
+            pixel[channels.blue] = rgb[2];
+            pixel[channels.alpha] = 0xff;
+        }
+    }
+
+    pub(crate) fn fill_rect_pub(&mut self, rect: Rect, rgb: [u8; 3]) {
+        self.fill_rect(rect, rgb);
+    }
+
+    pub(crate) fn stroke_rect_pub(&mut self, rect: Rect, rgb: [u8; 3]) {
+        self.stroke_rect(rect, rgb);
+    }
+
+    pub(crate) fn draw_text_batch_pub(&mut self, draws: &[TextDraw]) {
+        self.draw_text_batch(draws);
+    }
+
     /// Shape and alpha-blend a batch of text items onto the current pixel buffer.
     fn draw_text_batch(&mut self, draws: &[TextDraw]) {
         let stride = self.width as usize;
@@ -6531,6 +6775,76 @@ impl SurfaceState {
             });
         self.surface.configure(&self.device, &self.surface_config);
         Ok(())
+    }
+
+    /// Present a custom painter pass directly into the window's surface.
+    pub(crate) fn draw_custom<F>(&mut self, window: &Window, paint_fn: F) -> Result<bool, String>
+    where
+        F: FnOnce(&mut Painter),
+    {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(false);
+        }
+        if size.width != self.frame_stride
+            || size.height != self.frame_height
+            || size.width != self.surface_config.width
+            || size.height != self.surface_config.height
+        {
+            self.resize(window)?;
+        }
+        paint_fn(&mut self.painter);
+        self.upload_frame()?;
+
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Outdated) | Err(wgpu::SurfaceError::Lost) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                match self.surface.get_current_texture() {
+                    Ok(frame) => frame,
+                    Err(wgpu::SurfaceError::Timeout) => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tray workspace"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tray workspace"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.05,
+                            g: 0.06,
+                            b: 0.09,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        self.presented = true;
+        Ok(true)
     }
 
     /// Draw the console's frame into the window's surface.
@@ -7327,13 +7641,13 @@ mod tests {
     #[test]
     fn the_menu_labels_are_exactly_the_named_above() {
         let _guard = menu_guard();
-        let (menu, generate, copy, console, open, quit) = match build_menu() {
+        let (menu, generate, copy, workspace, console, open, quit) = match build_menu() {
             Ok(m) => m,
             Err(e) => panic!("the menu could not be built: {e}"),
         };
         let kinds = menu.items();
-        // Five items plus one separator.
-        assert_eq!(kinds.len(), 6, "five items and one separator");
+        // Six items plus one separator.
+        assert_eq!(kinds.len(), 7, "six items and one separator");
         let labels: Vec<String> = kinds
             .iter()
             .map(|k| match k {
@@ -7344,14 +7658,16 @@ mod tests {
             .collect();
         assert_eq!(labels[0], GENERATE_LABEL);
         assert_eq!(labels[1], COPY_LABEL);
-        assert_eq!(labels[2], CONSOLE_LABEL);
-        assert_eq!(labels[3], OPEN_LABEL);
-        assert_eq!(labels[4], "", "the separator carries no label");
-        assert_eq!(labels[5], QUIT_LABEL);
+        assert_eq!(labels[2], WORKSPACE_LABEL);
+        assert_eq!(labels[3], CONSOLE_LABEL);
+        assert_eq!(labels[4], OPEN_LABEL);
+        assert_eq!(labels[5], "", "the separator carries no label");
+        assert_eq!(labels[6], QUIT_LABEL);
         // The named items are the live ones, and the separator is a predefined
         // separator - which is what puts it before the last item.
         assert_eq!(generate.text(), GENERATE_LABEL);
         assert_eq!(copy.text(), COPY_LABEL);
+        assert_eq!(workspace.text(), WORKSPACE_LABEL);
         assert_eq!(console.text(), CONSOLE_LABEL);
         assert_eq!(open.text(), OPEN_LABEL);
         assert_eq!(quit.text(), QUIT_LABEL);
@@ -7374,9 +7690,11 @@ mod tests {
     #[test]
     fn every_item_starts_enabled() {
         let _guard = menu_guard();
-        let (_menu, generate, copy, console, open, quit) = build_menu().expect("build the menu");
+        let (_menu, generate, copy, workspace, console, open, quit) =
+            build_menu().expect("build the menu");
         assert!(generate.is_enabled(), "{GENERATE_LABEL}");
         assert!(copy.is_enabled(), "{COPY_LABEL}");
+        assert!(workspace.is_enabled(), "{WORKSPACE_LABEL}");
         assert!(console.is_enabled(), "{CONSOLE_LABEL}");
         assert!(open.is_enabled(), "{OPEN_LABEL}");
         assert!(quit.is_enabled(), "{QUIT_LABEL}");
@@ -7436,11 +7754,13 @@ mod tests {
     /// the code cannot drift apart.
     #[test]
     fn the_labels_the_menu_builds_are_the_exported_ones() {
-        assert_eq!(MENU_LABELS.len(), 5, "five items now, not four");
+        assert_eq!(MENU_LABELS.len(), 6, "six items now, including workspace");
         assert_eq!(MENU_LABELS[0], GENERATE_LABEL);
         assert_eq!(MENU_LABELS[1], COPY_LABEL);
-        assert_eq!(MENU_LABELS[2], CONSOLE_LABEL);
-        assert_eq!(MENU_LABELS[4], QUIT_LABEL);
+        assert_eq!(MENU_LABELS[2], WORKSPACE_LABEL);
+        assert_eq!(MENU_LABELS[3], CONSOLE_LABEL);
+        assert_eq!(MENU_LABELS[4], OPEN_LABEL);
+        assert_eq!(MENU_LABELS[5], QUIT_LABEL);
     }
 
     /// The tray never names the credential it holds. A tooltip that carried the
@@ -7535,6 +7855,11 @@ mod tests {
             hover: None,
             size: (WINDOW_WIDTH, WINDOW_HEIGHT),
             headless_echo: false,
+            workspace: crate::wgpu_workspace::WorkspaceApp::new(),
+            workspace_surface: None,
+            workspace_window: None,
+            workspace_presented: Presented::new(),
+            open_workspace_on_start: false,
         }
     }
 

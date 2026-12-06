@@ -144,10 +144,11 @@ pub trait ToolPlugin: Send + Sync {
     }
 
     /// The schema actually sent to the model: the advertised form when the tool
-    /// declares one, the full contract otherwise.
+    /// declares one, otherwise the tool's parameter schema (`parameter_schema()`,
+    /// which defaults to `self.contract().to_json_schema()` unless overridden).
     fn schema_for_advertising(&self) -> Value {
         self.advertised_schema()
-            .unwrap_or_else(|| self.contract().to_json_schema())
+            .unwrap_or_else(|| self.parameter_schema())
     }
 
     async fn execute(&self, args: Value, sandbox: &Path) -> Result<String, String>;
@@ -415,10 +416,12 @@ impl PluginRegistry {
         ctx: Option<&SessionToolContext>,
     ) -> Result<String, String> {
         let tool = self.tools.get(name).ok_or_else(|| {
+            let mut names: Vec<&str> = self.tools.keys().map(|k| k.as_str()).collect();
+            names.sort_unstable();
             format!(
                 "Unknown tool '{}'. Available tools: {:?}",
                 name,
-                self.tools.keys()
+                names
             )
         })?;
         let contract = tool.contract();
@@ -427,7 +430,6 @@ impl PluginRegistry {
         tool.execute_with_context(args, sandbox, ctx).await
     }
 
-    #[allow(dead_code)]
     pub fn register_mcp_tool(
         &mut self,
         server: crate::config::McpServerConfig,

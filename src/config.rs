@@ -1199,6 +1199,8 @@ pub struct SkillDefinition {
     /// and for this class of skill the choice is the whole risk.
     #[serde(default)]
     pub privileged: bool,
+    #[serde(default)]
+    pub triggers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1838,7 +1840,7 @@ impl HarnessConfig {
                     continue;
                 };
 
-                let (name, description, body, privileged) = parse_skill_markdown(&raw, &fallback_name);
+                let (name, description, triggers, body, privileged) = parse_skill_markdown(&raw, &fallback_name);
                 let norm = name.to_lowercase();
                 if !seen_names.insert(norm.clone()) {
                     continue;
@@ -1857,6 +1859,7 @@ impl HarnessConfig {
                     path: rel_path,
                     enabled: !disabled.contains(&norm),
                     privileged,
+                    triggers,
                 });
             }
         }
@@ -1876,6 +1879,7 @@ impl HarnessConfig {
                 path: format!("builtin://{}", builtin.name),
                 enabled: !disabled.contains(&norm),
                 privileged: builtin.privileged,
+                triggers: builtin.triggers.iter().map(|t| (*t).to_string()).collect(),
             });
         }
 
@@ -1896,9 +1900,20 @@ impl HarnessConfig {
         if enabled.is_empty() {
             return String::new();
         }
-        let mut out = String::from("\nAvailable Workspace Skills:\n");
-        for s in enabled.iter().take(16) {
-            out.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
+        let mut out = String::from("\nAvailable Workspace Skills (invoke via /name):\n");
+        for s in enabled.iter().take(18) {
+            let desc: String = if s.description.chars().count() > 78 {
+                let mut d: String = s.description.chars().take(75).collect();
+                d.push_str("...");
+                d
+            } else {
+                s.description.clone()
+            };
+            if s.path.starts_with("builtin://") {
+                out.push_str(&format!("- /{}: {}\n", s.name, desc));
+            } else {
+                out.push_str(&format!("- /{} ({}): {}\n", s.name, s.path, desc));
+            }
         }
         out
     }
@@ -1921,18 +1936,32 @@ impl HarnessConfig {
     }
 }
 
-fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String, String, bool) {
+fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String, Vec<String>, String, bool) {
     let normalized = raw.replace("\r\n", "\n");
     let mut name = fallback_name.to_string();
     let mut description = String::new();
     let mut privileged = false;
+    let mut triggers: Vec<String> = Vec::new();
     let mut body = normalized.clone();
 
     if let Some(rest) = normalized.strip_prefix("---\n") {
         if let Some(end_idx) = rest.find("\n---") {
             let frontmatter = &rest[..end_idx];
             body = rest[end_idx + 4..].trim_start_matches('\n').to_string();
+            let mut in_triggers_list = false;
             for line in frontmatter.lines() {
+                let trimmed = line.trim();
+                if in_triggers_list {
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        let clean = item.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                        if !clean.is_empty() && !triggers.contains(&clean) {
+                            triggers.push(clean);
+                        }
+                        continue;
+                    } else if !trimmed.is_empty() {
+                        in_triggers_list = false;
+                    }
+                }
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim().to_lowercase();
                     let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -1941,13 +1970,20 @@ fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String, Stri
                     } else if key == "description" && !val.is_empty() {
                         description = val;
                     } else if key == "privileged" {
-                        // Frontmatter `privileged: true` marks a workspace skill
-                        // that changes the harness itself, so it is never
-                        // auto-routed - same rule and same reason as the
-                        // built-in flag. Parsed from the VALUE, not from the
-                        // environment: `env_truthy` reads a variable name.
-                        privileged =
-                            matches!(val.as_str(), "1" | "true" | "yes" | "on");
+                        privileged = matches!(val.as_str(), "1" | "true" | "yes" | "on");
+                    } else if key == "triggers" || key == "aliases" {
+                        let raw_list = v.trim();
+                        if raw_list.is_empty() {
+                            in_triggers_list = true;
+                        } else {
+                            let inner = raw_list.trim_start_matches('[').trim_end_matches(']');
+                            for part in inner.split(',') {
+                                let clean = part.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                                if !clean.is_empty() && !triggers.contains(&clean) {
+                                    triggers.push(clean);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1968,7 +2004,7 @@ fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String, Stri
         description = format!("Workspace skill '{}'", name);
     }
 
-    (name, description, body, privileged)
+    (name, description, triggers, body, privileged)
 }
 
 #[cfg(test)]
@@ -2699,5 +2735,20 @@ mod account_provider_tests {
         assert_eq!(account_provider_id("acct-1"), "account:acct-1");
         assert_ne!(account_provider_id("acct-1"), "acct-1");
         assert_eq!(own_provider("acct-1").provider_id(), "account:acct-1");
+    }
+
+    #[test]
+    fn parse_skill_markdown_supports_inline_and_yaml_triggers() {
+        let md_inline = "---\nname: my-k8s\ndescription: Deploy check\ntriggers: [kubernetes, helm, rollout]\n---\n\nRun checks.";
+        let (n1, d1, t1, b1, p1) = parse_skill_markdown(md_inline, "fallback");
+        assert_eq!(n1, "my-k8s");
+        assert_eq!(d1, "Deploy check");
+        assert_eq!(t1, vec!["kubernetes", "helm", "rollout"]);
+        assert_eq!(b1.trim(), "Run checks.");
+        assert!(!p1);
+
+        let md_list = "---\nname: incident\ndescription: Triage outages\ntriggers:\n  - postmortem\n  - timeline\naliases: sla, sev1\n---\n\nSteps.";
+        let (_, _, t2, _, _) = parse_skill_markdown(md_list, "fallback");
+        assert_eq!(t2, vec!["postmortem", "timeline", "sla", "sev1"]);
     }
 }

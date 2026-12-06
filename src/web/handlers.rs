@@ -5619,11 +5619,30 @@ pub async fn send_session_message(
     if is_running {
         if mode == "steer" {
             let base_steer = if let Some(ref cmd) = slash_cmd {
+                let args_str = slash_args.as_deref().unwrap_or("");
+                if cmd == "goal" && !args_str.trim().is_empty() {
+                    let trimmed = args_str.trim();
+                    let next_goal = if matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "clear" | "off" | "reset" | "none"
+                    ) {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    {
+                        let mut live = state.config.write().await;
+                        live.goal = next_goal;
+                    }
+                    state.bump_config_revision().await;
+                    state.persist_config().await;
+                }
+                let latest_conf = state.config.read().await.clone();
                 let (_, _, directive) = crate::state::build_slash_command_directive(
-                    &conf,
+                    &latest_conf,
                     &sandbox,
                     cmd,
-                    slash_args.as_deref().unwrap_or(""),
+                    args_str,
                 );
                 if prompt.is_empty() {
                     directive
@@ -8419,6 +8438,7 @@ pub async fn save_skill(
         // false is the permissive choice: the skill is routable by keywords,
         // exactly as a workspace skill on disk would be unless it says otherwise.
         privileged: false,
+        triggers: Vec::new(),
     }))
 }
 

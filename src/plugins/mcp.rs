@@ -1428,6 +1428,7 @@ fn build_stdio_command(cfg: &McpServerConfig) -> Command {
     {
         cmd.current_dir(dir);
     }
+    cmd.kill_on_drop(true);
     cmd
 }
 

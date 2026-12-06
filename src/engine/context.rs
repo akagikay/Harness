@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 const WORKING_MEMORY_PREFIX: &str = "[COMPRESSED WORKING MEMORY]";
 const ALT_WORKING_MEMORY_PREFIX: &str = "[COMPACTED WORKING MEMORY]";
-const WORKING_MEMORY_MAX_CHARS: usize = 1200;
+const WORKING_MEMORY_MAX_CHARS: usize = 2400;
 const SUPERSEDED_TOMBSTONE: &str = "[Superseded by later identical call]";
 const MESSAGE_TOKEN_OVERHEAD: usize = 6;
 
@@ -521,6 +521,13 @@ pub fn compact_messages_with_extra(
         // so the rebuild below reuses it instead of building it a second time.
         let mut candidate: Option<ChatMessage> = None;
 
+        let fold_target_budget = if force {
+            conv_budget
+        } else {
+            // Reclaim ~25% headroom on auto-compaction to preserve KV prefix cache across turns.
+            ((conv_budget as u128 * 75) / 100) as usize
+        };
+
         while fold_count <= groups.len() {
             if memory_config.enable_working_memory {
                 let folded: Vec<&ChatMessage> = groups[..fold_count]
@@ -542,7 +549,7 @@ pub fn compact_messages_with_extra(
                     .as_ref()
                     .map(estimate_message_tokens)
                     .unwrap_or(0);
-            if est <= conv_budget || fold_count == groups.len() {
+            if est <= fold_target_budget || fold_count == groups.len() {
                 break;
             }
             fold_count += 1;
@@ -723,7 +730,8 @@ fn is_working_memory_msg(msg: &ChatMessage) -> bool {
 
 fn is_deduplicatable_readonly_call(name: &str, raw_args: &str) -> bool {
     match name {
-        "read_file" | "grep_search" | "list_dir" | "web_search" => true,
+        "read_file" | "grep_search" | "list_dir" | "web_search" | "web_fetch" => true,
+        _ if name.starts_with("mcp_google_ai_search_") => true,
         "browser_ui" => serde_json::from_str::<Value>(raw_args)
             .ok()
             .and_then(|v| {
@@ -1126,7 +1134,7 @@ fn build_working_memory_block(
                             && !clean.starts_with(WORKING_MEMORY_PREFIX)
                             && !clean.starts_with(ALT_WORKING_MEMORY_PREFIX)
                         {
-                            push_unique(&mut goals, cap_chars(&clean, 140));
+                            push_unique(&mut goals, cap_chars(&clean, 200));
                         }
                     }
                 }
@@ -1148,15 +1156,15 @@ fn build_working_memory_block(
                     if let Some(ref c) = msg.content {
                         let clean = collapse_ws(c);
                         if !clean.is_empty() {
-                            push_unique(&mut open_context, cap_chars(&clean, 120));
+                            push_unique(&mut open_context, cap_chars(&clean, 180));
                         }
                     }
                 }
                 "tool" => {
                     if let Some(ref c) = msg.content {
                         let clean = collapse_ws(c);
-                        if !clean.is_empty() && clean != SUPERSEDED_TOMBSTONE {
-                            push_unique(&mut open_context, cap_chars(&clean, 110));
+                        if !clean.is_empty() && clean != SUPERSEDED_TOMBSTONE && !is_low_signal_tool_ack(&clean) {
+                            push_unique(&mut open_context, cap_chars(&clean, 180));
                         }
                     }
                 }
@@ -1174,9 +1182,9 @@ fn build_working_memory_block(
     // `open_context` is a stream of observations rather than an identity, so it
     // stays most-recent-only.
     trim_bucket_keep_origin(&mut goals, 4);
-    trim_bucket_keep_origin(&mut files, 6);
-    trim_bucket_keep_origin(&mut tools, 8);
-    trim_vec_tail(&mut open_context, 5);
+    trim_bucket_keep_origin(&mut files, 10);
+    trim_bucket_keep_origin(&mut tools, 10);
+    trim_vec_tail(&mut open_context, 8);
 
     if !goals.is_empty() {
         out.push_str("\nGoals: ");
@@ -1291,6 +1299,11 @@ fn extract_tool_arg_hint(raw_args: &str) -> String {
         }
     }
     cap_chars(&collapse_ws(raw_args), 36)
+}
+
+fn is_low_signal_tool_ack(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    matches!(lower.as_str(), "ok" | "done" | "success" | "true")
 }
 
 fn push_unique(vec: &mut Vec<String>, item: String) {
@@ -1901,6 +1914,21 @@ mod tests {
     /// fold, so it has to be readable as a summary rather than as a live turn:
     /// it must say what it is and how many messages were folded. The old block
     /// reported the fold count only when every bucket came out empty.
+    #[test]
+    fn working_memory_filters_trivial_acks_and_preserves_findings() {
+        let mut folded: Vec<ChatMessage> = vec![
+            ChatMessage::user("Audit 60 ledger shards"),
+            ChatMessage::assistant(Some("Computed checkpoint balance=6550 for acct_a".into()), None, None),
+        ];
+        for i in 0..8 {
+            folded.push(ChatMessage::tool(format!("ack_{i}"), "ok"));
+        }
+        let refs: Vec<&ChatMessage> = folded.iter().collect();
+        let block = build_working_memory_block(None, &refs, true);
+        assert!(block.contains("balance=6550"), "expected finding to survive, got:\n{block}");
+        assert!(block.chars().count() <= WORKING_MEMORY_MAX_CHARS);
+    }
+
     #[test]
     fn working_memory_block_states_how_many_messages_were_folded() {
         let folded: Vec<ChatMessage> = vec![

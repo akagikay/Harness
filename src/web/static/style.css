@@ -7972,6 +7972,236 @@ body[data-verbosity="compact"] .msg-footer-bar {
 /* Respect the OS "reduce motion" setting. The pulsing approval badge has run
    forever regardless, which is a real accessibility barrier (and the same block
    covers every animation in the app in one place). */
+/* ==========================================================================
+   Antigravity-Style Grouped Activity Timeline, Quick Verbosity & Goal Bar
+   ========================================================================== */
+.top-verbosity-pill {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    padding: 2px;
+    gap: 2px;
+}
+
+.top-verb-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 0.71rem;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.top-verb-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.top-verb-btn.active {
+    background: rgba(59, 130, 246, 0.22);
+    color: #93c5fd;
+    box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.35);
+}
+
+.standing-goal-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 16px;
+    background: linear-gradient(90deg, rgba(16, 185, 129, 0.09), rgba(59, 130, 246, 0.07));
+    border-bottom: 1px solid rgba(52, 211, 153, 0.22);
+    font-size: 0.78rem;
+}
+
+.standing-goal-banner.hidden {
+    display: none;
+}
+
+.standing-goal-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+}
+
+.standing-goal-badge {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.32);
+    border-radius: 5px;
+    padding: 1px 6px;
+    flex-shrink: 0;
+}
+
+.standing-goal-text {
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.standing-goal-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.standing-goal-btn {
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    font-size: 0.71rem;
+    padding: 2px 8px;
+    cursor: pointer;
+}
+
+.standing-goal-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: var(--text-primary);
+}
+
+.standing-goal-btn.danger:hover {
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fca5a5;
+}
+
+.ag-activity-group {
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 10px;
+    background: rgba(15, 18, 28, 0.56);
+    margin: 2px 0 4px 0;
+    overflow: hidden;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.ag-activity-group:hover {
+    border-color: rgba(148, 163, 184, 0.28);
+}
+
+.ag-activity-group[open] {
+    background: rgba(13, 16, 25, 0.84);
+    border-color: rgba(96, 165, 250, 0.24);
+}
+
+.ag-activity-group[data-has-error="true"] {
+    border-color: rgba(248, 113, 113, 0.34);
+}
+
+.ag-activity-summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 11px;
+    min-height: 30px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+}
+
+.ag-activity-summary::-webkit-details-marker {
+    display: none;
+}
+
+.ag-activity-leading {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+}
+
+.ag-activity-chevron {
+    display: inline-block;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    transition: transform 0.15s ease;
+    flex-shrink: 0;
+}
+
+.ag-activity-group[open] > .ag-activity-summary .ag-activity-chevron {
+    transform: rotate(90deg);
+}
+
+.ag-activity-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #34d399;
+    flex-shrink: 0;
+}
+
+.ag-activity-dot.running {
+    background: #60a5fa;
+    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.22);
+    animation: pulse 1.4s ease-in-out infinite;
+}
+
+.ag-activity-dot.error {
+    background: #f87171;
+}
+
+.ag-activity-label {
+    font-weight: 500;
+    color: #dbeafe;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ag-activity-group:not(.is-running):not([data-has-error="true"]) .ag-activity-label {
+    color: var(--text-secondary);
+}
+
+.ag-activity-meta {
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.ag-activity-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px 10px 8px 18px;
+    border-top: 1px solid rgba(148, 163, 184, 0.11);
+    border-left: 2px solid rgba(96, 165, 250, 0.22);
+    margin-left: 11px;
+}
+
+body[data-verbosity="compact"] .ag-activity-group {
+    border-radius: 8px;
+    background: rgba(15, 18, 28, 0.36);
+}
+
+body[data-verbosity="compact"] .ag-activity-summary {
+    padding: 4px 9px;
+    min-height: 26px;
+    font-size: 0.73rem;
+}
+
+body[data-verbosity="compact"] .ag-activity-steps {
+    padding: 3px 8px 6px 14px;
+    gap: 3px;
+}
+
 @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

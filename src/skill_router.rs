@@ -162,12 +162,19 @@ impl RoutableSkill {
     /// carry no explicit trigger list, so their name parts and description/body
     /// keywords act as signals.
     pub fn from_definition(def: &SkillDefinition) -> Self {
+        let mut raw_triggers = name_parts(&def.name);
+        for t in &def.triggers {
+            let clean = t.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                raw_triggers.push(clean);
+            }
+        }
         Self {
             name: def.name.clone(),
             description: def.description.clone(),
             content: def.content.clone(),
             path: def.path.clone(),
-            triggers: expand_keywords(name_parts(&def.name)),
+            triggers: expand_keywords(raw_triggers),
             hints: dedupe(
                 keywords(&def.description, 8)
                     .into_iter()
@@ -247,17 +254,42 @@ pub fn analyze_message(message: &str) -> MessageFeatures {
             }
             continue;
         }
-        // Keep the whole token (`read_file`) and its parts (`read`, `file`) so a
-        // trigger can match either form.
+        // Keep the whole token (`read_file`) and split compound separators &
+        // camelCase boundaries so `SSRF/CRLF`, `fetcher.py`, and `verifyJwt`
+        // trigger the right skill keywords without losing whole identifiers.
         push_token(cleaned, &mut stems, &mut seen);
-        for part in cleaned.split(|c| c == '_' || c == '-') {
+        for part in cleaned.split(|c| matches!(c, '_' | '-' | '/' | '.' | ':' | '+')) {
             if part.len() >= MIN_KEYWORD_LEN {
                 push_token(part, &mut stems, &mut seen);
+            }
+            for sub in split_camel_case(part) {
+                if sub.len() >= MIN_KEYWORD_LEN {
+                    push_token(sub, &mut stems, &mut seen);
+                }
             }
         }
     }
 
     MessageFeatures { stems, tool_mentions }
+}
+
+fn split_camel_case(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || !s.is_ascii() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        if bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase() {
+            parts.push(&s[start..i]);
+            start = i;
+        }
+    }
+    if start > 0 {
+        parts.push(&s[start..]);
+    }
+    parts
 }
 
 fn push_token(
@@ -936,6 +968,7 @@ mod tests {
             path: ".harness/skills/release-notes.md".to_string(),
             enabled: true,
             privileged: false,
+            triggers: Vec::new(),
         };
         let workspace = RoutableSkill::from_definition(&def);
         assert!(workspace.triggers.iter().any(|t| t == "release"));
@@ -1122,6 +1155,7 @@ mod tests {
             path: ".harness/skills/release-notes.md".to_string(),
             enabled: true,
             privileged: false,
+            triggers: Vec::new(),
         };
         let workspace = RoutableSkill::from_definition(&def);
         let matches = route_skills(
@@ -1167,5 +1201,31 @@ mod tests {
             delivery.score < swarm.score,
             "a phrase fragment must score below a full phrase match"
         );
+    }
+
+    #[test]
+    fn custom_frontmatter_triggers_and_compound_tokens_route() {
+        let feat = analyze_message("Fix SSRF/CRLF in verifyJwt.py");
+        assert!(feat.stems.iter().any(|s| s == "ssrf"), "stems={:?}", feat.stems);
+        assert!(feat.stems.iter().any(|s| s == "crlf"), "stems={:?}", feat.stems);
+        assert!(feat.stems.iter().any(|s| s == "jwt"), "stems={:?}", feat.stems);
+
+        let def = SkillDefinition {
+            name: "deploy-helper".to_string(),
+            description: "Automates helm rollouts".to_string(),
+            content: "Run bash to check helm rollout.".to_string(),
+            path: ".harness/skills/deploy-helper.md".to_string(),
+            enabled: true,
+            privileged: false,
+            triggers: vec!["kubernetes".to_string(), "helm".to_string(), "rollout".to_string()],
+        };
+        let routable = RoutableSkill::from_definition(&def);
+        let matches = route_skills(
+            "Check kubernetes/helm rollout status",
+            &[routable],
+            RouterSettings::default(),
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "deploy-helper");
     }
 }

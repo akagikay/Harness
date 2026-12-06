@@ -8,7 +8,10 @@ let activeReasoningBlockIndex = 0;
 let activeEventStreamSessionId = null;
 let currentSessionId = null;
 let activeReasoningDrawer = null;
+let activeActivityGroup = null;
 let activeMessageBox = null;
+
+
 let activeTurnId = null;
 let activeSendMode = 'queue';
 let queuedPrompts = [];
@@ -107,6 +110,11 @@ const btnRenameSession = document.getElementById('btn-rename-session');
 const queuedPromptsTray = document.getElementById('queued-prompts-tray');
 const settingsSendMode = document.getElementById('settings-send-mode');
 const settingsDisplayVerbosity = document.getElementById('settings-display-verbosity');
+const topVerbosityCtrl = document.getElementById('top-verbosity-ctrl');
+const standingGoalBanner = document.getElementById('standing-goal-banner');
+const standingGoalText = document.getElementById('standing-goal-text');
+const btnEditStandingGoal = document.getElementById('btn-edit-standing-goal');
+const btnClearStandingGoal = document.getElementById('btn-clear-standing-goal');
 const composerSlashRow = document.getElementById('composer-slash-row');
 const composerSlashChip = document.getElementById('composer-slash-chip');
 const composerSlashIcon = document.getElementById('composer-slash-icon');
@@ -2385,6 +2393,32 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.addEventListener('click', () => {
                 setDisplayVerbosity(btn.getAttribute('data-verbosity') || 'compact', true);
             });
+        });
+    }
+    [topVerbosityCtrl].forEach(ctrl => {
+        if (!ctrl) return;
+        ctrl.querySelectorAll('[data-verbosity]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                setDisplayVerbosity(btn.getAttribute('data-verbosity') || 'compact', true);
+            });
+        });
+    });
+    if (btnEditStandingGoal) {
+        btnEditStandingGoal.addEventListener('click', async () => {
+            const currentGoal = (currentConfig && currentConfig.goal) ? currentConfig.goal : '';
+            const nextGoal = await uiPrompt('Set standing objective across turns (leave blank to clear):', {
+                title: 'Standing Goal (/goal)',
+                defaultValue: currentGoal,
+                placeholder: 'e.g. Reach 90%+ cache hit rate and pass all unit tests',
+                confirmText: 'Save Goal'
+            });
+            if (nextGoal === null) return;
+            await updateStandingGoalApi(nextGoal.trim());
+        });
+    }
+    if (btnClearStandingGoal) {
+        btnClearStandingGoal.addEventListener('click', async () => {
+            await updateStandingGoalApi('');
         });
     }
     setDisplayVerbosity(activeDisplayVerbosity, false);
@@ -7302,6 +7336,48 @@ function normalizeDisplayVerbosity(val) {
     return 'compact';
 }
 
+function syncStandingGoalBanner(goalText) {
+    if (!standingGoalBanner || !standingGoalText) return;
+    const trimmed = String(goalText || '').trim();
+    if (!trimmed) {
+        standingGoalText.textContent = '';
+        standingGoalBanner.classList.add('hidden');
+        return;
+    }
+    standingGoalText.textContent = trimmed;
+    standingGoalText.title = trimmed;
+    standingGoalBanner.classList.remove('hidden');
+}
+
+async function refreshStandingGoalFromServer() {
+    try {
+        const res = await fetch('/api/goal');
+        if (!res.ok) return;
+        const data = await res.json();
+        const goal = String(data.goal || '').trim();
+        if (currentConfig) currentConfig.goal = goal;
+        syncStandingGoalBanner(goal);
+    } catch (_) {}
+}
+
+async function updateStandingGoalApi(goalText) {
+    try {
+        const res = await fetch('/api/goal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ goal: goalText || '' })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        const saved = String(data.goal || '').trim();
+        if (currentConfig) currentConfig.goal = saved;
+        syncStandingGoalBanner(saved);
+        showToast(saved ? 'Standing goal updated.' : 'Standing goal cleared.', 'success');
+    } catch (e) {
+        showToast('Could not update standing goal: ' + e.message, 'error');
+    }
+}
+
 function setDisplayVerbosity(level, persist = false) {
     const normalized = normalizeDisplayVerbosity(level);
     activeDisplayVerbosity = normalized;
@@ -7330,6 +7406,25 @@ async function persistDisplayVerbosityConfig() {
 
 function applyDisplayVerbosityToStream(resetUserToggles = false) {
     if (!streamContainer) return;
+
+    streamContainer.querySelectorAll('.ag-activity-group').forEach(group => {
+        if (resetUserToggles) delete group.dataset.userToggled;
+        if (group.dataset.userToggled === '1') return;
+        const isError = group.dataset.hasError === 'true';
+        const isRunning = group.classList.contains('is-running');
+        if (activeDisplayVerbosity === 'verbose') {
+            group.open = true;
+        } else if (activeDisplayVerbosity === 'balanced') {
+            group.open = isRunning || isError;
+        } else {
+            group.open = false;
+        }
+    });
+    if (topVerbosityCtrl) {
+        topVerbosityCtrl.querySelectorAll('[data-verbosity]').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-verbosity') === activeDisplayVerbosity);
+        });
+    }
 
     streamContainer.querySelectorAll('.reasoning-accordion').forEach(drawer => {
         if (resetUserToggles) delete drawer.dataset.userToggled;
@@ -7381,6 +7476,7 @@ const MENTION_OPTIONS = [
 /// reachable through the server's own directive text, so this array is a
 /// convenience for the autocomplete, not a second source of truth.
 const BUILTIN_SLASH_OPTIONS = [
+    { name: '/goal', label: 'Standing Goal', desc: 'Set, inspect, or clear (/goal clear) persistent objective across turns', iconKey: 'plan' },
     { name: '/rsi', label: 'Recursive Self-Improvement', desc: 'Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources', iconKey: 'review' },
     { name: '/swarm', label: 'Multi-Agent Swarm', desc: 'Delegate multi-agent swarm workflow', iconKey: 'swarm' },
     { name: '/plan', label: 'Architecture Plan', desc: 'Formulate step-by-step architecture plan', iconKey: 'plan' },
@@ -8066,6 +8162,11 @@ async function forkCurrentSession(turnId = null) {
 /// or a reload) versus one that FAILED. Round-10 UX P2-5: both used to render
 /// "Stopped", so a model that died mid-tool was reported as user-stopped.
 function finalizeOrphanedStreamStates(outcome = 'stopped') {
+    streamContainer?.querySelectorAll('.ag-activity-group.is-running').forEach(group => {
+        group.classList.remove('is-running');
+        refreshActivityGroupSummary(group);
+    });
+    activeActivityGroup = null;
     if (!streamContainer) return;
     const label = outcome === 'failed' ? 'Failed' : 'Stopped';
     streamContainer.querySelectorAll('.tool-status-pill.running, .tool-status-pill.retrying').forEach(pill => {
@@ -8084,6 +8185,7 @@ function finalizeOrphanedStreamStates(outcome = 'stopped') {
 function replayHistoryEvents(events) {
     streamContainer.innerHTML = '';
     // The transcript is empty, so nothing is "already drawn": forget the record of
+    activeActivityGroup = null;
     // which reasoning blocks this client created, or the replay guard in
     // `appendReasoningDelta` would drop everything and render an empty transcript.
     reasoningBlocksDrawn.clear();
@@ -8293,6 +8395,7 @@ function handleHarnessEvent(event, isReplay = false) {
             activeMessageBox = null;
             const atts = Array.isArray(data.attachments) ? data.attachments : [];
             if ((data.content || '').trim() || atts.length > 0) {
+                sealActivityGroup(isReplay);
                 renderOrUpgradeUserMessage(turnId || null, data.content || '', atts);
             }
             if (!isReplay) setSessionRunning(true);
@@ -8306,6 +8409,10 @@ function handleHarnessEvent(event, isReplay = false) {
             activeReasoningDrawer = null;
             activeMessageBox = null;
             renderSystemCommandBanner(data);
+            sealActivityGroup(isReplay);
+            if (!isReplay && String(data.command || '').replace(/^\/+/, '').toLowerCase() === 'goal') {
+                refreshStandingGoalFromServer();
+            }
             if (!isReplay) setSessionRunning(true);
             break;
         }
@@ -8388,7 +8495,13 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'ToolCallStarted':
-            appendToolCall(data.call_id, data.tool, data.args || {});
+            const _tcCard = appendToolCall(data.call_id, data.tool, data.args || {});
+            if (_tcCard) {
+                const _agTool = ensureActivityGroup(isReplay);
+                const _stepsTool = _agTool.querySelector('.ag-activity-steps');
+                if (_stepsTool && _tcCard.parentNode !== _stepsTool) _stepsTool.appendChild(_tcCard);
+                refreshActivityGroupSummary(_agTool);
+            }
             break;
 
         case 'ToolCallFinished':
@@ -8607,6 +8720,144 @@ function renderSystemCommandBanner(data) {
 // that were already drawn.
 const reasoningBlocksDrawn = new Map(); // turnId -> highest block index already drawn
 
+function formatToolFocusVerb(tool, args) {
+    const safeArgs = args && typeof args === 'object' ? args : {};
+    if (tool === 'read_file') return `Reading ${compactPreviewText(safeArgs.path || safeArgs.file_path || 'file', 48)}…`;
+    if (tool === 'edit_file') return `Editing ${compactPreviewText(safeArgs.path || safeArgs.file_path || 'file', 48)}…`;
+    if (tool === 'write_file') return `Writing ${compactPreviewText(safeArgs.path || safeArgs.file_path || 'file', 48)}…`;
+    if (tool === 'grep_search') return `Searching for ${compactPreviewText(safeArgs.pattern || safeArgs.query || 'pattern', 40)}…`;
+    if (tool === 'list_dir') return `Listing ${compactPreviewText(safeArgs.path || '.', 44)}…`;
+    if (tool === 'bash') return `Running ${compactPreviewText(safeArgs.command || 'command', 48)}…`;
+    if (tool === 'browser_ui') return `Browsing ${compactPreviewText(safeArgs.url || safeArgs.action || 'page', 44)}…`;
+    if (tool === 'web_search') return `Searching web for "${compactPreviewText(safeArgs.query || '', 38)}"…`;
+    if (tool === 'web_fetch') return `Fetching ${compactPreviewText(safeArgs.url || 'page', 44)}…`;
+    return `Running ${tool}…`;
+}
+
+function ensureActivityGroup(isReplay = false) {
+    if (activeActivityGroup && activeActivityGroup.isConnected) {
+        return activeActivityGroup;
+    }
+    const group = document.createElement('details');
+    group.className = isReplay ? 'ag-activity-group' : 'ag-activity-group is-running';
+    group.dataset.turnId = String(activeTurnId ?? '');
+    group.dataset.hasError = 'false';
+    group.open = (activeDisplayVerbosity === 'verbose') || (!isReplay && activeDisplayVerbosity === 'balanced');
+    group.innerHTML = `
+        <summary class="ag-activity-summary">
+            <span class="ag-activity-leading">
+                <span class="ag-activity-dot ${isReplay ? '' : 'running'}"></span>
+                <span class="ag-activity-chevron">▸</span>
+                <span class="ag-activity-label">${isReplay ? 'Agent activity' : 'Thinking…'}</span>
+            </span>
+            <span class="ag-activity-meta"></span>
+        </summary>
+        <div class="ag-activity-steps"></div>
+    `;
+    const summaryEl = group.querySelector('.ag-activity-summary');
+    if (summaryEl) {
+        summaryEl.addEventListener('click', () => {
+            group.dataset.userToggled = '1';
+        });
+    }
+    streamContainer.appendChild(group);
+    activeActivityGroup = group;
+    return group;
+}
+
+function refreshActivityGroupSummary(group) {
+    if (!group || !group.isConnected) return;
+    const stepsEl = group.querySelector('.ag-activity-steps');
+    if (!stepsEl) return;
+    const reasonings = stepsEl.querySelectorAll('.reasoning-accordion').length;
+    const cards = Array.from(stepsEl.querySelectorAll('.tool-card'));
+    let readCount = 0;
+    let searchCount = 0;
+    let editCount = 0;
+    let cmdCount = 0;
+    let otherCount = 0;
+    let errCount = 0;
+    let totalMs = 0;
+    let latestRunningLabel = '';
+
+    cards.forEach(card => {
+        const callId = card.id.replace(/^tool-/, '');
+        const rec = toolCallsMap.get(callId);
+        const toolName = rec ? rec.tool : (card.querySelector('.tool-kind-badge')?.textContent || '');
+        if (rec && typeof rec.durationMs === 'number') totalMs += rec.durationMs;
+        if (card.dataset.success === 'false' || (rec && rec.success === false)) errCount += 1;
+        if (!rec || rec.success === null) {
+            latestRunningLabel = formatToolFocusVerb(toolName, rec ? rec.args : {});
+        }
+        if (toolName === 'read_file' || toolName === 'list_dir') readCount += 1;
+        else if (toolName === 'grep_search' || toolName === 'web_search' || toolName === 'web_fetch') searchCount += 1;
+        else if (toolName === 'edit_file' || toolName === 'write_file') editCount += 1;
+        else if (toolName === 'bash') cmdCount += 1;
+        else otherCount += 1;
+    });
+
+    const isRunning = group.classList.contains('is-running');
+    group.dataset.hasError = errCount > 0 ? 'true' : 'false';
+
+    const dotEl = group.querySelector('.ag-activity-dot');
+    if (dotEl) {
+        dotEl.className = `ag-activity-dot ${isRunning ? 'running' : (errCount > 0 ? 'error' : '')}`;
+    }
+
+    const labelEl = group.querySelector('.ag-activity-label');
+    if (labelEl) {
+        if (isRunning && latestRunningLabel) {
+            labelEl.textContent = latestRunningLabel;
+        } else if (isRunning && cards.length === 0) {
+            labelEl.textContent = 'Thinking…';
+        } else {
+            const parts = [];
+            if (reasonings > 0 && cards.length === 0) parts.push(`Thought (${reasonings})`);
+            else if (reasonings > 0) parts.push('Thought');
+            if (readCount > 0) parts.push(`Read ${readCount} ${readCount === 1 ? 'item' : 'items'}`);
+            if (searchCount > 0) parts.push(`Searched ${searchCount}×`);
+            if (editCount > 0) parts.push(`Edited ${editCount} ${editCount === 1 ? 'file' : 'files'}`);
+            if (cmdCount > 0) parts.push(`Ran ${cmdCount} ${cmdCount === 1 ? 'command' : 'commands'}`);
+            if (otherCount > 0) parts.push(`${otherCount} tool ${otherCount === 1 ? 'call' : 'calls'}`);
+            labelEl.textContent = parts.length > 0 ? parts.join(' · ') : 'Agent activity';
+        }
+    }
+
+    const metaEl = group.querySelector('.ag-activity-meta');
+    if (metaEl) {
+        const stepCount = cards.length;
+        const timeStr = totalMs >= 1000 ? `${(totalMs / 1000).toFixed(1)}s` : (totalMs > 0 ? `${totalMs}ms` : '');
+        if (isRunning) {
+            metaEl.textContent = stepCount > 0 ? `${stepCount} step${stepCount === 1 ? '' : 's'}` : 'live';
+        } else if (errCount > 0) {
+            metaEl.textContent = `${stepCount} step${stepCount === 1 ? '' : 's'} · ✕ ${errCount} failed`;
+        } else {
+            metaEl.textContent = [stepCount > 0 ? `${stepCount} step${stepCount === 1 ? '' : 's'}` : '', timeStr, '✓']
+                .filter(Boolean)
+                .join(' · ');
+        }
+    }
+}
+
+function sealActivityGroup(isReplay = false) {
+    if (!activeActivityGroup) return;
+    const group = activeActivityGroup;
+    group.classList.remove('is-running');
+    group.querySelectorAll('.reasoning-accordion .pulse-dot').forEach(dot => dot.classList.add('idle'));
+    refreshActivityGroupSummary(group);
+    if (group.dataset.userToggled !== '1') {
+        const hasError = group.dataset.hasError === 'true';
+        if (activeDisplayVerbosity === 'verbose') {
+            group.open = true;
+        } else if (activeDisplayVerbosity === 'balanced') {
+            group.open = hasError;
+        } else {
+            group.open = false;
+        }
+    }
+    activeActivityGroup = null;
+}
+
 function appendReasoningDelta(delta, isReplay = false) {
     if (isReplay && activeTurnId) {
         const drawn = reasoningBlocksDrawn.get(String(activeTurnId)) ?? -1;
@@ -8635,7 +8886,9 @@ function appendReasoningDelta(delta, isReplay = false) {
                 drawerRef.dataset.userToggled = '1';
             });
         }
-        streamContainer.appendChild(activeReasoningDrawer);
+        const _ag = ensureActivityGroup(isReplay);
+        const _stepsContainer = _ag.querySelector('.ag-activity-steps') || streamContainer;
+        _stepsContainer.appendChild(activeReasoningDrawer);
         if (activeTurnId) {
             const key = String(activeTurnId);
             const prev = reasoningBlocksDrawn.get(key) ?? -1;
@@ -8656,10 +8909,12 @@ function appendReasoningDelta(delta, isReplay = false) {
     const count = Math.round(body.textContent.length / 4);
     const titleText = activeReasoningDrawer.querySelector('.reasoning-title-text');
     if (titleText) titleText.textContent = `Reasoning Trace (~${count} tokens)`;
+    refreshActivityGroupSummary(activeReasoningDrawer.closest('.ag-activity-group'));
 }
 
 // Assistant Response Stream
 function appendMessageDelta(delta, isReplay = false) {
+    sealActivityGroup(isReplay);
     // A replayed delta must never mint a second bubble for a turn whose answer
     // is already on screen. The server replays the whole stored history every
     // time an event stream is opened, so the ordinary "reopen a finished
@@ -9293,6 +9548,13 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
             const hdr = card.querySelector('.tool-card-header');
             if (hdr) hdr.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
         }
+        const parentGroup = card.closest('.ag-activity-group');
+        if (parentGroup) {
+            if (!success && parentGroup.dataset.userToggled !== '1' && activeDisplayVerbosity === 'balanced') {
+                parentGroup.open = true;
+            }
+            refreshActivityGroupSummary(parentGroup);
+        }
     }
 
     const statusPill = document.getElementById(`tool-status-${callId}`);
@@ -9790,6 +10052,7 @@ function finishSessionWithError(message, isReplay = false) {
 }
 
 function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
+    sealActivityGroup(isReplay);
     streamContainer.querySelectorAll('.reasoning-accordion .pulse-dot').forEach(dot => {
         dot.classList.add('idle');
     });
@@ -12309,6 +12572,7 @@ async function loadConfig() {
         refreshReasoningControlsForModel(currentConfig.model || '', false);
         setPermissionMode((currentConfig.permissions && currentConfig.permissions.mode) || 'safe', false);
         setDisplayVerbosity(currentConfig.display_verbosity || 'compact', false);
+        syncStandingGoalBanner(currentConfig.goal || '');
         setSendMode(currentConfig.send_mode || 'queue', false);
 
         allServers = Array.isArray(currentConfig.servers) ? currentConfig.servers : [];

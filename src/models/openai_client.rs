@@ -112,10 +112,19 @@ pub fn build_openai_api_messages(model_id: &str, messages: &[ChatMessage]) -> Ve
             Value::Array(arr)
         };
 
-        out.push(json!({
-            "role": msg.role,
-            "content": content_val,
-        }));
+        let mut msg_obj = serde_json::Map::new();
+        msg_obj.insert("role".into(), json!(msg.role));
+        msg_obj.insert("content".into(), content_val);
+        if let Some(ref r) = msg.reasoning_content {
+            msg_obj.insert("reasoning_content".into(), json!(r));
+        }
+        if let Some(ref tc) = msg.tool_calls {
+            msg_obj.insert("tool_calls".into(), json!(tc));
+        }
+        if let Some(ref id) = msg.tool_call_id {
+            msg_obj.insert("tool_call_id".into(), json!(id));
+        }
+        out.push(Value::Object(msg_obj));
     }
 
     out
@@ -261,7 +270,8 @@ impl ModelAdapter for OpenAiClient {
 
         let url = self.endpoint_url();
         const PRE_STREAM_RETRY_BACKOFF: Duration = Duration::from_millis(1200);
-        let mut retried = false;
+        const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+        let mut retry_attempts: u32 = 0;
 
         loop {
             if event_tx.is_closed() {
@@ -276,8 +286,8 @@ impl ModelAdapter for OpenAiClient {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    if !retried {
-                        retried = true;
+                    if retry_attempts == 0 {
+                        retry_attempts += 1;
                         sleep_with_cancel(PRE_STREAM_RETRY_BACKOFF, event_tx).await?;
                         continue;
                     }
@@ -303,8 +313,8 @@ impl ModelAdapter for OpenAiClient {
                     {
                         Ok(r) => r,
                         Err(e) => {
-                            if !retried {
-                                retried = true;
+                            if retry_attempts == 0 {
+                                retry_attempts += 1;
                                 sleep_with_cancel(PRE_STREAM_RETRY_BACKOFF, event_tx).await?;
                                 continue;
                             }
@@ -319,10 +329,13 @@ impl ModelAdapter for OpenAiClient {
             if !res.status().is_success() {
                 let status = res.status();
                 let status_code = status.as_u16();
+                let retry_delay = compute_transient_retry_delay(res.headers(), status_code, retry_attempts);
                 let err_body = res.text().await.unwrap_or_default();
-                if !retried && is_transient_status(status_code) {
-                    retried = true;
-                    sleep_with_cancel(PRE_STREAM_RETRY_BACKOFF, event_tx).await?;
+                let allow_retry = (status_code == 429 && retry_attempts < MAX_RATE_LIMIT_RETRIES)
+                    || (retry_attempts == 0 && is_transient_status(status_code));
+                if allow_retry {
+                    retry_attempts += 1;
+                    sleep_with_cancel(retry_delay, event_tx).await?;
                     continue;
                 }
                 return Err(format!("Model API error (status {}): {}", status, err_body));
@@ -333,7 +346,7 @@ impl ModelAdapter for OpenAiClient {
             let mut full_reasoning = String::new();
             let mut tool_calls_builder: HashMap<usize, (String, String, String)> = HashMap::new(); // index -> (id, name, args)
             let mut finish_reason: Option<String> = None;
-            let mut line_buffer = String::new();
+            let mut raw_buffer: Vec<u8> = Vec::new();
             let mut is_done = false;
             let mut in_think_tag = false;
             let mut prompt_tokens = 0usize;
@@ -346,18 +359,19 @@ impl ModelAdapter for OpenAiClient {
                 let chunk = match chunk_res {
                     Ok(c) => c,
                     Err(e) => {
-                        if !emitted_any && !retried {
-                            retried = true;
+                        if !emitted_any && retry_attempts == 0 {
+                            retry_attempts += 1;
                             retry_pre_stream = true;
                             break;
                         }
                         return Err(format!("Stream read error: {}", e));
                     }
                 };
-                line_buffer.push_str(&String::from_utf8_lossy(&chunk));
+                raw_buffer.extend_from_slice(&chunk);
 
-                while let Some(pos) = line_buffer.find('\n') {
-                    let line: String = line_buffer.drain(..=pos).collect();
+                while let Some(pos) = raw_buffer.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = raw_buffer.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
                     let trimmed = line.trim();
 
                     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -372,19 +386,44 @@ impl ModelAdapter for OpenAiClient {
                         }
 
                         if let Ok(val) = serde_json::from_str::<Value>(data) {
-                            // Parse usage details if returned in stream
+                            // Parse usage details if returned in stream (OpenAI, DeepSeek, Anthropic proxies)
                             if let Some(usage) = val.get("usage") {
-                                if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                                    prompt_tokens = pt as usize;
-                                }
-                                if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                                    completion_tokens = ct as usize;
-                                }
-                                if let Some(cached) = usage.get("prompt_tokens_details")
-                                    .and_then(|d| d.get("cached_tokens"))
+                                if let Some(pt) = usage
+                                    .get("prompt_tokens")
+                                    .or_else(|| usage.get("input_tokens"))
                                     .and_then(|v| v.as_u64())
                                 {
-                                    cached_tokens = cached as usize;
+                                    prompt_tokens = pt as usize;
+                                }
+                                if let Some(ct) = usage
+                                    .get("completion_tokens")
+                                    .or_else(|| usage.get("output_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                {
+                                    completion_tokens = ct as usize;
+                                }
+                                let parsed_cached = usage
+                                    .get("prompt_tokens_details")
+                                    .and_then(|d| d.get("cached_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                    .or_else(|| {
+                                        usage
+                                            .get("input_tokens_details")
+                                            .and_then(|d| d.get("cached_tokens"))
+                                            .and_then(|v| v.as_u64())
+                                    })
+                                    .or_else(|| {
+                                        usage
+                                            .get("prompt_cache_hit_tokens")
+                                            .and_then(|v| v.as_u64())
+                                    })
+                                    .or_else(|| {
+                                        usage
+                                            .get("cache_read_input_tokens")
+                                            .and_then(|v| v.as_u64())
+                                    });
+                                if let Some(cached) = parsed_cached {
+                                    cached_tokens = cached_tokens.max(cached as usize);
                                 }
                             }
 
@@ -504,6 +543,74 @@ impl ModelAdapter for OpenAiClient {
                 }
             }
 
+            if !retry_pre_stream && !is_done && !raw_buffer.is_empty() {
+                let trailing = String::from_utf8_lossy(&raw_buffer);
+                let trimmed = trailing.trim();
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    let data = data.trim_start();
+                    if data != "[DONE]" {
+                        if let Ok(val) = serde_json::from_str::<Value>(data) {
+                            if let Some(usage) = val.get("usage") {
+                                if let Some(pt) = usage
+                                    .get("prompt_tokens")
+                                    .or_else(|| usage.get("input_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                {
+                                    prompt_tokens = pt as usize;
+                                }
+                                if let Some(ct) = usage
+                                    .get("completion_tokens")
+                                    .or_else(|| usage.get("output_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                {
+                                    completion_tokens = ct as usize;
+                                }
+                                let parsed_cached = usage
+                                    .get("prompt_tokens_details")
+                                    .and_then(|d| d.get("cached_tokens"))
+                                    .and_then(|v| v.as_u64())
+                                    .or_else(|| {
+                                        usage
+                                            .get("input_tokens_details")
+                                            .and_then(|d| d.get("cached_tokens"))
+                                            .and_then(|v| v.as_u64())
+                                    })
+                                    .or_else(|| {
+                                        usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64())
+                                    })
+                                    .or_else(|| {
+                                        usage.get("cache_read_input_tokens").and_then(|v| v.as_u64())
+                                    });
+                                if let Some(cached) = parsed_cached {
+                                    cached_tokens = cached_tokens.max(cached as usize);
+                                }
+                            }
+                            if let Some(first) = val
+                                .get("choices")
+                                .and_then(|c| c.as_array())
+                                .and_then(|c| c.first())
+                            {
+                                if let Some(fr) = first.get("finish_reason").and_then(|r| r.as_str()) {
+                                    finish_reason = Some(fr.to_string());
+                                }
+                                if let Some(delta) = first.get("delta") {
+                                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                                        if !c.is_empty() {
+                                            full_content.push_str(c);
+                                            let _ = event_tx
+                                                .send(HarnessEvent::MessageDelta {
+                                                    delta: c.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if retry_pre_stream {
                 sleep_with_cancel(PRE_STREAM_RETRY_BACKOFF, event_tx).await?;
                 continue;
@@ -553,6 +660,21 @@ impl ModelAdapter for OpenAiClient {
 
 fn is_transient_status(status_code: u16) -> bool {
     matches!(status_code, 429 | 502 | 503 | 504)
+}
+
+fn compute_transient_retry_delay(headers: &HeaderMap, status_code: u16, attempt: u32) -> Duration {
+    if let Some(secs) = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.clamp(1, 15));
+    }
+    if status_code == 429 {
+        let backoff_ms = 1200u64.saturating_mul(1u64 << attempt.min(3));
+        return Duration::from_millis(backoff_ms.min(10_000));
+    }
+    Duration::from_millis(1200)
 }
 
 async fn sleep_with_cancel(
@@ -748,5 +870,87 @@ mod tests {
         assert!(err.contains("cancelled"), "unexpected err: {}", err);
         assert!(start.elapsed() < Duration::from_millis(800));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_parses_deepseek_and_anthropic_cached_tokens_and_split_utf8() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好🚀\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":25,\"prompt_cache_hit_tokens\":850}}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"input_tokens\":1000,\"output_tokens\":25,\"cache_read_input_tokens\":900}}"
+            );
+            let split = sse.find("好").unwrap() + 1; // split inside multi-byte UTF-8 char
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                sse.len()
+            );
+            let _ = socket.write_all(resp_head.as_bytes()).await;
+            let _ = socket.write_all(&sse.as_bytes()[..split]).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = socket.write_all(&sse.as_bytes()[split..]).await;
+            let _ = socket.flush().await;
+        });
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
+        assert_eq!(result.content.as_deref(), Some("你好🚀"));
+        assert_eq!(result.prompt_tokens, 1000);
+        assert_eq!(result.completion_tokens, 25);
+        assert_eq!(result.cached_tokens, 900);
+    }
+
+    #[tokio::test]
+    async fn test_pre_stream_retry_on_429_respects_retry_after_multi_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                read_http_request(&mut socket).await;
+                if n < 2 {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("4"));
+        assert_eq!(
+            compute_transient_retry_delay(&headers, 429, 0),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            compute_transient_retry_delay(&HeaderMap::new(), 429, 2),
+            Duration::from_millis(4800)
+        );
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
+        assert_eq!(result.content.as_deref(), Some("recovered"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }
