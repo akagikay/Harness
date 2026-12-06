@@ -18,8 +18,44 @@ import sys
 ROOT = os.getcwd()
 BENCH = os.path.join(ROOT, "benchmarks")
 CACHE = os.path.join(ROOT, "target", "bench")
-TASKS = json.load(open(os.path.join(BENCH, "tasks.json"), encoding="utf-8"))
-FIX = json.load(open(os.path.join(BENCH, "fixtures.json"), encoding="utf-8"))
+
+
+def _tasks_path(argv):
+    """Which task file this run proves. A positional argument, defaulted.
+
+    The default is what this always did. The ARGUMENT is what makes it useful:
+    a new task file used to be validated only by adding it to tasks.json first,
+    which meant a grader that could not fail a known-bad answer was discovered
+    by a benchmark run burning hours of API time, rather than in the ten seconds
+    this takes.
+
+    `benchmarks/` is tracked, so the file names are the ones a reviewer sees.
+    """
+    fs = [a for a in argv[1:] if not a.startswith("-")]
+    if not fs:
+        return os.path.join(BENCH, "tasks.json")
+    p = fs[0]
+    return p if os.path.isabs(p) else os.path.join(ROOT, p)
+
+
+TASKS = json.load(open(_tasks_path(sys.argv), encoding="utf-8"))
+
+
+def _fixture_path_for(task_file):
+    """The fixture file that goes with a task file.
+
+    Named by convention - `tasks-x.json` reads `fixtures-x.json` - and falling
+    back to the original `fixtures.json` when there is no partner, because the
+    tasks that read it have not moved.
+    """
+    stem = os.path.splitext(os.path.basename(task_file))[0]
+    if stem == "tasks":
+        return os.path.join(BENCH, "fixtures.json")
+    partner = os.path.join(BENCH, "fixtures-" + stem[len("tasks-"):] + ".json")
+    return partner if os.path.exists(partner) else os.path.join(BENCH, "fixtures.json")
+
+
+FIX = json.load(open(_fixture_path_for(_tasks_path(sys.argv)), encoding="utf-8"))
 HE = os.path.join(BENCH, "data", "human-eval", "data", "HumanEval.jsonl")
 
 HUMANEVAL = {}
@@ -154,6 +190,36 @@ def bad_longhor(kind, expect):
         return "\n".join(lines)
     if kind == "numeric_total":
         return str(int(expect) + 1)
+    if kind == "exact_file_text":
+        # A generator task whose expected output is literal text. The known-bad
+        # is a MUTATION of the expected text, not a different file: the point of
+        # the recipe is that a grader comparing loosely - or comparing nothing -
+        # cannot pass. Truncating to the first line and changing one character
+        # covers both the "did it compare the bytes" and "did it compare all of
+        # them" questions, and a task with a single line still differs.
+        lines = [l for l in expect.splitlines() if l.strip()]
+        if not lines:
+            return "definitely-wrong"
+        lines[0] = lines[0][:-1] + "X" if len(lines[0]) > 1 else "X"
+        # Only the mutated line, so a grader checking LENGTH catches it too.
+        return lines[0] + "\n"
+    if kind == "exact_file_json":
+        # A JSON answer graded exactly: mutate one value so a grader that
+        # re-serialises loosely (key order, whitespace) would still catch it,
+        # and one that does not parse at all is caught by the first branch.
+        try:
+            obj = json.loads(expect)
+        except ValueError:
+            return "{not json"
+        if isinstance(obj, dict) and obj:
+            k = sorted(obj)[0]
+            v = obj[k]
+            if isinstance(v, int):
+                obj[k] = v + 1
+            else:
+                obj[k] = str(v) + "-mutated"
+            return json.dumps(obj)
+        return json.dumps({"__mutated__": True})
     raise ValueError("no known-bad recipe for kind " + kind)
 
 

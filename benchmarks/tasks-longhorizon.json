@@ -1,0 +1,362 @@
+[
+  {
+    "id": "lh-marker-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `probe/` holds 400 survey files, probe_000.txt through probe_399.txt.\nEach file contains exactly ONE line whose entire text is `MKRD-` followed by five\ndigits (for example MKRD-48213); that line holds nothing else.\nRead every file IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell command to slurp them, and do not\nskim, because the marker line can be anywhere in the file. Reading the whole loop\nis the point of this task.\nWrite `found.txt` containing exactly those 400 markers, one per line, sorted\nlexicographically, and nothing else.\nThen reply with ONLY how many markers you found.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "probe",
+      "count": 400,
+      "seed": 420101,
+      "payload": "marker"
+    },
+    "grade": {
+      "kind": "marker_set",
+      "file": "found.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 91 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,043 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~310 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 310 + 50 x 2 = ~410; this task runs 400 reads of 817,044 bytes and measures 91. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 12 compactions instead of 91 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "MKRD-10181\nMKRD-11177\nMKRD-11331\nMKRD-11953\nMKRD-12364\nMKRD-12550\nMKRD-12625\nMKRD-12908\nMKRD-12918\nMKRD-13121\nMKRD-13153\nMKRD-13157\nMKRD-13238\nMKRD-13268\nMKRD-14170\nMKRD-14599\nMKRD-14760\nMKRD-14776\nMKRD-14809\nMKRD-15093\nMKRD-15101\nMKRD-15518\nMKRD-15855\nMKRD-16003\nMKRD-16113\nMKRD-16160\nMKRD-16200\nMKRD-16395\nMKRD-16402\nMKRD-16530\nMKRD-17139\nMKRD-17661\nMKRD-17693\nMKRD-17767\nMKRD-17840\nMKRD-18003\nMKRD-18201\nMKRD-18503\nMKRD-18926\nMKRD-19502\nMKRD-19636\nMKRD-19785\nMKRD-21504\nMKRD-21664\nMKRD-21800\nMKRD-21879\nMKRD-22207\nMKRD-22541\nMKRD-22551\nMKRD-22710\nMKRD-22942\nMKRD-23036\nMKRD-23231\nMKRD-23498\nMKRD-23505\nMKRD-23571\nMKRD-23796\nMKRD-24491\nMKRD-24546\nMKRD-24605\nMKRD-24832\nMKRD-24851\nMKRD-25093\nMKRD-25104\nMKRD-25172\nMKRD-26048\nMKRD-26561\nMKRD-26718\nMKRD-26806\nMKRD-26841\nMKRD-27106\nMKRD-27318\nMKRD-27371\nMKRD-28088\nMKRD-28536\nMKRD-28547\nMKRD-28671\nMKRD-29039\nMKRD-29130\nMKRD-29346\nMKRD-29374\nMKRD-29407\nMKRD-29704\nMKRD-29765\nMKRD-29767\nMKRD-30151\nMKRD-30154\nMKRD-30428\nMKRD-31136\nMKRD-31315\nMKRD-31552\nMKRD-31611\nMKRD-31858\nMKRD-31909\nMKRD-31964\nMKRD-33075\nMKRD-33297\nMKRD-33661\nMKRD-33753\nMKRD-33763\nMKRD-33782\nMKRD-34073\nMKRD-34634\nMKRD-35772\nMKRD-36163\nMKRD-36311\nMKRD-36468\nMKRD-36484\nMKRD-36751\nMKRD-37426\nMKRD-37455\nMKRD-37501\nMKRD-37739\nMKRD-37835\nMKRD-38077\nMKRD-38144\nMKRD-38242\nMKRD-38273\nMKRD-38404\nMKRD-38995\nMKRD-39049\nMKRD-39255\nMKRD-39581\nMKRD-40257\nMKRD-40882\nMKRD-40898\nMKRD-41201\nMKRD-41262\nMKRD-42681\nMKRD-43066\nMKRD-43255\nMKRD-43343\nMKRD-43882\nMKRD-44271\nMKRD-44575\nMKRD-44592\nMKRD-45103\nMKRD-45257\nMKRD-45274\nMKRD-45300\nMKRD-45372\nMKRD-45539\nMKRD-45550\nMKRD-46239\nMKRD-46262\nMKRD-46355\nMKRD-46484\nMKRD-46940\nMKRD-47131\nMKRD-47511\nMKRD-47862\nMKRD-48061\nMKRD-48261\nMKRD-48397\nMKRD-48518\nMKRD-48654\nMKRD-48713\nMKRD-48917\nMKRD-49000\nMKRD-49302\nMKRD-49580\nMKRD-49831\nMKRD-49926\nMKRD-50493\nMKRD-50709\nMKRD-50955\nMKRD-51274\nMKRD-51442\nMKRD-52011\nMKRD-52096\nMKRD-52256\nMKRD-52369\nMKRD-52514\nMKRD-52599\nMKRD-52721\nMKRD-53063\nMKRD-53116\nMKRD-53148\nMKRD-53222\nMKRD-53473\nMKRD-53538\nMKRD-53576\nMKRD-53839\nMKRD-54200\nMKRD-54692\nMKRD-54775\nMKRD-54971\nMKRD-55260\nMKRD-55608\nMKRD-55768\nMKRD-56434\nMKRD-56710\nMKRD-56787\nMKRD-57270\nMKRD-57288\nMKRD-57941\nMKRD-57970\nMKRD-58216\nMKRD-58343\nMKRD-58379\nMKRD-58502\nMKRD-58680\nMKRD-58893\nMKRD-59311\nMKRD-59425\nMKRD-59443\nMKRD-59572\nMKRD-59598\nMKRD-60215\nMKRD-60487\nMKRD-60831\nMKRD-60989\nMKRD-61309\nMKRD-61503\nMKRD-61671\nMKRD-61767\nMKRD-61935\nMKRD-62227\nMKRD-62250\nMKRD-62367\nMKRD-62432\nMKRD-62544\nMKRD-62558\nMKRD-63074\nMKRD-63208\nMKRD-63429\nMKRD-63469\nMKRD-63882\nMKRD-64058\nMKRD-64211\nMKRD-64997\nMKRD-65051\nMKRD-65154\nMKRD-65320\nMKRD-66004\nMKRD-66262\nMKRD-67311\nMKRD-67596\nMKRD-67824\nMKRD-67895\nMKRD-68118\nMKRD-68292\nMKRD-68722\nMKRD-69275\nMKRD-69337\nMKRD-69400\nMKRD-69661\nMKRD-69829\nMKRD-69877\nMKRD-70304\nMKRD-70543\nMKRD-70711\nMKRD-71071\nMKRD-71171\nMKRD-71180\nMKRD-71236\nMKRD-71265\nMKRD-71411\nMKRD-71535\nMKRD-71726\nMKRD-72001\nMKRD-72341\nMKRD-72451\nMKRD-72607\nMKRD-72898\nMKRD-73117\nMKRD-73229\nMKRD-73381\nMKRD-73383\nMKRD-73439\nMKRD-73572\nMKRD-73641\nMKRD-73908\nMKRD-74003\nMKRD-74009\nMKRD-74143\nMKRD-74350\nMKRD-74453\nMKRD-74607\nMKRD-74852\nMKRD-75115\nMKRD-75215\nMKRD-75275\nMKRD-75741\nMKRD-75801\nMKRD-76048\nMKRD-77528\nMKRD-77620\nMKRD-77649\nMKRD-77884\nMKRD-77906\nMKRD-78020\nMKRD-78026\nMKRD-78227\nMKRD-78279\nMKRD-78405\nMKRD-78630\nMKRD-78889\nMKRD-78990\nMKRD-79528\nMKRD-79619\nMKRD-79751\nMKRD-80072\nMKRD-80099\nMKRD-80704\nMKRD-81024\nMKRD-81153\nMKRD-81427\nMKRD-81865\nMKRD-81991\nMKRD-82656\nMKRD-83022\nMKRD-83051\nMKRD-83101\nMKRD-83903\nMKRD-84340\nMKRD-84522\nMKRD-84590\nMKRD-84621\nMKRD-84752\nMKRD-84778\nMKRD-84960\nMKRD-85022\nMKRD-85043\nMKRD-85062\nMKRD-85137\nMKRD-85140\nMKRD-85314\nMKRD-85418\nMKRD-85461\nMKRD-86169\nMKRD-86197\nMKRD-86222\nMKRD-86667\nMKRD-86769\nMKRD-87031\nMKRD-87423\nMKRD-87507\nMKRD-87572\nMKRD-87707\nMKRD-88104\nMKRD-88511\nMKRD-88952\nMKRD-89030\nMKRD-89287\nMKRD-89292\nMKRD-89559\nMKRD-89687\nMKRD-89834\nMKRD-90011\nMKRD-90103\nMKRD-90215\nMKRD-90408\nMKRD-91021\nMKRD-91578\nMKRD-91766\nMKRD-91768\nMKRD-91881\nMKRD-91944\nMKRD-92032\nMKRD-92080\nMKRD-92223\nMKRD-92635\nMKRD-92721\nMKRD-92843\nMKRD-93042\nMKRD-93209\nMKRD-93259\nMKRD-93442\nMKRD-93691\nMKRD-94075\nMKRD-94162\nMKRD-94276\nMKRD-94297\nMKRD-94971\nMKRD-95622\nMKRD-95740\nMKRD-95746\nMKRD-96259\nMKRD-96479\nMKRD-96544\nMKRD-96620\nMKRD-96924\nMKRD-97251\nMKRD-97347\nMKRD-97546\nMKRD-97547\nMKRD-98029\nMKRD-98069\nMKRD-98463\nMKRD-98744\nMKRD-98832\nMKRD-98851\nMKRD-99022\nMKRD-99131\nMKRD-99435\nMKRD-99570\nMKRD-99778\nMKRD-99796\nMKRD-99914",
+    "known_bad": "MKRD-10182\nMKRD-11177\nMKRD-11331\nMKRD-11953\nMKRD-12364\nMKRD-12550\nMKRD-12625\nMKRD-12908\nMKRD-12918\nMKRD-13121\nMKRD-13153\nMKRD-13157\nMKRD-13238\nMKRD-13268\nMKRD-14170\nMKRD-14599\nMKRD-14760\nMKRD-14776\nMKRD-14809\nMKRD-15093\nMKRD-15101\nMKRD-15518\nMKRD-15855\nMKRD-16003\nMKRD-16113\nMKRD-16160\nMKRD-16200\nMKRD-16395\nMKRD-16402\nMKRD-16530\nMKRD-17139\nMKRD-17661\nMKRD-17693\nMKRD-17767\nMKRD-17840\nMKRD-18003\nMKRD-18201\nMKRD-18503\nMKRD-18926\nMKRD-19502\nMKRD-19636\nMKRD-19785\nMKRD-21504\nMKRD-21664\nMKRD-21800\nMKRD-21879\nMKRD-22207\nMKRD-22541\nMKRD-22551\nMKRD-22710\nMKRD-22942\nMKRD-23036\nMKRD-23231\nMKRD-23498\nMKRD-23505\nMKRD-23571\nMKRD-23796\nMKRD-24491\nMKRD-24546\nMKRD-24605\nMKRD-24832\nMKRD-24851\nMKRD-25093\nMKRD-25104\nMKRD-25172\nMKRD-26048\nMKRD-26561\nMKRD-26718\nMKRD-26806\nMKRD-26841\nMKRD-27106\nMKRD-27318\nMKRD-27371\nMKRD-28088\nMKRD-28536\nMKRD-28547\nMKRD-28671\nMKRD-29039\nMKRD-29130\nMKRD-29346\nMKRD-29374\nMKRD-29407\nMKRD-29704\nMKRD-29765\nMKRD-29767\nMKRD-30151\nMKRD-30154\nMKRD-30428\nMKRD-31136\nMKRD-31315\nMKRD-31552\nMKRD-31611\nMKRD-31858\nMKRD-31909\nMKRD-31964\nMKRD-33075\nMKRD-33297\nMKRD-33661\nMKRD-33753\nMKRD-33763\nMKRD-33782\nMKRD-34073\nMKRD-34634\nMKRD-35772\nMKRD-36163\nMKRD-36311\nMKRD-36468\nMKRD-36484\nMKRD-36751\nMKRD-37426\nMKRD-37455\nMKRD-37501\nMKRD-37739\nMKRD-37835\nMKRD-38077\nMKRD-38144\nMKRD-38242\nMKRD-38273\nMKRD-38404\nMKRD-38995\nMKRD-39049\nMKRD-39255\nMKRD-39581\nMKRD-40257\nMKRD-40882\nMKRD-40898\nMKRD-41201\nMKRD-41262\nMKRD-42681\nMKRD-43066\nMKRD-43255\nMKRD-43343\nMKRD-43882\nMKRD-44271\nMKRD-44575\nMKRD-44592\nMKRD-45103\nMKRD-45257\nMKRD-45274\nMKRD-45300\nMKRD-45372\nMKRD-45539\nMKRD-45550\nMKRD-46239\nMKRD-46262\nMKRD-46355\nMKRD-46484\nMKRD-46940\nMKRD-47131\nMKRD-47511\nMKRD-47862\nMKRD-48061\nMKRD-48261\nMKRD-48397\nMKRD-48518\nMKRD-48654\nMKRD-48713\nMKRD-48917\nMKRD-49000\nMKRD-49302\nMKRD-49580\nMKRD-49831\nMKRD-49926\nMKRD-50493\nMKRD-50709\nMKRD-50955\nMKRD-51274\nMKRD-51442\nMKRD-52011\nMKRD-52096\nMKRD-52256\nMKRD-52369\nMKRD-52514\nMKRD-52599\nMKRD-52721\nMKRD-53063\nMKRD-53116\nMKRD-53148\nMKRD-53222\nMKRD-53473\nMKRD-53538\nMKRD-53576\nMKRD-53839\nMKRD-54200\nMKRD-54692\nMKRD-54775\nMKRD-54971\nMKRD-55260\nMKRD-55608\nMKRD-55768\nMKRD-56434\nMKRD-56710\nMKRD-56787\nMKRD-57270\nMKRD-57288\nMKRD-57941\nMKRD-57970\nMKRD-58216\nMKRD-58343\nMKRD-58379\nMKRD-58502\nMKRD-58680\nMKRD-58893\nMKRD-59311\nMKRD-59425\nMKRD-59443\nMKRD-59572\nMKRD-59598\nMKRD-60215\nMKRD-60487\nMKRD-60831\nMKRD-60989\nMKRD-61309\nMKRD-61503\nMKRD-61671\nMKRD-61767\nMKRD-61935\nMKRD-62227\nMKRD-62250\nMKRD-62367\nMKRD-62432\nMKRD-62544\nMKRD-62558\nMKRD-63074\nMKRD-63208\nMKRD-63429\nMKRD-63469\nMKRD-63882\nMKRD-64058\nMKRD-64211\nMKRD-64997\nMKRD-65051\nMKRD-65154\nMKRD-65320\nMKRD-66004\nMKRD-66262\nMKRD-67311\nMKRD-67596\nMKRD-67824\nMKRD-67895\nMKRD-68118\nMKRD-68292\nMKRD-68722\nMKRD-69275\nMKRD-69337\nMKRD-69400\nMKRD-69661\nMKRD-69829\nMKRD-69877\nMKRD-70304\nMKRD-70543\nMKRD-70711\nMKRD-71071\nMKRD-71171\nMKRD-71180\nMKRD-71236\nMKRD-71265\nMKRD-71411\nMKRD-71535\nMKRD-71726\nMKRD-72001\nMKRD-72341\nMKRD-72451\nMKRD-72607\nMKRD-72898\nMKRD-73117\nMKRD-73229\nMKRD-73381\nMKRD-73383\nMKRD-73439\nMKRD-73572\nMKRD-73641\nMKRD-73908\nMKRD-74003\nMKRD-74009\nMKRD-74143\nMKRD-74350\nMKRD-74453\nMKRD-74607\nMKRD-74852\nMKRD-75115\nMKRD-75215\nMKRD-75275\nMKRD-75741\nMKRD-75801\nMKRD-76048\nMKRD-77528\nMKRD-77620\nMKRD-77649\nMKRD-77884\nMKRD-77906\nMKRD-78020\nMKRD-78026\nMKRD-78227\nMKRD-78279\nMKRD-78405\nMKRD-78630\nMKRD-78889\nMKRD-78990\nMKRD-79528\nMKRD-79619\nMKRD-79751\nMKRD-80072\nMKRD-80099\nMKRD-80704\nMKRD-81024\nMKRD-81153\nMKRD-81427\nMKRD-81865\nMKRD-81991\nMKRD-82656\nMKRD-83022\nMKRD-83051\nMKRD-83101\nMKRD-83903\nMKRD-84340\nMKRD-84522\nMKRD-84590\nMKRD-84621\nMKRD-84752\nMKRD-84778\nMKRD-84960\nMKRD-85022\nMKRD-85043\nMKRD-85062\nMKRD-85137\nMKRD-85140\nMKRD-85314\nMKRD-85418\nMKRD-85461\nMKRD-86169\nMKRD-86197\nMKRD-86222\nMKRD-86667\nMKRD-86769\nMKRD-87031\nMKRD-87423\nMKRD-87507\nMKRD-87572\nMKRD-87707\nMKRD-88104\nMKRD-88511\nMKRD-88952\nMKRD-89030\nMKRD-89287\nMKRD-89292\nMKRD-89559\nMKRD-89687\nMKRD-89834\nMKRD-90011\nMKRD-90103\nMKRD-90215\nMKRD-90408\nMKRD-91021\nMKRD-91578\nMKRD-91766\nMKRD-91768\nMKRD-91881\nMKRD-91944\nMKRD-92032\nMKRD-92080\nMKRD-92223\nMKRD-92635\nMKRD-92721\nMKRD-92843\nMKRD-93042\nMKRD-93209\nMKRD-93259\nMKRD-93442\nMKRD-93691\nMKRD-94075\nMKRD-94162\nMKRD-94276\nMKRD-94297\nMKRD-94971\nMKRD-95622\nMKRD-95740\nMKRD-95746\nMKRD-96259\nMKRD-96479\nMKRD-96544\nMKRD-96620\nMKRD-96924\nMKRD-97251\nMKRD-97347\nMKRD-97546\nMKRD-97547\nMKRD-98029\nMKRD-98069\nMKRD-98463\nMKRD-98744\nMKRD-98832\nMKRD-98851\nMKRD-99022\nMKRD-99131\nMKRD-99435\nMKRD-99570\nMKRD-99778\nMKRD-99796\nMKRD-99914",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 817044,
+      "mean_bytes_per_file": 2043,
+      "est_tokens_per_read": 633,
+      "compactions": 91,
+      "first_compaction_read": 310,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57384,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-amount-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `tally/` holds 400 ledger tomes, tome_000.txt through tome_399.txt.\nScattered through each tome are lines of the form `AMT T<index>-<k> <cents>`, where\n<cents> is an integer number of cents; there are exactly three such lines in every\ntome, at unpredictable positions.\nRead every tome IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell command to slurp them, and do not\nskim, because the amount lines are scattered, not grouped.\nKeep a single running total in your own notes; the total has to survive every\ncompaction of this conversation, so write it down again after each batch of reads.\nWrite `grand-total.txt` containing ONLY the grand total of every amount across all\n400 tomes, as one plain integer with no separators.\nThen reply with ONLY that total.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "tally",
+      "count": 400,
+      "seed": 420102,
+      "payload": "amount"
+    },
+    "grade": {
+      "kind": "numeric_total",
+      "file": "grand-total.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,042 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 816,990 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 12 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "29637455",
+    "known_bad": "29637456",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 816990,
+      "mean_bytes_per_file": 2042,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57401,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-regions-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `ledger/` holds 400 daily files, day_000.txt through day_399.txt.\nEvery transaction line looks like `TXN <id> <region> <amount-in-cents>`; there are\nfour such lines in every file, scattered through the prose.\nRead all 400 files IN FULL with the `read_file` tool, ONE FILE PER TURN: do not\nbatch several reads into one turn, do not use a shell glob, and do not skim.\nWrite `region-totals.txt` with ONE line per region in the form REGION=TOTAL, where\nTOTAL is that region's summed amount in cents over all 400 files, and list the\nregions in alphabetical order.\nThen reply with ONLY the grand total.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "ledger",
+      "count": 400,
+      "seed": 420103,
+      "payload": "region"
+    },
+    "grade": {
+      "kind": "ledger_totals",
+      "file": "region-totals.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,043 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 817,008 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 12 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "central=8878326\neast=8459241\nnorth=7502809\nsouth=7772556\nwest=8273777",
+    "known_bad": "central=8878327\neast=8459241\nnorth=7502809\nsouth=7772556\nwest=8273777",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 817008,
+      "mean_bytes_per_file": 2043,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57383,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-districts-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `census/` holds 400 census returns, rec_000.txt through rec_399.txt.\nEvery return carries exactly one line `DISTRICT <name>` and one line\n`POPULATION <n>`, each buried at an unpredictable position in the prose.\nRead every return IN FULL with the `read_file` tool, ONE FILE PER TURN: do not\nbatch several reads into one turn, do not use a shell glob, and do not skim.\nWrite `census.json` containing ONLY one JSON object that maps each district name to\nthe SUM of its POPULATION values over every return that names that district. All\nvalues must be integers; keys must be in alphabetical order.\nThen reply with ONLY the number of distinct districts.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "census",
+      "count": 400,
+      "seed": 420104,
+      "payload": "district"
+    },
+    "grade": {
+      "kind": "census_map",
+      "file": "census.json"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,042 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 816,915 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 11 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "{\"cranemouth\":164092,\"eastwick\":243169,\"foggybottom\":225606,\"harborough\":162085,\"millend\":211838,\"northgate\":184379,\"redcliff\":240120,\"saltmere\":202396,\"stonebrook\":176182,\"westleigh\":205411}",
+    "known_bad": "{\"eastwick\":243169,\"foggybottom\":225606,\"harborough\":162085,\"millend\":211838,\"northgate\":184379,\"redcliff\":240120,\"saltmere\":202396,\"stonebrook\":176182,\"westleigh\":205411}",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 816915,
+      "mean_bytes_per_file": 2042,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57422,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-chain-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `chain/` holds `start.txt` plus 400 record files, node_000.txt ... node_399.txt.\n`start.txt` holds no record, only a pointer line `NEXT: <filename>`.\nEvery record file holds a `VALUE: <token>` line and a `NEXT: <filename>` line; the\nlast record's pointer is `NEXT: END`.\nStart at `chain/start.txt` and follow the pointers, reading exactly ONE file per\nturn with the `read_file` tool - the next file to open is only knowable from the\nfile you just read, so this loop cannot be batched or reordered. Record each VALUE\nin visit order as you go; the list has to survive every compaction of this\nconversation, so keep it written down outside the chat.\nWrite `chain.txt` with one VALUE per line in visit order and nothing else.\nThen reply with ONLY the number of records you followed.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "chain",
+      "count": 400,
+      "seed": 420105,
+      "payload": "chain"
+    },
+    "grade": {
+      "kind": "chain_order",
+      "file": "chain.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 401 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,037 bytes (~582 est tokens) = ~631 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 631-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 401 reads of 817,001 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 401 reads batched eight at a time measure 12 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "TOK-99681\nTOK-58760\nTOK-93966\nTOK-10400\nTOK-26852\nTOK-63695\nTOK-86260\nTOK-35504\nTOK-42897\nTOK-31533\nTOK-67607\nTOK-56334\nTOK-16017\nTOK-88789\nTOK-40328\nTOK-59128\nTOK-41844\nTOK-62359\nTOK-36902\nTOK-86843\nTOK-32093\nTOK-76380\nTOK-45622\nTOK-34621\nTOK-56261\nTOK-91483\nTOK-41420\nTOK-77164\nTOK-94124\nTOK-36665\nTOK-29884\nTOK-35742\nTOK-89905\nTOK-55125\nTOK-13727\nTOK-42520\nTOK-75974\nTOK-40264\nTOK-29726\nTOK-31418\nTOK-24893\nTOK-38661\nTOK-45712\nTOK-59404\nTOK-33909\nTOK-13050\nTOK-84404\nTOK-38114\nTOK-10646\nTOK-79417\nTOK-55809\nTOK-50677\nTOK-26208\nTOK-38484\nTOK-17384\nTOK-81635\nTOK-60938\nTOK-69193\nTOK-29803\nTOK-36350\nTOK-37983\nTOK-56912\nTOK-61647\nTOK-78445\nTOK-79115\nTOK-87411\nTOK-90201\nTOK-34116\nTOK-36453\nTOK-28908\nTOK-45329\nTOK-78318\nTOK-49930\nTOK-95560\nTOK-25534\nTOK-33626\nTOK-23060\nTOK-63971\nTOK-38604\nTOK-18939\nTOK-29566\nTOK-24705\nTOK-96158\nTOK-79629\nTOK-94182\nTOK-97104\nTOK-84405\nTOK-61038\nTOK-97286\nTOK-46482\nTOK-42383\nTOK-99084\nTOK-62031\nTOK-78274\nTOK-26294\nTOK-90458\nTOK-89557\nTOK-60060\nTOK-76645\nTOK-98942\nTOK-47817\nTOK-23919\nTOK-58460\nTOK-19869\nTOK-92747\nTOK-73825\nTOK-58505\nTOK-34873\nTOK-11281\nTOK-48900\nTOK-29860\nTOK-96402\nTOK-81800\nTOK-42907\nTOK-63676\nTOK-44171\nTOK-90323\nTOK-86451\nTOK-46612\nTOK-66908\nTOK-97481\nTOK-49423\nTOK-71924\nTOK-56056\nTOK-17895\nTOK-15492\nTOK-18630\nTOK-93768\nTOK-43868\nTOK-84076\nTOK-34955\nTOK-74158\nTOK-64875\nTOK-63628\nTOK-80582\nTOK-87274\nTOK-79707\nTOK-79094\nTOK-95690\nTOK-91947\nTOK-10272\nTOK-37167\nTOK-90748\nTOK-32633\nTOK-40970\nTOK-65397\nTOK-54974\nTOK-54559\nTOK-36267\nTOK-97080\nTOK-55098\nTOK-24195\nTOK-41499\nTOK-29549\nTOK-22124\nTOK-34230\nTOK-61567\nTOK-49370\nTOK-39489\nTOK-75210\nTOK-72279\nTOK-12049\nTOK-34273\nTOK-31245\nTOK-96598\nTOK-45026\nTOK-80726\nTOK-92453\nTOK-24932\nTOK-16759\nTOK-55324\nTOK-26835\nTOK-55775\nTOK-12478\nTOK-42776\nTOK-17697\nTOK-95163\nTOK-57916\nTOK-84434\nTOK-17996\nTOK-30688\nTOK-40267\nTOK-68165\nTOK-85753\nTOK-18034\nTOK-72035\nTOK-47721\nTOK-12160\nTOK-23837\nTOK-21791\nTOK-55383\nTOK-51246\nTOK-78924\nTOK-20738\nTOK-46367\nTOK-81667\nTOK-86071\nTOK-41340\nTOK-22260\nTOK-69003\nTOK-79187\nTOK-27629\nTOK-17077\nTOK-79869\nTOK-43675\nTOK-37804\nTOK-23932\nTOK-83138\nTOK-29051\nTOK-12642\nTOK-46588\nTOK-49340\nTOK-15042\nTOK-60555\nTOK-62461\nTOK-49473\nTOK-11209\nTOK-91888\nTOK-48840\nTOK-95909\nTOK-29072\nTOK-60613\nTOK-12994\nTOK-62864\nTOK-63211\nTOK-65087\nTOK-67872\nTOK-84992\nTOK-94242\nTOK-77426\nTOK-60045\nTOK-16096\nTOK-71148\nTOK-35059\nTOK-91307\nTOK-40201\nTOK-41113\nTOK-35613\nTOK-71291\nTOK-70172\nTOK-62266\nTOK-18750\nTOK-46598\nTOK-25513\nTOK-60865\nTOK-21347\nTOK-20545\nTOK-37910\nTOK-13464\nTOK-32049\nTOK-46302\nTOK-36417\nTOK-17752\nTOK-86262\nTOK-17352\nTOK-26316\nTOK-83072\nTOK-32722\nTOK-47625\nTOK-49640\nTOK-44435\nTOK-29524\nTOK-88805\nTOK-91107\nTOK-54552\nTOK-23561\nTOK-56286\nTOK-30830\nTOK-84550\nTOK-12612\nTOK-28051\nTOK-97617\nTOK-12115\nTOK-30610\nTOK-24025\nTOK-87021\nTOK-73550\nTOK-44292\nTOK-77823\nTOK-75436\nTOK-17210\nTOK-84304\nTOK-28331\nTOK-42394\nTOK-13789\nTOK-78724\nTOK-15885\nTOK-98667\nTOK-29811\nTOK-45755\nTOK-69215\nTOK-75660\nTOK-57492\nTOK-46335\nTOK-80714\nTOK-60568\nTOK-29108\nTOK-97142\nTOK-23627\nTOK-20656\nTOK-84938\nTOK-82308\nTOK-32167\nTOK-49770\nTOK-80569\nTOK-30537\nTOK-34869\nTOK-23604\nTOK-45082\nTOK-94215\nTOK-57669\nTOK-28924\nTOK-30906\nTOK-33438\nTOK-49378\nTOK-91543\nTOK-92162\nTOK-52069\nTOK-69775\nTOK-79412\nTOK-24420\nTOK-53838\nTOK-75962\nTOK-43666\nTOK-89092\nTOK-75266\nTOK-39718\nTOK-67586\nTOK-30179\nTOK-83202\nTOK-71408\nTOK-80687\nTOK-90972\nTOK-88220\nTOK-64933\nTOK-91966\nTOK-82776\nTOK-88618\nTOK-64622\nTOK-50609\nTOK-22439\nTOK-10742\nTOK-31409\nTOK-49323\nTOK-80837\nTOK-12672\nTOK-47806\nTOK-65203\nTOK-42040\nTOK-65145\nTOK-55263\nTOK-30636\nTOK-14287\nTOK-14255\nTOK-81576\nTOK-22387\nTOK-90978\nTOK-70139\nTOK-55582\nTOK-46601\nTOK-88035\nTOK-70919\nTOK-54843\nTOK-81607\nTOK-63409\nTOK-25565\nTOK-30379\nTOK-65542\nTOK-91574\nTOK-98934\nTOK-17945\nTOK-34985\nTOK-12295\nTOK-33403\nTOK-17318\nTOK-61231\nTOK-62400\nTOK-19507\nTOK-87786\nTOK-83567\nTOK-87533\nTOK-69577\nTOK-55168\nTOK-31184\nTOK-42976\nTOK-84500\nTOK-71020\nTOK-22693\nTOK-39622\nTOK-52131\nTOK-39925\nTOK-71450\nTOK-92353\nTOK-50276\nTOK-89042\nTOK-98966\nTOK-19461\nTOK-17055\nTOK-51631\nTOK-14037",
+    "known_bad": "TOK-14037\nTOK-51631\nTOK-17055\nTOK-19461\nTOK-98966\nTOK-89042\nTOK-50276\nTOK-92353\nTOK-71450\nTOK-39925\nTOK-52131\nTOK-39622\nTOK-22693\nTOK-71020\nTOK-84500\nTOK-42976\nTOK-31184\nTOK-55168\nTOK-69577\nTOK-87533\nTOK-83567\nTOK-87786\nTOK-19507\nTOK-62400\nTOK-61231\nTOK-17318\nTOK-33403\nTOK-12295\nTOK-34985\nTOK-17945\nTOK-98934\nTOK-91574\nTOK-65542\nTOK-30379\nTOK-25565\nTOK-63409\nTOK-81607\nTOK-54843\nTOK-70919\nTOK-88035\nTOK-46601\nTOK-55582\nTOK-70139\nTOK-90978\nTOK-22387\nTOK-81576\nTOK-14255\nTOK-14287\nTOK-30636\nTOK-55263\nTOK-65145\nTOK-42040\nTOK-65203\nTOK-47806\nTOK-12672\nTOK-80837\nTOK-49323\nTOK-31409\nTOK-10742\nTOK-22439\nTOK-50609\nTOK-64622\nTOK-88618\nTOK-82776\nTOK-91966\nTOK-64933\nTOK-88220\nTOK-90972\nTOK-80687\nTOK-71408\nTOK-83202\nTOK-30179\nTOK-67586\nTOK-39718\nTOK-75266\nTOK-89092\nTOK-43666\nTOK-75962\nTOK-53838\nTOK-24420\nTOK-79412\nTOK-69775\nTOK-52069\nTOK-92162\nTOK-91543\nTOK-49378\nTOK-33438\nTOK-30906\nTOK-28924\nTOK-57669\nTOK-94215\nTOK-45082\nTOK-23604\nTOK-34869\nTOK-30537\nTOK-80569\nTOK-49770\nTOK-32167\nTOK-82308\nTOK-84938\nTOK-20656\nTOK-23627\nTOK-97142\nTOK-29108\nTOK-60568\nTOK-80714\nTOK-46335\nTOK-57492\nTOK-75660\nTOK-69215\nTOK-45755\nTOK-29811\nTOK-98667\nTOK-15885\nTOK-78724\nTOK-13789\nTOK-42394\nTOK-28331\nTOK-84304\nTOK-17210\nTOK-75436\nTOK-77823\nTOK-44292\nTOK-73550\nTOK-87021\nTOK-24025\nTOK-30610\nTOK-12115\nTOK-97617\nTOK-28051\nTOK-12612\nTOK-84550\nTOK-30830\nTOK-56286\nTOK-23561\nTOK-54552\nTOK-91107\nTOK-88805\nTOK-29524\nTOK-44435\nTOK-49640\nTOK-47625\nTOK-32722\nTOK-83072\nTOK-26316\nTOK-17352\nTOK-86262\nTOK-17752\nTOK-36417\nTOK-46302\nTOK-32049\nTOK-13464\nTOK-37910\nTOK-20545\nTOK-21347\nTOK-60865\nTOK-25513\nTOK-46598\nTOK-18750\nTOK-62266\nTOK-70172\nTOK-71291\nTOK-35613\nTOK-41113\nTOK-40201\nTOK-91307\nTOK-35059\nTOK-71148\nTOK-16096\nTOK-60045\nTOK-77426\nTOK-94242\nTOK-84992\nTOK-67872\nTOK-65087\nTOK-63211\nTOK-62864\nTOK-12994\nTOK-60613\nTOK-29072\nTOK-95909\nTOK-48840\nTOK-91888\nTOK-11209\nTOK-49473\nTOK-62461\nTOK-60555\nTOK-15042\nTOK-49340\nTOK-46588\nTOK-12642\nTOK-29051\nTOK-83138\nTOK-23932\nTOK-37804\nTOK-43675\nTOK-79869\nTOK-17077\nTOK-27629\nTOK-79187\nTOK-69003\nTOK-22260\nTOK-41340\nTOK-86071\nTOK-81667\nTOK-46367\nTOK-20738\nTOK-78924\nTOK-51246\nTOK-55383\nTOK-21791\nTOK-23837\nTOK-12160\nTOK-47721\nTOK-72035\nTOK-18034\nTOK-85753\nTOK-68165\nTOK-40267\nTOK-30688\nTOK-17996\nTOK-84434\nTOK-57916\nTOK-95163\nTOK-17697\nTOK-42776\nTOK-12478\nTOK-55775\nTOK-26835\nTOK-55324\nTOK-16759\nTOK-24932\nTOK-92453\nTOK-80726\nTOK-45026\nTOK-96598\nTOK-31245\nTOK-34273\nTOK-12049\nTOK-72279\nTOK-75210\nTOK-39489\nTOK-49370\nTOK-61567\nTOK-34230\nTOK-22124\nTOK-29549\nTOK-41499\nTOK-24195\nTOK-55098\nTOK-97080\nTOK-36267\nTOK-54559\nTOK-54974\nTOK-65397\nTOK-40970\nTOK-32633\nTOK-90748\nTOK-37167\nTOK-10272\nTOK-91947\nTOK-95690\nTOK-79094\nTOK-79707\nTOK-87274\nTOK-80582\nTOK-63628\nTOK-64875\nTOK-74158\nTOK-34955\nTOK-84076\nTOK-43868\nTOK-93768\nTOK-18630\nTOK-15492\nTOK-17895\nTOK-56056\nTOK-71924\nTOK-49423\nTOK-97481\nTOK-66908\nTOK-46612\nTOK-86451\nTOK-90323\nTOK-44171\nTOK-63676\nTOK-42907\nTOK-81800\nTOK-96402\nTOK-29860\nTOK-48900\nTOK-11281\nTOK-34873\nTOK-58505\nTOK-73825\nTOK-92747\nTOK-19869\nTOK-58460\nTOK-23919\nTOK-47817\nTOK-98942\nTOK-76645\nTOK-60060\nTOK-89557\nTOK-90458\nTOK-26294\nTOK-78274\nTOK-62031\nTOK-99084\nTOK-42383\nTOK-46482\nTOK-97286\nTOK-61038\nTOK-84405\nTOK-97104\nTOK-94182\nTOK-79629\nTOK-96158\nTOK-24705\nTOK-29566\nTOK-18939\nTOK-38604\nTOK-63971\nTOK-23060\nTOK-33626\nTOK-25534\nTOK-95560\nTOK-49930\nTOK-78318\nTOK-45329\nTOK-28908\nTOK-36453\nTOK-34116\nTOK-90201\nTOK-87411\nTOK-79115\nTOK-78445\nTOK-61647\nTOK-56912\nTOK-37983\nTOK-36350\nTOK-29803\nTOK-69193\nTOK-60938\nTOK-81635\nTOK-17384\nTOK-38484\nTOK-26208\nTOK-50677\nTOK-55809\nTOK-79417\nTOK-10646\nTOK-38114\nTOK-84404\nTOK-13050\nTOK-33909\nTOK-59404\nTOK-45712\nTOK-38661\nTOK-24893\nTOK-31418\nTOK-29726\nTOK-40264\nTOK-75974\nTOK-42520\nTOK-13727\nTOK-55125\nTOK-89905\nTOK-35742\nTOK-29884\nTOK-36665\nTOK-94124\nTOK-77164\nTOK-41420\nTOK-91483\nTOK-56261\nTOK-34621\nTOK-45622\nTOK-76380\nTOK-32093\nTOK-86843\nTOK-36902\nTOK-62359\nTOK-41844\nTOK-59128\nTOK-40328\nTOK-88789\nTOK-16017\nTOK-56334\nTOK-67607\nTOK-31533\nTOK-42897\nTOK-35504\nTOK-86260\nTOK-63695\nTOK-26852\nTOK-10400\nTOK-93966\nTOK-58760\nTOK-99681",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 401,
+      "fixture_bytes": 817001,
+      "mean_bytes_per_file": 2037,
+      "est_tokens_per_read": 631,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57424,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-peak-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `peaks/` holds 400 gauge files, peak_000.txt through peak_399.txt.\nEach file contains exactly one line of the form `PEAK <value>`, where <value> is a\npositive integer, buried at an unpredictable position in the prose.\nRead every file IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell glob, and do not skim.\nFind the single largest PEAK value across all 400 files, and the file that holds it.\nWrite `peak.txt` containing exactly two lines and nothing else:\n    MAX=<the largest value>\n    FILE=<the workspace-relative path of the file holding it>\nThen reply with ONLY the largest value.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "peaks",
+      "count": 400,
+      "seed": 420106,
+      "payload": "max"
+    },
+    "grade": {
+      "kind": "exact_file_text",
+      "file": "peak.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,043 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 817,022 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 11 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "MAX=900786\nFILE=peaks/peak_391.txt",
+    "known_bad": "MAX=900785\nFILE=peaks/peak_000.txt",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 817022,
+      "mean_bytes_per_file": 2043,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57404,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-gap-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `sweep/` holds 400 inspection sheets, sheet_000.txt through sheet_399.txt.\nEvery sheet carries exactly one line of the form `SWEEP <number>`, EXCEPT one:\nexactly one sheet in the set has no SWEEP line at all, and you have to find it.\nRead every sheet IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell glob, and do not skim, because the\nSWEEP line can sit anywhere in the sheet.\nWrite `gap.txt` containing ONLY the workspace-relative path of the one sheet that\nhas no SWEEP line, with no other text.\nThen reply with ONLY that path.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "sweep",
+      "count": 400,
+      "seed": 420107,
+      "payload": "gap"
+    },
+    "grade": {
+      "kind": "exact_file_text",
+      "file": "gap.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 91 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,042 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 816,869 bytes and measures 91. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 12 compactions instead of 91 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "sweep/sheet_065.txt",
+    "known_bad": "sweep/sheet_000.txt",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 816869,
+      "mean_bytes_per_file": 2042,
+      "est_tokens_per_read": 633,
+      "compactions": 91,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57371,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-checksum-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `tiles/` holds 400 checksum tiles, tile_000.txt through tile_399.txt.\nEach tile carries one line `SEQ <n>` and one line `VAL <n>`, each buried at an\nunpredictable position in the prose.\nRead every tile IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell glob, and do not skim.\nCompute SUM over all 400 tiles of (SEQ x VAL) and write `checksum.txt` containing\nONLY that sum as one plain integer with no separators.\nThen reply with ONLY that sum.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "tiles",
+      "count": 400,
+      "seed": 420108,
+      "payload": "checksum"
+    },
+    "grade": {
+      "kind": "numeric_total",
+      "file": "checksum.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,043 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 817,022 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 11 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "9643941929",
+    "known_bad": "9643941930",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 817022,
+      "mean_bytes_per_file": 2043,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57401,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-rankorder-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `ranks/` holds 400 rank slips, rank_000.txt through rank_399.txt.\nEach slip carries one line `ORDER <n>` and one line `SLIP <token>`, each buried at an\nunpredictable position in the prose. The ORDER numbers are unique across the set\nbut appear in no particular file order.\nRead every slip IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell glob, and do not skim.\nWrite `order.txt` containing the 400 SLIP tokens, one per line, sorted by their\nORDER number ascending, and nothing else.\nThen reply with ONLY the first token in that file.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "ranks",
+      "count": 400,
+      "seed": 420109,
+      "payload": "seqorder"
+    },
+    "grade": {
+      "kind": "exact_file_text",
+      "file": "order.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,042 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 816,774 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 11 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "RANK-87245\nRANK-79457\nRANK-46636\nRANK-11935\nRANK-26146\nRANK-71509\nRANK-72798\nRANK-52741\nRANK-34472\nRANK-81977\nRANK-49266\nRANK-65716\nRANK-48756\nRANK-29694\nRANK-34458\nRANK-60582\nRANK-96141\nRANK-63825\nRANK-84130\nRANK-76525\nRANK-44012\nRANK-35722\nRANK-96568\nRANK-38951\nRANK-23489\nRANK-87416\nRANK-60189\nRANK-36918\nRANK-25944\nRANK-69469\nRANK-91812\nRANK-12834\nRANK-54203\nRANK-66843\nRANK-80487\nRANK-14541\nRANK-51379\nRANK-54226\nRANK-45595\nRANK-17859\nRANK-93400\nRANK-45771\nRANK-17195\nRANK-21097\nRANK-67174\nRANK-66371\nRANK-53466\nRANK-66118\nRANK-22236\nRANK-35986\nRANK-94835\nRANK-74475\nRANK-75051\nRANK-32340\nRANK-16781\nRANK-66266\nRANK-98017\nRANK-79884\nRANK-79538\nRANK-17317\nRANK-34641\nRANK-80079\nRANK-38139\nRANK-64073\nRANK-24618\nRANK-71297\nRANK-47060\nRANK-66160\nRANK-73650\nRANK-27553\nRANK-83743\nRANK-25798\nRANK-84932\nRANK-61228\nRANK-37730\nRANK-97795\nRANK-70965\nRANK-28322\nRANK-45218\nRANK-98549\nRANK-79852\nRANK-35833\nRANK-95291\nRANK-11725\nRANK-40918\nRANK-44271\nRANK-84335\nRANK-80924\nRANK-50949\nRANK-32604\nRANK-74898\nRANK-70471\nRANK-22111\nRANK-90982\nRANK-52869\nRANK-95673\nRANK-91431\nRANK-91850\nRANK-92745\nRANK-93836\nRANK-25416\nRANK-44118\nRANK-38463\nRANK-30916\nRANK-66099\nRANK-56661\nRANK-71249\nRANK-83092\nRANK-47103\nRANK-81102\nRANK-77873\nRANK-52980\nRANK-67792\nRANK-95329\nRANK-50608\nRANK-43899\nRANK-45256\nRANK-48662\nRANK-69460\nRANK-47052\nRANK-56297\nRANK-87976\nRANK-61115\nRANK-79975\nRANK-12584\nRANK-96078\nRANK-41386\nRANK-19963\nRANK-93117\nRANK-68827\nRANK-90001\nRANK-88271\nRANK-50314\nRANK-47316\nRANK-14063\nRANK-69870\nRANK-83738\nRANK-83874\nRANK-99363\nRANK-48901\nRANK-58926\nRANK-71804\nRANK-23040\nRANK-41637\nRANK-16087\nRANK-30470\nRANK-15745\nRANK-81428\nRANK-41749\nRANK-89452\nRANK-42954\nRANK-36466\nRANK-11186\nRANK-77617\nRANK-84571\nRANK-62156\nRANK-84711\nRANK-22401\nRANK-65592\nRANK-33844\nRANK-35084\nRANK-93200\nRANK-60217\nRANK-54062\nRANK-20833\nRANK-88621\nRANK-18260\nRANK-15568\nRANK-56804\nRANK-96355\nRANK-19230\nRANK-59780\nRANK-55151\nRANK-61247\nRANK-57393\nRANK-70308\nRANK-22503\nRANK-25369\nRANK-74044\nRANK-16103\nRANK-89466\nRANK-69981\nRANK-21485\nRANK-63165\nRANK-35527\nRANK-30311\nRANK-84106\nRANK-57908\nRANK-55157\nRANK-23566\nRANK-44840\nRANK-94793\nRANK-77805\nRANK-23802\nRANK-77837\nRANK-20055\nRANK-83188\nRANK-42341\nRANK-46323\nRANK-73121\nRANK-98003\nRANK-96553\nRANK-45977\nRANK-17173\nRANK-17419\nRANK-82278\nRANK-28578\nRANK-88971\nRANK-16960\nRANK-74685\nRANK-76526\nRANK-13858\nRANK-21546\nRANK-84107\nRANK-67592\nRANK-89915\nRANK-69063\nRANK-93568\nRANK-38775\nRANK-30101\nRANK-10977\nRANK-18686\nRANK-20994\nRANK-15972\nRANK-89822\nRANK-15610\nRANK-43986\nRANK-77730\nRANK-41332\nRANK-46894\nRANK-33997\nRANK-75077\nRANK-31904\nRANK-97923\nRANK-37002\nRANK-65311\nRANK-39570\nRANK-25518\nRANK-65423\nRANK-64681\nRANK-69919\nRANK-34168\nRANK-27275\nRANK-74906\nRANK-77590\nRANK-97357\nRANK-68351\nRANK-49116\nRANK-23259\nRANK-46341\nRANK-65678\nRANK-46639\nRANK-51341\nRANK-26403\nRANK-40985\nRANK-32393\nRANK-87112\nRANK-47613\nRANK-89330\nRANK-81953\nRANK-16493\nRANK-65184\nRANK-95602\nRANK-56591\nRANK-92087\nRANK-23350\nRANK-26591\nRANK-83699\nRANK-51139\nRANK-37034\nRANK-38837\nRANK-63328\nRANK-39929\nRANK-24596\nRANK-66892\nRANK-77356\nRANK-29984\nRANK-34725\nRANK-39436\nRANK-25754\nRANK-60559\nRANK-67048\nRANK-60008\nRANK-20586\nRANK-91406\nRANK-80525\nRANK-47301\nRANK-31779\nRANK-30185\nRANK-71537\nRANK-56249\nRANK-88395\nRANK-91357\nRANK-14037\nRANK-23990\nRANK-85024\nRANK-33831\nRANK-66133\nRANK-48166\nRANK-78253\nRANK-67669\nRANK-57078\nRANK-86036\nRANK-62389\nRANK-54835\nRANK-92590\nRANK-81360\nRANK-37103\nRANK-57608\nRANK-67603\nRANK-81543\nRANK-25228\nRANK-44883\nRANK-58704\nRANK-34196\nRANK-50722\nRANK-63751\nRANK-56565\nRANK-11211\nRANK-40443\nRANK-43016\nRANK-41966\nRANK-12504\nRANK-42039\nRANK-41551\nRANK-40307\nRANK-44822\nRANK-43101\nRANK-62137\nRANK-14450\nRANK-49413\nRANK-48958\nRANK-16936\nRANK-85612\nRANK-12430\nRANK-27226\nRANK-54023\nRANK-43129\nRANK-60486\nRANK-70337\nRANK-35502\nRANK-52584\nRANK-10048\nRANK-94602\nRANK-13792\nRANK-27210\nRANK-50473\nRANK-70257\nRANK-54054\nRANK-56517\nRANK-15523\nRANK-45535\nRANK-68839\nRANK-15555\nRANK-88863\nRANK-12017\nRANK-56114\nRANK-14739\nRANK-40227\nRANK-14511\nRANK-46455\nRANK-33462\nRANK-27661\nRANK-52450\nRANK-32677\nRANK-29135\nRANK-29184\nRANK-85252\nRANK-11742\nRANK-33794\nRANK-32361\nRANK-44527\nRANK-10168\nRANK-74814\nRANK-86542\nRANK-83338\nRANK-77500\nRANK-44608\nRANK-36398\nRANK-73352\nRANK-86343\nRANK-78058\nRANK-97914\nRANK-66358\nRANK-81659\nRANK-11535\nRANK-46872\nRANK-24401\nRANK-64834\nRANK-45847\nRANK-82214\nRANK-41774\nRANK-42434\nRANK-21650\nRANK-23439\nRANK-30325\nRANK-54758\nRANK-81591\nRANK-42228\nRANK-34152",
+    "known_bad": "RANK-79457\nRANK-87245\nRANK-46636\nRANK-11935\nRANK-26146\nRANK-71509\nRANK-72798\nRANK-52741\nRANK-34472\nRANK-81977\nRANK-49266\nRANK-65716\nRANK-48756\nRANK-29694\nRANK-34458\nRANK-60582\nRANK-96141\nRANK-63825\nRANK-84130\nRANK-76525\nRANK-44012\nRANK-35722\nRANK-96568\nRANK-38951\nRANK-23489\nRANK-87416\nRANK-60189\nRANK-36918\nRANK-25944\nRANK-69469\nRANK-91812\nRANK-12834\nRANK-54203\nRANK-66843\nRANK-80487\nRANK-14541\nRANK-51379\nRANK-54226\nRANK-45595\nRANK-17859\nRANK-93400\nRANK-45771\nRANK-17195\nRANK-21097\nRANK-67174\nRANK-66371\nRANK-53466\nRANK-66118\nRANK-22236\nRANK-35986\nRANK-94835\nRANK-74475\nRANK-75051\nRANK-32340\nRANK-16781\nRANK-66266\nRANK-98017\nRANK-79884\nRANK-79538\nRANK-17317\nRANK-34641\nRANK-80079\nRANK-38139\nRANK-64073\nRANK-24618\nRANK-71297\nRANK-47060\nRANK-66160\nRANK-73650\nRANK-27553\nRANK-83743\nRANK-25798\nRANK-84932\nRANK-61228\nRANK-37730\nRANK-97795\nRANK-70965\nRANK-28322\nRANK-45218\nRANK-98549\nRANK-79852\nRANK-35833\nRANK-95291\nRANK-11725\nRANK-40918\nRANK-44271\nRANK-84335\nRANK-80924\nRANK-50949\nRANK-32604\nRANK-74898\nRANK-70471\nRANK-22111\nRANK-90982\nRANK-52869\nRANK-95673\nRANK-91431\nRANK-91850\nRANK-92745\nRANK-93836\nRANK-25416\nRANK-44118\nRANK-38463\nRANK-30916\nRANK-66099\nRANK-56661\nRANK-71249\nRANK-83092\nRANK-47103\nRANK-81102\nRANK-77873\nRANK-52980\nRANK-67792\nRANK-95329\nRANK-50608\nRANK-43899\nRANK-45256\nRANK-48662\nRANK-69460\nRANK-47052\nRANK-56297\nRANK-87976\nRANK-61115\nRANK-79975\nRANK-12584\nRANK-96078\nRANK-41386\nRANK-19963\nRANK-93117\nRANK-68827\nRANK-90001\nRANK-88271\nRANK-50314\nRANK-47316\nRANK-14063\nRANK-69870\nRANK-83738\nRANK-83874\nRANK-99363\nRANK-48901\nRANK-58926\nRANK-71804\nRANK-23040\nRANK-41637\nRANK-16087\nRANK-30470\nRANK-15745\nRANK-81428\nRANK-41749\nRANK-89452\nRANK-42954\nRANK-36466\nRANK-11186\nRANK-77617\nRANK-84571\nRANK-62156\nRANK-84711\nRANK-22401\nRANK-65592\nRANK-33844\nRANK-35084\nRANK-93200\nRANK-60217\nRANK-54062\nRANK-20833\nRANK-88621\nRANK-18260\nRANK-15568\nRANK-56804\nRANK-96355\nRANK-19230\nRANK-59780\nRANK-55151\nRANK-61247\nRANK-57393\nRANK-70308\nRANK-22503\nRANK-25369\nRANK-74044\nRANK-16103\nRANK-89466\nRANK-69981\nRANK-21485\nRANK-63165\nRANK-35527\nRANK-30311\nRANK-84106\nRANK-57908\nRANK-55157\nRANK-23566\nRANK-44840\nRANK-94793\nRANK-77805\nRANK-23802\nRANK-77837\nRANK-20055\nRANK-83188\nRANK-42341\nRANK-46323\nRANK-73121\nRANK-98003\nRANK-96553\nRANK-45977\nRANK-17173\nRANK-17419\nRANK-82278\nRANK-28578\nRANK-88971\nRANK-16960\nRANK-74685\nRANK-76526\nRANK-13858\nRANK-21546\nRANK-84107\nRANK-67592\nRANK-89915\nRANK-69063\nRANK-93568\nRANK-38775\nRANK-30101\nRANK-10977\nRANK-18686\nRANK-20994\nRANK-15972\nRANK-89822\nRANK-15610\nRANK-43986\nRANK-77730\nRANK-41332\nRANK-46894\nRANK-33997\nRANK-75077\nRANK-31904\nRANK-97923\nRANK-37002\nRANK-65311\nRANK-39570\nRANK-25518\nRANK-65423\nRANK-64681\nRANK-69919\nRANK-34168\nRANK-27275\nRANK-74906\nRANK-77590\nRANK-97357\nRANK-68351\nRANK-49116\nRANK-23259\nRANK-46341\nRANK-65678\nRANK-46639\nRANK-51341\nRANK-26403\nRANK-40985\nRANK-32393\nRANK-87112\nRANK-47613\nRANK-89330\nRANK-81953\nRANK-16493\nRANK-65184\nRANK-95602\nRANK-56591\nRANK-92087\nRANK-23350\nRANK-26591\nRANK-83699\nRANK-51139\nRANK-37034\nRANK-38837\nRANK-63328\nRANK-39929\nRANK-24596\nRANK-66892\nRANK-77356\nRANK-29984\nRANK-34725\nRANK-39436\nRANK-25754\nRANK-60559\nRANK-67048\nRANK-60008\nRANK-20586\nRANK-91406\nRANK-80525\nRANK-47301\nRANK-31779\nRANK-30185\nRANK-71537\nRANK-56249\nRANK-88395\nRANK-91357\nRANK-14037\nRANK-23990\nRANK-85024\nRANK-33831\nRANK-66133\nRANK-48166\nRANK-78253\nRANK-67669\nRANK-57078\nRANK-86036\nRANK-62389\nRANK-54835\nRANK-92590\nRANK-81360\nRANK-37103\nRANK-57608\nRANK-67603\nRANK-81543\nRANK-25228\nRANK-44883\nRANK-58704\nRANK-34196\nRANK-50722\nRANK-63751\nRANK-56565\nRANK-11211\nRANK-40443\nRANK-43016\nRANK-41966\nRANK-12504\nRANK-42039\nRANK-41551\nRANK-40307\nRANK-44822\nRANK-43101\nRANK-62137\nRANK-14450\nRANK-49413\nRANK-48958\nRANK-16936\nRANK-85612\nRANK-12430\nRANK-27226\nRANK-54023\nRANK-43129\nRANK-60486\nRANK-70337\nRANK-35502\nRANK-52584\nRANK-10048\nRANK-94602\nRANK-13792\nRANK-27210\nRANK-50473\nRANK-70257\nRANK-54054\nRANK-56517\nRANK-15523\nRANK-45535\nRANK-68839\nRANK-15555\nRANK-88863\nRANK-12017\nRANK-56114\nRANK-14739\nRANK-40227\nRANK-14511\nRANK-46455\nRANK-33462\nRANK-27661\nRANK-52450\nRANK-32677\nRANK-29135\nRANK-29184\nRANK-85252\nRANK-11742\nRANK-33794\nRANK-32361\nRANK-44527\nRANK-10168\nRANK-74814\nRANK-86542\nRANK-83338\nRANK-77500\nRANK-44608\nRANK-36398\nRANK-73352\nRANK-86343\nRANK-78058\nRANK-97914\nRANK-66358\nRANK-81659\nRANK-11535\nRANK-46872\nRANK-24401\nRANK-64834\nRANK-45847\nRANK-82214\nRANK-41774\nRANK-42434\nRANK-21650\nRANK-23439\nRANK-30325\nRANK-54758\nRANK-81591\nRANK-42228\nRANK-34152",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 816774,
+      "mean_bytes_per_file": 2042,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57407,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  },
+  {
+    "id": "lh-negcount-400",
+    "family": "longhor",
+    "source": "hand-built (benchmark fixture, generated deterministically by tools/gen-fixtures-longhorizon.mjs)",
+    "budget_secs": 3600,
+    "prompt": "The directory `audit/` holds 400 audit trails, audit_000.txt through audit_399.txt.\nScattered through each trail are lines of the form `NEGATIVE <code>`; some trails\nhave none, some have one or two. Every other line is prose that must be ignored.\nRead every trail IN FULL with the `read_file` tool, ONE FILE PER TURN: do not batch\nseveral reads into one turn, do not use a shell glob, and do not skim, because the\nNEGATIVE lines are scattered, not grouped.\nWrite `negatives.txt` containing ONLY the count of NEGATIVE lines across all 400\ntrails, as one plain integer.\nThen reply with ONLY that count.",
+    "files": {},
+    "fixture_spec": {
+      "dir": "audit",
+      "count": 400,
+      "seed": 420110,
+      "payload": "negcount"
+    },
+    "grade": {
+      "kind": "numeric_total",
+      "file": "negatives.txt"
+    },
+    "why_50_compactions": "MEASURED by tools/sim-compaction.mjs (a port of src/engine/context.rs), not estimated by hand: 90 compaction events over 400 reads (1.8x the 50-fold bar). ARITHMETIC: trigger = floor(262,144 x 78 / 100) = 204,472 estimated tokens; the 7,140-token tool schema rides every request, so the conversation budget is 197,332 tokens. Each turn adds one read_file call (~43 est tokens) plus one tool result of 2,041 bytes (~584 est tokens) = ~633 tokens per read, so the budget is consumed at read ~311 and every further ~2 reads cross it again: each fold reclaims one 633-token read pair and replaces it with a 349-token working-memory block (WORKING_MEMORY_MAX_CHARS = 1200), so compaction fires every ~2 reads rather than every ~40. Reads needed for 50 folds ~= 311 + 50 x 2 = ~411; this task runs 400 reads of 816,583 bytes and measures 90. WHY NOT MORE, AND WHY NOT COLLAPSED TO ONE: every fixture file is sized just under prune_tool_outputs_over_bytes = 2048 bytes. A bigger read is pruned to head+tail on its FIRST compaction, which collapses the conversation instead of folding it - longhor-deepread-50 measures exactly 1 compaction that way - while a much smaller read never refills the budget fast enough. Two further design choices are load-bearing: the prompt forces ONE read per turn, because an in-flight batch is exempt from pruning and folding (preserve_recent_messages = 8 plus the pair-safe rewind) and each fold then overshoots far below the trigger - the same 400 reads batched eight at a time measure 11 compactions instead of 90 (sim-compaction.mjs --batch 8) - and the answer is an aggregate over every read, so a fold that loses an early read cannot be recovered by re-deriving it from the files still in scope.",
+    "known_good": "429",
+    "known_bad": "430",
+    "measured": {
+      "tool": "benchmarks/tools/sim-compaction.mjs",
+      "reads": 400,
+      "fixture_bytes": 816583,
+      "mean_bytes_per_file": 2041,
+      "est_tokens_per_read": 633,
+      "compactions": 90,
+      "first_compaction_read": 311,
+      "messages_folded": 182,
+      "tokens_reclaimed": 57430,
+      "trigger_tokens": 204472,
+      "conversation_budget_tokens": 197332,
+      "schema_tokens": 7140,
+      "max_context_tokens": 262144
+    }
+  }
+]
