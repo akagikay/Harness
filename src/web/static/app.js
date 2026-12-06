@@ -1207,6 +1207,15 @@ async function loadAccountsList() {
                 <button type="button" class="btn-action-pill danger" data-account-delete>Delete</button>
             </div>
         </div>`).join('');
+    // One shared refusal helper for all three account actions, declared OUTSIDE the
+    // per-card handlers. It used to be declared inside the role `<select>`'s change
+    // handler, and the Disable and Delete buttons referenced it from their own
+    // sibling closures - a different scope, with no `resErr` in any enclosing one.
+    // So every Disable/Delete that the server refused threw
+    // `ReferenceError: resErr is not defined` and did nothing at all: no toast, no
+    // list reload, no visible change. The row looked untouched, which reads as a
+    // broken button.
+    const resErr = async (r, what) => showToast(`${what} - ${await serverErrorText(r)}`, 'error');
     host.querySelectorAll('[data-account-id]').forEach(card => {
         const id = card.getAttribute('data-account-id');
         const username = card.querySelector('.settings-pref-title').textContent;
@@ -1223,7 +1232,6 @@ async function loadAccountsList() {
             // "Could not change the role (HTTP 409)." with the explanation
             // discarded, so the user saw a transient-looking failure for a
             // condition with a one-click remedy (round-25 P1-3).
-            const resErr = async (r, what) => showToast(`${what} — ${await serverErrorText(r)}`, 'error');
             if (res.ok) showToast(`${username} is now ${roleSel.value}.`, 'success');
             else await resErr(res, 'Could not change the role');
             loadAccountsList();
@@ -1231,20 +1239,31 @@ async function loadAccountsList() {
         const disBtn = card.querySelector('[data-account-disable]');
         if (disBtn) disBtn.addEventListener('click', async () => {
             const disabling = disBtn.textContent.trim() === 'Disable';
-            const res = await fetch('/api/accounts/' + encodeURIComponent(id), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ disabled: disabling })
-            });
-            if (res.ok) { showToast(`${username} ${disabling ? 'disabled' : 'enabled'}. Disabling signs that account out everywhere.`, 'success'); loadAccountsList(); }
-            else await resErr(res, 'Could not update the account');
+            // try/catch, because a network failure here was an unhandled promise
+            // rejection: the button simply did nothing, with no error anywhere the
+            // operator could see.
+            try {
+                const res = await fetch('/api/accounts/' + encodeURIComponent(id), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ disabled: disabling })
+                });
+                if (res.ok) { showToast(`${username} ${disabling ? 'disabled' : 'enabled'}. Disabling signs that account out everywhere.`, 'success'); loadAccountsList(); }
+                else await resErr(res, 'Could not update the account');
+            } catch (netErr) {
+                showToast(`Could not reach the harness to update ${username}.`, 'error');
+            }
         });
         const delBtn = card.querySelector('[data-account-delete]');
         if (delBtn) delBtn.addEventListener('click', async () => {
             if (!window.confirm(`Delete the account "${username}"? This cannot be undone.`)) return;
-            const res = await fetch('/api/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
-            if (res.ok) { showToast(`${username} deleted.`, 'success'); loadAccountsList(); }
-            else await resErr(res, 'Could not delete the account');
+            try {
+                const res = await fetch('/api/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
+                if (res.ok) { showToast(`${username} deleted.`, 'success'); loadAccountsList(); }
+                else await resErr(res, 'Could not delete the account');
+            } catch (netErr) {
+                showToast(`Could not reach the harness to delete ${username}.`, 'error');
+            }
         });
     });
 }
@@ -5120,7 +5139,23 @@ function switchSettingsTab(tabName = 'memory') {
         // tools are registered and unregistered at runtime (MCP servers connect
         // and drop), so a cached matrix would name tools that no longer exist
         // and miss ones that just did.
+        //
+        // There used to be a SECOND `else if (tab === 'tools')` further down this
+        // chain, holding `syncPermissionControls()` and the `loadTools()` call. In
+        // an if/else-if chain the first match wins, so that branch was
+        // unreachable: the tab's own comment said "read from the server each time
+        // the tab opens" and it did not. The count badge kept its stale number and
+        // the registry list stayed empty until the operator manually pressed
+        // Refresh. Two statements, merged into the one branch that actually runs.
         loadEffectivePolicies();
+        syncPermissionControls();
+        if (settingsToolsCountBadge) {
+            if (Array.isArray(cachedToolsList) && cachedToolsList.length > 0) {
+                settingsToolsCountBadge.textContent = `${cachedToolsList.length} tools`;
+            } else {
+                loadTools();
+            }
+        }
     } else if (tab === 'providers') {
         renderConfiguredProviders();
     } else if (tab === 'orchestrator') {
@@ -5132,15 +5167,6 @@ function switchSettingsTab(tabName = 'memory') {
         loadMcpServers();
     } else if (tab === 'search') {
         syncSearchModalUI();
-    } else if (tab === 'tools') {
-        syncPermissionControls();
-        if (settingsToolsCountBadge) {
-            if (Array.isArray(cachedToolsList) && cachedToolsList.length > 0) {
-                settingsToolsCountBadge.textContent = `${cachedToolsList.length} tools`;
-            } else {
-                loadTools();
-            }
-        }
     } else if (tab === 'skills') {
         fetchSkills();
     } else if (tab === 'security') {
@@ -6445,46 +6471,62 @@ async function stageFiles(fileList) {
             showToast(`Maximum ${maxCount} attachments per message reached.`, 'warning');
             break;
         }
+        const name = file.name || (kind === 'text' ? 'attachment.txt' : 'attachment');
         const kind = inferAttachmentKind(file);
         const mimeType = file.type || (kind === 'text' ? 'text/plain' : 'application/octet-stream');
 
-        if (kind === 'text') {
-            if (file.size > maxTextBytes) {
-                const slice = file.slice(0, maxTextBytes);
-                const partial = await readFileAsText(slice);
-                stagedAttachments.push({
-                    id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-                    name: file.name || 'attachment.txt',
-                    mime_type: mimeType,
-                    kind,
-                    size_bytes: file.size,
-                    text_content: `${partial}\n\n[... truncated to 256 KB from ${formatAttachmentBytes(file.size)} ...]`
-                });
+        // EVERY read is guarded. A file the browser cannot read - locked,
+        // permission-denied, a special file - makes `readFileAsText` /
+        // `readFileAsDataUrl` reject, and this function used to have no catch at
+        // all. The rejection escaped to whichever caller awaited it (`await
+        // stageFiles(...)` at the picker, the paste handler and the drop handler
+        // are all bare), so it surfaced only as an unhandled rejection in the
+        // console: no chip, no toast, nothing. The operator clicked Attach,
+        // chose a file, and got no response of any kind.
+        try {
+            if (kind === 'text') {
+                if (file.size > maxTextBytes) {
+                    const slice = file.slice(0, maxTextBytes);
+                    const partial = await readFileAsText(slice);
+                    stagedAttachments.push({
+                        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                        name,
+                        mime_type: mimeType,
+                        kind,
+                        size_bytes: file.size,
+                        text_content: `${partial}\n\n[... truncated to 256 KB from ${formatAttachmentBytes(file.size)} ...]`
+                    });
+                } else {
+                    const textContent = await readFileAsText(file);
+                    stagedAttachments.push({
+                        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                        name,
+                        mime_type: mimeType,
+                        kind,
+                        size_bytes: file.size,
+                        text_content: textContent
+                    });
+                }
             } else {
-                const textContent = await readFileAsText(file);
+                if (file.size > maxMediaBytes) {
+                    showToast(`Skipped "${name}" (${formatAttachmentBytes(file.size)}): max 18 MB per binary file.`, 'warning');
+                    continue;
+                }
+                const dataUrl = await readFileAsDataUrl(file);
                 stagedAttachments.push({
                     id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-                    name: file.name || 'attachment.txt',
+                    name,
                     mime_type: mimeType,
                     kind,
                     size_bytes: file.size,
-                    text_content: textContent
+                    data_url: dataUrl
                 });
             }
-        } else {
-            if (file.size > maxMediaBytes) {
-                showToast(`Skipped "${file.name}" (${formatAttachmentBytes(file.size)}): max 18 MB per binary file.`, 'warning');
-                continue;
-            }
-            const dataUrl = await readFileAsDataUrl(file);
-            stagedAttachments.push({
-                id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-                name: file.name || 'attachment',
-                mime_type: mimeType,
-                kind,
-                size_bytes: file.size,
-                data_url: dataUrl
-            });
+        } catch (readErr) {
+            // A failed file is skipped, not fatal: the operator usually drops
+            // several files at once and one unreadable one should not lose the
+            // rest.
+            showToast(`Could not read "${name}" - it was skipped.`, 'error');
         }
     }
 
@@ -9721,6 +9763,18 @@ async function loadHistoricalSession(id, task) {
             const events = await res.json();
             if (currentSessionId !== id) return;
             replayHistoryEvents(Array.isArray(events) ? events : []);
+        } else {
+            // The transcript was already cleared at the top of this function, so a
+            // refused history used to leave a COMPLETELY BLANK pane: no messages, no
+            // error, no "could not load". The breadcrumb still named the session, so it
+            // read as "this conversation has no messages" - and pressing Send then
+            // started a brand-new session instead of continuing this one.
+            //
+            // A blank pane is indistinguishable from an empty conversation, which is
+            // why this needed a message rather than a fix.
+            const reason = await serverErrorText(res);
+            appendSystemError(`Could not load this conversation's history - ${reason}`);
+            if (welcomeCanvas) welcomeCanvas.style.display = '';
         }
         await Promise.all([
             fetchSessionQueue(id),
@@ -9748,7 +9802,15 @@ async function loadHistoricalSession(id, task) {
             setSessionRunning(false);
         }
         scrollToBottom(true);
-    } catch (_) {}
+    } catch (err) {
+        // The same blank-pane failure reaches here when the network itself fails
+        // rather than the server refusing. It used to be swallowed whole, so a
+        // dropped connection looked like an empty conversation.
+        if (currentSessionId === id) {
+            appendSystemError(`Could not load this conversation - ${err && err.message ? err.message : 'the network request failed'}`);
+            if (welcomeCanvas) welcomeCanvas.style.display = '';
+        }
+    }
 }
 
 // ==========================================================================

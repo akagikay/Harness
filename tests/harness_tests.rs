@@ -10262,6 +10262,229 @@ async fn test_a_steered_send_does_not_call_a_helper_that_does_not_exist() {
     srv.abort();
 }
 
+/// The accounts panel's shared refusal helper must be in scope for all three
+/// actions, not just the one whose handler it was written inside.
+///
+/// `resErr` was declared inside the role `<select>`'s change handler, and the
+/// Disable and Delete buttons referenced it from sibling closures. Every
+/// refusal on those two buttons therefore threw
+/// `ReferenceError: resErr is not defined` and did nothing: no toast, no reload,
+/// no visible change. The operator saw a row that looked untouched and concluded
+/// the button was dead.
+///
+/// A substring test cannot see scope, so this asserts POSITION: the declaration
+/// must appear before the per-card loop, and both buttons must be registered
+/// after it. That is the same ordering the runtime needs.
+#[tokio::test]
+async fn test_the_accounts_refusal_helper_is_in_scope_for_every_account_button() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let at = js
+        .find("function loadAccountsList()")
+        .expect("the accounts loader must exist");
+    let body = &js[at..(at + 7000).min(js.len())];
+
+    let decl = body
+        .find("const resErr")
+        .expect("the accounts panel must declare one shared refusal helper");
+    let loop_at = body
+        .find("host.querySelectorAll('[data-account-id]')")
+        .expect("the accounts panel must iterate the cards");
+    assert!(
+        decl < loop_at,
+        "resErr is declared after the per-card loop, so the handlers cannot see it: {body}"
+    );
+    // Exactly one declaration: two would mean a helper shadowing itself in the
+    // inner scope, which is the shape of the original bug.
+    let declarations = body.matches("const resErr").count();
+    assert_eq!(
+        declarations, 1,
+        "one shared refusal helper, declared once outside the handlers: {body}"
+    );
+    for button in ["[data-account-disable]", "[data-account-delete]"] {
+        let at_btn = body
+            .find(button)
+            .unwrap_or_else(|| panic!("the accounts panel must render {button}"));
+        assert!(
+            at_btn > decl,
+            "{button} is registered before resErr exists, so a refusal throws: {body}"
+        );
+    }
+
+    // And the two fetches must be guarded: a network failure used to be an
+    // unhandled rejection, which is silent.
+    for guard in ["Could not reach the harness to update", "Could not reach the harness to delete"] {
+        assert!(
+            body.contains(guard),
+            "a network failure on an account action must say so: {guard}"
+        );
+    }
+
+    srv.abort();
+}
+
+/// An unreadable attachment must be reported, not dropped on the floor.
+///
+/// `stageFiles` awaited two readers that reject on failure and had no catch, so
+/// clicking Attach and choosing a file the browser could not read produced no
+/// chip, no toast and no error anywhere the operator could see. The callers
+/// (the picker, the paste handler, the drop handler) are all bare `await`, so the
+/// rejection escaped as an unhandled rejection in the console.
+#[tokio::test]
+async fn test_an_unreadable_attachment_is_reported_rather_than_dropped() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let at = js
+        .find("async function stageFiles")
+        .expect("the attachment stager must exist");
+    // The window must cover the whole loop: the guard is at the END of the body,
+    // after both read paths, and a window sized for the pre-fix function cut it
+    // off - which is how a test that passes for the wrong reason gets written.
+    let body = &js[at..(at + 5200).min(js.len())];
+
+    // Every read attempt must sit inside a guarded block.
+    let reads = body.matches("await readFileAs").count();
+    assert!(
+        reads >= 2,
+        "stageFiles reads both text and binary attachments: {reads} reads found"
+    );
+    assert!(
+        body.contains("} catch"),
+        "a read that rejects must be caught, or the operator gets no response at all: {body}"
+    );
+    assert!(
+        body.contains("Could not read"),
+        "a skipped attachment must say which file and that it was skipped: {body}"
+    );
+
+    srv.abort();
+}
+
+/// The Tools settings tab must have exactly ONE branch, and it must actually read
+/// from the server.
+///
+/// There were two `else if (tab === 'tools')` arms in one chain. The first won and
+/// the second - holding `syncPermissionControls()` and the `loadTools()` call -
+/// was unreachable, so the tab whose own comment says "read from the server each
+/// time the tab opens" did not. The count badge kept a stale number and the
+/// registry list stayed empty until the operator pressed Refresh by hand.
+///
+/// Counted over code only: a comment that explains the bug must not be counted,
+/// or the test fails for the right answer to the wrong question.
+#[tokio::test]
+async fn test_the_tools_settings_tab_has_one_branch_that_reads_the_server() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // Comments are stripped before counting: the fix documents itself, and a
+    // counter that included prose would be tripped by the explanation.
+    let code_only: String = js
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let branches = code_only.matches("else if (tab === 'tools')").count();
+    assert_eq!(
+        branches, 1,
+        "the second 'tools' branch is unreachable - the tab must read the server on open: {branches} branches"
+    );
+
+    // The arm that survives must do what the dead one was supposed to.
+    let at = code_only
+        .find("else if (tab === 'tools')")
+        .expect("one tools branch");
+    let body = &code_only[at..(at + 700).min(code_only.len())];
+    assert!(
+        body.contains("loadEffectivePolicies()"),
+        "the tools tab must read the per-tool matrix from the server: {body}"
+    );
+    assert!(
+        body.contains("loadTools()"),
+        "the tools tab must populate the registry list, not leave it empty: {body}"
+    );
+
+    srv.abort();
+}
+
+/// A refused history must leave an error on screen, not a blank pane.
+///
+/// The transcript was cleared before the fetch, and the result was guarded by
+/// `if (res.ok)` with no else and a bare `catch (_) {}`. So a session whose
+/// history the server refused - removed record, 500, an expired token - rendered
+/// as a completely empty pane. The breadcrumb still named the conversation, so it
+/// read as "this conversation has no messages", and pressing Send then started a
+/// brand-new session instead of continuing this one.
+#[tokio::test]
+async fn test_a_history_that_fails_to_load_says_so() {
+    let state = AppState::new(HarnessConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let js = reqwest::Client::new()
+        .get(format!("http://{addr}/static/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let at = js
+        .find("async function loadHistoricalSession")
+        .expect("the session loader must exist");
+    let body = &js[at..(at + 4200).min(js.len())];
+
+    // Both failure paths must reach the surface: the refused response AND the
+    // network failure. The second used to be `catch (_) {}`.
+    assert!(
+        body.contains("Could not load this conversation"),
+        "a refused history must leave a message, or a blank pane reads as an empty conversation: {body}"
+    );
+    assert!(
+        !body.contains("} catch (_) {}"),
+        "a network failure while loading a conversation must not be swallowed: {body}"
+    );
+    assert!(
+        body.contains("appendSystemError"),
+        "the failure must land in the transcript where the operator is looking: {body}"
+    );
+
+    srv.abort();
+}
+
 #[tokio::test]
 async fn test_a_queued_prompt_s_chip_is_linked_to_its_queue_entry() {
     let state = AppState::new(HarnessConfig::default());
