@@ -8130,3 +8130,145 @@ body[data-verbosity="compact"] .ag-activity-steps {
         scroll-behavior: auto !important;
     }
 }
+/* ==========================================================================
+   BUTTONS THAT HAD MARKUP BUT NO RULE
+   ==========================================================================
+   Five classes were used by 60+ live buttons with no rule anywhere in this
+   stylesheet - and there is no global `button` reset, only the universal
+   `* { box-sizing }` rule. So each one rendered as an OS-native grey chip
+   sitting beside the design system's own controls. That is the whole of the
+   operator's complaint: not buttons with no class, but classes the stylesheet
+   never learned. `.msg-action-btn`, which is applied only from app.js, proves
+   the design system works when the rule exists.
+
+   Each rule below is deliberately a copy of an EXISTING rule's shape rather
+   than a new one invented for the occasion, so the console does not grow a
+   sixth small-button family to go with the eight it already has. */
+.btn-card-action {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 0.73rem;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+}
+.btn-card-action:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #ffffff;
+    border-color: var(--border-card);
+}
+
+/* A destructive row action: the same ghost chip, red. `.danger` had no rule at
+   all on this class, so a Delete button read exactly like a Test button. */
+.btn-card-action.danger {
+    color: #f87171;
+    border-color: rgba(248, 113, 113, 0.28);
+}
+.btn-card-action.danger:hover {
+    background: rgba(239, 68, 68, 0.14);
+    color: #fca5a5;
+}
+
+/* A segmented control: a row of mutually exclusive options. The two shape
+   properties that were missing are the ones that make it read as ONE control -
+   a shared border and a shared radius - so the base rule carries them and the
+   active state changes only the fill. */
+.seg-btn {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 0.76rem;
+    font-weight: 500;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+}
+.seg-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+}
+.seg-btn.active {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+    border-color: var(--border-card);
+}
+/* The Send-mode control already had colour-only overrides scoped to its own
+   container (`#settings-send-mode .seg-btn.active[data-send-mode=...]`). They
+   still win on colour and now get a shape underneath them. */
+
+.btn-action-pill {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-card);
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    font-weight: 500;
+    padding: 8px 13px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+}
+.btn-action-pill:hover {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.16);
+}
+.btn-action-pill.primary {
+    background: var(--accent-blue);
+    border-color: transparent;
+    color: #ffffff;
+    font-weight: 600;
+}
+.btn-action-pill.primary:hover {
+    opacity: 0.9;
+}
+.btn-action-pill.danger {
+    color: #f87171;
+    border-color: rgba(248, 113, 113, 0.3);
+}
+.btn-action-pill.danger:hover {
+    background: rgba(239, 68, 68, 0.15);
+    color: #fca5a5;
+}
+
+/* The editor-card close buttons. `.close-btn` is the styled twin five elements
+   away in the same files, so this is deliberately the same shape one size down
+   rather than a new close-button family. */
+.close-icon-small {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+    cursor: pointer;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+}
+.close-icon-small:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.07);
+}
+
+/* An inline text action that opens something else: the same borderless blue as
+   `.btn-text-action`, which it was probably meant to be. */
+.btn-text-link {
+    background: none;
+    border: none;
+    color: var(--accent-blue);
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0;
+}
+.btn-text-link:hover {
+    text-decoration: underline;
+}
