@@ -177,32 +177,10 @@ body.dark-theme {
     color: #ffffff;
 }
 
-.sidebar-actions {
-    padding: 4px 12px 10px 12px;
-}
-
-.btn-new-chat {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--border-card);
-    border-radius: 8px;
-    padding: 7px 10px;
-    color: var(--text-primary);
-    font-size: 0.84rem;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s ease;
-}
-
-.btn-new-chat:hover {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: var(--border-hover);
-    color: #ffffff;
-}
-
+/* Two rules were deleted above with the button they styled: the wrapper for the
+   old full-width sidebar CTA, and the CTA itself. `.kbd-hint` has no remaining
+   users after that removal - the palette advertises ⌃K in its title attribute
+   instead - so it is dead too, and kept only until the palette adopts it. */
 .kbd-hint {
     margin-left: auto;
     font-family: var(--font-mono);
@@ -7541,18 +7519,6 @@ body[data-verbosity="compact"] .msg-footer-bar {
 
 .sidebar-projects-section::-webkit-scrollbar-track {
     background: transparent;
-}
-
-.knowledge-chip-mini {
-    font-size: 0.62rem;
-    font-weight: 500;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.25);
-    color: #6ee7b7;
-    text-transform: none;
-    letter-spacing: 0;
 }
 
 .project-tree-item {

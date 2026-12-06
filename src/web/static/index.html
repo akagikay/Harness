@@ -64,13 +64,12 @@
                 </div>
             </div>
 
-            <div class="sidebar-actions">
-                <button class="btn-new-chat" id="btn-new-chat" title="New project chat (with file & shell tools) — Ctrl+N">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                    <span>New Conversation</span>
-                    <span class="kbd-hint">⌃N</span>
-                </button>
-            </div>
+            <!-- The standalone "New Conversation" button is gone. It was a third
+                 door to a thing that already has two: the `+` beside Projects and
+                 the `+` beside Conversations, both of which create a conversation
+                 somewhere the operator can see. Ctrl+N and the command palette
+                 still work, so no capability was lost - only one redundant
+                 full-width control in the one column that had no room for it. -->
 
             <!-- Top-level nav: the one surface that is not a session. Skills,
                  tools and permissions stay on the Settings hub, reached from the
@@ -144,7 +143,6 @@
                 <div class="conversations-header">
                     <span>Conversations</span>
                     <div class="conversations-actions">
-                        <span class="knowledge-chip-mini" title="Standalone conversations have read/write/shell disabled (knowledge work only)">Knowledge</span>
                         <button type="button" class="icon-subtle" id="btn-add-conversation" title="New Knowledge-Work Conversation (no read/write/shell)">+</button>
                     </div>
                 </div>

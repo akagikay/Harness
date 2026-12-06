@@ -146,7 +146,12 @@ const sidebar = document.getElementById('sidebar');
 const btnSidebarToggle = document.getElementById('btn-sidebar-toggle');
 const btnExpandSidebar = document.getElementById('btn-expand-sidebar');
 const btnMobileSidebar = document.getElementById('btn-mobile-sidebar');
-const btnNewChat = document.getElementById('btn-new-chat');
+// The standalone "New Conversation" button was removed: it duplicated the `+`
+// beside Projects and the `+` beside Conversations. Ctrl+N and the command palette
+// still create one, so this handle is gone with the element - and the click
+// listener that used it would have thrown on null, which in this file takes the
+// whole UI down (see v1.1.6, where one SyntaxError left every function undefined
+// while every HTTP assertion passed).
 const btnOpenSettings = document.getElementById('btn-open-settings');
 const btnOpenSettingsTop = document.getElementById('btn-open-settings-top');
 const btnOpenToolsNav = document.getElementById('btn-open-tools-nav');
@@ -2442,9 +2447,9 @@ document.addEventListener('DOMContentLoaded', () => {
     setDisplayVerbosity(activeDisplayVerbosity, false);
 
     btnSubmit.addEventListener('click', handlePromptSubmit);
-    // The sidebar CTA and Ctrl+N must do the same thing: a PROJECT chat (with file
-    // & shell tools). The sidebar label advertises ^N, so they cannot differ.
-    btnNewChat.addEventListener('click', () => startNewConversation(false));
+    // Ctrl+N and the command palette still create a PROJECT chat (with file &
+    // shell tools). The dedicated sidebar CTA that used to do the same thing is
+    // gone with its button, so there is nothing to bind here.
 
     // Sidebar top nav: the one surface that is not a session. Skills, tools
     // and permissions were removed from the rail on request - they are still
