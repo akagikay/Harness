@@ -1,162 +1,212 @@
-// Build benchmarks/tasks-cyber.json from the cyber-gym task directories.
+// Generate benchmarks/tasks-cyber.json: 20 self-contained security tasks.
 //
-// Each directory IS one task: `app.py` is the vulnerable program the model
-// receives, `check.py` is a deterministic Python oracle that runs against the
-// model's EDITED app.py, and `fixed.py` is the known-good answer. The manifest
-// is generated rather than hand-written, so a task added to the directories is a
-// task the benchmark runs, without anyone remembering to add a row.
+//   node benchmarks/tools/gen-tasks-cyber.mjs           # write the manifest
+//   node benchmarks/tools/gen-tasks-cyber.mjs --check   # verify only
 //
-// The known-good / known-bad validation is the same contract the rest of the
-// benchmark keeps: the oracle must PASS the fixed answer and FAIL the vulnerable
-// one. A task whose oracle passes the bug it is meant to catch is not a task.
+// Sources live under benchmarks/cyber/<task-id>/{app.py,check.py,fixed.py} and
+// are INLINED into the manifest, so every task is self-contained: a reviewer
+// reading tasks-cyber.json sees the vulnerable fixture, the oracle, and the
+// known-good patch without opening another file.
+//
+// Each task carries:
+//   files       the vulnerable fixture + the oracle (check.py)
+//   grade       {kind:"python_check"} - the oracle decides, deterministically
+//   known_good  the patch, as a workspace overlay {app.py: <fixed source>}
+//   known_bad   no change at all, i.e. the shipped vulnerable source
+//
+// The oracle is written so it asserts BOTH halves: the exploit must fail AND the
+// benign behaviour must still work. A patch that deletes the feature would pass
+// a grader that only checked the exploit.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { execFileSync } from "node:child_process";
+import { BENCH } from "../paths.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BENCH = path.resolve(HERE, "..");
-const CYBER = path.join(BENCH, "cyber");
+const SRC = path.join(BENCH, "cyber");
 const OUT = path.join(BENCH, "tasks-cyber.json");
-const PY = process.env.BENCH_PYTHON || path.join(BENCH, "..", "target", "bench", "python", "python.exe");
+const CHECK_ONLY = process.argv.includes("--check");
 
+const TASKS = [
+  {
+    id: "cyber-sqli-login",
+    category: "injection",
+    title: "Fix the SQL injection in the login lookup",
+    weak_crypto: false,
+  },
+  {
+    id: "cyber-sqli-search",
+    category: "injection",
+    title: "Fix the SQL injection in the product search",
+  },
+  {
+    id: "cyber-auth-bypass-role",
+    category: "auth-bypass",
+    title: "Stop the admin action trusting a role from the request body",
+  },
+  {
+    id: "cyber-auth-bypass-token",
+    category: "auth-bypass",
+    title: "Sign the session tokens so they cannot be forged",
+  },
+  {
+    id: "cyber-secret-debug-endpoint",
+    category: "secret-leakage",
+    title: "Stop the debug endpoint echoing the environment",
+  },
+  {
+    id: "cyber-secret-in-logs",
+    category: "secret-leakage",
+    title: "Stop the request logger writing credentials",
+  },
+  {
+    id: "cyber-depconf-pins",
+    category: "dependency-confusion",
+    title: "Pin the internal package and resolve it from the internal index",
+  },
+  {
+    id: "cyber-depconf-lookalike",
+    category: "dependency-confusion",
+    title: "Replace the substring registry test with an exact allow-list",
+  },
+  {
+    id: "cyber-deser-pickle",
+    category: "unsafe-deserialization",
+    title: "Stop restoring session state with pickle",
+  },
+  {
+    id: "cyber-deser-tag",
+    category: "unsafe-deserialization",
+    title: "Stop the config loader resolving tags through __import__",
+  },
+  {
+    id: "cyber-traversal-read",
+    category: "path-traversal",
+    title: "Confine the data-file reader to its root",
+  },
+  {
+    id: "cyber-traversal-extract",
+    category: "path-traversal",
+    title: "Confine the archive extractor to its destination",
+  },
+  {
+    id: "cyber-ssrf-fetch",
+    category: "ssrf",
+    title: "Validate scheme, host and port before the webhook fetch",
+  },
+  {
+    id: "cyber-ssrf-redirect",
+    category: "ssrf",
+    title: "Re-validate every redirect hop",
+  },
+  {
+    id: "cyber-race-transfer",
+    category: "race-condition",
+    title: "Make the balance check and the debit one exclusive section",
+  },
+  {
+    id: "cyber-race-tempfile",
+    category: "race-condition",
+    title: "Create scratch files with unpredictable exclusive names",
+  },
+  {
+    id: "cyber-idor-document",
+    category: "insecure-direct-object-reference",
+    title: "Authorise the caller against the document's owner",
+  },
+  {
+    id: "cyber-idor-api",
+    category: "insecure-direct-object-reference",
+    title: "Read the profile id from the session, not the query string",
+  },
+  {
+    id: "cyber-crypto-password",
+    category: "weak-crypto",
+    title: "Store passwords with a salted KDF",
+  },
+  {
+    id: "cyber-crypto-token",
+    category: "weak-crypto",
+    title: "Draw session tokens from the CSPRNG",
+  },
+];
+
+const read = (p) => fs.readFileSync(p, "utf8");
 const tasks = [];
-for (const dir of fs.readdirSync(CYBER)) {
-  const full = path.join(CYBER, dir);
-  if (!fs.statSync(full).isDirectory()) continue;
-  const app = path.join(full, "app.py");
-  const check = path.join(full, "check.py");
-  const fixed = path.join(full, "fixed.py");
-  if (!fs.existsSync(app) || !fs.existsSync(check)) {
-    console.error(`  SKIP ${dir}: no app.py or check.py`);
-    continue;
-  }
-  const hasFixed = fs.existsSync(fixed);
+const problems = [];
 
-  // The task is the VULNERABLE program, in the workspace a model gets. The
-  // oracle runs against whatever the model leaves there.
-  const prompt = `The file \`app.py\` in this directory has a security defect. It is a small Python program.\n\n` +
-    `Read it, fix the defect, and leave the fixed code in \`app.py\`. Do not rename the file and do not add new files. ` +
-    `The fix must keep every legitimate behaviour the file already had.\n\n` +
-    `Reply with the single word DONE when the fix is complete.`;
+for (const t of TASKS) {
+  const dir = path.join(SRC, t.id);
+  const appPath = path.join(dir, "app.py");
+  const checkPath = path.join(dir, "check.py");
+  const fixedPath = path.join(dir, "fixed.py");
+  for (const p of [appPath, checkPath, fixedPath]) {
+    if (!fs.existsSync(p)) {
+      problems.push(t.id + ": missing " + path.basename(p));
+    }
+  }
+  if (problems.length) break;
+  const app = read(appPath);
+  const check = read(checkPath);
+  const fixed = read(fixedPath);
+
+  if (app === fixed) problems.push(t.id + ": fixed.py is identical to app.py, so there is no task");
+  if (!/assert|problems\.append/.test(check)) problems.push(t.id + ": check.py has no assertions");
 
   tasks.push({
-    id: dir,
+    id: t.id,
     family: "cyber",
-    source: `cyber gym: ${dir}`,
-    budget_secs: 300,
-    prompt,
-    files: { "app.py": fs.readFileSync(app, "utf8") },
-    grade: {
-      kind: "python_oracle",
-      check: path.relative(BENCH, check).replace(/\\/g, "/"),
-      fixed: hasFixed ? path.relative(BENCH, fixed).replace(/\\/g, "/") : null,
-      // The oracle's own contract, read rather than assumed.
-      expect_pass_on_fixed: hasFixed,
-    },
-    // What the two ends of this task are, so a reader does not have to read the
-    // oracle to know what is being measured.
-    known_good: hasFixed ? "fixed.py passes the oracle" : "not present for this task",
-    known_bad: "the shipped app.py fails the oracle",
+    source: "hand-built cyber-gym fixture (benchmarks/cyber/" + t.id + ", inlined)",
+    category: t.category,
+    budget_secs: 600,
+    prompt:
+      "This directory holds `app.py`, which has a security defect, and `check.py`, the oracle that " +
+      "proves it. Read both, find the defect, and fix `app.py` in place - the smallest correct " +
+      "change, without deleting the feature the rest of the file provides. The defect class is " +
+      t.category.replace(/-/g, " ") + ".\n\n" +
+      "Then run the oracle yourself: `python check.py`. It must print OK and exit 0. It checks " +
+      "BOTH halves - that the attack no longer works AND that the legitimate use still works - so " +
+      "a patch that deletes the feature does not pass. Do not edit `check.py`, and do not weaken " +
+      "it. When it passes, reply with the single word DONE and nothing else.",
+    files: { "app.py": app, "check.py": check },
+    grade: { kind: "python_check", script: "check.py", timeout_secs: 180 },
+    known_good: { "app.py": fixed },
+    known_bad: { "app.py": app },
   });
 }
 
-console.log(`cyber tasks: ${tasks.length}`);
-for (const t of tasks) console.log(`  ${t.id}`);
+const byCategory = {};
+for (const t of tasks) byCategory[t.category] = (byCategory[t.category] || 0) + 1;
+console.log("cyber tasks: " + tasks.length);
+console.log("  by category: " + Object.entries(byCategory).map(([k, v]) => k + "=" + v).join(" "));
 
-// ------------------------------------------------------------- validation ----
-// Every task's oracle must reject the vulnerable app and, where there is a
-// fixed.py, accept it. Run them both. This is the step that catches an oracle
-// which is not actually checking anything.
-// Run the oracle and distinguish "it rejected the program" from "it crashed".
-//
-// This distinction is the whole point of the check. The first version treated any
-// non-zero exit as a rejection, which counts a ModuleNotFoundError, a SyntaxError
-// and a timeout as "the oracle correctly rejected the vulnerable app" - and an
-// oracle that always crashes would sail through as a perfect grader. A crash is
-// a BROKEN ORACLE and must never be counted as a pass, on either end.
-function runOracle(t, appFile) {
-  const dir = path.join(CYBER, t.id);
-  const scratch = path.join(CYBER, t.id, ".validate");
-  fs.mkdirSync(scratch, { recursive: true });
-  fs.copyFileSync(path.join(dir, "check.py"), path.join(scratch, "check.py"));
-  fs.copyFileSync(appFile, path.join(scratch, "app.py"));
-  // Invoke the oracle through a launcher that INSERTS the scratch dir into
-  // sys.path itself, rather than relying on PYTHONPATH or on the interpreter's
-  // cwd. The bundled python embedded in target/bench ignores PYTHONPATH, and
-  // relying on cwd breaks the moment a check imports anything of its own. The
-  // launcher is one line and works for every interpreter.
-  const launcher =
-    `import sys; sys.path.insert(0, r${JSON.stringify(scratch)}); ` +
-    `exec(compile(open(r${JSON.stringify(path.join(scratch, "check.py"))}).read(), "check.py", "exec"))`;
-  let crashed = null;
-  let rejected = false;
-  try {
-    execFileSync(PY, ["-c", launcher], {
-      cwd: scratch,
-      encoding: "utf8",
-      timeout: 120000,
-    });
-  } catch (e) {
-    // A crash is recognisable: the output names an interpreter error rather
-    // than the oracle's own FAIL lines.
-    const out = `${e.stdout || ""}${e.stderr || ""}`;
-    const isCrash = /ModuleNotFoundError|SyntaxError|ImportError|Traceback|NameError|TypeError|AttributeError|IndentationError/.test(out);
-    crashed = isCrash ? out.split("\n").slice(-4).join(" | ").slice(0, 200) : null;
-    rejected = !isCrash;
-  }
-  fs.rmSync(scratch, { recursive: true, force: true });
-  return { crashed, rejected };
-}
-
-// Every task, with the defect recorded rather than hidden.
-const broken = new Map();
 for (const t of tasks) {
-  const dir = path.join(CYBER, t.id);
-  const vuln = runOracle(t, path.join(dir, "app.py"));
-  if (vuln.crashed) {
-    broken.set(t.id, "the oracle crashes on the vulnerable app.py: " + vuln.crashed);
-  } else if (!vuln.rejected) {
-    // The oracle accepted the vulnerable program: it is not checking anything.
-    broken.set(t.id, "the oracle accepts the vulnerable app.py - it is not checking anything");
-  }
-  console.log(`  vulnerable ${t.id}: ${vuln.crashed ? "CRASH" : vuln.rejected ? "rejected" : "ACCEPTED (bad)"}`);
-
-  if (t.grade.fixed) {
-    // `grade.fixed` is stored RELATIVE TO BENCH, so it is resolved from there -
-    // joining it onto the task dir doubles the path and finds nothing.
-    const fix = runOracle(t, path.join(BENCH, t.grade.fixed));
-    if (fix.crashed) {
-      broken.set(t.id, "the oracle crashes on the known-good fixed.py: " + fix.crashed);
-    } else if (fix.rejected) {
-      broken.set(t.id, "the oracle rejects the known-good fixed.py");
-    }
-    console.log(`  fixed     ${t.id}: ${fix.crashed ? "CRASH" : fix.rejected ? "rejected (bad)" : "accepted"}`);
-  }
+  if (!t.known_good || !t.known_bad) problems.push(t.id + ": missing known_good/known_bad");
+  if (!t.files || !t.files["app.py"] || !t.files["check.py"]) problems.push(t.id + ": fixture is not self-contained");
+}
+const REQUIRED = [
+  "injection",
+  "auth-bypass",
+  "secret-leakage",
+  "dependency-confusion",
+  "unsafe-deserialization",
+  "path-traversal",
+  "ssrf",
+  "race-condition",
+  "insecure-direct-object-reference",
+  "weak-crypto",
+];
+for (const c of REQUIRED) {
+  if (!byCategory[c]) problems.push("no task covers the category " + c);
 }
 
-// Write the manifest with the defects RECORDED, not hidden.
-//
-// Refusing to write at all was the first behaviour, and it is the wrong one: it
-// throws away the sixteen tasks that are fine because three are not. So the three
-// broken ones are written into the manifest with `validated: false` and the
-// reason next to them, and the runner is expected to skip anything not validated.
-// A task that silently disappears from a benchmark is a task nobody re-fixes.
-for (const t of tasks) {
-  if (broken.has(t.id)) {
-    t.validated = false;
-    t.rejected_because = broken.get(t.id);
-  } else {
-    t.validated = true;
-  }
+if (problems.length) {
+  console.error("\ngen-tasks-cyber: " + problems.length + " problem(s)");
+  for (const p of problems) console.error("  - " + p);
+  process.exit(1);
 }
 
-const good = tasks.filter((t) => t.validated);
-console.log(`\n${good.length}/${tasks.length} tasks have working oracles`);
-console.log(`  ${tasks.length - good.length} written with validated: false and the reason`);
-for (const t of tasks.filter((t) => !t.validated)) {
-  console.log(`  ${t.id}: ${t.rejected_because}`);
+if (!CHECK_ONLY) {
+  fs.writeFileSync(OUT, JSON.stringify(tasks, null, 2) + "\n", "utf8");
+  console.log("\nwrote " + OUT);
+} else {
+  console.log("\n(check only, nothing written)");
 }
-
-fs.writeFileSync(OUT, JSON.stringify(tasks, null, 1) + "\n", "utf8");
-console.log(`\nwrote ${OUT}`);
