@@ -11,7 +11,7 @@ under `target/bench/` (gitignored) and the commands below rebuild it.
 | path | tracked? | what |
 |---|---|---|
 | `tools/` | yes | the runner, graders, report |
-| `tasks.json` | yes | the 16 tasks and their grader specs |
+| `tasks.json` | yes | the 21 tasks and their grader specs |
 | `fixtures.json` | yes | byte-identical workspace inputs + expected answers |
 | `data/human-eval/` | yes | HumanEval corpus, MIT, 209 KB |
 | `target/bench/oc/` | no | opencode CLI install (`npm install opencode-ai@1.19.6`) |
@@ -54,7 +54,7 @@ $env:NVIDIA_KEY_FILE = 'C:\Users\Akagikay\Desktop\nvidiaapi.txt.txt'
 
 node benchmarks/tools/make-tasks.mjs        # tasks.json
 node benchmarks/tools/gen-fixtures.mjs      # fixtures.json (deterministic)
-python benchmarks/tools/validate_graders.py # MUST pass: 27/27
+python benchmarks/tools/validate_graders.py # MUST pass: 42/42
 node  benchmarks/tools/harness-drive.mjs --client both --only he-0
 node  benchmarks/tools/collect.mjs          # rebuild summary from run dirs
 node  benchmarks/tools/report.mjs           # the A/B table
@@ -122,7 +122,61 @@ tokens climbed 10,939 → 22,587 → 34,321 → 46,195 with no progress.
   table". That DB belongs to the OpenCode Desktop 2.4.4 app running the agent,
   and must not be touched.
 
-## Results: 16 tasks × 2 clients (full run)
+## Results, and the two measurements that changed the product
+
+### Run-to-run noise, and what a single A/B can and cannot resolve
+
+Two full runs of the same 21 tasks with the *same* harness binary differ by a
+mean absolute **26% per task** (he-10 fell 45%, he-88 rose 65%). The model's
+behaviour between runs is that variable, so a single A/B cannot resolve an effect
+smaller than roughly 30%. This is why the tool-surface trim below is verified by a
+deterministic unit measurement rather than by the A/B: the A/B's job for that
+change is to confirm nothing regressed, which it can do.
+
+### Parallel tool calls: 34× fewer prompt tokens on a long-horizon task
+
+The runtime could always execute independent read-only calls in one turn
+(`batch_items.len() >= 2` in `src/engine/loop_runner.rs`) and nothing told the
+model it could. Adding instruction 5a to the system prompt, measured on the same
+50-file long-horizon task:
+
+    before   54 turns, 53 calls,   4,957,393 prompt tokens, 137.1 s, ctx 58,505
+    after     7 turns, 55 calls,     144,484 prompt tokens,  65.3 s, ctx 23,428
+    longest adjacent tool-call run: 1  ->  50
+
+That is 34× fewer prompt tokens and 2.1× faster from one paragraph. opencode's
+bash tool description has carried the same advice all along, which is where the
+difference was visible as a cost.
+
+### Compaction, finally measured
+
+The five `longhor` tasks exist because compaction had never fired: the largest
+conversation across all 16 short tasks was 13,173 tokens against a ~198,222
+conversation gate, so `MemoryCompacted` was 0 in every run. With a task long
+enough to reach it:
+
+    longhor-deepread-50   auto_threshold  before 201,921 -> after 35,412  folded=0
+    longhor-deepagg-48    auto_threshold  before 209,351 -> after 16,648  folded=3
+
+**Did the cache suffer?** Measured turn by turn from the two histories: the
+compacted turn of `deepagg-48` fell from 95.0% to 94.2% cache hit and stayed at
+94.0-94.1% for the four turns after. That is a 0.8 percentage-point cost against
+**162,485 reclaimed tokens** — negligible, and the answer to the question of
+whether folding invalidates the prompt cache is "by far less than it saves".
+
+### Long-horizon: where the harness still loses
+
+    longhor-deepread-50   harness 54 turns, 4.96M prompt tokens, PASS
+                          opencode  6 turns, 0.26M prompt tokens, PASS   (19x fewer)
+    longhor-deepagg-48    harness 13 turns, FAILED (never wrote its output file)
+                          opencode 51 turns, PASS
+
+Both harness failures were the same shape: the agent produced the right answer in
+prose and never wrote the file the task named. The harness's system prompt
+rewarded prose with "provide a clear, comprehensive final summary". Fixed by making
+the named output file a completion requirement.
+
+## Results: the original 16-task A/B
 
 See `Progress.md` for the narrative. The measured A/B, with the two clients
 normalised onto the same basis (see "Known measurement traps"):
