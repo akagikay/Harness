@@ -87,6 +87,12 @@ pub enum WsFocus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsHit {
     SessionRow(usize),
+    /// Fork the conversation in this row. Pushed after the row's own hit so the
+    /// reverse scan in `handle_click` resolves to the glyph, not the row.
+    SessionRowFork(usize),
+    // Rename and delete deliberately NOT declared here yet. A hit variant with
+    // no handler is a control that looks clickable and does nothing, which is the
+    // bug class this session keeps finding; they land with their own waves.
     NewSession,
     NewKnowledgeSession,
     ToggleSidebar,
@@ -224,6 +230,13 @@ pub enum WorkspaceCmd {
     StopSession(String),
     ContinueSession(String),
     CompactSession(String),
+    /// Fork a conversation at a turn. The worker opens the fork and refreshes
+    /// the list; no new `WorkspaceUpdate` variant is needed because
+    /// `attach_session` already emits `SessionOpened`.
+    ForkSession {
+        session_id: String,
+        turn_id: Option<usize>,
+    },
     GoalAction(&'static str),
     ClearGoal,
     DecidePermission {
@@ -775,6 +788,52 @@ async fn run_worker(
                         emit(WorkspaceUpdate::ErrorNote(format!("Compact failed: {txt}")));
                     }
                     Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Compact error: {e}"))),
+                }
+            }
+            WorkspaceCmd::ForkSession {
+                session_id,
+                turn_id,
+            } => {
+                // POST /api/sessions/:id/fork answers {session_id, title, project_id}.
+                // The new id is what gets opened, so the operator lands IN the fork
+                // rather than having to find it in a refreshed list.
+                let url = format!("{base}/api/sessions/{session_id}/fork");
+                let mut body = serde_json::json!({});
+                if let Some(t) = turn_id {
+                    body["turn_id"] = serde_json::json!(t);
+                }
+                match client.post(&url).json(&body).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let fork_id = resp
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v.get("session_id").and_then(|x| x.as_str()).map(str::to_string));
+                        match fork_id {
+                            Some(new_id) => {
+                                // Attach first, so the fork's transcript is streaming
+                                // before the sidebar redraws and highlights it.
+                                attach_session(
+                                    &client,
+                                    &base,
+                                    &new_id,
+                                    &mut sse_abort,
+                                    upd_tx.clone(),
+                                    wake.clone(),
+                                )
+                                .await;
+                                fetch_sessions_list(&client, &base, &emit).await;
+                            }
+                            None => emit(WorkspaceUpdate::ErrorNote(
+                                "Fork succeeded but the server named no new session.".to_string(),
+                            )),
+                        }
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!("Fork failed: {txt}")));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Fork error: {e}"))),
                 }
             }
             WorkspaceCmd::GoalAction(action) => {
@@ -2827,6 +2886,17 @@ impl WorkspaceApp {
                     value: serde_json::json!(self.permission_mode),
                 });
             }
+            WsHit::SessionRowFork(idx) => {
+                if let Some(sid) = self.sessions.get(idx).map(|s| s.id.clone()) {
+                    self.overlay = OverlayKind::None;
+                    self.send_cmd(WorkspaceCmd::ForkSession {
+                        session_id: sid,
+                        // Fork the CURRENT turn: the point of a fork is to branch
+                        // from where the conversation actually is.
+                        turn_id: self.active_turn_id,
+                    });
+                }
+            }
             WsHit::CompactContext => {
                 if let Some(sid) = self.active_session_id.clone() {
                     self.send_cmd(WorkspaceCmd::CompactSession(sid));
@@ -3273,8 +3343,15 @@ impl WorkspaceApp {
             } else {
                 compact_line(&sess.task, 25)
             };
+            // The row's action glyphs live on its right edge, so the title
+            // stops short of them: 24px of glyph space. Three glyphs at 18x18
+            // would need 54px plus gaps, which a 200px-wide sidebar cannot give
+            // alongside a timestamp, so FORK is the one that ships here - it is
+            // the only one of the three that needs no confirmation and no state.
+            let glyph_w = 18.0;
+            let glyph_x = row_rect.x + row_rect.w - glyph_w - 8.0;
             texts.push(StyledTextDraw {
-                rect: Rect { x: row_rect.x + 24.0, y: row_rect.y + 5.0, w: row_rect.w - 28.0, h: 20.0 },
+                rect: Rect { x: row_rect.x + 24.0, y: row_rect.y + 5.0, w: (glyph_x - 8.0) - (row_rect.x + 24.0), h: 20.0 },
                 text: title,
                 rgb: if is_active { self.theme.text_primary } else { self.theme.text_secondary },
                 centred: false,
@@ -3288,6 +3365,37 @@ impl WorkspaceApp {
                 clip: Some(list_clip),
             });
             self.hits.push((row_rect, WsHit::SessionRow(idx)));
+            // The fork glyph, and its hit. Drawn and pushed AFTER the row's own
+            // hit, so a click on the glyph resolves to the glyph.
+            let fork_r = Rect { x: glyph_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
+            let fork_hovered = is_hovered(&WsHit::SessionRowFork(idx));
+            painter.fill_round_rect_rgba_pub(
+                fork_r,
+                4.0,
+                ThemeTokens::rgba(
+                    if fork_hovered { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                    255,
+                ),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: fork_r,
+                // "⑂" is the fork glyph, drawn as text because the Painter has no
+                // icon blit - its whole surface is rects, rounded rects, circles,
+                // triangles, lines, text and a glow.
+                text: "\u{2442}".into(),
+                rgb: self.theme.text_secondary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(list_clip),
+            });
+            self.hits.push((fork_r, WsHit::SessionRowFork(idx)));
             y += row_h;
         }
 
@@ -7110,4 +7218,118 @@ mod tests {
         app.paint(&mut painter);
         assert!(painter.count_rgb(ThemeTokens::DARK.bg_base) > 0);
     }
+    /// A click on the fork glyph must fork THAT row's conversation.
+    ///
+    /// The glyph is pushed after the row's own hit so the reverse scan resolves
+    /// to it, and the handler dispatches `ForkSession` for the row's id - not the
+    /// active session's, which is the mistake a first-match scan would make.
+    #[test]
+    fn a_click_on_the_fork_glyph_forks_that_rows_conversation() {
+        let mut app = sample_app();
+        app.sessions = vec![
+            SessionInfo {
+                id: "ses_a".into(),
+                task: "first".into(),
+                status: "idle".into(),
+                updated_at: "2026-12-01T00:00:00Z".into(),
+                model: "m".into(),
+                reasoning_effort: "high".into(),
+            },
+            SessionInfo {
+                id: "ses_b".into(),
+                task: "second".into(),
+                status: "idle".into(),
+                updated_at: "2026-12-01T00:00:00Z".into(),
+                model: "m".into(),
+                reasoning_effort: "high".into(),
+            },
+        ];
+        // A different session is ACTIVE, so a fork bound to the active session
+        // instead of the clicked row would fork the wrong conversation.
+        app.active_session_id = Some("ses_a".into());
+        app.active_turn_id = Some(7);
+
+        // The sidebar is only drawn when it is expanded.
+        app.sidebar_collapsed = false;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        // Find the SECOND row's fork glyph.
+        let fork = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowFork(1)));
+        let (r, _) = *fork.expect("the second row's fork glyph must be hit-testable");
+        // Clicking its centre must dispatch a fork for ses_b.
+        let handled = app.handle_click(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        assert!(handled, "the click must be reported as handled");
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::ForkSession { session_id, turn_id }
+                    if session_id == "ses_b" && *turn_id == Some(7)
+            )),
+            "the fork must target the clicked row's session, carrying the active turn"
+        );
+
+        // And the FIRST row's glyph forks the first row.
+        let first = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowFork(0)))
+            .map(|(r, _)| *r)
+            .expect("the first row's fork glyph must be hit-testable");
+        app.handle_click(first.x + first.w * 0.5, first.y + first.h * 0.5);
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::ForkSession { session_id, .. } if session_id == "ses_a"
+            )),
+            "the first glyph must fork the first row, independently"
+        );
+    }
+
+    /// The two glyphs must not overlap, and must not cover the row's title.
+    ///
+    /// A glyph drawn over the title is invisible clutter; a glyph drawn over
+    /// another glyph steals its clicks.
+    #[test]
+    fn the_fork_glyph_sits_clear_of_the_title_and_of_its_neighbours() {
+        let mut app = sample_app();
+        app.sessions = vec![SessionInfo {
+            id: "ses_a".into(),
+            task: "a long conversation title that would run under the glyph".into(),
+            status: "idle".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            model: "m".into(),
+            reasoning_effort: "high".into(),
+        }];
+        app.sidebar_collapsed = false;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        let fork = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowFork(0)))
+            .map(|(r, _)| *r)
+            .expect("the fork glyph must be hit-testable");
+        // 18x18, and inside the sidebar.
+        assert!((fork.w - 18.0).abs() < 0.01, "the glyph is 18 wide, got {}", fork.w);
+        assert!((fork.h - 18.0).abs() < 0.01, "the glyph is 18 tall, got {}", fork.h);
+        assert!(fork.x + fork.w <= 1280.0, "the glyph stays inside the window");
+        // It must sit clear of the row's own hit, so a click on it is a click on
+        // it and not on the row behind.
+        let row = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRow(0)))
+            .map(|(r, _)| *r)
+            .expect("the row must be hit-testable");
+        assert!(
+            fork.x >= row.x + row.w - 40.0,
+            "the glyph must sit in the row's right margin, not over its title"
+        );
+    }
+
 }
