@@ -26,6 +26,10 @@ let shouldAutoScroll = true;
 let isProgrammaticScroll = false;
 let lastTouchY = null;
 let activeDisplayVerbosity = 'compact';
+// Which theme is painted. The CSS carries both palettes as custom properties;
+// this is only the pointer at which one is live, so a page reload does not
+// forget the operator's choice and a config that says nothing still gets dark.
+let currentTheme = 'dark';
 let selectedSlashCommand = null;
 let stagedAttachments = [];
 let lastCurrentContextTokens = 0;
@@ -109,6 +113,7 @@ const currentTaskBreadcrumb = document.getElementById('current-task-breadcrumb')
 const btnRenameSession = document.getElementById('btn-rename-session');
 const queuedPromptsTray = document.getElementById('queued-prompts-tray');
 const settingsSendMode = document.getElementById('settings-send-mode');
+const settingsThemeSelect = document.getElementById('settings-theme');
 const settingsDisplayVerbosity = document.getElementById('settings-display-verbosity');
 const standingGoalBanner = document.getElementById('standing-goal-banner');
 const standingGoalBadge = document.getElementById('standing-goal-badge');
@@ -2499,6 +2504,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     setSendMode(activeSendMode, false);
 
+    // Theme (Settings > Appearance). A `change` listener rather than a click
+    // handler: a `<select>` is one control, and the click-per-option pattern the
+    // segmented controls use would mean one listener per `<option>`.
+    if (settingsThemeSelect) {
+        settingsThemeSelect.addEventListener('change', () => {
+            setTheme(settingsThemeSelect.value, true);
+        });
+    }
+
     // Inline Session Rename (Double-click breadcrumb or click rename icon)
     if (currentTaskBreadcrumb) {
         currentTaskBreadcrumb.addEventListener('dblclick', () => {
@@ -3860,6 +3874,26 @@ function setSendMode(mode, persist = false) {
     if (persist && currentConfig) {
         currentConfig.send_mode = activeSendMode;
         persistDisplayVerbosityConfig();
+    }
+}
+
+function setTheme(theme, persist = false) {
+    // Only two names exist. Anything else resolves to dark rather than silently
+    // painting a theme whose variables do not exist.
+    currentTheme = String(theme || '').trim().toLowerCase() === 'light' ? 'light' : 'dark';
+    if (document.documentElement) {
+        // The attribute is the whole mechanism: `:root[data-theme="light"]`
+        // overrides the custom properties, and every rule in style.css that
+        // reads one follows automatically. No second palette of rules.
+        document.documentElement.dataset.theme = currentTheme;
+    }
+    const sel = document.getElementById('settings-theme');
+    if (sel) sel.value = currentTheme;
+    if (persist && currentConfig) {
+        currentConfig.theme = currentTheme;
+        // `saveCurrentConfig` posts the whole config, which is why `theme` only
+        // had to be added to the struct for this to reach the server.
+        saveCurrentConfig().catch(() => {});
     }
 }
 
@@ -5303,6 +5337,11 @@ function switchSettingsTab(tabName = 'memory') {
         loadMcpServers();
     } else if (tab === 'search') {
         syncSearchModalUI();
+    } else if (tab === 'appearance') {
+        // Re-read from the live config rather than trusting the select: the
+        // theme can be changed by another tab or by the native window while
+        // this page is open, and the picker should show what is actually set.
+        setTheme((currentConfig && currentConfig.theme) || 'dark', false);
     } else if (tab === 'skills') {
         fetchSkills();
     } else if (tab === 'security') {
@@ -12885,6 +12924,10 @@ async function loadConfig() {
         setDisplayVerbosity(currentConfig.display_verbosity || 'compact', false);
         syncStandingGoalBanner(currentConfig.goal || '');
         setSendMode(currentConfig.send_mode || 'queue', false);
+        // Theme goes on `documentElement`, not `body`, so the light palette
+        // applies to the whole document including anything that sets its own
+        // background on `html`.
+        setTheme(currentConfig.theme || 'dark', false);
 
         allServers = Array.isArray(currentConfig.servers) ? currentConfig.servers : [];
         updateModelPillDisplay();

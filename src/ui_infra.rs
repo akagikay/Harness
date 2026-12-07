@@ -658,6 +658,95 @@ mod tests {
         }
     }
 
+    /// The light theme has the same parity guarantee.
+    ///
+    /// This is the reason `ThemeTokens` is a struct of named colours: the second
+    /// theme is a second constant pinned to a second CSS block, and the two are
+    /// checked the same way. Without this test the light palette in Rust would
+    /// be free to drift from the one in `style.css`, and the native window would
+    /// paint a different "light" than the browser does.
+    ///
+    /// The scoping is asserted too. `:root[data-theme="light"]` must not be able
+    /// to leak into the dark branch, or the default palette would depend on
+    /// document structure rather than on the attribute.
+    #[test]
+    fn light_theme_tokens_match_web_style_css_and_cannot_leak() {
+        let css = include_str!("web/static/style.css");
+        let t = ThemeTokens::LIGHT;
+        // Every light value must live inside the light block.
+        let light_start = css
+            .find(":root[data-theme=\"light\"]")
+            .expect("style.css declares :root[data-theme=\"light\"]");
+        let light_block = &css[light_start..];
+        for (var, rgb) in [
+            ("--bg-base", t.bg_base),
+            ("--bg-sidebar", t.bg_sidebar),
+            ("--bg-nav", t.bg_nav),
+            ("--bg-card", t.bg_card),
+            ("--bg-card-hover", t.bg_card_hover),
+            ("--bg-input", t.bg_input),
+            ("--bg-elevated", t.bg_elevated),
+            ("--bg-inspector", t.bg_inspector),
+            ("--text-primary", t.text_primary),
+            ("--text-secondary", t.text_secondary),
+            ("--text-muted", t.text_muted),
+            ("--text-dim", t.text_dim),
+            ("--accent-blue", t.accent_blue),
+            ("--accent-cyan", t.accent_cyan),
+            ("--accent-purple", t.accent_purple),
+            ("--accent-green", t.accent_green),
+            ("--accent-amber", t.accent_amber),
+            ("--accent-red", t.accent_red),
+            ("--text-dark", t.text_dark),
+        ] {
+            let needle = format!("{var}: {};", ThemeTokens::hex(rgb));
+            assert!(
+                light_block.contains(&needle),
+                "Web style.css drifted from ThemeTokens::LIGHT for `{needle}`"
+            );
+            // And it must NOT be in the default `:root` block, or the light
+            // palette would be the dark one.
+            let root_block = &css[..light_start];
+            assert!(
+                !root_block.contains(&needle),
+                "light value {needle} leaked into the default palette"
+            );
+        }
+
+        // The dark `--text-dark` (ink on an accent fill) stays in the default
+        // block, and the light one overrides it - they must differ, or the
+        // assertion above is vacuous.
+        let dark_needle = format!("--text-dark: {};", ThemeTokens::hex(ThemeTokens::DARK.text_dark));
+        assert!(css.contains(&dark_needle), "the dark text-dark is missing");
+        assert_ne!(ThemeTokens::DARK.text_dark, ThemeTokens::LIGHT.text_dark);
+
+        // The mechanism the JS uses: `data-theme` on the DOCUMENT ELEMENT.
+        assert!(
+            css.contains(":root[data-theme=\"light\"]"),
+            "the theme switch relies on :root[data-theme=...]"
+        );
+    }
+
+    /// An unknown theme name answers dark, on both surfaces.
+    ///
+    /// Re-theming an operator without being asked is not a neutral act, so a
+    /// typo must fall back to what they already had rather than to a guess.
+    #[test]
+    fn an_unknown_theme_name_answers_dark() {
+        assert_eq!(ThemeTokens::by_name("light"), ThemeTokens::LIGHT);
+        assert_eq!(ThemeTokens::by_name("Light"), ThemeTokens::LIGHT);
+        assert_eq!(ThemeTokens::by_name("day"), ThemeTokens::LIGHT);
+        assert_eq!(ThemeTokens::by_name("dark"), ThemeTokens::DARK);
+        assert_eq!(ThemeTokens::by_name(""), ThemeTokens::DARK);
+        assert_eq!(ThemeTokens::by_name("midnight"), ThemeTokens::DARK);
+        assert_eq!(ThemeTokens::by_name("neon"), ThemeTokens::DARK);
+        // Round-tripping through the name is stable.
+        assert_eq!(ThemeTokens::DARK.toggled(), ThemeTokens::LIGHT);
+        assert_eq!(ThemeTokens::LIGHT.toggled(), ThemeTokens::DARK);
+        assert_eq!(ThemeTokens::by_name(ThemeTokens::LIGHT.name()), ThemeTokens::LIGHT);
+        assert_eq!(ThemeTokens::by_name(ThemeTokens::DARK.name()), ThemeTokens::DARK);
+    }
+
     #[test]
     fn markdown_block_parser_handles_streaming_and_fenced_code() {
         let md = "## Summary\n\n- Fixed **root** cause\n```rust\nlet x = 1;\n```\n\nDone.";

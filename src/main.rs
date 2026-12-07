@@ -37,32 +37,58 @@ fn is_valid_repo_slug(slug: &str) -> bool {
     owner_ok && repo_ok
 }
 
+/// The directory crash dumps are written to.
+///
+/// `--db <path>` wins, then the config's own `db_path`, then the sandbox root -
+/// in that order, because a dump describes a database and belongs beside it. An
+/// operator running `--db D:\harness\harness.db` should find
+/// `D:\harness\debug_*.txt`, not a file in the sandbox they may never look in.
+///
+/// The parent directory is created if it does not exist: the crash hook runs
+/// before anything else has a reason to make it.
+fn crash_dump_dir(args: &[String], config: &HarnessConfig) -> PathBuf {
+    let explicit = args
+        .iter()
+        .position(|a| a == "--db")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    let dir = explicit
+        .or_else(|| config.db_path.clone())
+        .unwrap_or_else(|| config.sandbox_root.clone());
+    let dir = dir.parent().map(std::path::Path::to_path_buf).unwrap_or(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = HarnessConfig::default();
 
-    // Install the crash hook as early as it can be placed in a real directory.
+    let args: Vec<String> = std::env::args().collect();
+    // Install the crash hook AFTER argument parsing, so it points at the
+    // directory the db is actually in. Installing before parsing - which is
+    // where this started - pointed it at `sandbox_root`, the wrong directory on
+    // every `--db <path>` launch: the dump landed beside the sandbox instead of
+    // beside the database it describes.
     //
-    // `HarnessConfig::default()` has already read the environment into
-    // `sandbox_root`, which is where the db lives unless `--db` says otherwise -
-    // so this is the right place: before the server, the tray, the updater or any
-    // engine work, and in a directory that already exists rather than `"."`.
-    //
-    // A panic used to leave nothing but a dead process. Dumps now land beside the
-    // db as `debug_[timestamp].txt`, carrying the panic, the stack, and the ring
-    // of what the harness was doing.
-    let crash_dir = deepseek_harness_rs::crash_report::install(&config.sandbox_root.clone());
+    // The window between process start and here is a few microseconds of arg
+    // parsing, which cannot panic in a way worth writing down.
+    let crash_dir = deepseek_harness_rs::crash_report::install(&crash_dump_dir(&args, &config));
+    // Tell the operator where a crash would land, rather than making them guess
+    // once the process is already gone.
+    if std::env::var("HARNESS_CRASH_DIR").ok().as_deref() == Some("1") {
+        eprintln!("[crash] dumps will be written to {}", crash_dir.display());
+    }
     let mut mode = std::env::var("HARNESS_MODE").unwrap_or_else(|_| "standalone".to_string());
-    // The tray flag. Default ON for this binary: the tray is how an operator
-    // reaches `Open the admin console` without a terminal, and the headless
+    // The tray flag. Default ON for this binary: the tray is how an operator can
+    // reach `Open the admin console` without a terminal, and the headless
     // halves cannot open one however they are launched - their own binaries have
     // no tray launch code, and their refusal is keyed on an EXPLICIT ask.
     let mut tray = deepseek_harness_rs::tray::tray_requested(
-        &std::env::args().collect::<Vec<String>>(),
+        &args,
         std::env::var("HARNESS_TRAY").ok().as_deref(),
     );
 
-    let args: Vec<String> = std::env::args().collect();
     // The update repository is read verbatim from the environment and persisted,
     // so it decides which repository a self-update installs its binary from. An
     // operator who typos it should hear about it at startup rather than discover

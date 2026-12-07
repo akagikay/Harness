@@ -769,6 +769,10 @@
                         <span class="settings-nav-icon">🌐</span>
                         <span>AI Providers</span>
                     </button>
+                    <button type="button" class="settings-nav-item" data-settings-tab="appearance" role="tab" id="settings-nav-appearance">
+                        <span class="settings-nav-icon">&#9679;</span>
+                        <span>Appearance</span>
+                    </button>
                     <button type="button" class="settings-nav-item" data-settings-tab="orchestrator" role="tab">
                         <span class="settings-nav-icon">🕸</span>
                         <span>Orchestrator</span>
@@ -804,6 +808,32 @@
                 </aside>
 
                 <div class="settings-pages-pane">
+                    <!-- PAGE 0: APPEARANCE -->
+                    <section class="settings-page" id="settings-page-appearance">
+                        <div class="settings-page-header">
+                            <h4>Appearance</h4>
+                        </div>
+                        <p class="settings-page-intro">
+                            The web console and the native window read the same two palettes, so a choice
+                            made here applies to both surfaces.
+                        </p>
+
+                        <div class="settings-pref-card">
+                            <div class="settings-pref-meta">
+                                <span class="settings-pref-title">Theme</span>
+                                <span class="settings-pref-desc">
+                                    Dark is the default. Light is the sibling palette the dark theme always
+                                    implied. Accents are darker on light, not the same &mdash; the same blue on
+                                    white is half the contrast.
+                                </span>
+                            </div>
+                            <select id="settings-theme" class="form-control" aria-label="Theme">
+                                <option value="dark">Dark</option>
+                                <option value="light">Light</option>
+                            </select>
+                        </div>
+                    </section>
+
                     <!-- PAGE 1: MEMORY & RUNTIME -->
                     <section class="settings-page active" id="settings-page-memory">
                         <div class="settings-page-header">

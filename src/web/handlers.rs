@@ -135,8 +135,27 @@ pub const INDEX_HTML: &str = include_str!("static/index.html");
 pub const STYLE_CSS: &str = include_str!("static/style.css");
 pub const APP_JS: &str = include_str!("static/app.js");
 
-pub async fn get_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+/// Serve the shell with the operator's chosen theme already on `<html>`.
+///
+/// The CSP forbids inline script, so the page cannot read the theme before its
+/// stylesheet applies. Without this, a light-theme operator sees a dark flash
+/// on every page load - the browser paints the default palette, then
+/// `loadConfig()` answers from the server and flips it.
+///
+/// `INDEX_HTML` stays the compile-time constant every existing test asserts
+/// against; only this handler's response carries the attribute.
+pub async fn get_index(State(state): State<AppState>) -> Html<String> {
+    let theme = {
+        let cfg = state.config.read().await;
+        crate::config::normalize_theme(&cfg.theme)
+    };
+    if theme == "dark" {
+        return Html(INDEX_HTML.to_string());
+    }
+    // `data-theme` on `:root` is the whole mechanism; one attribute on the
+    // document element is enough for the CSS to pick the palette.
+    let injected = INDEX_HTML.replace("<html lang=\"en\">", &format!("<html lang=\"en\" data-theme=\"{theme}\">"));
+    Html(injected)
 }
 
 pub async fn get_style() -> Response {
@@ -2594,6 +2613,10 @@ pub async fn update_config(
     new_conf.display_verbosity =
         crate::config::normalize_display_verbosity(&new_conf.display_verbosity);
     new_conf.send_mode = crate::config::normalize_send_mode(&new_conf.send_mode);
+    // Normalised rather than trusted: an unknown theme name would otherwise be
+    // persisted and then answered as a theme the frontend silently maps back to
+    // dark, so an operator's typo would look like a UI bug instead of a bad value.
+    new_conf.theme = crate::config::normalize_theme(&new_conf.theme);
     new_conf.memory.max_tool_retries = new_conf.memory.max_tool_retries.min(10);
     // The rest of the numeric surface, round-17 critic P2: `max_iterations: 0`
     // is the shipped default and means "no step ceiling", but nothing stopped a

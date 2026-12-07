@@ -256,6 +256,20 @@ fn default_send_mode() -> String {
     "queue".to_string()
 }
 
+/// The theme every existing install is showing. An absent or unknown key must
+/// resolve to this rather than to some guess, because re-theming a running
+/// operator's console without being asked is not a neutral act.
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+pub fn normalize_theme(val: &str) -> String {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "light" | "day" => "light".to_string(),
+        _ => default_theme(),
+    }
+}
+
 pub fn normalize_send_mode(val: &str) -> String {
     match val.trim().to_ascii_lowercase().as_str() {
         "steer" => "steer".to_string(),
@@ -1314,6 +1328,12 @@ pub struct HarnessConfig {
     pub display_verbosity: String, // "compact", "balanced", "verbose"
     #[serde(default = "default_send_mode")]
     pub send_mode: String, // "queue", "steer"
+    /// Which theme the UI renders. `"dark"` is the default because that is what
+    /// every existing install is showing, so an absent key must silently re-theme
+    /// nobody. `"light"` is the sibling `dark-theme` on `<body>` always implied
+    /// and never had.
+    #[serde(default = "default_theme")]
+    pub theme: String,
     #[serde(default)]
     pub voice_activity_detection: bool,
     pub tinyfish_api_key: String,
@@ -1578,6 +1598,7 @@ impl Default for HarnessConfig {
             reasoning_effort: "high".to_string(),
             display_verbosity: default_display_verbosity(),
             send_mode: default_send_mode(),
+        theme: default_theme(),
             voice_activity_detection: false,
             tinyfish_api_key: std::env::var("TINYFISH_API_KEY")
                 .unwrap_or_else(|_| default_tinyfish_key.to_string()),

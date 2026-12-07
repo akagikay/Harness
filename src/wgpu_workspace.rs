@@ -29,7 +29,10 @@ pub const WORKSPACE_TITLE: &str = "Harness — Agentic Workspace";
 pub const WORKSPACE_WIDTH: f32 = 1280.0;
 pub const WORKSPACE_HEIGHT: f32 = 800.0;
 
-const T: ThemeTokens = ThemeTokens::DARK;
+// There is no longer a `T` constant. `ThemeTokens` is read out of the
+// operator's config at launch and lives on the workspace as `self.theme`, so the
+// native window follows the same `theme` key the web console does. The dark
+// palette is the initial value and the answer to an unknown key.
 const L: LayoutSpec = LayoutSpec::WEB_PARITY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +239,7 @@ pub enum WorkspaceUpdate {
         verbosity: String,
         permission_mode: String,
     send_mode: String,
+    theme: String,
         sandbox_root: String,
         providers: Vec<ConnectedProviderInfo>,
     },
@@ -776,6 +780,13 @@ async fn fetch_config_and_goal(
             let send_mode = crate::config::normalize_send_mode(
                 cfg.get("send_mode").and_then(|v| v.as_str()).unwrap_or("queue"),
             );
+            // The normaliser lives on the Rust side rather than being matched
+            // here: an unknown theme name must resolve to dark, the same answer
+            // `ThemeTokens::by_name` gives, so both surfaces agree on what a
+            // bad value means.
+            let theme = crate::config::normalize_theme(
+                cfg.get("theme").and_then(|v| v.as_str()).unwrap_or("dark"),
+            );
             let sandbox_root = cfg
                 .get("sandbox_root")
                 .and_then(|v| v.as_str())
@@ -806,6 +817,7 @@ async fn fetch_config_and_goal(
                 verbosity,
                 permission_mode,
             send_mode,
+                theme,
                 sandbox_root,
                 providers,
             });
@@ -955,6 +967,10 @@ pub struct WorkspaceApp {
     pub reasoning_effort: String,
     pub permission_mode: String,
     pub send_mode: String,
+    /// The live palette. `ThemeTokens` is a struct of named colours, so a second
+    /// theme is a second constant rather than a second codebase - and this
+    /// field is what makes it the operator's choice rather than the build's.
+    pub theme: ThemeTokens,
     pub sandbox_label: String,
     pub ctx_tokens: usize,
     pub max_ctx_tokens: usize,
@@ -1026,6 +1042,7 @@ impl WorkspaceApp {
             reasoning_effort: "high".to_string(),
             permission_mode: "safe".to_string(),
         send_mode: "queue".to_string(),
+        theme: ThemeTokens::DARK,
             sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
             max_ctx_tokens: 128_000,
@@ -1128,6 +1145,7 @@ impl WorkspaceApp {
                     verbosity,
                     permission_mode,
             send_mode,
+                    theme,
                     sandbox_root,
                     providers,
                 } => {
@@ -1146,6 +1164,10 @@ impl WorkspaceApp {
                     }
                         if !send_mode.is_empty() {
                             self.send_mode = send_mode;
+                        }
+                        if !theme.is_empty() {
+                            // `by_name` is the one place a name becomes a palette.
+                            self.theme = ThemeTokens::by_name(&theme);
                         }
                     if !sandbox_root.is_empty() {
                         self.sandbox_label = std::path::Path::new(&sandbox_root)
@@ -2164,7 +2186,7 @@ impl WorkspaceApp {
         let h = (painter.height() as f32 / painter.scale()).max(200.0);
         self.size = (w, h);
         self.hits.clear();
-        painter.clear_rgb(T.bg_base);
+        painter.clear_rgb(self.theme.bg_base);
 
         let mut texts: Vec<StyledTextDraw> = Vec::with_capacity(96);
         let hovered = self.hover.clone();
@@ -2206,7 +2228,7 @@ impl WorkspaceApp {
             L.top_nav_h,
             (center_w * 0.48).max(180.0),
             210.0,
-            T.accent_blue,
+            self.theme.accent_blue,
             0.045,
             Some(stream_rect),
         );
@@ -2268,7 +2290,7 @@ impl WorkspaceApp {
             w: L.sidebar_w,
             h,
         };
-        painter.fill_rect_pub(sb_rect, T.bg_sidebar);
+        painter.fill_rect_pub(sb_rect, self.theme.bg_sidebar);
         painter.fill_rect_pub(
             Rect {
                 x: L.sidebar_w - 1.0,
@@ -2280,11 +2302,11 @@ impl WorkspaceApp {
         );
 
         // Brand triangle `▲` + "Harness"
-        painter.fill_triangle_aa_pub((22.0, 16.0), (14.5, 29.0), (29.5, 29.0), T.text_primary);
+        painter.fill_triangle_aa_pub((22.0, 16.0), (14.5, 29.0), (29.5, 29.0), self.theme.text_primary);
         texts.push(StyledTextDraw {
             rect: Rect { x: 38.0, y: 12.0, w: 110.0, h: 24.0 },
             text: "Harness".into(),
-            rgb: T.text_primary,
+            rgb: self.theme.text_primary,
             centred: false,
             left_pad: 0.0,
             caret_chars: None,
@@ -2302,14 +2324,14 @@ impl WorkspaceApp {
             cmdk_rect,
             6.0,
             if is_hovered(&WsHit::OpenOverlay(OverlayKind::CommandPalette)) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 255)
+                ThemeTokens::rgba(self.theme.bg_card, 255)
             },
             None,
         );
-        painter.stroke_round_rect_rgba_pub(cmdk_rect, 6.0, T.border_subtle, None);
-        painter.draw_icon_search_pub(cmdk_rect, T.text_secondary);
+        painter.stroke_round_rect_rgba_pub(cmdk_rect, 6.0, self.theme.border_subtle, None);
+        painter.draw_icon_search_pub(cmdk_rect, self.theme.text_secondary);
         self.hits.push((cmdk_rect, WsHit::OpenOverlay(OverlayKind::CommandPalette)));
 
         let col_rect = Rect { x: L.sidebar_w - 34.0, y: 11.0, w: 26.0, h: 26.0 };
@@ -2317,25 +2339,25 @@ impl WorkspaceApp {
             col_rect,
             6.0,
             if is_hovered(&WsHit::ToggleSidebar) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 255)
+                ThemeTokens::rgba(self.theme.bg_card, 255)
             },
             None,
         );
-        painter.stroke_round_rect_rgba_pub(col_rect, 6.0, T.border_subtle, None);
-        painter.draw_icon_pane_pub(col_rect, T.text_secondary, false);
+        painter.stroke_round_rect_rgba_pub(col_rect, 6.0, self.theme.border_subtle, None);
+        painter.draw_icon_pane_pub(col_rect, self.theme.text_secondary, false);
         self.hits.push((col_rect, WsHit::ToggleSidebar));
 
         // Nav link: Automations (redundant full-width New Conversation CTA removed for Web parity)
         let auto_rect = Rect { x: 12.0, y: 50.0, w: L.sidebar_w - 24.0, h: 30.0 };
         if is_hovered(&WsHit::OpenOverlay(OverlayKind::Automations)) {
-            painter.fill_round_rect_rgba_pub(auto_rect, 8.0, ThemeTokens::rgba(T.bg_card_hover, 255), None);
+            painter.fill_round_rect_rgba_pub(auto_rect, 8.0, ThemeTokens::rgba(self.theme.bg_card_hover, 255), None);
         }
         texts.push(StyledTextDraw {
             rect: Rect { x: auto_rect.x, y: auto_rect.y + 5.0, w: auto_rect.w, h: 20.0 },
             text: "Automations".into(),
-            rgb: T.text_secondary,
+            rgb: self.theme.text_secondary,
             centred: false,
             left_pad: 12.0,
             caret_chars: None,
@@ -2352,7 +2374,7 @@ impl WorkspaceApp {
         texts.push(StyledTextDraw {
             rect: Rect { x: 14.0, y: 92.0, w: 120.0, h: 18.0 },
             text: "PROJECTS".into(),
-            rgb: T.text_dim,
+            rgb: self.theme.text_dim,
             centred: false,
             left_pad: 0.0,
             caret_chars: None,
@@ -2364,13 +2386,13 @@ impl WorkspaceApp {
             clip: None,
         });
         let proj_card = Rect { x: 12.0, y: 114.0, w: L.sidebar_w - 24.0, h: 32.0 };
-        painter.fill_round_rect_rgba_pub(proj_card, 8.0, ThemeTokens::rgba(T.bg_card, 255), None);
-        painter.stroke_round_rect_rgba_pub(proj_card, 8.0, T.border_subtle, None);
-        painter.fill_circle_aa_pub(proj_card.x + 14.0, proj_card.y + 16.0, 3.5, ThemeTokens::rgba(T.accent_blue, 255));
+        painter.fill_round_rect_rgba_pub(proj_card, 8.0, ThemeTokens::rgba(self.theme.bg_card, 255), None);
+        painter.stroke_round_rect_rgba_pub(proj_card, 8.0, self.theme.border_subtle, None);
+        painter.fill_circle_aa_pub(proj_card.x + 14.0, proj_card.y + 16.0, 3.5, ThemeTokens::rgba(self.theme.accent_blue, 255));
         texts.push(StyledTextDraw {
             rect: Rect { x: proj_card.x + 24.0, y: proj_card.y + 6.0, w: proj_card.w - 30.0, h: 20.0 },
             text: compact_line(&self.sandbox_label, 24),
-            rgb: T.text_primary,
+            rgb: self.theme.text_primary,
             centred: false,
             left_pad: 0.0,
             caret_chars: None,
@@ -2386,7 +2408,7 @@ impl WorkspaceApp {
         texts.push(StyledTextDraw {
             rect: Rect { x: 14.0, y: 160.0, w: 150.0, h: 18.0 },
             text: "CONVERSATIONS".into(),
-            rgb: T.text_dim,
+            rgb: self.theme.text_dim,
             centred: false,
             left_pad: 0.0,
             caret_chars: None,
@@ -2402,16 +2424,16 @@ impl WorkspaceApp {
             add_conv,
             5.0,
             if is_hovered(&WsHit::NewKnowledgeSession) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 255)
+                ThemeTokens::rgba(self.theme.bg_card, 255)
             },
             None,
         );
         texts.push(StyledTextDraw {
             rect: add_conv,
             text: "+".into(),
-            rgb: T.text_secondary,
+            rgb: self.theme.text_secondary,
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -2451,9 +2473,9 @@ impl WorkspaceApp {
                     row_rect,
                     8.0,
                     if is_active {
-                        ThemeTokens::rgba(T.bg_elevated, 255)
+                        ThemeTokens::rgba(self.theme.bg_elevated, 255)
                     } else {
-                        ThemeTokens::rgba(T.bg_card_hover, 255)
+                        ThemeTokens::rgba(self.theme.bg_card_hover, 255)
                     },
                     Some(list_clip),
                 );
@@ -2462,14 +2484,14 @@ impl WorkspaceApp {
                 painter.fill_round_rect_rgba_pub(
                     Rect { x: row_rect.x + 2.0, y: row_rect.y + 6.0, w: 3.0, h: row_rect.h - 12.0 },
                     2.0,
-                    ThemeTokens::rgba(T.accent_blue, 255),
+                    ThemeTokens::rgba(self.theme.accent_blue, 255),
                     Some(list_clip),
                 );
             }
             let dot_rgb = match sess.status.as_str() {
-                "running" => T.accent_amber,
-                "failed" | "error" => T.accent_red,
-                _ => T.accent_green,
+                "running" => self.theme.accent_amber,
+                "failed" | "error" => self.theme.accent_red,
+                _ => self.theme.accent_green,
             };
             painter.fill_circle_aa_pub(row_rect.x + 14.0, row_rect.y + row_rect.h * 0.5, 3.0, ThemeTokens::rgba(dot_rgb, 255));
             let title = if sess.task.trim().is_empty() {
@@ -2480,7 +2502,7 @@ impl WorkspaceApp {
             texts.push(StyledTextDraw {
                 rect: Rect { x: row_rect.x + 24.0, y: row_rect.y + 5.0, w: row_rect.w - 28.0, h: 20.0 },
                 text: title,
-                rgb: if is_active { T.text_primary } else { T.text_secondary },
+                rgb: if is_active { self.theme.text_primary } else { self.theme.text_secondary },
                 centred: false,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -2503,12 +2525,12 @@ impl WorkspaceApp {
         );
         let settings_rect = Rect { x: 10.0, y: foot_y + 7.0, w: L.sidebar_w - 20.0, h: 32.0 };
         if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
-            painter.fill_round_rect_rgba_pub(settings_rect, 8.0, ThemeTokens::rgba(T.bg_card_hover, 255), None);
+            painter.fill_round_rect_rgba_pub(settings_rect, 8.0, ThemeTokens::rgba(self.theme.bg_card_hover, 255), None);
         }
         texts.push(StyledTextDraw {
             rect: Rect { x: settings_rect.x, y: settings_rect.y + 6.0, w: settings_rect.w, h: 20.0 },
             text: "Settings  &  Telemetry".into(),
-            rgb: T.text_secondary,
+            rgb: self.theme.text_secondary,
             centred: false,
             left_pad: 12.0,
             caret_chars: None,
@@ -2537,7 +2559,7 @@ impl WorkspaceApp {
             w: shell_w,
             h: L.top_nav_h,
         };
-        painter.fill_rect_pub(nav_rect, T.bg_nav);
+        painter.fill_rect_pub(nav_rect, self.theme.bg_nav);
         painter.fill_rect_pub(
             Rect { x: shell_x, y: L.top_nav_h - 1.0, w: shell_w, h: 1.0 },
             [0x1d, 0x20, 0x2a],
@@ -2550,14 +2572,14 @@ impl WorkspaceApp {
                 exp_rect,
                 6.0,
                 if is_hovered(&WsHit::ToggleSidebar) {
-                    ThemeTokens::rgba(T.bg_elevated, 255)
+                    ThemeTokens::rgba(self.theme.bg_elevated, 255)
                 } else {
-                    ThemeTokens::rgba(T.bg_card, 255)
+                    ThemeTokens::rgba(self.theme.bg_card, 255)
                 },
                 None,
             );
-            painter.stroke_round_rect_rgba_pub(exp_rect, 6.0, T.border_subtle, None);
-            painter.draw_icon_pane_pub(exp_rect, T.text_secondary, false);
+            painter.stroke_round_rect_rgba_pub(exp_rect, 6.0, self.theme.border_subtle, None);
+            painter.draw_icon_pane_pub(exp_rect, self.theme.text_secondary, false);
             self.hits.push((exp_rect, WsHit::ToggleSidebar));
             lx += 36.0;
         }
@@ -2571,23 +2593,23 @@ impl WorkspaceApp {
             insp_btn,
             7.0,
             if self.inspector_open {
-                ThemeTokens::rgba(T.accent_blue, 42)
+                ThemeTokens::rgba(self.theme.accent_blue, 42)
             } else if is_hovered(&WsHit::ToggleInspector) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 255)
+                ThemeTokens::rgba(self.theme.bg_card, 255)
             },
             None,
         );
         painter.stroke_round_rect_rgba_pub(
             insp_btn,
             7.0,
-            if self.inspector_open { T.border_focus } else { T.border_subtle },
+            if self.inspector_open { self.theme.border_focus } else { self.theme.border_subtle },
             None,
         );
         painter.draw_icon_pane_pub(
             insp_btn,
-            if self.inspector_open { T.accent_blue } else { T.text_secondary },
+            if self.inspector_open { self.theme.accent_blue } else { self.theme.text_secondary },
             true,
         );
         if self.session_running {
@@ -2595,7 +2617,7 @@ impl WorkspaceApp {
                 insp_btn.x + insp_btn.w - 5.0,
                 insp_btn.y + 5.0,
                 2.5,
-                ThemeTokens::rgba(T.accent_blue, 255),
+                ThemeTokens::rgba(self.theme.accent_blue, 255),
             );
         }
         self.hits.push((insp_btn, WsHit::ToggleInspector));
@@ -2607,14 +2629,14 @@ impl WorkspaceApp {
             gear_btn,
             7.0,
             if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 255)
+                ThemeTokens::rgba(self.theme.bg_card, 255)
             },
             None,
         );
-        painter.stroke_round_rect_rgba_pub(gear_btn, 7.0, T.border_subtle, None);
-        painter.draw_icon_gear_pub(gear_btn, T.text_secondary);
+        painter.stroke_round_rect_rgba_pub(gear_btn, 7.0, self.theme.border_subtle, None);
+        painter.draw_icon_gear_pub(gear_btn, self.theme.text_secondary);
         self.hits.push((gear_btn, WsHit::OpenOverlay(OverlayKind::Settings)));
         rx = gear_btn.x - 8.0;
 
@@ -2622,13 +2644,13 @@ impl WorkspaceApp {
         if self.session_running {
             let run_w = 112.0;
             let run_r = Rect { x: rx - run_w, y: 10.0, w: run_w, h: 28.0 };
-            painter.fill_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(T.accent_amber, 26), None);
-            painter.stroke_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(T.accent_amber, 90), None);
-            painter.fill_circle_aa_pub(run_r.x + 12.0, run_r.y + 14.0, 3.5, ThemeTokens::rgba(T.accent_amber, 255));
+            painter.fill_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(self.theme.accent_amber, 26), None);
+            painter.stroke_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(self.theme.accent_amber, 90), None);
+            painter.fill_circle_aa_pub(run_r.x + 12.0, run_r.y + 14.0, 3.5, ThemeTokens::rgba(self.theme.accent_amber, 255));
             texts.push(StyledTextDraw {
                 rect: Rect { x: run_r.x + 20.0, y: run_r.y + 5.0, w: 50.0, h: 18.0 },
                 text: "Running".into(),
-                rgb: T.accent_amber,
+                rgb: self.theme.accent_amber,
                 centred: false,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -2640,11 +2662,11 @@ impl WorkspaceApp {
                 clip: None,
             });
             let stop_r = Rect { x: run_r.x + run_w - 38.0, y: run_r.y + 4.0, w: 34.0, h: 20.0 };
-            painter.fill_round_rect_rgba_pub(stop_r, 10.0, ThemeTokens::rgba(T.accent_red, 210), None);
+            painter.fill_round_rect_rgba_pub(stop_r, 10.0, ThemeTokens::rgba(self.theme.accent_red, 210), None);
             texts.push(StyledTextDraw {
                 rect: stop_r,
                 text: "Stop".into(),
-                rgb: T.text_primary,
+                rgb: self.theme.text_primary,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -2672,12 +2694,12 @@ impl WorkspaceApp {
         };
         let ctx_w = (ctx_txt.len() as f32 * 6.8 + 18.0).clamp(112.0, 210.0);
         let ctx_rect = Rect { x: rx - ctx_w, y: 10.0, w: ctx_w, h: 28.0 };
-        painter.fill_round_rect_rgba_pub(ctx_rect, 14.0, ThemeTokens::rgba(T.bg_card, 255), None);
-        painter.stroke_round_rect_rgba_pub(ctx_rect, 14.0, T.border_subtle, None);
+        painter.fill_round_rect_rgba_pub(ctx_rect, 14.0, ThemeTokens::rgba(self.theme.bg_card, 255), None);
+        painter.stroke_round_rect_rgba_pub(ctx_rect, 14.0, self.theme.border_subtle, None);
         texts.push(StyledTextDraw {
             rect: ctx_rect,
             text: ctx_txt,
-            rgb: if self.cache_hit_pct >= 75.0 { T.accent_green } else { T.text_secondary },
+            rgb: if self.cache_hit_pct >= 75.0 { self.theme.accent_green } else { self.theme.text_secondary },
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -2698,17 +2720,17 @@ impl WorkspaceApp {
                 set_rect,
                 14.0,
                 if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
-                    ThemeTokens::rgba(T.bg_elevated, 255)
+                    ThemeTokens::rgba(self.theme.bg_elevated, 255)
                 } else {
-                    ThemeTokens::rgba(T.bg_card, 255)
+                    ThemeTokens::rgba(self.theme.bg_card, 255)
                 },
                 None,
             );
-            painter.stroke_round_rect_rgba_pub(set_rect, 14.0, T.border_subtle, None);
+            painter.stroke_round_rect_rgba_pub(set_rect, 14.0, self.theme.border_subtle, None);
             texts.push(StyledTextDraw {
                 rect: set_rect,
                 text: "Settings".into(),
-                rgb: T.text_secondary,
+                rgb: self.theme.text_secondary,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -2725,7 +2747,7 @@ impl WorkspaceApp {
 
         // Running / error state dot (condensed beside title rather than heavy extra pill)
         if self.session_running || self.session_failed {
-            let dot_c = if self.session_running { T.accent_amber } else { T.accent_red };
+            let dot_c = if self.session_running { self.theme.accent_amber } else { self.theme.accent_red };
             painter.fill_circle_aa_pub(lx + 4.0, 24.0, 4.0, ThemeTokens::rgba(dot_c, 255));
             lx += 14.0;
         }
@@ -2747,7 +2769,7 @@ impl WorkspaceApp {
         texts.push(StyledTextDraw {
             rect: Rect { x: lx, y: 13.0, w: title_w, h: 22.0 },
             text: compact_line(&title, (title_w / 7.5).max(8.0) as usize),
-            rgb: T.text_primary,
+            rgb: self.theme.text_primary,
             centred: false,
             left_pad: 0.0,
             caret_chars: None,
@@ -2778,7 +2800,7 @@ impl WorkspaceApp {
         );
 
         let badge_w = if is_paused { 58.0 } else { 46.0 };
-        let badge_c = if is_paused { T.accent_amber } else { T.accent_green };
+        let badge_c = if is_paused { self.theme.accent_amber } else { self.theme.accent_green };
         let badge = Rect { x: shell_x + 14.0, y: y + 7.0, w: badge_w, h: 20.0 };
         painter.fill_round_rect_rgba_pub(badge, 5.0, ThemeTokens::rgba(badge_c, 45), None);
         texts.push(StyledTextDraw {
@@ -2801,17 +2823,17 @@ impl WorkspaceApp {
             clr,
             6.0,
             if is_hovered(&WsHit::ClearGoal) {
-                ThemeTokens::rgba(T.accent_red, 50)
+                ThemeTokens::rgba(self.theme.accent_red, 50)
             } else {
-                ThemeTokens::rgba(T.bg_card, 220)
+                ThemeTokens::rgba(self.theme.bg_card, 220)
             },
             None,
         );
-        painter.stroke_round_rect_rgba_pub(clr, 6.0, T.border_subtle, None);
+        painter.stroke_round_rect_rgba_pub(clr, 6.0, self.theme.border_subtle, None);
         texts.push(StyledTextDraw {
             rect: clr,
             text: "Clear".into(),
-            rgb: T.text_secondary,
+            rgb: self.theme.text_secondary,
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -2829,17 +2851,17 @@ impl WorkspaceApp {
             pr_btn,
             6.0,
             if is_hovered(&WsHit::PauseOrResumeGoal) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 220)
+                ThemeTokens::rgba(self.theme.bg_card, 220)
             },
             None,
         );
-        painter.stroke_round_rect_rgba_pub(pr_btn, 6.0, T.border_subtle, None);
+        painter.stroke_round_rect_rgba_pub(pr_btn, 6.0, self.theme.border_subtle, None);
         texts.push(StyledTextDraw {
             rect: pr_btn,
             text: if is_paused { "Resume".into() } else { "Pause".into() },
-            rgb: if is_paused { T.accent_amber } else { T.text_secondary },
+            rgb: if is_paused { self.theme.accent_amber } else { self.theme.text_secondary },
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -2861,7 +2883,7 @@ impl WorkspaceApp {
         texts.push(StyledTextDraw {
             rect: Rect { x: badge.x + badge.w + 10.0, y: y + 7.0, w: gw, h: 20.0 },
             text: compact_line(&goal_display, (gw / 7.0).max(12.0) as usize),
-            rgb: T.text_primary,
+            rgb: self.theme.text_primary,
             centred: false,
             left_pad: 0.0,
             caret_chars: None,
@@ -2887,19 +2909,19 @@ impl WorkspaceApp {
 
         // Centered welcome badge `▲`
         let badge = Rect { x: col_x + col_w * 0.5 - 22.0, y: top_y, w: 44.0, h: 44.0 };
-        painter.fill_round_rect_rgba_pub(badge, 12.0, ThemeTokens::rgba(T.bg_card, 255), Some(area));
-        painter.stroke_round_rect_rgba_pub(badge, 12.0, T.border_card, Some(area));
+        painter.fill_round_rect_rgba_pub(badge, 12.0, ThemeTokens::rgba(self.theme.bg_card, 255), Some(area));
+        painter.stroke_round_rect_rgba_pub(badge, 12.0, self.theme.border_card, Some(area));
         painter.fill_triangle_aa_pub(
             (badge.x + 22.0, badge.y + 12.0),
             (badge.x + 12.0, badge.y + 31.0),
             (badge.x + 32.0, badge.y + 31.0),
-            T.text_primary,
+            self.theme.text_primary,
         );
 
         texts.push(StyledTextDraw {
             rect: Rect { x: col_x, y: top_y + 56.0, w: col_w, h: 30.0 },
             text: "What would you like to build?".into(),
-            rgb: T.text_primary,
+            rgb: self.theme.text_primary,
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -2918,7 +2940,7 @@ impl WorkspaceApp {
         let card_w = (chip_col_w - gap) * 0.5;
         let card_h = 46.0;
         let grid_y = top_y + 102.0;
-        let chip_accents = [T.accent_blue, T.accent_purple, T.accent_cyan, T.accent_green];
+        let chip_accents = [self.theme.accent_blue, self.theme.accent_purple, self.theme.accent_cyan, self.theme.accent_green];
         for (i, spec) in STARTER_PROMPTS.iter().enumerate() {
             let row = i / 2;
             let col = i % 2;
@@ -2937,13 +2959,13 @@ impl WorkspaceApp {
             painter.fill_round_rect_rgba_pub(
                 cr,
                 pill_r,
-                ThemeTokens::rgba(if hov { T.bg_card_hover } else { T.bg_card }, 255),
+                ThemeTokens::rgba(if hov { self.theme.bg_card_hover } else { self.theme.bg_card }, 255),
                 Some(area),
             );
             painter.stroke_round_rect_rgba_pub(
                 cr,
                 pill_r,
-                if hov { T.border_hover } else { T.border_card },
+                if hov { self.theme.border_hover } else { self.theme.border_card },
                 Some(area),
             );
             let accent = chip_accents[i % chip_accents.len()];
@@ -2951,7 +2973,7 @@ impl WorkspaceApp {
             texts.push(StyledTextDraw {
                 rect: Rect { x: cr.x + 32.0, y: cr.y + 12.0, w: cr.w - 46.0, h: 22.0 },
                 text: spec.title.into(),
-                rgb: T.text_primary,
+                rgb: self.theme.text_primary,
                 centred: false,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -3091,12 +3113,12 @@ impl WorkspaceApp {
                         w: est_w,
                         h: card.h,
                     };
-                    painter.fill_round_rect_rgba_pub(bubble_r, L.radius_lg, ThemeTokens::rgba(T.bg_elevated, 255), Some(area));
-                    painter.stroke_round_rect_rgba_pub(bubble_r, L.radius_lg, T.border_card, Some(area));
+                    painter.fill_round_rect_rgba_pub(bubble_r, L.radius_lg, ThemeTokens::rgba(self.theme.bg_elevated, 255), Some(area));
+                    painter.stroke_round_rect_rgba_pub(bubble_r, L.radius_lg, self.theme.border_card, Some(area));
                     texts.push(StyledTextDraw {
                         rect: Rect { x: bubble_r.x + 16.0, y: bubble_r.y + 10.0, w: bubble_r.w - 32.0, h: card.h - 16.0 },
                         text: text.clone(),
-                        rgb: T.text_primary,
+                        rgb: self.theme.text_primary,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -3109,13 +3131,13 @@ impl WorkspaceApp {
                     });
                 }
                 TranscriptItem::SystemBanner { label, args, .. } => {
-                    painter.fill_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(T.accent_blue, 24), Some(area));
-                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(T.accent_blue, 70), Some(area));
+                    painter.fill_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(self.theme.accent_blue, 24), Some(area));
+                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(self.theme.accent_blue, 70), Some(area));
                     let s = if args.is_empty() { label.clone() } else { format!("{label} — {args}") };
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + 12.0, y: card_r.y + 6.0, w: card_r.w - 24.0, h: card.h - 8.0 },
                         text: s,
-                        rgb: T.accent_blue,
+                        rgb: self.theme.accent_blue,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -3156,9 +3178,9 @@ impl WorkspaceApp {
                     };
                     let meta_w = (meta_str.len() as f32 * 6.8 + 12.0).max(28.0);
                     let lbl_rgb = if *running || hov {
-                        T.text_primary
+                        self.theme.text_primary
                     } else {
-                        T.text_muted
+                        self.theme.text_muted
                     };
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + 2.0, y: card_r.y + 3.0, w: card_r.w - meta_w - 8.0, h: 20.0 },
@@ -3177,7 +3199,7 @@ impl WorkspaceApp {
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + card_r.w - meta_w, y: card_r.y + 3.0, w: meta_w, h: 20.0 },
                         text: meta_str,
-                        rgb: T.text_dim,
+                        rgb: self.theme.text_dim,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -3209,7 +3231,7 @@ impl WorkspaceApp {
                             texts.push(StyledTextDraw {
                                 rect: Rect { x: card_r.x + 20.0, y: iy, w: col_w - 32.0, h: rh + 2.0 },
                                 text: clip_r,
-                                rgb: T.text_muted,
+                                rgb: self.theme.text_muted,
                                 centred: false,
                                 left_pad: 0.0,
                                 caret_chars: None,
@@ -3231,9 +3253,9 @@ impl WorkspaceApp {
                                 None => "...",
                             };
                             let icon_c = match t.success {
-                                Some(true) => T.accent_green,
-                                Some(false) => T.accent_red,
-                                None => T.accent_amber,
+                                Some(true) => self.theme.accent_green,
+                                Some(false) => self.theme.accent_red,
+                                None => self.theme.accent_amber,
                             };
                             let line = if t.arg_summary.is_empty() {
                                 format!("{}  {}", t.tool, if t.expanded { "v" } else { ">" })
@@ -3243,7 +3265,7 @@ impl WorkspaceApp {
                             texts.push(StyledTextDraw {
                                 rect: Rect { x: tr.x, y: tr.y + 2.0, w: tr.w - 68.0, h: 18.0 },
                                 text: compact_line(&line, 68),
-                                rgb: if is_hovered(&thit) { T.text_primary } else { T.text_secondary },
+                                rgb: if is_hovered(&thit) { self.theme.text_primary } else { self.theme.text_secondary },
                                 centred: false,
                                 left_pad: 0.0,
                                 caret_chars: None,
@@ -3274,11 +3296,11 @@ impl WorkspaceApp {
                                 let oh = painter.measure_wrapped_height_pub(&t.output_preview, col_w - 44.0, FontKind::Mono, 12.0, false, false);
                                 let or = Rect { x: card_r.x + 22.0, y: iy, w: card_r.w - 26.0, h: oh + 18.0 };
                                 painter.fill_round_rect_rgba_pub(or, 8.0, ThemeTokens::rgba([0x0d, 0x0e, 0x13], 255), Some(area));
-                                painter.stroke_round_rect_rgba_pub(or, 8.0, T.border_subtle, Some(area));
+                                painter.stroke_round_rect_rgba_pub(or, 8.0, self.theme.border_subtle, Some(area));
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: or.x + 10.0, y: or.y + 8.0, w: or.w - 20.0, h: oh + 6.0 },
                                     text: t.output_preview.clone(),
-                                    rgb: T.text_secondary,
+                                    rgb: self.theme.text_secondary,
                                     centred: false,
                                     left_pad: 0.0,
                                     caret_chars: None,
@@ -3304,7 +3326,7 @@ impl WorkspaceApp {
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: col_x + 4.0, y: ay, w: col_w - 8.0, h: bh + 2.0 },
                                     text,
-                                    rgb: T.text_primary,
+                                    rgb: self.theme.text_primary,
                                     centred: false,
                                     left_pad: 0.0,
                                     caret_chars: None,
@@ -3322,7 +3344,7 @@ impl WorkspaceApp {
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: col_x + 10.0, y: ay, w: 12.0, h: 20.0 },
                                     text: "•".into(),
-                                    rgb: T.accent_blue,
+                                    rgb: self.theme.accent_blue,
                                     centred: false,
                                     left_pad: 0.0,
                                     caret_chars: None,
@@ -3336,7 +3358,7 @@ impl WorkspaceApp {
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: col_x + 24.0, y: ay, w: col_w - 28.0, h: bh + 2.0 },
                                     text,
-                                    rgb: T.text_primary,
+                                    rgb: self.theme.text_primary,
                                     centred: false,
                                     left_pad: 0.0,
                                     caret_chars: None,
@@ -3352,18 +3374,18 @@ impl WorkspaceApp {
                             MarkdownBlock::CodeBlock { lang, lines } => {
                                 let ch = (lines.len().max(1) as f32) * 18.0 + 36.0;
                                 let cr = Rect { x: col_x + 4.0, y: ay, w: col_w - 8.0, h: ch };
-                                painter.fill_round_rect_rgba_pub(cr, L.radius_md, ThemeTokens::rgba(T.bg_nav, 255), Some(area));
-                                painter.stroke_round_rect_rgba_pub(cr, L.radius_md, T.border_card, Some(area));
+                                painter.fill_round_rect_rgba_pub(cr, L.radius_md, ThemeTokens::rgba(self.theme.bg_nav, 255), Some(area));
+                                painter.stroke_round_rect_rgba_pub(cr, L.radius_md, self.theme.border_card, Some(area));
                                 painter.fill_round_rect_rgba_pub(
                                     Rect { x: cr.x, y: cr.y, w: cr.w, h: 24.0 },
                                     L.radius_md,
-                                    ThemeTokens::rgba(T.bg_card, 255),
+                                    ThemeTokens::rgba(self.theme.bg_card, 255),
                                     Some(area),
                                 );
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: cr.x + 12.0, y: cr.y + 4.0, w: 140.0, h: 16.0 },
                                     text: if lang.is_empty() { "code".into() } else { lang },
-                                    rgb: T.accent_cyan,
+                                    rgb: self.theme.accent_cyan,
                                     centred: false,
                                     left_pad: 0.0,
                                     caret_chars: None,
@@ -3378,7 +3400,7 @@ impl WorkspaceApp {
                                     texts.push(StyledTextDraw {
                                         rect: Rect { x: cr.x + 12.0, y: cr.y + 28.0 + li as f32 * 18.0, w: cr.w - 24.0, h: 18.0 },
                                         text: code_line.clone(),
-                                        rgb: T.text_primary,
+                                        rgb: self.theme.text_primary,
                                         centred: false,
                                         left_pad: 0.0,
                                         caret_chars: None,
@@ -3397,7 +3419,7 @@ impl WorkspaceApp {
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: col_x + 4.0, y: ay, w: col_w - 8.0, h: bh + 2.0 },
                                     text,
-                                    rgb: T.text_primary,
+                                    rgb: self.theme.text_primary,
                                     centred: false,
                                     left_pad: 0.0,
                                     caret_chars: None,
@@ -3429,11 +3451,11 @@ impl WorkspaceApp {
                     decided,
                 } => {
                     painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba([0x21, 0x18, 0x10], 255), Some(area));
-                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(T.accent_amber, 160), Some(area));
+                    painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 160), Some(area));
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + 14.0, y: card_r.y + 8.0, w: card_r.w - 28.0, h: 20.0 },
                         text: format!("Approval Required: {tool}"),
-                        rgb: T.accent_amber,
+                        rgb: self.theme.accent_amber,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -3448,7 +3470,7 @@ impl WorkspaceApp {
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + 14.0, y: card_r.y + 30.0, w: card_r.w - 28.0, h: dh + 2.0 },
                         text: description.clone(),
-                        rgb: T.text_secondary,
+                        rgb: self.theme.text_secondary,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -3464,7 +3486,7 @@ impl WorkspaceApp {
                         texts.push(StyledTextDraw {
                             rect: Rect { x: card_r.x + 14.0, y: by, w: 200.0, h: 22.0 },
                             text: if *ans { "Approved".into() } else { "Denied".into() },
-                            rgb: if *ans { T.accent_green } else { T.accent_red },
+                            rgb: if *ans { self.theme.accent_green } else { self.theme.accent_red },
                             centred: false,
                             left_pad: 0.0,
                             caret_chars: None,
@@ -3480,9 +3502,9 @@ impl WorkspaceApp {
                         let aa_r = Rect { x: a_r.x + 92.0, y: by, w: 108.0, h: 24.0 };
                         let d_r = Rect { x: aa_r.x + 116.0, y: by, w: 72.0, h: 24.0 };
                         for (r, lbl, c, hit) in [
-                            (a_r, "Approve", T.accent_green, WsHit::PermApprove { perm_id: perm_id.clone(), always: false }),
-                            (aa_r, "Always Allow", T.accent_blue, WsHit::PermApprove { perm_id: perm_id.clone(), always: true }),
-                            (d_r, "Deny", T.accent_red, WsHit::PermDeny(perm_id.clone())),
+                            (a_r, "Approve", self.theme.accent_green, WsHit::PermApprove { perm_id: perm_id.clone(), always: false }),
+                            (aa_r, "Always Allow", self.theme.accent_blue, WsHit::PermApprove { perm_id: perm_id.clone(), always: true }),
+                            (d_r, "Deny", self.theme.accent_red, WsHit::PermDeny(perm_id.clone())),
                         ] {
                             painter.fill_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 38), Some(area));
                             painter.stroke_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 150), Some(area));
@@ -3505,7 +3527,7 @@ impl WorkspaceApp {
                     }
                 }
                 TranscriptItem::Notice { is_error, text } => {
-                    let c = if *is_error { T.accent_red } else { T.accent_amber };
+                    let c = if *is_error { self.theme.accent_red } else { self.theme.accent_amber };
                     painter.fill_round_rect_rgba_pub(card_r, 8.0, ThemeTokens::rgba(c, 22), Some(area));
                     painter.stroke_round_rect_rgba_pub(card_r, 8.0, ThemeTokens::rgba(c, 90), Some(area));
                     texts.push(StyledTextDraw {
@@ -3535,17 +3557,17 @@ impl WorkspaceApp {
             painter.fill_round_rect_rgba_pub(
                 Rect { x: area.x + area.w - 8.0, y: thumb_y, w: 5.0, h: thumb_h },
                 3.0,
-                ThemeTokens::rgba(T.text_muted, 70),
+                ThemeTokens::rgba(self.theme.text_muted, 70),
                 Some(area),
             );
             if !self.auto_follow && self.stream_scroll + 24 < max_scroll {
                 let jump = Rect { x: col_x + col_w * 0.5 - 42.0, y: area.y + area.h - 34.0, w: 84.0, h: 26.0 };
-                painter.fill_round_rect_rgba_pub(jump, 13.0, ThemeTokens::rgba(T.bg_elevated, 245), Some(area));
-                painter.stroke_round_rect_rgba_pub(jump, 13.0, T.border_hover, Some(area));
+                painter.fill_round_rect_rgba_pub(jump, 13.0, ThemeTokens::rgba(self.theme.bg_elevated, 245), Some(area));
+                painter.stroke_round_rect_rgba_pub(jump, 13.0, self.theme.border_hover, Some(area));
                 texts.push(StyledTextDraw {
                     rect: jump,
                     text: "v Latest".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: true,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -3583,11 +3605,11 @@ impl WorkspaceApp {
         let dock_x = shell_x + (center_w - dock_w) * 0.5;
         let card = Rect { x: dock_x, y, w: dock_w, h };
 
-        painter.fill_round_rect_rgba_pub(card, L.radius_xl, ThemeTokens::rgba(T.bg_input, 255), None);
+        painter.fill_round_rect_rgba_pub(card, L.radius_xl, ThemeTokens::rgba(self.theme.bg_input, 255), None);
         painter.stroke_round_rect_rgba_pub(
             card,
             L.radius_xl,
-            if self.focus == WsFocus::Composer { T.border_focus } else { T.border_card },
+            if self.focus == WsFocus::Composer { self.theme.border_focus } else { self.theme.border_card },
             None,
         );
         self.hits.push((card, WsHit::ComposerBox));
@@ -3596,11 +3618,11 @@ impl WorkspaceApp {
         if let Some(cmd_raw) = self.composer.trim_start().strip_prefix('/') {
             let cmd_name = cmd_raw.split_whitespace().next().unwrap_or("command");
             let chip = Rect { x: dock_x + 14.0, y: text_top, w: (cmd_name.len() as f32 * 7.5 + 32.0).min(200.0), h: 20.0 };
-            painter.fill_round_rect_rgba_pub(chip, 6.0, ThemeTokens::rgba(T.accent_blue, 36), None);
+            painter.fill_round_rect_rgba_pub(chip, 6.0, ThemeTokens::rgba(self.theme.accent_blue, 36), None);
             texts.push(StyledTextDraw {
                 rect: chip,
                 text: format!("/{cmd_name}"),
-                rgb: T.accent_blue,
+                rgb: self.theme.accent_blue,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -3624,7 +3646,7 @@ impl WorkspaceApp {
             texts.push(StyledTextDraw {
                 rect: input_r,
                 text: "Ask anything, @ to mention tools, / for skills & commands".into(),
-                rgb: T.text_dim,
+                rgb: self.theme.text_dim,
                 centred: false,
                 left_pad: 2.0,
                 caret_chars: if self.focus == WsFocus::Composer { Some(0) } else { None },
@@ -3639,7 +3661,7 @@ impl WorkspaceApp {
             texts.push(StyledTextDraw {
                 rect: input_r,
                 text: self.composer.clone(),
-                rgb: T.text_primary,
+                rgb: self.theme.text_primary,
                 centred: false,
                 left_pad: 2.0,
                 caret_chars: if self.focus == WsFocus::Composer { Some(self.caret) } else { None },
@@ -3661,17 +3683,17 @@ impl WorkspaceApp {
             model_pill,
             13.0,
             if is_hovered(&WsHit::CycleReasoning) {
-                ThemeTokens::rgba(T.bg_elevated, 255)
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
             } else {
-                ThemeTokens::rgba(T.bg_card, 255)
+                ThemeTokens::rgba(self.theme.bg_card, 255)
             },
             None,
         );
-        painter.stroke_round_rect_rgba_pub(model_pill, 13.0, T.border_subtle, None);
+        painter.stroke_round_rect_rgba_pub(model_pill, 13.0, self.theme.border_subtle, None);
         texts.push(StyledTextDraw {
             rect: model_pill,
             text: model_lbl,
-            rgb: T.text_secondary,
+            rgb: self.theme.text_secondary,
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -3687,11 +3709,11 @@ impl WorkspaceApp {
         // Right toolbar: circular Send/Stop button + Permission Mode pill
         let send_r = Rect { x: dock_x + dock_w - 42.0, y: tb_y - 2.0, w: 30.0, h: 30.0 };
         if self.session_running {
-            painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(T.accent_red, 255));
+            painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(self.theme.accent_red, 255));
             texts.push(StyledTextDraw {
                 rect: send_r,
                 text: "■".into(),
-                rgb: T.text_primary,
+                rgb: self.theme.text_primary,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -3705,17 +3727,17 @@ impl WorkspaceApp {
             self.hits.push((send_r, WsHit::StopOrContinue));
         } else {
             let can_send = !self.composer.trim().is_empty();
-            let circle_c = if can_send { T.text_primary } else { T.bg_elevated };
+            let circle_c = if can_send { self.theme.text_primary } else { self.theme.bg_elevated };
             painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(circle_c, 255));
-            painter.draw_icon_send_arrow_pub(send_r, if can_send { T.text_dark } else { T.text_muted });
+            painter.draw_icon_send_arrow_pub(send_r, if can_send { self.theme.text_dark } else { self.theme.text_muted });
             self.hits.push((send_r, WsHit::SendPrompt));
         }
 
         let mode_lc = self.permission_mode.to_ascii_lowercase();
         let (perm_txt, perm_rgb) = match mode_lc.as_str() {
-            "autonomous" | "auto" => ("Autonomous", T.accent_green),
-            "read_only" => ("Read Only", T.accent_red),
-            _ => ("Safe (Ask)", T.accent_amber),
+            "autonomous" | "auto" => ("Autonomous", self.theme.accent_green),
+            "read_only" => ("Read Only", self.theme.accent_red),
+            _ => ("Safe (Ask)", self.theme.accent_amber),
         };
         let perm_r = Rect { x: send_r.x - 108.0, y: tb_y, w: 100.0, h: 26.0 };
         if perm_r.x > model_pill.x + model_pill.w + 8.0 {
@@ -3755,7 +3777,7 @@ impl WorkspaceApp {
         area: Rect,
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) {
-        painter.fill_rect_pub(area, T.bg_inspector);
+        painter.fill_rect_pub(area, self.theme.bg_inspector);
         painter.fill_rect_pub(Rect { x: area.x, y: area.y, w: 1.0, h: area.h }, [0x1d, 0x20, 0x2a]);
 
         // Header Tabs: Swarm | Files | Tools + Close
@@ -3768,7 +3790,7 @@ impl WorkspaceApp {
         texts.push(StyledTextDraw {
             rect: close_r,
             text: "x".into(),
-            rgb: T.text_muted,
+            rgb: self.theme.text_muted,
             centred: true,
             left_pad: 0.0,
             caret_chars: None,
@@ -3792,14 +3814,14 @@ impl WorkspaceApp {
                 painter.fill_round_rect_rgba_pub(
                     tr,
                     7.0,
-                    ThemeTokens::rgba(if active { T.bg_elevated } else { T.bg_card_hover }, 255),
+                    ThemeTokens::rgba(if active { self.theme.bg_elevated } else { self.theme.bg_card_hover }, 255),
                     None,
                 );
             }
             texts.push(StyledTextDraw {
                 rect: tr,
                 text: tab.label().into(),
-                rgb: if active { T.text_primary } else { T.text_muted },
+                rgb: if active { self.theme.text_primary } else { self.theme.text_muted },
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -3832,7 +3854,7 @@ impl WorkspaceApp {
             texts.push(StyledTextDraw {
                 rect: Rect { x: body_clip.x + 4.0, y: ly, w: body_clip.w - 8.0, h: 18.0 },
                 text: compact_line(line, 40),
-                rgb: T.text_secondary,
+                rgb: self.theme.text_secondary,
                 centred: false,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -3865,14 +3887,14 @@ impl WorkspaceApp {
             h: mh,
         };
         if self.overlay != OverlayKind::Providers {
-            painter.fill_round_rect_rgba_pub(mr, L.radius_lg, ThemeTokens::rgba(T.bg_card, 255), None);
-            painter.stroke_round_rect_rgba_pub(mr, L.radius_lg, T.border_hover, None);
+            painter.fill_round_rect_rgba_pub(mr, L.radius_lg, ThemeTokens::rgba(self.theme.bg_card, 255), None);
+            painter.stroke_round_rect_rgba_pub(mr, L.radius_lg, self.theme.border_hover, None);
 
             let close = Rect { x: mr.x + mr.w - 36.0, y: mr.y + 12.0, w: 24.0, h: 24.0 };
             texts.push(StyledTextDraw {
                 rect: close,
                 text: "x".into(),
-                rgb: T.text_muted,
+                rgb: self.theme.text_muted,
                 centred: true,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -3891,7 +3913,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
                     text: "Command Palette (Ctrl+K)".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -3903,8 +3925,8 @@ impl WorkspaceApp {
                     clip: None,
                 });
                 let search_r = Rect { x: mr.x + 16.0, y: mr.y + 44.0, w: mw - 32.0, h: 32.0 };
-                painter.fill_round_rect_rgba_pub(search_r, 8.0, ThemeTokens::rgba(T.bg_input, 255), None);
-                painter.stroke_round_rect_rgba_pub(search_r, 8.0, T.border_focus, None);
+                painter.fill_round_rect_rgba_pub(search_r, 8.0, ThemeTokens::rgba(self.theme.bg_input, 255), None);
+                painter.stroke_round_rect_rgba_pub(search_r, 8.0, self.theme.border_focus, None);
                 let q_text = if self.palette_query.is_empty() {
                     "Type to filter conversations...".to_string()
                 } else {
@@ -3913,7 +3935,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: search_r.x + 10.0, y: search_r.y + 6.0, w: search_r.w - 20.0, h: 20.0 },
                     text: q_text,
-                    rgb: if self.palette_query.is_empty() { T.text_dim } else { T.text_primary },
+                    rgb: if self.palette_query.is_empty() { self.theme.text_dim } else { self.theme.text_primary },
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: if !self.palette_query.is_empty() { Some(self.palette_query.chars().count()) } else { Some(0) },
@@ -3931,12 +3953,12 @@ impl WorkspaceApp {
                     let row = Rect { x: mr.x + 16.0, y: iy, w: mw - 32.0, h: 30.0 };
                     let hit = WsHit::CommandPalettePickSession(s.id.clone());
                     if is_hovered(&hit) {
-                        painter.fill_round_rect_rgba_pub(row, 6.0, ThemeTokens::rgba(T.bg_elevated, 255), None);
+                        painter.fill_round_rect_rgba_pub(row, 6.0, ThemeTokens::rgba(self.theme.bg_elevated, 255), None);
                     }
                     texts.push(StyledTextDraw {
                         rect: Rect { x: row.x + 10.0, y: row.y + 5.0, w: row.w - 20.0, h: 20.0 },
                         text: if s.task.is_empty() { s.id.clone() } else { compact_line(&s.task, 56) },
-                        rgb: T.text_primary,
+                        rgb: self.theme.text_primary,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -3955,7 +3977,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
                     text: "Settings  &  Telemetry".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -3971,7 +3993,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: mr.x + 18.0, y: mr.y + 52.0, w: 150.0, h: 20.0 },
                     text: "Display Verbosity".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -3984,8 +4006,8 @@ impl WorkspaceApp {
                 });
                 let seg_w = 72.0;
                 let pill_rect = Rect { x: mr.x + mw - 238.0, y: mr.y + 47.0, w: seg_w * 3.0 + 6.0, h: 28.0 };
-                painter.fill_round_rect_rgba_pub(pill_rect, 8.0, ThemeTokens::rgba(T.bg_input, 255), None);
-                painter.stroke_round_rect_rgba_pub(pill_rect, 8.0, T.border_subtle, None);
+                painter.fill_round_rect_rgba_pub(pill_rect, 8.0, ThemeTokens::rgba(self.theme.bg_input, 255), None);
+                painter.stroke_round_rect_rgba_pub(pill_rect, 8.0, self.theme.border_subtle, None);
                 for (i, mode) in [VerbosityMode::Compact, VerbosityMode::Balanced, VerbosityMode::Verbose]
                     .into_iter()
                     .enumerate()
@@ -3996,14 +4018,14 @@ impl WorkspaceApp {
                         painter.fill_round_rect_rgba_pub(
                             sr,
                             6.0,
-                            ThemeTokens::rgba(if active { T.bg_elevated } else { T.bg_card_hover }, 255),
+                            ThemeTokens::rgba(if active { self.theme.bg_elevated } else { self.theme.bg_card_hover }, 255),
                             None,
                         );
                     }
                     texts.push(StyledTextDraw {
                         rect: sr,
                         text: mode.label().into(),
-                        rgb: if active { T.text_primary } else { T.text_muted },
+                        rgb: if active { self.theme.text_primary } else { self.theme.text_muted },
                         centred: true,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -4024,16 +4046,16 @@ impl WorkspaceApp {
                     add_prov_r,
                     8.0,
                     ThemeTokens::rgba(
-                        if is_hovered(&WsHit::OpenOverlay(OverlayKind::Providers)) { T.bg_card_hover } else { T.bg_elevated },
+                        if is_hovered(&WsHit::OpenOverlay(OverlayKind::Providers)) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
                         255,
                     ),
                     None,
                 );
-                painter.stroke_round_rect_rgba_pub(add_prov_r, 8.0, T.border_card, None);
+                painter.stroke_round_rect_rgba_pub(add_prov_r, 8.0, self.theme.border_card, None);
                 texts.push(StyledTextDraw {
                     rect: add_prov_r,
                     text: "+  AI Providers".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: true,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -4051,16 +4073,16 @@ impl WorkspaceApp {
                     cmp_r,
                     8.0,
                     ThemeTokens::rgba(
-                        if is_hovered(&WsHit::CompactContext) { T.bg_card_hover } else { T.bg_elevated },
+                        if is_hovered(&WsHit::CompactContext) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
                         255,
                     ),
                     None,
                 );
-                painter.stroke_round_rect_rgba_pub(cmp_r, 8.0, T.border_card, None);
+                painter.stroke_round_rect_rgba_pub(cmp_r, 8.0, self.theme.border_card, None);
                 texts.push(StyledTextDraw {
                     rect: cmp_r,
                     text: "Compact Context".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: true,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -4090,7 +4112,7 @@ impl WorkspaceApp {
                     texts.push(StyledTextDraw {
                         rect: Rect { x: mr.x + 18.0, y: iy, w: mw - 36.0, h: 22.0 },
                         text: r,
-                        rgb: T.text_secondary,
+                        rgb: self.theme.text_secondary,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -4109,13 +4131,13 @@ impl WorkspaceApp {
                 let ph = (h - 48.0).min(540.0).max(320.0);
                 let pr = Rect { x: (w - mw) * 0.5, y: (h - ph) * 0.42, w: mw, h: ph };
                 painter.fill_round_rect_rgba_pub(pr, L.radius_lg, ThemeTokens::rgba([0x14, 0x15, 0x18], 255), None);
-                painter.stroke_round_rect_rgba_pub(pr, L.radius_lg, T.border_card, None);
+                painter.stroke_round_rect_rgba_pub(pr, L.radius_lg, self.theme.border_card, None);
 
                 let close_p = Rect { x: pr.x + pr.w - 34.0, y: pr.y + 12.0, w: 24.0, h: 24.0 };
                 texts.push(StyledTextDraw {
                     rect: close_p,
                     text: "x".into(),
-                    rgb: T.text_muted,
+                    rgb: self.theme.text_muted,
                     centred: true,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -4131,7 +4153,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: pr.x + 18.0, y: pr.y + 14.0, w: mw - 64.0, h: 22.0 },
                     text: "Providers".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -4145,7 +4167,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: pr.x + 18.0, y: pr.y + 36.0, w: mw - 64.0, h: 18.0 },
                     text: "Connect services so Harness can use them.".into(),
-                    rgb: T.text_muted,
+                    rgb: self.theme.text_muted,
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -4167,7 +4189,7 @@ impl WorkspaceApp {
                     } else {
                         self.provider_search.clone()
                     },
-                    rgb: if self.provider_search.is_empty() { T.text_dim } else { T.text_primary },
+                    rgb: if self.provider_search.is_empty() { self.theme.text_dim } else { self.theme.text_primary },
                     centred: false,
                     left_pad: 4.0,
                     caret_chars: if self.provider_edit_field == 0 { Some(self.provider_search.chars().count()) } else { None },
@@ -4196,7 +4218,7 @@ impl WorkspaceApp {
                         texts.push(StyledTextDraw {
                             rect: Rect { x: pr.x + 18.0, y: iy, w: 120.0, h: 18.0 },
                             text: "Connected".into(),
-                            rgb: T.text_dim,
+                            rgb: self.theme.text_dim,
                             centred: false,
                             left_pad: 0.0,
                             caret_chars: None,
@@ -4220,7 +4242,7 @@ impl WorkspaceApp {
                             texts.push(StyledTextDraw {
                                 rect: Rect { x: row.x + 12.0, y: row.y + 4.0, w: mw - 120.0, h: 20.0 },
                                 text: p.name.clone(),
-                                rgb: T.text_primary,
+                                rgb: self.theme.text_primary,
                                 centred: false,
                                 left_pad: 0.0,
                                 caret_chars: None,
@@ -4236,7 +4258,7 @@ impl WorkspaceApp {
                             texts.push(StyledTextDraw {
                                 rect: badge,
                                 text: compact_line(&p.name, 9),
-                                rgb: T.text_secondary,
+                                rgb: self.theme.text_secondary,
                                 centred: true,
                                 left_pad: 0.0,
                                 caret_chars: None,
@@ -4276,7 +4298,7 @@ impl WorkspaceApp {
                     texts.push(StyledTextDraw {
                         rect: Rect { x: pr.x + 18.0, y: iy, w: 140.0, h: 18.0 },
                         text: section_title.into(),
-                        rgb: T.text_dim,
+                        rgb: self.theme.text_dim,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -4301,7 +4323,7 @@ impl WorkspaceApp {
                         texts.push(StyledTextDraw {
                             rect: Rect { x: row.x + 12.0, y: row.y + 4.0, w: row.w - 86.0, h: 20.0 },
                             text: p.name.into(),
-                            rgb: T.text_primary,
+                            rgb: self.theme.text_primary,
                             centred: false,
                             left_pad: 0.0,
                             caret_chars: None,
@@ -4314,11 +4336,11 @@ impl WorkspaceApp {
                         });
                         if cat == "custom" {
                             let badge = Rect { x: row.x + row.w - 64.0, y: row.y + 5.0, w: 54.0, h: 18.0 };
-                            painter.fill_round_rect_rgba_pub(badge, 4.0, ThemeTokens::rgba(T.accent_blue, 36), Some(list_clip));
+                            painter.fill_round_rect_rgba_pub(badge, 4.0, ThemeTokens::rgba(self.theme.accent_blue, 36), Some(list_clip));
                             texts.push(StyledTextDraw {
                                 rect: badge,
                                 text: p.badge.into(),
-                                rgb: T.accent_blue,
+                                rgb: self.theme.accent_blue,
                                 centred: true,
                                 left_pad: 0.0,
                                 caret_chars: None,
@@ -4348,7 +4370,7 @@ impl WorkspaceApp {
                         texts.push(StyledTextDraw {
                             rect: Rect { x: pr.x + 18.0, y: row_y + 3.0, w: 86.0, h: 18.0 },
                             text: label.into(),
-                            rgb: T.text_muted,
+                            rgb: self.theme.text_muted,
                             centred: false,
                             left_pad: 0.0,
                             caret_chars: None,
@@ -4359,11 +4381,11 @@ impl WorkspaceApp {
                             wrap: false,
                             clip: None,
                         });
-                        painter.fill_round_rect_rgba_pub(fr, 6.0, ThemeTokens::rgba(T.bg_input, 255), None);
+                        painter.fill_round_rect_rgba_pub(fr, 6.0, ThemeTokens::rgba(self.theme.bg_input, 255), None);
                         painter.stroke_round_rect_rgba_pub(
                             fr,
                             6.0,
-                            if self.provider_edit_field == fi { T.border_focus } else { T.border_subtle },
+                            if self.provider_edit_field == fi { self.theme.border_focus } else { self.theme.border_subtle },
                             None,
                         );
                         let shown = if mask && !val.is_empty() {
@@ -4374,7 +4396,7 @@ impl WorkspaceApp {
                         texts.push(StyledTextDraw {
                             rect: fr,
                             text: shown.clone(),
-                            rgb: T.text_primary,
+                            rgb: self.theme.text_primary,
                             centred: false,
                             left_pad: 8.0,
                             caret_chars: if self.provider_edit_field == fi { Some(shown.chars().count()) } else { None },
@@ -4389,11 +4411,11 @@ impl WorkspaceApp {
                     }
 
                     let save_r = Rect { x: pr.x + mw - 166.0, y: pr.y + ph - 38.0, w: 148.0, h: 28.0 };
-                    painter.fill_round_rect_rgba_pub(save_r, 7.0, ThemeTokens::rgba(T.accent_blue, 220), None);
+                    painter.fill_round_rect_rgba_pub(save_r, 7.0, ThemeTokens::rgba(self.theme.accent_blue, 220), None);
                     texts.push(StyledTextDraw {
                         rect: save_r,
                         text: "Save & Set Active".into(),
-                        rgb: T.text_primary,
+                        rgb: self.theme.text_primary,
                         centred: true,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -4411,7 +4433,7 @@ impl WorkspaceApp {
                 texts.push(StyledTextDraw {
                     rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
                     text: "Scheduled Automations".into(),
-                    rgb: T.text_primary,
+                    rgb: self.theme.text_primary,
                     centred: false,
                     left_pad: 0.0,
                     caret_chars: None,
@@ -4427,7 +4449,7 @@ impl WorkspaceApp {
                     texts.push(StyledTextDraw {
                         rect: Rect { x: mr.x + 18.0, y: iy, w: mw - 36.0, h: 20.0 },
                         text: compact_line(line, 62),
-                        rgb: T.text_secondary,
+                        rgb: self.theme.text_secondary,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -4821,8 +4843,8 @@ mod tests {
         ));
         let mut painter = Painter::new(WORKSPACE_WIDTH as u32, WORKSPACE_HEIGHT as u32, 1.0);
         app.paint(&mut painter);
-        assert!(painter.count_rgb(T.accent_green) > 0);
-        assert!(painter.count_rgb(T.text_primary) > 0);
+        assert!(painter.count_rgb(ThemeTokens::DARK.accent_green) > 0);
+        assert!(painter.count_rgb(ThemeTokens::DARK.text_primary) > 0);
 
         let group_hit = app
             .hits
@@ -4920,8 +4942,68 @@ mod tests {
 
         let mut wide = Painter::new(1280, 800, 1.0);
         app.paint(&mut wide);
-        assert!(wide.count_rgb(T.bg_base) > 0);
-        assert!(wide.count_rgb(T.bg_sidebar) > 0);
-        assert!(wide.count_rgb(T.accent_green) > 0);
+        assert!(wide.count_rgb(ThemeTokens::DARK.bg_base) > 0);
+        assert!(wide.count_rgb(ThemeTokens::DARK.bg_sidebar) > 0);
+        assert!(wide.count_rgb(ThemeTokens::DARK.accent_green) > 0);
+    }
+
+    /// The native window paints the operator's palette, not the build's.
+    ///
+    /// `const T: ThemeTokens = ThemeTokens::DARK` made every paint reference a
+    /// compile-time constant, so this is the check that it stopped being true:
+    /// with `theme` set to LIGHT, the surface must actually paint light colours
+    /// and must NOT paint the dark ones. A theme the field accepts but the paint
+    /// ignores would pass every other test in this module.
+    #[test]
+    fn the_native_window_paints_the_theme_the_config_names() {
+        let mut app = sample_app();
+        app.theme = ThemeTokens::LIGHT;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        assert!(
+            painter.count_rgb(ThemeTokens::LIGHT.bg_base) > 0,
+            "the light base colour must actually be painted"
+        );
+        assert!(
+            painter.count_rgb(ThemeTokens::LIGHT.bg_sidebar) > 0,
+            "the light sidebar must be painted, not the dark one"
+        );
+        assert!(
+            painter.count_rgb(ThemeTokens::LIGHT.accent_green) > 0,
+            "the light accent must be painted"
+        );
+        // And the dark palette must be GONE, not merely outnumbered. If this
+        // fails, some paint path is still reading a constant.
+        assert_eq!(
+            painter.count_rgb(ThemeTokens::DARK.bg_base),
+            0,
+            "the dark base colour must not appear when the theme is light"
+        );
+        assert_eq!(
+            painter.count_rgb(ThemeTokens::DARK.bg_sidebar),
+            0,
+            "the dark sidebar must not appear when the theme is light"
+        );
+    }
+
+    /// `by_name` is what the update path calls, so it is the one place a
+    /// config string becomes pixels. Asserted here rather than only in
+    /// `ui_infra` because this is the call site that would break silently.
+    #[test]
+    fn a_theme_name_from_the_config_becomes_the_paint_palette() {
+        let mut app = sample_app();
+        app.theme = ThemeTokens::by_name("light");
+        let mut painter = Painter::new(900, 600, 1.0);
+        app.paint(&mut painter);
+        assert!(painter.count_rgb(ThemeTokens::LIGHT.bg_base) > 0);
+        assert_eq!(painter.count_rgb(ThemeTokens::DARK.bg_base), 0);
+
+        // And an unknown name answers dark, exactly as `by_name` promises.
+        let mut app = sample_app();
+        app.theme = ThemeTokens::by_name("neon");
+        let mut painter = Painter::new(900, 600, 1.0);
+        app.paint(&mut painter);
+        assert!(painter.count_rgb(ThemeTokens::DARK.bg_base) > 0);
     }
 }

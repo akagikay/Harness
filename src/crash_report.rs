@@ -252,7 +252,7 @@ mod tests {
     fn the_ring_eviction_rule_keeps_the_newest_and_drops_the_oldest() {
         // The same arithmetic `note_event` performs, on a private vector.
         let mut ring: Vec<String> = Vec::new();
-        let mut push = |line: String, ring: &mut Vec<String>| {
+        let push = |line: String, ring: &mut Vec<String>| {
             ring.push(line);
             let excess = ring.len().saturating_sub(EVENT_RING_SIZE);
             if excess > 0 {

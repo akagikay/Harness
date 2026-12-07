@@ -38,6 +38,63 @@
 
     --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    /* Ink for marks sitting ON an accent fill. Near-black, because the dark
+       theme's accents are light (blue #3b82f6) and dark ink is the legible
+       choice on them. The light theme overrides this to white, because its
+       accents are darker for contrast on white and white ink reads on them. */
+    --text-dark: #090a0e;
+}
+
+/* ==========================================================================
+   LIGHT THEME
+
+   `dark-theme` on <body> was the only theme rule since wave 1, which implied a
+   light sibling that was never built. This is that sibling.
+
+   Everything below is a custom-property override, so it covers every rule in
+   this file that reads a `var(--*)` and nothing that hardcodes a hex - the
+   hardcoded ones are being converted, and the Rust-side parity test
+   (`dark_theme_tokens_match_web_style_css_exactly` and its light counterpart)
+   is what keeps the two halves honest.
+
+   The accents are DARKER than the dark theme's, not the same. On a white
+   surface the same blue is roughly half the contrast, and an accent you squint
+   at is not an accent.
+   ========================================================================== */
+:root[data-theme="light"] {
+    --bg-base: #f7f8fa;
+    --bg-sidebar: #ffffff;
+    --bg-nav: #eef0f4;
+    --bg-card: #ffffff;
+    --bg-card-hover: #f1f3f6;
+    --bg-input: #ffffff;
+    --bg-elevated: #ffffff;
+    --bg-inspector: #f2f4f7;
+
+    --border-subtle: rgba(15, 18, 24, 0.05);
+    --border-card: rgba(15, 18, 24, 0.09);
+    --border-focus: rgba(37, 99, 235, 0.5);
+    --border-hover: rgba(15, 18, 24, 0.17);
+
+    --text-primary: #0f1218;
+    --text-secondary: #4a5160;
+    --text-muted: #5a6170;
+    --text-dim: #6b7280;
+    --text-dark: #ffffff;
+
+    --accent-blue: #2563eb;
+    --accent-cyan: #0891b2;
+    --accent-purple: #7c3aed;
+    --accent-green: #059669;
+    --accent-amber: #b45309;
+    --accent-red: #dc2626;
+}
+
+/* Light-theme shadows. The dark theme relies on borders alone; on a white
+   surface a card needs actual elevation to read as a card. */
+:root[data-theme="light"] .app-layout {
+    box-shadow: none;
 }
 
 * {
@@ -46,7 +103,9 @@
     padding: 0;
 }
 
-/* Subtle custom scrollbars */
+/* Subtle custom scrollbars.
+   Ink-coloured rather than white-coloured, so they still show on the light
+   theme - a white thumb on a white track is a thumb you cannot see. */
 ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -55,11 +114,11 @@
     background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--border-hover);
     border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.2);
+    background: var(--text-dim);
 }
 
 body.dark-theme {
