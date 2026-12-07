@@ -90,6 +90,12 @@ pub enum WsHit {
     /// Fork the conversation in this row. Pushed after the row's own hit so the
     /// reverse scan in `handle_click` resolves to the glyph, not the row.
     SessionRowFork(usize),
+    /// Rename the conversation in this row.
+    SessionRowRename(usize),
+    /// Commit the rename dialog.
+    RenameSave,
+    /// Dismiss the rename dialog without saving.
+    RenameCancel,
     // Rename and delete deliberately NOT declared here yet. A hit variant with
     // no handler is a control that looks clickable and does nothing, which is the
     // bug class this session keeps finding; they land with their own waves.
@@ -237,6 +243,9 @@ pub enum WorkspaceCmd {
         session_id: String,
         turn_id: Option<usize>,
     },
+    /// Rename a conversation. The server answers 400 on an empty title, so the
+    /// UI refuses it before sending and the worker reports the refusal it gets.
+    RenameSession { session_id: String, title: String },
     GoalAction(&'static str),
     ClearGoal,
     DecidePermission {
@@ -836,6 +845,32 @@ async fn run_worker(
                     Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Fork error: {e}"))),
                 }
             }
+WorkspaceCmd::RenameSession { session_id, title } => {
+                // PATCH /api/sessions/:id with {"title": ...}. The server trims
+                // and refuses an empty title with 400, so a blank field is caught
+                // here rather than sent.
+                if title.trim().is_empty() {
+                    emit(WorkspaceUpdate::ErrorNote(
+                        "A conversation needs a name - type one first.".to_string(),
+                    ));
+                    return;
+                }
+                let url = format!("{base}/api/sessions/{session_id}");
+                let body = serde_json::json!({ "title": title.trim() });
+                match client.patch(&url).json(&body).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        emit(WorkspaceUpdate::StatusNote("Renamed".to_string()));
+                        // One call, and the sidebar redraws from it: there is no
+                        // chained-refresh pattern here, `Sessions` IS the refresh.
+                        fetch_sessions_list(&client, &base, &emit).await;
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!("Rename failed: {txt}")));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Rename error: {e}"))),
+                }
+            }
             WorkspaceCmd::GoalAction(action) => {
                 let url = format!("{base}/api/goal");
                 match client
@@ -1368,6 +1403,12 @@ pub struct WorkspaceApp {
     pub reasoning_effort: String,
     pub permission_mode: String,
     pub send_mode: String,
+    /// The in-flight rename: the session being renamed and its draft title.
+    /// `Option` because a rename is a momentary thing, and a `String` would be a
+    /// field silently stale whenever no overlay is open.
+    pub rename_session_id: Option<String>,
+    pub rename_draft: String,
+    pub rename_caret: usize,
     /// The live palette. `ThemeTokens` is a struct of named colours, so a second
     /// theme is a second constant rather than a second codebase - and this
     /// field is what makes it the operator's choice rather than the build's.
@@ -1478,6 +1519,9 @@ impl WorkspaceApp {
             reasoning_effort: "high".to_string(),
             permission_mode: "safe".to_string(),
         send_mode: "queue".to_string(),
+            rename_session_id: None,
+            rename_draft: String::new(),
+            rename_caret: 0,
         theme: ThemeTokens::DARK,
             sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
@@ -2411,8 +2455,14 @@ impl WorkspaceApp {
 
         if self.overlay != OverlayKind::None {
             match key {
+                // Every overlay closes on Escape, so this is the one place the
+                // MOMENTARY state must be cleared too: a draft that survives its
+                // own dialog is a draft the operator sees reappear later.
                 Some(NamedKey::Escape) => {
                     self.overlay = OverlayKind::None;
+                    self.rename_session_id = None;
+                    self.rename_draft.clear();
+                    self.rename_caret = 0;
                     self.focus = WsFocus::Composer;
                     self.dirty = true;
                     return;
@@ -2480,7 +2530,94 @@ impl WorkspaceApp {
                     }
                     return;
                     }
-                    Some(NamedKey::Enter) if self.overlay == OverlayKind::ModelPicker => {
+                // The rename overlay's keys: typing, backspace, arrows, Enter.
+                //
+                // These live in the OVERLAY block, ahead of its catch-all `return`, for the same
+                // reason the picker's do: a key that falls through reaches the composer behind
+                // the modal. Text arrives as `text` with `key == None`. Escape is NOT here: the
+                // arm above matches it first and now clears the rename state too.
+                Some(NamedKey::Enter) if self.overlay == OverlayKind::RenameSession => {
+                    let draft = self.rename_draft.trim().to_string();
+                    if let (Some(id), false) = (self.rename_session_id.clone(), draft.is_empty()) {
+                        self.send_cmd(WorkspaceCmd::RenameSession {
+                            session_id: id,
+                            title: draft,
+                        });
+                        self.overlay = OverlayKind::None;
+                        self.rename_session_id = None;
+                        self.rename_draft.clear();
+                        self.rename_caret = 0;
+                        self.focus = WsFocus::Composer;
+                    } else if draft.is_empty() {
+                        self.items.push(TranscriptItem::Notice {
+                            is_error: false,
+                            text: "Type a name first — the conversation keeps its current one.".to_string(),
+                        });
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Backspace) if self.overlay == OverlayKind::RenameSession => {
+                    if self.rename_caret > 0 && !self.rename_draft.is_empty() {
+                        let mut chars: Vec<char> = self.rename_draft.chars().collect();
+                        chars.remove(self.rename_caret - 1);
+                        self.rename_draft = chars.into_iter().collect();
+                        self.rename_caret -= 1;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Delete) if self.overlay == OverlayKind::RenameSession => {
+                    let mut chars: Vec<char> = self.rename_draft.chars().collect();
+                    if self.rename_caret < chars.len() {
+                        chars.remove(self.rename_caret);
+                        self.rename_draft = chars.into_iter().collect();
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::ArrowLeft) if self.overlay == OverlayKind::RenameSession => {
+                    self.rename_caret = self.rename_caret.saturating_sub(1);
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::ArrowRight) if self.overlay == OverlayKind::RenameSession => {
+                    let len = self.rename_draft.chars().count();
+                    if self.rename_caret < len {
+                        self.rename_caret += 1;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Home) if self.overlay == OverlayKind::RenameSession => {
+                    self.rename_caret = 0;
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::End) if self.overlay == OverlayKind::RenameSession => {
+                    self.rename_caret = self.rename_draft.chars().count();
+                    self.dirty = true;
+                    return;
+                }
+                // Space arrives as a NAMED key on most platforms, not as text,
+                // so the text-insertion arm below never sees it. Without this the
+                // rename field silently dropped every space.
+                Some(NamedKey::Space) if self.overlay == OverlayKind::RenameSession => {
+                    let mut chars: Vec<char> = self.rename_draft.chars().collect();
+                    let idx = self.rename_caret.min(chars.len());
+                    chars.insert(idx, ' ');
+                    self.rename_draft = chars.into_iter().collect();
+                    self.rename_caret += 1;
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Tab) if self.overlay == OverlayKind::RenameSession => {
+                    // One field: Tab moves between the field and the two buttons,
+                    // and there is nothing to cycle. Pressing Enter is the commit.
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Enter) if self.overlay == OverlayKind::ModelPicker => {
                     let picked = self
                     .flat_models()
                     .get(self.model_picker_idx)
@@ -2493,6 +2630,21 @@ impl WorkspaceApp {
                 }
 
                 _ => {
+                    if self.overlay == OverlayKind::RenameSession && !ctrl {
+                        if let Some(t) = text {
+                            for ch in t.chars() {
+                                if !ch.is_control() {
+                                    let mut chars: Vec<char> = self.rename_draft.chars().collect();
+                                    let idx = self.rename_caret.min(chars.len());
+                                    chars.insert(idx, ch);
+                                    self.rename_draft = chars.into_iter().collect();
+                                    self.rename_caret += 1;
+                                }
+                            }
+                            self.dirty = true;
+                        }
+                        return;
+                    }
                     if self.overlay == OverlayKind::Providers && !ctrl {
                         if let Some(t) = text {
                             let target = match self.provider_edit_field {
@@ -2895,6 +3047,55 @@ impl WorkspaceApp {
                         // from where the conversation actually is.
                         turn_id: self.active_turn_id,
                     });
+                }
+            }
+WsHit::RenameSave => {
+                // Commit the rename. An empty draft is refused here rather than
+                // sent, so the operator hears it immediately instead of as a 400.
+                let draft = self.rename_draft.trim().to_string();
+                let sid = self.rename_session_id.clone();
+                match (sid, draft.is_empty()) {
+                    (Some(id), false) => {
+                        self.send_cmd(WorkspaceCmd::RenameSession { session_id: id, title: draft });
+                        self.overlay = OverlayKind::None;
+                        self.rename_session_id = None;
+                        self.rename_draft.clear();
+                        self.rename_caret = 0;
+                        self.focus = WsFocus::Composer;
+                    }
+                    (Some(_), true) => {
+                        // Nothing typed: leave the dialog open with the draft
+                        // intact. Closing it would lose the operator's place.
+                        self.items.push(TranscriptItem::Notice {
+                            is_error: false,
+                            text: "Type a name first — the conversation keeps its current one.".to_string(),
+                        });
+                    }
+                    (None, _) => {
+                        self.overlay = OverlayKind::None;
+                    }
+                }
+            }
+            WsHit::RenameCancel => {
+                self.overlay = OverlayKind::None;
+                self.rename_session_id = None;
+                self.rename_draft.clear();
+                self.rename_caret = 0;
+                self.focus = WsFocus::Composer;
+            }
+            WsHit::SessionRowRename(idx) => {
+                if let Some(sid) = self.sessions.get(idx).map(|s| s.id.clone()) {
+                    self.rename_session_id = Some(sid);
+                    // Seed the draft with the CURRENT title so the operator edits
+                    // it rather than retyping from scratch.
+                    self.rename_draft = self
+                        .sessions
+                        .get(idx)
+                        .map(|s| s.task.trim().to_string())
+                        .unwrap_or_default();
+                    self.rename_caret = self.rename_draft.chars().count();
+                    self.overlay = OverlayKind::RenameSession;
+                    self.focus = WsFocus::Composer;
                 }
             }
             WsHit::CompactContext => {
@@ -3348,8 +3549,12 @@ impl WorkspaceApp {
             // would need 54px plus gaps, which a 200px-wide sidebar cannot give
             // alongside a timestamp, so FORK is the one that ships here - it is
             // the only one of the three that needs no confirmation and no state.
+            // Two glyphs: rename, then fork. Each 18x18 with an 8px gap, so
+            // the title narrows by 44px in total - which is why a single glyph
+            // shipped first: a 200px-wide sidebar cannot hold three.
             let glyph_w = 18.0;
-            let glyph_x = row_rect.x + row_rect.w - glyph_w - 8.0;
+            let fork_x = row_rect.x + row_rect.w - glyph_w - 8.0;
+            let glyph_x = fork_x - glyph_w - 4.0;
             texts.push(StyledTextDraw {
                 rect: Rect { x: row_rect.x + 24.0, y: row_rect.y + 5.0, w: (glyph_x - 8.0) - (row_rect.x + 24.0), h: 20.0 },
                 text: title,
@@ -3367,7 +3572,7 @@ impl WorkspaceApp {
             self.hits.push((row_rect, WsHit::SessionRow(idx)));
             // The fork glyph, and its hit. Drawn and pushed AFTER the row's own
             // hit, so a click on the glyph resolves to the glyph.
-            let fork_r = Rect { x: glyph_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
+            let fork_r = Rect { x: fork_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
             let fork_hovered = is_hovered(&WsHit::SessionRowFork(idx));
             painter.fill_round_rect_rgba_pub(
                 fork_r,
@@ -3396,6 +3601,33 @@ impl WorkspaceApp {
                 clip: Some(list_clip),
             });
             self.hits.push((fork_r, WsHit::SessionRowFork(idx)));
+            let rename_r = Rect { x: glyph_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
+            let rename_hovered = is_hovered(&WsHit::SessionRowRename(idx));
+            painter.fill_round_rect_rgba_pub(
+                rename_r,
+                4.0,
+                ThemeTokens::rgba(
+                    if rename_hovered { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                    255,
+                ),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: rename_r,
+                // "✎" as text: the Painter has no icon blit.
+                text: "\u{270e}".into(),
+                rgb: self.theme.text_secondary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(list_clip),
+            });
+            self.hits.push((rename_r, WsHit::SessionRowRename(idx)));
             y += row_h;
         }
 
@@ -5702,6 +5934,126 @@ impl WorkspaceApp {
                     }
                 }
             }
+OverlayKind::RenameSession => {
+                // Rename: one field, two buttons.
+                //
+                // Mirrors the provider editor's field exactly (one rounded rect,
+                // one mono StyledTextDraw with caret_chars) rather than inventing a
+                // second text-input pattern, and reuses the modal machinery the
+                // scrim + backdrop-hit + Escape chain already provides.
+                let session_name = self
+                    .rename_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                    .map(|s| if s.task.trim().is_empty() { "New Conversation".to_string() } else { compact_line(&s.task, 22) })
+                    .unwrap_or_else(|| "this conversation".to_string());
+
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 20.0, y: mr.y + 18.0, w: mw - 40.0, h: 22.0 },
+                    text: format!("Rename “{session_name}”"),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                // The field. 44px tall so a caret and a 13.5px line both fit.
+                let field = Rect { x: mr.x + 20.0, y: mr.y + 52.0, w: mw - 40.0, h: 44.0 };
+                // Fill, then stroke. The Painter has no filled-with-border
+                // primitive: `fill_round_rect_rgba_pub`'s last argument is a clip
+                // Rect, which is why passing the border colour there was a type
+                // error rather than a subtle wrong render.
+                painter.fill_round_rect_rgba_pub(
+                    field,
+                    L.radius_md,
+                    ThemeTokens::rgba(self.theme.bg_input, 255),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(field, L.radius_md, self.theme.border_focus, None);
+                let draft = if self.rename_draft.is_empty() {
+                    "(untitled)".to_string()
+                } else {
+                    self.rename_draft.clone()
+                };
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: field.x + 12.0, y: field.y + 14.0, w: field.w - 24.0, h: 20.0 },
+                    text: draft,
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    // `caret_chars` is what makes this a FIELD rather than a label.
+                    caret_chars: Some(self.rename_caret),
+                    font: FontKind::Mono,
+                    size_px: 13.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(field),
+                });
+
+                // Save, then Cancel. Save is the accent, matching SaveProvider.
+                let save_r = Rect { x: mr.x + 20.0, y: mr.y + mh - 56.0, w: 110.0, h: 32.0 };
+                let cancel_r = Rect { x: mr.x + 140.0, y: mr.y + mh - 56.0, w: 90.0, h: 32.0 };
+                let save_hover = is_hovered(&WsHit::RenameSave);
+                let cancel_hover = is_hovered(&WsHit::RenameCancel);
+                painter.fill_round_rect_rgba_pub(
+                    save_r,
+                    L.radius_md,
+                    ThemeTokens::rgba(
+                        if save_hover { self.theme.accent_cyan } else { self.theme.accent_blue },
+                        255,
+                    ),
+                    None,
+                );
+                painter.fill_round_rect_rgba_pub(
+                    cancel_r,
+                    L.radius_md,
+                    ThemeTokens::rgba(
+                        if cancel_hover { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                        255,
+                    ),
+                    None,
+                );
+                texts.push(StyledTextDraw {
+                    rect: save_r,
+                    text: "Save Name".into(),
+                    rgb: self.theme.text_dark,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: cancel_r,
+                    text: "Cancel".into(),
+                    rgb: self.theme.text_secondary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((save_r, WsHit::RenameSave));
+                self.hits.push((cancel_r, WsHit::RenameCancel));
+                // The field itself takes a hit so Escape-adjacent clicks do not
+                // fall through the card to the scrim.
+                self.hits.push((field, WsHit::CloseOverlay));
+            }
             OverlayKind::Skills | OverlayKind::None => {}
         }
     }
@@ -7330,6 +7682,211 @@ mod tests {
             fork.x >= row.x + row.w - 40.0,
             "the glyph must sit in the row's right margin, not over its title"
         );
+    }
+
+    /// The rename dialog seeds its draft from the current title, types at the
+    /// caret, commits on Enter, and clears on Escape.
+    ///
+    /// Seeding matters: an empty field would make the operator retype a name
+    /// they can already see, and Enter on a seeded field is the common path.
+    #[test]
+    fn the_rename_dialog_seeds_types_and_commits() {
+        let mut app = sample_app();
+        app.sessions = vec![SessionInfo {
+            id: "ses_a".into(),
+            task: "audit the prefix".into(),
+            status: "idle".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            model: "m".into(),
+            reasoning_effort: "high".into(),
+        }];
+        app.sidebar_collapsed = false;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        // Click the rename glyph.
+        let rename_r = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowRename(0)))
+            .map(|(r, _)| *r)
+            .expect("the rename glyph must be hit-testable");
+        assert!(app.handle_click(rename_r.x + rename_r.w * 0.5, rename_r.y + rename_r.h * 0.5));
+
+        assert_eq!(app.overlay, OverlayKind::RenameSession, "the glyph opens the dialog");
+        assert_eq!(app.rename_session_id.as_deref(), Some("ses_a"));
+        // Seeded with the current title, caret at its end.
+        assert_eq!(app.rename_draft, "audit the prefix");
+        assert_eq!(app.rename_caret, "audit the prefix".chars().count());
+
+        // Type at the caret: appends.
+        app.handle_key(Some("X"), None);
+        assert_eq!(app.rename_draft, "audit the prefixX");
+        // Backspace removes the character BEFORE the caret.
+        app.handle_key(None, Some(NamedKey::Backspace));
+        assert_eq!(app.rename_draft, "audit the prefix");
+        // Home + type inserts at the front.
+        app.handle_key(None, Some(NamedKey::Home));
+        app.handle_key(Some(">"), None);
+        assert_eq!(app.rename_draft, ">audit the prefix");
+        // ArrowLeft moves the caret, and typing inserts there.
+        app.handle_key(None, Some(NamedKey::ArrowLeft));
+        app.handle_key(Some("!"), None);
+        // Caret was moved to 0 by Home, so "!" inserts at the front.
+        assert_eq!(app.rename_draft, "!>audit the prefix");
+
+        // Enter commits, carrying the whole draft.
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::RenameSession { session_id, title }
+                    if session_id == "ses_a" && title == "!>audit the prefix"
+            )),
+            "Enter must dispatch RenameSession with the typed title"
+        );
+        assert_eq!(app.overlay, OverlayKind::None, "a commit closes the dialog");
+        assert!(app.rename_session_id.is_none(), "and clears its state");
+        assert!(app.rename_draft.is_empty());
+    }
+
+    /// Escape closes the dialog AND clears the draft, so a later rename starts
+    /// clean rather than showing text the operator typed and abandoned.
+    #[test]
+    fn escape_closes_the_rename_dialog_and_clears_the_draft() {
+        let mut app = sample_app();
+        app.sessions = vec![SessionInfo {
+            id: "ses_a".into(),
+            task: "audit the prefix".into(),
+            status: "idle".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            model: "m".into(),
+            reasoning_effort: "high".into(),
+        }];
+        app.sidebar_collapsed = false;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let rename_r = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowRename(0)))
+            .map(|(r, _)| *r)
+            .expect("the rename glyph");
+        app.handle_click(rename_r.x + rename_r.w * 0.5, rename_r.y + rename_r.h * 0.5);
+        app.handle_key(Some("abandoned"), None);
+        assert_eq!(app.rename_draft, "audit the prefixabandoned");
+
+        app.handle_key(None, Some(NamedKey::Escape));
+        assert_eq!(app.overlay, OverlayKind::None);
+        assert!(app.rename_session_id.is_none(), "the session binding is cleared");
+        assert!(app.rename_draft.is_empty(), "the draft is cleared, not left stale");
+        assert_eq!(app.rename_caret, 0);
+
+        // Reopening reseeds from the title, not from the abandoned draft.
+        let rename_r = app
+            .hits
+            .iter()
+            .rev()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowRename(0)))
+            .map(|(r, _)| *r)
+            .expect("the rename glyph again");
+        app.handle_click(rename_r.x + rename_r.w * 0.5, rename_r.y + rename_r.h * 0.5);
+        assert_eq!(app.rename_draft, "audit the prefix", "reseeds from the title");
+    }
+
+    /// A letter typed while the rename dialog is open must NOT reach the
+    /// composer behind it, and the composer must keep working once it closes.
+    #[test]
+    fn the_rename_dialog_swallows_keystrokes_meant_for_the_composer() {
+        let mut app = sample_app();
+        app.active_session_id = Some("ses_1".into());
+        app.overlay = OverlayKind::RenameSession;
+        app.rename_session_id = Some("ses_1".into());
+        app.rename_draft = String::new();
+        app.handle_key(Some("a"), None);
+        assert_eq!(app.rename_draft, "a", "the letter reaches the rename field");
+        assert!(app.composer.is_empty(), "and NOT the composer behind the dialog");
+        app.handle_key(None, Some(NamedKey::Space));
+        assert_eq!(app.rename_draft, "a ", "Space goes to the field too");
+        assert_eq!(app.composer, "", "still not the composer");
+
+        app.handle_key(None, Some(NamedKey::Escape));
+        app.handle_key(Some("z"), None);
+        assert_eq!(app.composer, "z", "typing works again with no overlay open");
+    }
+
+    /// Save commits the rename and Cancel discards it.
+    ///
+    /// This is also the proof that the dead-hit check's "unhandled RenameSave"
+    /// report was a FALSE POSITIVE: the arm exists, but at column 0, so a check
+    /// that assumes 12-space indentation misses it. The button works; the check
+    /// was wrong about what it could see.
+    #[test]
+    fn the_save_and_cancel_buttons_commit_and_discard_the_rename() {
+        let mut app = sample_app();
+        app.sessions = vec![SessionInfo {
+            id: "ses_a".into(),
+            task: "audit the prefix".into(),
+            status: "idle".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            model: "m".into(),
+            reasoning_effort: "high".into(),
+        }];
+        app.sidebar_collapsed = false;
+
+        // --- Save ---
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let rename_r = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowRename(0)))
+            .map(|(r, _)| *r)
+            .expect("the rename glyph");
+        app.handle_click(rename_r.x + rename_r.w * 0.5, rename_r.y + rename_r.h * 0.5);
+        app.rename_draft = "new title".into();
+        app.rename_caret = app.rename_draft.chars().count();
+
+        // The dialog is open, so its buttons are painted.
+        app.overlay = OverlayKind::RenameSession;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let save = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::RenameSave))
+            .map(|(r, _)| *r)
+            .expect("the Save button must be hit-testable");
+        assert!(app.handle_click(save.x + save.w * 0.5, save.y + save.h * 0.5));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::RenameSession { session_id, title }
+                    if session_id == "ses_a" && title == "new title"
+            )),
+            "Save must dispatch RenameSession with the typed title"
+        );
+        assert_eq!(app.overlay, OverlayKind::None, "Save closes the dialog");
+        assert!(app.rename_session_id.is_none(), "and clears its state");
+
+        // --- Cancel ---
+        // Clear the queue from the Save half, or the assertion below sees a
+        // command that Cancel did not dispatch.
+        app.pending_cmds.clear();
+        app.overlay = OverlayKind::RenameSession;
+        app.rename_session_id = Some("ses_a".into());
+        app.rename_draft = "typed and abandoned".into();
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let cancel = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::RenameCancel))
+            .map(|(r, _)| *r)
+            .expect("the Cancel button must be hit-testable");
+        app.handle_click(cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5);
+        assert_eq!(app.overlay, OverlayKind::None, "Cancel closes the dialog");
+        assert!(
+            !app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::RenameSession { .. })),
+            "Cancel must dispatch NOTHING - it discards"
+        );
+        assert!(app.rename_draft.is_empty(), "and the draft goes with it");
     }
 
 }

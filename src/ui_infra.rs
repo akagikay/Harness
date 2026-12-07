@@ -457,6 +457,9 @@ pub enum OverlayKind {
     Automations,
     ModelPicker,
     Skills,
+    /// Renaming a conversation: one text field and two buttons. Reuses the
+    /// existing modal machinery (scrim, backdrop click, Escape, key swallow).
+    RenameSession,
 }
 
 /// Typography role used by cross-surface renderers.
