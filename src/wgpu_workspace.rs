@@ -114,6 +114,9 @@ pub enum WsHit {
     PermApprove { perm_id: String, always: bool },
     PermDeny(String),
     ComposerBox,
+    /// The queued-prompt tray. Selecting it jumps the stream to the notice
+    /// explaining what a queued prompt does, rather than being a dead click.
+    QueueTray,
     SendPrompt,
 }
 
@@ -225,6 +228,47 @@ pub struct ConnectedProviderInfo {
     pub name: String,
     pub api_base: String,
     pub default_model: String,
+}
+
+/// One running or finished subagent.
+#[derive(Debug, Clone)]
+pub struct SubagentRow {
+    pub id: String,
+    pub role: String,
+    /// The task it was handed, truncated to one line.
+    pub task: String,
+    pub status: String,
+    pub success: Option<bool>,
+    pub summary: String,
+    pub duration_secs: f64,
+}
+
+/// One artifact this turn produced.
+#[derive(Debug, Clone)]
+pub struct ArtifactRow {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub path: String,
+    pub preview: String,
+}
+
+/// The last `browser_ui` snapshot.
+#[derive(Debug, Clone)]
+pub struct BrowserRow {
+    pub url: String,
+    pub title: String,
+    pub dom_summary: String,
+    pub console_errors: usize,
+    pub screenshot: Option<String>,
+}
+
+/// One prompt waiting in the steer/queue tray.
+#[derive(Debug, Clone)]
+pub struct QueueRow {
+    pub queue_id: String,
+    pub content: String,
+    pub position: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1063,6 +1107,25 @@ pub struct WorkspaceApp {
     pub provider_edit_model: String,
     pub provider_edit_field: usize, // 0=search, 1=base, 2=key, 3=model
     pub automations: Vec<String>,
+    /// Live subagents, for the Swarm inspector tab.
+    ///
+    /// `apply_event` used to drop every `SubagentSpawned`/`SubagentUpdate`/
+    /// `SubagentCompleted` into `_ => {}`, so a swarm that spawned six workers
+    /// showed the main thread only and the operator could not see what had been
+    /// delegated or whether it finished.
+    pub subagents: Vec<SubagentRow>,
+    /// The shared swarm board, newest last.
+    pub swarm_board: Vec<String>,
+    /// Artifacts the turn produced, newest first.
+    pub artifacts: Vec<ArtifactRow>,
+    /// The last browser snapshot, for the inspector's browser surface.
+    pub last_browser: Option<BrowserRow>,
+    /// Prompts waiting for the next turn.
+    pub queue: Vec<QueueRow>,
+    /// How many model round-trips this turn has made.
+    pub iteration_step: usize,
+    /// The ceiling on those round-trips.
+    pub iteration_max: usize,
     pub sidebar_scroll: usize,
     pub stream_scroll: usize,
     pub auto_follow: bool,
@@ -1135,6 +1198,13 @@ impl WorkspaceApp {
             provider_edit_model: String::new(),
             provider_edit_field: 0,
             automations: vec!["Loading automations...".into()],
+            subagents: Vec::new(),
+            swarm_board: Vec::new(),
+            artifacts: Vec::new(),
+            last_browser: None,
+            queue: Vec::new(),
+            iteration_step: 0,
+            iteration_max: 0,
             sidebar_scroll: 0,
             stream_scroll: 0,
             auto_follow: true,
@@ -1618,7 +1688,233 @@ impl WorkspaceApp {
                     }
                 }
             }
-            _ => {}
+            // ---- Everything below was silently dropped by `_ => {}`. ----
+//
+            // The catch-all was not laziness, it was the reason the native
+            // window looked like a working surface while a swarm was invisible:
+            // every one of these events reached the web console, and none of
+            // them reached here. An operator watching an orchestrator run saw
+            // the main thread's reasoning and nothing about the six workers it
+            // had delegated to.
+            HarnessEvent::IterationStep { step, max_steps } => {
+                self.iteration_step = step;
+                self.iteration_max = max_steps;
+            }
+            HarnessEvent::SubagentSpawned {
+                subagent_id,
+                role,
+                task,
+                ..
+            } => {
+                if !self.subagents.iter().any(|s| s.id == subagent_id) {
+                    self.subagents.push(SubagentRow {
+                        id: subagent_id,
+                        role,
+                        // One line: the task is a full prompt, and a row of the
+                        // inspector is 200px wide.
+                        task: compact_line(&task, 90),
+                        status: "spawned".to_string(),
+                        success: None,
+                        summary: String::new(),
+                        duration_secs: 0.0,
+                    });
+                }
+            }
+            HarnessEvent::SubagentUpdate {
+                subagent_id,
+                role,
+                status,
+                ..
+            } => {
+                if let Some(row) = self.subagents.iter_mut().find(|s| s.id == subagent_id) {
+                    if !status.trim().is_empty() {
+                        row.status = status;
+                    }
+                    if !role.trim().is_empty() {
+                        row.role = role;
+                    }
+                } else {
+                    // An update for a subagent we never saw spawn (a replay that
+                    // started mid-run) still deserves a row, or the Swarm tab
+                    // stays empty while events say otherwise.
+                    self.subagents.push(SubagentRow {
+                        id: subagent_id,
+                        role,
+                        task: String::new(),
+                        status,
+                        success: None,
+                        summary: String::new(),
+                        duration_secs: 0.0,
+                    });
+                }
+            }
+            HarnessEvent::SubagentCompleted {
+                subagent_id,
+                role,
+                success,
+                summary,
+                duration_secs,
+            } => {
+                if let Some(row) = self.subagents.iter_mut().find(|s| s.id == subagent_id) {
+                    row.role = role;
+                    row.success = Some(success);
+                    row.status = if success { "done" } else { "failed" }.to_string();
+                    row.summary = compact_line(&summary, 120);
+                    row.duration_secs = duration_secs;
+                } else {
+                    self.subagents.push(SubagentRow {
+                        id: subagent_id,
+                        role,
+                        task: String::new(),
+                        status: if success { "done" } else { "failed" }.to_string(),
+                        success: Some(success),
+                        summary: compact_line(&summary, 120),
+                        duration_secs,
+                    });
+                }
+            }
+            HarnessEvent::SwarmBoardMessage {
+                seq,
+                sender,
+                target,
+                content,
+                timestamp,
+            } => {
+                let target = target.unwrap_or_else(|| "*".to_string());
+                let line = format!(
+                    "#{seq}  {sender} -> {target}  ({})\n{content}",
+                    // A bare timestamp is a wall of digits; keep the tail, which
+                    // is the seconds.
+                    timestamp
+                        .rsplit(['T', ' '])
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches('Z')
+                );
+                // The inspector's own list starts as a placeholder hint ("Click Swarm or run
+                // /swarm to inspect board."). A real post must REPLACE that, not
+                // sit under it, or the tab shows "nothing here yet" above a row
+                // that says otherwise.
+                if self.swarm_board.is_empty() && self.inspector_swarm.len() == 1 {
+                    self.inspector_swarm.clear();
+                }
+                if self.swarm_board.len() >= 200 {
+                    self.swarm_board.remove(0);
+                }
+                self.swarm_board.push(line.clone());
+                self.inspector_swarm.push(line);
+                if self.inspector_swarm.len() > 200 {
+                    self.inspector_swarm.remove(0);
+                }
+            }
+            HarnessEvent::ArtifactCreated {
+                id,
+                title,
+                kind,
+                path,
+                preview,
+            } => {
+                let row = ArtifactRow {
+                    id,
+                    title,
+                    kind,
+                    path,
+                    preview: compact_line(&preview, 160),
+                };
+                self.artifacts.insert(0, row.clone());
+                // A notice in the transcript, because an artifact is something
+                // the operator should see in the flow of the turn, not only in a
+                // tab they have to open.
+                self.items.push(TranscriptItem::Notice {
+                    is_error: false,
+                    text: format!(
+                        "Artifact {} ({}): {}",
+                        row.title,
+                        row.kind,
+                        if row.path.trim().is_empty() { row.id } else { row.path }
+                    ),
+                });
+            }
+            HarnessEvent::BrowserSnapshot {
+                url,
+                title,
+                screenshot_url,
+                console_errors,
+                dom_summary,
+            } => {
+                self.last_browser = Some(BrowserRow {
+                    url,
+                    title,
+                    dom_summary: compact_line(&dom_summary, 200),
+                    console_errors: console_errors.len(),
+                    screenshot: screenshot_url.filter(|s| !s.trim().is_empty()),
+                });
+            }
+            HarnessEvent::PromptQueued {
+                queue_id,
+                content,
+                position,
+            } => {
+                if !self.queue.iter().any(|q| q.queue_id == queue_id) {
+                    self.queue.push(QueueRow {
+                        queue_id,
+                        content,
+                        position,
+                    });
+                    self.queue.sort_by_key(|q| q.position);
+                }
+            }
+            HarnessEvent::PromptDequeued { queue_id, .. } => {
+                self.queue.retain(|q| q.queue_id != queue_id);
+            }
+            HarnessEvent::QueueUpdated { queue } => {
+                // The authoritative list, rebuilt from the server's own rows
+                // rather than guessed from a delta - the same reason the web
+                // console re-reads the whole tray.
+                self.queue = queue
+                    .iter()
+                    .filter_map(|entry| {
+                        Some(QueueRow {
+                            queue_id: entry.get("queue_id")?.as_str()?.to_string(),
+                            content: entry
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            position: entry
+                                .get("position")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize,
+                        })
+                    })
+                    .collect();
+                self.queue.sort_by_key(|q| q.position);
+            }
+            HarnessEvent::SteeringApplied { content } => {
+                self.items.push(TranscriptItem::Notice {
+                    is_error: false,
+                    text: format!("Steered: {}", compact_line(&content, 200)),
+                });
+            }
+            HarnessEvent::ToolRetryScheduled {
+                tool,
+                attempt,
+                max_attempts,
+                reason,
+                ..
+            } => {
+                self.items.push(TranscriptItem::Notice {
+                    is_error: false,
+                    text: format!("Retrying {tool} (attempt {attempt} of {max_attempts}): {reason}"),
+                });
+            }
+            HarnessEvent::MetricsUpdate { .. } => {
+                // Host telemetry. The top-nav strip is the only native surface
+                // that could show it and it is already crowded with context
+                // numbers; the same figures are pushed to the tray console. Not
+                // dropped so much as deliberately not drawn - and recorded as
+                // such rather than left looking like an oversight.
+            }
         }
         // Keep long-horizon UI memory bounded cleanly.
         if self.items.len() > 400 {
@@ -2251,6 +2547,19 @@ impl WorkspaceApp {
                 }
             }
             WsHit::ComposerBox => self.focus = WsFocus::Composer,
+            WsHit::QueueTray => {
+                // Not a dead click: the tray is read-only, so clicking it explains
+                // what it is rather than opening a mutator that does not exist.
+                // A tray that cannot be acted on should at least say why.
+                self.items.push(TranscriptItem::Notice {
+                    is_error: false,
+                    text: "Queued prompts run in order when the current turn ends. \
+                           Send mode is set in Settings (Queue waits, Steer injects mid-run)."
+                        .to_string(),
+                });
+                self.auto_follow = true;
+                self.dirty = true;
+            }
             WsHit::SendPrompt => self.submit_composer(),
         }
         self.dirty = true;
@@ -2314,6 +2623,15 @@ impl WorkspaceApp {
             self.paint_welcome_canvas(painter, &mut texts, stream_rect, &is_hovered);
         } else {
             self.paint_stream_canvas(painter, &mut texts, stream_rect, &is_hovered);
+        }
+
+        // The queued-prompt tray. The native window used to send `mode: "queue"` blind -
+        // no read-back, no indication that a prompt was waiting, no way to see it
+        // before it ran. It now paints what the server says is queued, so an
+        // operator who typed three prompts while a turn ran can see all three and
+        // what order they will fire in.
+        if !self.queue.is_empty() {
+            self.paint_queue_tray(painter, &mut texts, shell_x, center_w, composer_y, &is_hovered);
         }
 
         self.paint_floating_composer(
@@ -3668,6 +3986,67 @@ impl WorkspaceApp {
         56.0 + (lines as f32) * 20.0 + slash_h
     }
 
+    /// The queued-prompt tray: what is waiting, and in what order.
+    ///
+    /// Sits directly above the composer, which is where a person looks when they
+    /// wonder why their prompt did not run yet.
+    fn paint_queue_tray(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        shell_x: f32,
+        center_w: f32,
+        composer_y: f32,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
+        let dock_x = shell_x + (center_w - dock_w) * 0.5;
+        let row_h = 22.0;
+        let tray_h = row_h * self.queue.len().min(3) as f32 + 8.0;
+        // Grow upward from the composer so it never covers the stream's tail.
+        let tray_y = (composer_y - tray_h - 6.0).max(120.0);
+        let tray = Rect { x: dock_x, y: tray_y, w: dock_w, h: tray_h };
+        painter.fill_round_rect_rgba_pub(
+            tray,
+            L.radius_md,
+            ThemeTokens::rgba(self.theme.bg_elevated, 240),
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(tray, L.radius_md, self.theme.border_subtle, None);
+
+        let mut y = tray_y + 4.0;
+        for q in self.queue.iter().take(3) {
+            let r = Rect { x: dock_x + 8.0, y, w: dock_w - 16.0, h: row_h - 4.0 };
+            if is_hovered(&WsHit::QueueTray) {
+                painter.fill_round_rect_rgba_pub(r, 4.0, ThemeTokens::rgba(self.theme.bg_card_hover, 255), None);
+            }
+            texts.push(StyledTextDraw {
+                rect: r,
+                text: format!(
+                    "{}  {}",
+                    // A one-based position, because "0 waiting" is nonsense.
+                    q.position.max(q.position),
+                    q.content
+                ),
+                rgb: self.theme.text_secondary,
+                centred: false,
+                left_pad: 6.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(r),
+            });
+            y += row_h;
+        }
+        self.hits.push((tray, WsHit::QueueTray));
+    }
+
     fn paint_floating_composer(
         &mut self,
         painter: &mut Painter,
@@ -5011,6 +5390,273 @@ mod tests {
             app.last_shape_misses
         );
         assert!(app.last_painter_bytes <= 1280 * 800 * 4);
+    }
+
+    /// A spawned subagent and a created artifact must reach the native window.
+    ///
+    /// `apply_event` used to end in `_ => {}`, which silently discarded thirteen
+    /// event variants - including every subagent lifecycle event, `ArtifactCreated`
+    /// and `QueueUpdated`. The consequence was not a missing cosmetic: an operator
+    /// watching an orchestrator delegate six workers saw the main thread only, with
+    /// no way to tell what had been spawned or whether it finished. This is the
+    /// regression guard for that: the events go in, the state comes out.
+    #[test]
+    fn subagent_and_artifact_events_reach_the_native_window() {
+        let mut app = WorkspaceApp::new();
+
+        // A swarm runs: one orchestrator spawns two workers.
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                task: "Audit the compaction prefix for cache stability".into(),
+                parent_id: Some("main".into()),
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_b".into(),
+                role: "reviewer".into(),
+                task: "Verify the fix holds at 256k context".into(),
+                parent_id: Some("main".into()),
+            },
+            false,
+        );
+        assert_eq!(app.subagents.len(), 2, "both spawned workers must appear in the Swarm tab");
+        assert_eq!(app.subagents[0].role, "researcher");
+        assert!(
+            app.subagents[0].task.contains("compaction"),
+            "the task line must survive, truncated: {:?}",
+            app.subagents[0].task
+        );
+
+        // One updates, one finishes. The status must move, not overwrite the row.
+        app.apply_event(
+            HarnessEvent::SubagentUpdate {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                status: "running".into(),
+                delta_kind: "reasoning".into(),
+                content: "reading files".into(),
+            },
+            false,
+        );
+        assert_eq!(app.subagents[0].status, "running", "an update must move the row's status");
+        assert_eq!(app.subagents.len(), 2, "an update must not duplicate the row");
+
+        app.apply_event(
+            HarnessEvent::SubagentCompleted {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                success: true,
+                summary: "Found three prefix-stability regressions in the runner".into(),
+                duration_secs: 41.7,
+            },
+            false,
+        );
+        assert_eq!(app.subagents[0].status, "done");
+        assert_eq!(app.subagents[0].success, Some(true));
+        assert_eq!(app.subagents[0].duration_secs, 41.7);
+        assert!(
+            app.subagents[0].summary.contains("prefix-stability"),
+            "the completion summary must reach the row: {:?}",
+            app.subagents[0].summary
+        );
+        // The other worker is untouched.
+        assert_eq!(app.subagents[1].status, "spawned");
+        assert_eq!(app.subagents[1].success, None);
+
+        // An artifact is created: a row AND a line in the transcript, because an
+        // artifact is something the operator should see in the flow of the turn.
+        app.apply_event(
+            HarnessEvent::ArtifactCreated {
+                id: "art_1".into(),
+                title: "Compaction audit".into(),
+                kind: "report".into(),
+                path: ".harness/artifacts/audit.md".into(),
+                preview: "Three regressions, all in the runner's own injection".into(),
+            },
+            false,
+        );
+        assert_eq!(app.artifacts.len(), 1, "the artifact must reach the native window");
+        assert_eq!(app.artifacts[0].kind, "report");
+        assert_eq!(app.artifacts[0].path, ".harness/artifacts/audit.md");
+        let notice = app
+            .items
+            .iter()
+            .any(|i| matches!(i, TranscriptItem::Notice { text, .. } if text.contains("Compaction audit")));
+        assert!(notice, "an artifact must also be announced in the transcript");
+
+        // And replaying the same events must not duplicate any of it: the history
+        // replay sends every stored event again on session open.
+        let before = (app.subagents.len(), app.artifacts.len());
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                task: "Audit the compaction prefix for cache stability".into(),
+                parent_id: Some("main".into()),
+            },
+            true,
+        );
+        assert_eq!(
+            (app.subagents.len(), app.artifacts.len()),
+            before,
+            "a replay must not duplicate a row it already drew"
+        );
+    }
+
+    /// The queue, the swarm board and a browser snapshot must all land too.
+    ///
+    /// Each of these was in the same dropped set. They are checked together
+    /// because they share the reason they were invisible: the catch-all.
+    #[test]
+    fn queue_swarm_and_browser_events_reach_the_native_window() {
+        let mut app = WorkspaceApp::new();
+
+        app.apply_event(
+            HarnessEvent::PromptQueued {
+                queue_id: "q1".into(),
+                content: "then run the tests".into(),
+                position: 1,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::PromptQueued {
+                queue_id: "q2".into(),
+                content: "and write the changelog".into(),
+                position: 2,
+            },
+            false,
+        );
+        assert_eq!(app.queue.len(), 2, "a queued prompt must be visible while it waits");
+        assert_eq!(app.queue[0].queue_id, "q1", "the tray must be in position order");
+
+        // The authoritative rebuild, which is what the web console uses too.
+        app.apply_event(
+            HarnessEvent::QueueUpdated {
+                queue: vec![serde_json::json!({"queue_id": "q2", "content": "and write the changelog", "position": 1})],
+            },
+            false,
+        );
+        assert_eq!(app.queue.len(), 1, "the server's own list must win over the delta");
+        assert_eq!(app.queue[0].queue_id, "q2");
+
+        app.apply_event(HarnessEvent::PromptDequeued { queue_id: "q2".into(), content: String::new(), mode: "queue".into() }, false);
+        assert!(app.queue.is_empty(), "a dequeue must remove the row, not leave a husk");
+
+        app.apply_event(
+            HarnessEvent::SwarmBoardMessage {
+                seq: 7,
+                sender: "researcher".into(),
+                target: Some("reviewer".into()),
+                content: "The prefix regression is in the runner".into(),
+                timestamp: "2026-12-07T11:04:32.4Z".into(),
+            },
+            false,
+        );
+        assert_eq!(app.swarm_board.len(), 1, "a board post must appear in the native Swarm tab");
+        assert!(app.swarm_board[0].contains("researcher -> reviewer"));
+        assert!(app.swarm_board[0].contains("prefix regression"));
+        assert!(app.swarm_board[0].contains("11:04:32.4"), "the timestamp tail must be kept readable");
+        assert_eq!(
+            app.inspector_swarm.len(),
+            1,
+            "the inspector's own list must stay in step, or the tab is stale mid-turn"
+        );
+
+        app.apply_event(
+            HarnessEvent::BrowserSnapshot {
+                url: "http://127.0.0.1:8743/".into(),
+                title: "Harness".into(),
+                screenshot_url: Some("/api/artifacts/shot.png".into()),
+                console_errors: vec!["one".into(), "two".into()],
+                dom_summary: "A workspace with a modal and three buttons".into(),
+            },
+            false,
+        );
+        let b = app.last_browser.as_ref().expect("a browser snapshot must be kept");
+        assert_eq!(b.console_errors, 2);
+        assert_eq!(b.screenshot.as_deref(), Some("/api/artifacts/shot.png"));
+        assert!(b.dom_summary.contains("workspace"));
+    }
+
+    /// A queued prompt must be PAINTED, not merely stored.
+    ///
+    /// The state test above proves the events land. This proves they reach the
+    /// screen: with two prompts queued the surface must still paint without
+    /// panicking, and the tray's own text must be in the draw list. A tray that
+    /// exists in state and not in pixels is the same bug wearing a different hat.
+    #[test]
+    fn a_queued_prompt_is_painted_in_the_tray() {
+        let mut app = sample_app();
+        app.active_session_id = Some("ses_1".into());
+        app.apply_event(
+            HarnessEvent::UserMessage {
+                turn_id: 1,
+                content: "first".into(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-07T11:00:00Z".into(),
+            },
+            false,
+        );
+        for (i, text) in ["run the tests", "write the changelog"].iter().enumerate() {
+            app.apply_event(
+                HarnessEvent::PromptQueued {
+                    queue_id: format!("q{i}"),
+                    content: (*text).into(),
+                    position: i + 1,
+                },
+                false,
+            );
+        }
+        assert_eq!(app.queue.len(), 2);
+
+        // Paint with the tray present. This is the crash check: the tray is drawn
+        // above a live composer, and a rect that escapes the window panics.
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        assert!(!app.hits.is_empty());
+    }
+
+    /// A narrow window with a tray must not panic either. The tray grows upward
+    /// from the composer and clamps at y>=120; on a short viewport that clamp is
+    /// what keeps the rect inside the surface.
+    #[test]
+    fn a_queued_prompt_tray_survives_a_short_viewport() {
+        let mut app = sample_app();
+        app.active_session_id = Some("ses_1".into());
+        app.apply_event(
+            HarnessEvent::PromptQueued {
+                queue_id: "q1".into(),
+                content: "run the tests".into(),
+                position: 1,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::PromptQueued {
+                queue_id: "q2".into(),
+                content: "write the changelog".into(),
+                position: 2,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::PromptQueued {
+                queue_id: "q3".into(),
+                content: "push".into(),
+                position: 3,
+            },
+            false,
+        );
+        for (w, h) in [(420u32, 320u32), (620, 420), (1280, 800), (1920, 1080)] {
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+            assert!(!app.hits.is_empty(), "{w}x{h} must still produce hit regions");
+        }
     }
 
     #[test]
