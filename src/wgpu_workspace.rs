@@ -2303,9 +2303,10 @@ impl WorkspaceApp {
                                     3 => self.provider_edit_model.push_str(clean.trim()),
                                     _ => self.provider_search.push_str(clean.trim()),
                                 },
-                                _ => {
-                                    self.insert_str(&clip);
-                                }
+                                // Deliberately NOT pasting into the composer: this runs before the
+                                // overlay block, so it would paste behind any open modal.
+                                // Only a field an overlay actually owns takes a paste.
+                                _ => {}
                             }
                         }
                         self.dirty = true;
@@ -2369,7 +2370,7 @@ impl WorkspaceApp {
                 }
                 Some(NamedKey::Tab) if self.overlay == OverlayKind::Providers => {
                     if self.provider_selected_idx.is_some() || !self.provider_edit_id.is_empty() {
-                        self.provider_edit_field = (self.provider_edit_field % 3) + 1;
+                        self.provider_edit_field = (self.provider_edit_field + 1) % 4;
                     }
                     self.dirty = true;
                     return;
@@ -2394,6 +2395,44 @@ impl WorkspaceApp {
                     self.dirty = true;
                     return;
                 }
+                    // The picker's keys are handled INSIDE the overlay block. `_ =>` below would
+                    // otherwise swallow them: an overlay's keys must be matched before
+                    // the generic text-insertion arm, or the picker is dead on the
+                    // keyboard while looking wired up.
+                    Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::ModelPicker => {
+                    let n = self.flat_models().len();
+                    if n > 0 {
+                    self.model_picker_idx = self.model_picker_idx.saturating_sub(1);
+                    if self.model_picker_idx < self.model_picker_scroll {
+                    self.model_picker_scroll = self.model_picker_idx;
+                    }
+                    self.dirty = true;
+                    }
+                    return;
+                    }
+                    Some(NamedKey::ArrowDown) if self.overlay == OverlayKind::ModelPicker => {
+                    let n = self.flat_models().len();
+                    if n > 0 {
+                    self.model_picker_idx = (self.model_picker_idx + 1).min(n - 1);
+                    if self.model_picker_idx >= self.model_picker_scroll + 8 {
+                    self.model_picker_scroll = self.model_picker_idx.saturating_sub(7);
+                    }
+                    self.dirty = true;
+                    }
+                    return;
+                    }
+                    Some(NamedKey::Enter) if self.overlay == OverlayKind::ModelPicker => {
+                    let picked = self
+                    .flat_models()
+                    .get(self.model_picker_idx)
+                    .map(|m| m.id.clone());
+                    if let Some(model) = picked {
+                        self.overlay = OverlayKind::None;
+                        self.send_cmd(WorkspaceCmd::SetModel(model));
+                    }
+                    return;
+                }
+
                 _ => {
                     if self.overlay == OverlayKind::Providers && !ctrl {
                         if let Some(t) = text {
@@ -2423,6 +2462,13 @@ impl WorkspaceApp {
                         }
                         return;
                     }
+
+                    // An overlay is open and no arm above consumed this key. It is
+                    // a MODAL: nothing reaches the composer from behind it.
+                    // Settings, Automations, ModelPicker and Skills own no text
+                    // field, so the correct handling of a keystroke for them is to
+                    // ignore it. This line closes the fall-through.
+                    return;
                 }
             }
         }
@@ -2438,42 +2484,6 @@ impl WorkspaceApp {
                     (WsFocus::Sidebar, true) => WsFocus::Composer,
                     _ => WsFocus::Composer,
                 };
-            }
-            // The picker's keys are handled INSIDE the overlay block. `_ =>` below would
-                // otherwise swallow them: an overlay's keys must be matched before
-                // the generic text-insertion arm, or the picker is dead on the
-                // keyboard while looking wired up.
-                Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::ModelPicker => {
-                    let n = self.flat_models().len();
-                    if n > 0 {
-                        self.model_picker_idx = self.model_picker_idx.saturating_sub(1);
-                        if self.model_picker_idx < self.model_picker_scroll {
-                            self.model_picker_scroll = self.model_picker_idx;
-                        }
-                        self.dirty = true;
-                    }
-                    return;
-                }
-                Some(NamedKey::ArrowDown) if self.overlay == OverlayKind::ModelPicker => {
-                    let n = self.flat_models().len();
-                    if n > 0 {
-                        self.model_picker_idx = (self.model_picker_idx + 1).min(n - 1);
-                        if self.model_picker_idx >= self.model_picker_scroll + 8 {
-                            self.model_picker_scroll = self.model_picker_idx.saturating_sub(7);
-                        }
-                        self.dirty = true;
-                    }
-                    return;
-                }
-                Some(NamedKey::Enter) if self.overlay == OverlayKind::ModelPicker => {
-                let picked = self
-                    .flat_models()
-                    .get(self.model_picker_idx)
-                    .map(|m| m.id.clone());
-                if let Some(model) = picked {
-                    self.overlay = OverlayKind::None;
-                    self.send_cmd(WorkspaceCmd::SetModel(model));
-                }
             }
             Some(NamedKey::Enter) => {
                 if self.focus == WsFocus::Composer {
@@ -6910,6 +6920,121 @@ mod tests {
             let handled = app.handle_click(20.0, 20.0);
             assert!(handled, "a click on the scrim must be reported as handled");
         }
+    }
+
+    /// A modal must swallow keystrokes that belong to the hidden composer.
+    ///
+    /// The overlay block in `handle_key` only `return`ed for Providers and
+    /// CommandPalette, so Settings, Automations, ModelPicker and Skills fell
+    /// through its catch-all into the main match — where an ordinary character
+    /// typed into the composer, Backspace deleted from it, and Enter SUBMITTED A
+    /// TURN from behind the modal. Nothing caught it because every existing test
+    /// ran with `overlay == None`.
+    ///
+    /// The loop makes the property modal-generic, so a per-overlay special case
+    /// cannot pass. The final `"user textz"` assertion is load-bearing: an
+    /// unconditional `return` at the top of `handle_key` would also fix the leak
+    /// and would break that, so it pins the constraint the fix must keep.
+    #[test]
+    fn a_modal_swallows_keystrokes_that_belong_to_the_hidden_composer() {
+        for kind in [
+            OverlayKind::Settings,
+            OverlayKind::Automations,
+            OverlayKind::ModelPicker,
+            OverlayKind::Skills,
+        ] {
+            let mut app = sample_app();
+            app.active_session_id = Some("ses_1".into());
+            app.overlay = kind;
+            app.composer = String::new();
+            app.caret = 0;
+            // The state before Escape resets it, which is what made the leak real.
+            app.focus = WsFocus::Composer;
+
+            app.handle_key(Some("a"), None);
+            assert!(app.composer.is_empty(), "with {kind:?} open, 'a' leaked into the composer: {:?}", app.composer);
+
+            app.handle_key(None, Some(NamedKey::Space));
+            assert_eq!(app.composer, "", "with {kind:?} open, Space leaked into the composer");
+
+            // Non-empty, because `submit_composer` early-returns on empty and the
+            // Backspace arm is guarded on `caret > 0` — an empty-composer test
+            // would pass trivially on the broken code.
+            app.composer = "user text".into();
+            app.caret = app.composer.chars().count();
+            app.handle_key(None, Some(NamedKey::Backspace));
+            assert_eq!(app.composer, "user text", "with {kind:?} open, Backspace deleted from the composer");
+
+            app.composer = "user text".into();
+            app.handle_key(None, Some(NamedKey::Enter));
+            assert!(
+                !app.pending_cmds.iter().any(|c| matches!(
+                    c, WorkspaceCmd::SendPrompt { content, .. } if content == "user text")),
+                "with {kind:?} open, Enter dispatched SendPrompt from behind the modal"
+            );
+            assert_eq!(app.composer, "user text", "with {kind:?} open, Enter must not consume the composer text");
+
+            app.handle_key(None, Some(NamedKey::Escape));
+            assert_eq!(app.overlay, OverlayKind::None, "Escape must close {kind:?}");
+            app.handle_key(Some("z"), None);
+            assert_eq!(app.composer, "user textz", "typing with no overlay open must still work");
+        }
+    }
+
+    /// The picker must still be keyboard-driven after the fall-through closed.
+    ///
+    /// Its ArrowUp/ArrowDown/Enter arms moved INTO the overlay block to stay
+    /// reachable. A fix that closes the hole without moving them would pass the
+    /// test above and silently dead the picker's keyboard.
+    #[test]
+    fn the_model_picker_is_still_keyboard_driven_after_the_leak_was_closed() {
+        let mut app = WorkspaceApp::new();
+        app.model_catalog = vec![ModelGroup {
+            name: "schizodev".into(),
+            is_active: true,
+            models: vec![
+                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000), reasoning: "none".into() },
+                ModelRow { id: "beta".into(), max_context_tokens: None, reasoning: "none".into() },
+            ],
+        }];
+        app.model = "alpha".into();
+        app.open_model_picker();
+
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.model_picker_idx, 1, "ArrowDown must still move the highlight");
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::SetModel(m) if m == "beta")),
+            "Enter must still dispatch the highlighted model"
+        );
+        assert_eq!(app.overlay, OverlayKind::None, "a successful pick closes the picker");
+
+        // And a letter behind the picker still must not reach the composer.
+        let mut app2 = WorkspaceApp::new();
+        app2.overlay = OverlayKind::ModelPicker;
+        app2.handle_key(Some("q"), None);
+        assert!(app2.composer.is_empty(), "a letter behind the picker must not reach the composer");
+    }
+
+    /// Tab in the provider form must reach the search box it starts from.
+    ///
+    /// `(field % 3) + 1` mapped 0→1→2→3→1, so field 0 was unreachable after the
+    /// first Tab — and it is the only field with a visible caret.
+    #[test]
+    fn tab_in_the_provider_form_reaches_the_search_box_it_starts_from() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Providers;
+        // The guard requires a selected provider, which is correct: Tab cycles
+        // the FORM's fields, and there is no form until something is selected.
+        app.provider_selected_idx = Some(0);
+        app.provider_edit_field = 0;
+        let mut seen = vec![app.provider_edit_field];
+        for _ in 0..6 {
+            app.handle_key(None, Some(NamedKey::Tab));
+            seen.push(app.provider_edit_field);
+        }
+        // 0→1→2→3→0→1→2: search must be revisited, never skipped twice.
+        assert_eq!(seen, vec![0, 1, 2, 3, 0, 1, 2], "Tab must cycle through all four fields and back to search");
     }
 
     #[test]
