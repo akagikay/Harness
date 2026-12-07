@@ -191,6 +191,7 @@ pub enum WorkspaceCmd {
     SendPrompt {
         session_id: String,
         content: String,
+        mode: String,
     },
     StopSession(String),
     ContinueSession(String),
@@ -234,6 +235,7 @@ pub enum WorkspaceUpdate {
         reasoning_effort: String,
         verbosity: String,
         permission_mode: String,
+    send_mode: String,
         sandbox_root: String,
         providers: Vec<ConnectedProviderInfo>,
     },
@@ -499,13 +501,14 @@ async fn run_worker(
             WorkspaceCmd::SendPrompt {
                 session_id,
                 content,
+                mode,
             } => {
                 let url = format!("{base}/api/sessions/{session_id}/message");
                 match client
                     .post(&url)
                     .json(&serde_json::json!({
                         "content": content,
-                        "mode": "queue"
+                        "mode": if mode.is_empty() { "queue".to_string() } else { mode.clone() }
                     }))
                     .send()
                     .await
@@ -770,6 +773,9 @@ async fn fetch_config_and_goal(
                 .and_then(|v| v.as_str())
                 .unwrap_or("safe")
                 .to_string();
+            let send_mode = crate::config::normalize_send_mode(
+                cfg.get("send_mode").and_then(|v| v.as_str()).unwrap_or("queue"),
+            );
             let sandbox_root = cfg
                 .get("sandbox_root")
                 .and_then(|v| v.as_str())
@@ -799,6 +805,7 @@ async fn fetch_config_and_goal(
                 reasoning_effort,
                 verbosity,
                 permission_mode,
+            send_mode,
                 sandbox_root,
                 providers,
             });
@@ -947,6 +954,7 @@ pub struct WorkspaceApp {
     pub model: String,
     pub reasoning_effort: String,
     pub permission_mode: String,
+    pub send_mode: String,
     pub sandbox_label: String,
     pub ctx_tokens: usize,
     pub max_ctx_tokens: usize,
@@ -1017,6 +1025,7 @@ impl WorkspaceApp {
             model: "default".to_string(),
             reasoning_effort: "high".to_string(),
             permission_mode: "safe".to_string(),
+        send_mode: "queue".to_string(),
             sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
             max_ctx_tokens: 128_000,
@@ -1118,6 +1127,7 @@ impl WorkspaceApp {
                     reasoning_effort,
                     verbosity,
                     permission_mode,
+            send_mode,
                     sandbox_root,
                     providers,
                 } => {
@@ -1134,6 +1144,9 @@ impl WorkspaceApp {
                     if !permission_mode.is_empty() {
                         self.permission_mode = permission_mode;
                     }
+                        if !send_mode.is_empty() {
+                            self.send_mode = send_mode;
+                        }
                     if !sandbox_root.is_empty() {
                         self.sandbox_label = std::path::Path::new(&sandbox_root)
                             .file_name()
@@ -1546,6 +1559,7 @@ impl WorkspaceApp {
             self.send_cmd(WorkspaceCmd::SendPrompt {
                 session_id: sid.clone(),
                 content: prompt,
+                mode: self.send_mode.clone(),
             });
         } else {
             self.session_running = true;
