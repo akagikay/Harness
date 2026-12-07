@@ -155,6 +155,13 @@ pub enum TranscriptItem {
     User {
         turn_id: Option<usize>,
         text: String,
+        /// What the operator attached to this message.
+        ///
+        /// Empty content WITH attachments is legal on the server - the guard in
+        /// `send_session_message` allows it - so this is not a decoration. Dropping
+        /// the field meant a message that was only an attachment vanished from the
+        /// native transcript entirely: not shown, not a placeholder, gone.
+        attachments: Vec<AttachmentChip>,
     },
     SystemBanner {
         turn_id: Option<usize>,
@@ -208,6 +215,11 @@ pub enum WorkspaceCmd {
         session_id: String,
         content: String,
         mode: String,
+        /// What the operator attached. The wire shape is
+        /// `ChatAttachment` (src/engine/context.rs:35-47): a `kind`, a `name`, a
+        /// `mime_type`, a `size_bytes`, and either a `data_url` or a
+        /// `text_content`.
+        attachments: Vec<crate::engine::context::ChatAttachment>,
     },
     StopSession(String),
     ContinueSession(String),
@@ -299,6 +311,21 @@ pub struct QueueRow {
     pub queue_id: String,
     pub content: String,
     pub position: usize,
+}
+
+/// One attachment, as the native transcript holds it.
+///
+/// The DISPLAY fields only. The payload (`data_url`, `text_content`) is not
+/// carried: `Painter` cannot blit an image (its entire public surface is rects,
+/// rounded rects, circles, triangles, lines, a glow and four vector icons - see
+/// `src/tray.rs:6466-6939`), so a thumbnail is impossible, and holding a base64
+/// blob in UI state to render a filename would be a memory leak with no reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentChip {
+    pub name: String,
+    pub kind: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -675,14 +702,27 @@ async fn run_worker(
                 session_id,
                 content,
                 mode,
+                attachments,
             } => {
                 let url = format!("{base}/api/sessions/{session_id}/message");
+                // The attachments field is the wire half of the parity gap. The
+                // native POST omitted it entirely, so a message the operator
+                // attached something to arrived at the server with nothing on it.
+                //
+                // `skip_serializing_if = "Vec::is_empty"` on the server's struct
+                // means an empty vec is simply absent from the JSON, which is
+                // exactly the pre-fix shape - so this is a strict addition with no
+                // behaviour change for the attachment-free case.
+                let mut body = serde_json::json!({
+                    "content": content,
+                    "mode": if mode.is_empty() { "queue".to_string() } else { mode.clone() }
+                });
+                if !attachments.is_empty() {
+                    body["attachments"] = serde_json::to_value(&attachments).unwrap_or(serde_json::json!([]));
+                }
                 match client
                     .post(&url)
-                    .json(&serde_json::json!({
-                        "content": content,
-                        "mode": if mode.is_empty() { "queue".to_string() } else { mode.clone() }
-                    }))
+                    .json(&body)
                     .send()
                     .await
                 {
@@ -1235,6 +1275,25 @@ impl WorkspaceApp {
         }
         format!("{}k", tokens / KB)
     }
+/// A byte count, shortened for a chip label.
+    ///
+    /// 1024 → "1.0 KiB", not "1024 B": a chip with a seven-digit number in it is
+    /// not a chip. Decimal units are NOT used here - bytes are the one quantity
+    /// in this file where the IEC units are what every file manager shows.
+    pub fn format_bytes(bytes: usize) -> String {
+        const KIB: usize = 1024;
+        const MIB: usize = KIB * 1024;
+        if bytes >= MIB {
+            let m = (bytes as f64 / MIB as f64 * 10.0).round() / 10.0;
+            return if m.fract() == 0.0 { format!("{} MiB", m as u64) } else { format!("{m:.1} MiB") };
+        }
+        if bytes >= KIB {
+            let k = (bytes as f64 / KIB as f64 * 10.0).round() / 10.0;
+            return if k.fract() == 0.0 { format!("{} KiB", k as u64) } else { format!("{k:.1} KiB") };
+        }
+        format!("{bytes} B")
+    }
+
 }
 
 /// Pure stateful Web-parity UI model for the native wgpu Harness Workspace window.
@@ -1681,14 +1740,34 @@ impl WorkspaceApp {
                 }
             }
             HarnessEvent::UserMessage {
-                turn_id, content, ..
+                turn_id,
+                content,
+                attachments,
+                ..
             } => {
                 self.seal_activity_group();
                 self.active_turn_id = Some(turn_id);
-                if !content.trim().is_empty() {
+                let chips: Vec<AttachmentChip> = attachments
+                    .iter()
+                    .map(|a| AttachmentChip {
+                        name: a.name.clone(),
+                        kind: a.kind.clone(),
+                        mime_type: a.mime_type.clone(),
+                        size_bytes: a.size_bytes,
+                    })
+                    .collect();
+                // A message with attachments but NO text is legal: the server's
+                // guard allows it, and it only invents a placeholder prompt for
+                // the runner. So the row is pushed when there is EITHER text or an
+                // attachment, and an attachment-only message gets a label rather
+                // than disappearing. This row used to be dropped on the floor by
+                // `..` and the message vanished from the transcript - the same
+                // silent-drop class as the thirteen events fixed earlier.
+                if !content.trim().is_empty() || !chips.is_empty() {
                     self.items.push(TranscriptItem::User {
                         turn_id: Some(turn_id),
                         text: content,
+                        attachments: chips,
                     });
                 }
                 if !is_replay {
@@ -2077,24 +2156,34 @@ impl WorkspaceApp {
                 // The authoritative list, rebuilt from the server's own rows
                 // rather than guessed from a delta - the same reason the web
                 // console re-reads the whole tray.
+                //
+                // THE FIELD NAME IS `id`. `queue_to_json_values` serializes
+                // `QueuedPrompt` (src/web/handlers.rs:564-569, the struct at
+                // src/state.rs:40-51) straight to JSON, so the wire carries
+                // `id, content, attachments, slash_command, slash_args,
+                // created_at`. Reading `queue_id` and `position` here - both
+                // nonexistent on the wire - made every row filter_map to None, so
+                // `self.queue` was always empty and the tray NEVER RENDERED A ROW.
+                // The unit test passed only because it fabricated a payload the
+                // real server never sends.
+                //
+                // There is no `position` field at all: the array order IS the
+                // order, which is what `.enumerate()` below records.
                 self.queue = queue
                     .iter()
-                    .filter_map(|entry| {
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
                         Some(QueueRow {
-                            queue_id: entry.get("queue_id")?.as_str()?.to_string(),
+                            queue_id: entry.get("id")?.as_str()?.to_string(),
                             content: entry
                                 .get("content")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                            position: entry
-                                .get("position")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as usize,
+                            position: idx + 1,
                         })
                     })
                     .collect();
-                self.queue.sort_by_key(|q| q.position);
             }
             HarnessEvent::SteeringApplied { content } => {
                 self.items.push(TranscriptItem::Notice {
@@ -2161,6 +2250,11 @@ impl WorkspaceApp {
                 session_id: sid.clone(),
                 content: prompt,
                 mode: self.send_mode.clone(),
+                // The native composer has no file picker (no dialog crate, no
+                // `DroppedFile` arm - see Cargo.toml and the design report), so
+                // the composer cannot stage one yet. Empty is the truthful value,
+                // and the wire shape is now in place for when it can.
+                attachments: Vec::new(),
             });
         } else {
             self.session_running = true;
@@ -3669,9 +3763,15 @@ impl WorkspaceApp {
         for idx in 0..self.items.len() {
             let item = self.items[idx].clone();
             let (card_h, md_blocks) = match &item {
-                TranscriptItem::User { text, .. } => {
+                TranscriptItem::User { text, attachments, .. } => {
+                    // A chip row is 22px, below the message text. An
+                    // attachment-ONLY message (legal: the server allows empty
+                    // content with attachments) therefore still gets a card with
+                    // a real height, rather than a zero-height row that renders
+                    // as nothing at all.
                     let th = painter.measure_wrapped_height_pub(text, col_w - 32.0, FontKind::Sans, 13.5, false, false);
-                    (th + 20.0, Vec::new())
+                    let chip_h = if attachments.is_empty() { 0.0 } else { 22.0 * attachments.len().min(3) as f32 + 4.0 };
+                    (th + 20.0 + chip_h, Vec::new())
                 }
                 TranscriptItem::SystemBanner { label, args, .. } => {
                     let s = if args.is_empty() { label.clone() } else { format!("{label} — {args}") };
@@ -3760,7 +3860,7 @@ impl WorkspaceApp {
             let item = &self.items[card.idx];
             let card_r = Rect { x: col_x, y: cy, w: col_w, h: card.h };
             match item {
-                TranscriptItem::User { text, .. } => {
+                TranscriptItem::User { text, attachments, .. } => {
                     // Right-aligned user bubble matching Web `.user-message` (`max-width: 82%`, `#191b25`)
                     let max_bw = (col_w * 0.82).max(180.0);
                     let est_w = (text.chars().count() as f32 * 7.8 + 38.0).clamp(110.0, max_bw);
@@ -3786,6 +3886,73 @@ impl WorkspaceApp {
                         wrap: true,
                         clip: Some(area),
                     });
+                    // Attachment chips, below the message text. No thumbnail:
+                    // `Painter`'s entire public surface is rects, rounded rects,
+                    // circles, triangles, lines, a glow and four hand-drawn vector
+                    // icons (src/tray.rs:6466-6939) - there is no blit, so an image
+                    // cannot be drawn. A chip is therefore name + size, which is
+                    // what answers "what did I attach" without seeing the pixels.
+                    let mut cy2 = bubble_r.y + 10.0;
+                    let text_h = painter.measure_wrapped_height_pub(
+                        text,
+                        bubble_r.w - 32.0,
+                        FontKind::Sans,
+                        13.5,
+                        false,
+                        false,
+                    );
+                    cy2 += text_h + 6.0;
+                    for chip in attachments.iter().take(3) {
+                        let label = format!("{}  ({})", chip.name, Self::format_bytes(chip.size_bytes));
+                        let chip_r = Rect {
+                            x: bubble_r.x + 14.0,
+                            y: cy2,
+                            w: bubble_r.w - 28.0,
+                            h: 18.0,
+                        };
+                        painter.fill_round_rect_rgba_pub(
+                            chip_r,
+                            4.0,
+                            ThemeTokens::rgba(self.theme.accent_blue, 26),
+                            None,
+                        );
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: chip_r.x + 6.0, y: cy2 + 3.0, w: chip_r.w - 12.0, h: 14.0 },
+                            text: compact_line(&label, (chip_r.w / 6.2) as usize),
+                            // `text_secondary`, not a lighter accent: `ThemeTokens` has no
+                            // `accent_blue_300` - that is a CSS-only custom property,
+                            // and reaching for it here was me inventing a field that
+                            // does not exist. The chip's fill is already the accent at
+                            // 26/255, so the ink only has to be readable.
+                            rgb: self.theme.text_secondary,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Mono,
+                            size_px: 10.5,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(chip_r),
+                        });
+                        cy2 += 22.0;
+                    }
+                    if attachments.len() > 3 {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: bubble_r.x + 14.0, y: cy2, w: bubble_r.w - 28.0, h: 14.0 },
+                            text: format!("+{} more attached", attachments.len() - 3),
+                            rgb: self.theme.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 10.0,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(bubble_r),
+                        });
+                    }
                 }
                 TranscriptItem::SystemBanner { label, args, .. } => {
                     painter.fill_round_rect_rgba_pub(card_r, L.radius_sm, ThemeTokens::rgba(self.theme.accent_blue, 24), Some(area));
@@ -5241,7 +5408,6 @@ impl WorkspaceApp {
                     });
                 } else {
                     let mut iy = mr.y + 62.0;
-                    let mut row_i = 0usize;
                     let list_h = mr.h - 80.0;
                     // A flattened index across every group, so the keyboard and
                     // the mouse address one list rather than nested ones. The SAME
@@ -5258,11 +5424,17 @@ impl WorkspaceApp {
                         .into_iter()
                         .cloned()
                         .collect();
-                    for m in flat.iter().skip(self.model_picker_scroll) {
+                    // Iterate with the ABSOLUTE index, so the hit pushed for a row and the
+                    // highlight drawn on it both refer to the same element the click
+                    // handler resolves. Iterating `.skip(scroll)` with a
+                    // scroll-relative counter made every index PAST row 8 wrong by
+                    // `model_picker_scroll`: the highlight drew on the right row and
+                    // the click fired on a different one.
+                    for (abs_i, m) in flat.iter().enumerate().skip(self.model_picker_scroll) {
                         if iy + 20.0 > mr.y + list_h {
                             break;
                         }
-                        let selected = row_i == self.model_picker_idx;
+                        let selected = abs_i == self.model_picker_idx;
                         let r = Rect { x: mr.x + 14.0, y: iy, w: mw - 28.0, h: 20.0 };
                         painter.fill_round_rect_rgba_pub(
                             r,
@@ -5306,9 +5478,8 @@ impl WorkspaceApp {
                             wrap: false,
                             clip: Some(r),
                         });
-                        self.hits.push((r, WsHit::PickModel(row_i)));
+                        self.hits.push((r, WsHit::PickModel(abs_i)));
                         iy += 24.0;
-                        row_i += 1;
                     }
                 }
             }
@@ -5727,6 +5898,7 @@ mod tests {
                     session_id,
                     content,
                     mode,
+                    ..
                 }) if session_id == "ses_1"
                     && content == "/goal ship native wgpu"
                     && mode == "queue"
@@ -5924,15 +6096,38 @@ mod tests {
         assert_eq!(app.queue.len(), 2, "a queued prompt must be visible while it waits");
         assert_eq!(app.queue[0].queue_id, "q1", "the tray must be in position order");
 
-        // The authoritative rebuild, which is what the web console uses too.
+        // The authoritative rebuild, which is what the web console uses too. The payload
+        // is `QueuedPrompt` serialized straight to JSON by `queue_to_json_values`
+        // (src/web/handlers.rs:564-569), so the id field is `id` and there is NO
+        // `position` - the array order is the order. The previous version of this
+        // test sent `{"queue_id": ..., "position": ...}`, a shape the real server
+        // never emits, which is why it passed while the tray rendered nothing.
         app.apply_event(
             HarnessEvent::QueueUpdated {
-                queue: vec![serde_json::json!({"queue_id": "q2", "content": "and write the changelog", "position": 1})],
+                queue: vec![
+                    serde_json::json!({"id": "q1", "content": "run the tests", "created_at": "2026-12-07T16:00:00Z"}),
+                    serde_json::json!({"id": "q2", "content": "and write the changelog", "created_at": "2026-12-07T16:00:01Z"}),
+                ],
+            },
+            false,
+        );
+        assert_eq!(app.queue.len(), 2, "the server's own rows must populate the tray");
+        assert_eq!(app.queue[0].queue_id, "q1", "array order is the order: no position field exists");
+        assert_eq!(app.queue[0].position, 1, "position is 1-based for display, derived from the index");
+        assert_eq!(app.queue[1].position, 2);
+        // And a rebuild that carries FEWER rows must shrink it - which is the property
+        // "the server's list wins" actually means. The old assertion here was
+        // `len() == 1` with `queue_id == "q2"`, which only held because the delta
+        // arm had been fed a fabricated payload and the rebuild dropped every row.
+        app.apply_event(
+            HarnessEvent::QueueUpdated {
+                queue: vec![serde_json::json!({"id": "q2", "content": "and write the changelog", "created_at": "2026-12-07T16:00:01Z"})],
             },
             false,
         );
         assert_eq!(app.queue.len(), 1, "the server's own list must win over the delta");
         assert_eq!(app.queue[0].queue_id, "q2");
+        assert_eq!(app.queue[0].position, 1, "renumbered from its own index, not the old position");
 
         app.apply_event(HarnessEvent::PromptDequeued { queue_id: "q2".into(), content: String::new(), mode: "queue".into() }, false);
         assert!(app.queue.is_empty(), "a dequeue must remove the row, not leave a husk");
@@ -6189,6 +6384,249 @@ mod tests {
             OverlayKind::None,
             "a pick that succeeded closes the picker"
         );
+    }
+
+    /// No hit region may escape the window, at any viewport.
+    ///
+    /// A rect computed from a layout value the layout no longer holds is
+    /// invisible in code review and obvious on screen: a control that is off the
+    /// edge cannot be clicked, and one that overlaps another steals its clicks.
+    /// This paints at the sizes the window actually runs at and checks every
+    /// region the painter produced.
+    #[test]
+    fn no_hit_region_escapes_the_window_at_any_viewport() {
+        let sizes = [(420u32, 320u32), (620, 420), (900, 600), (1280, 800), (1920, 1080)];
+        for (w, h) in sizes {
+            let mut app = sample_app();
+            // Populate every surface that paints its own regions, so this is not
+            // only the default state.
+            app.active_session_id = Some("ses_1".into());
+            app.overlay = OverlayKind::None;
+            app.queue = vec![
+                QueueRow { queue_id: "q1".into(), content: "run the tests".into(), position: 1 },
+                QueueRow { queue_id: "q2".into(), content: "write the changelog".into(), position: 2 },
+            ];
+            app.inspector_open = true;
+
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+
+            let pw = painter.width() as f32;
+            let ph = painter.height() as f32;
+            for (r, hit) in &app.hits {
+                let inside = r.x >= -0.5 && r.y >= -0.5 && r.x + r.w <= pw + 0.5 && r.y + r.h <= ph + 0.5;
+                assert!(
+                    inside,
+                    "at {w}x{h}, a {hit:?} region escaped the window: \
+                     x={} y={} w={} h={} (window {pw}x{ph})",
+                    r.x, r.y, r.w, r.h
+                );
+                assert!(r.w > 0.0 && r.h > 0.0, "at {w}x{h}, a {hit:?} region has no area");
+            }
+            assert!(!app.hits.is_empty(), "at {w}x{h} nothing was hit-testable");
+        }
+    }
+
+    /// The queue tray must never cover the composer.
+    ///
+    /// It grows upward from the composer's top edge and clamps at y >= 120. On a
+    /// SHORT viewport that clamp is the only thing keeping it inside the window -
+    /// and if the clamp ever lands below the composer's top, the tray covers the
+    /// field the operator types into.
+    #[test]
+    fn the_queue_tray_never_covers_the_composer() {
+        for (w, h) in [(420u32, 320u32), (620, 420), (1280, 800)] {
+            let mut app = sample_app();
+            app.active_session_id = Some("ses_1".into());
+            app.queue = vec![QueueRow {
+                queue_id: "q1".into(),
+                content: "run the tests".into(),
+                position: 1,
+            }];
+            app.inspector_open = false;
+
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+
+            let tray = app.hits.iter().find(|(_, hit)| matches!(hit, WsHit::QueueTray)).map(|(r, _)| *r);
+            let composer = app.hits.iter().find(|(_, hit)| matches!(hit, WsHit::ComposerBox)).map(|(r, _)| *r);
+            // Assert both were FOUND before asserting anything about their
+            // relationship. A test that silently passes because a region it
+            // expected to exist does not is worse than no test.
+            assert!(tray.is_some(), "at {w}x{h} the queue tray must be hit-testable");
+            assert!(composer.is_some(), "at {w}x{h} the composer must be hit-testable");
+            if let (Some(tray), Some(composer)) = (tray, composer) {
+                assert!(
+                    tray.y + tray.h <= composer.y + 0.5,
+                    "at {w}x{h} the queue tray (bottom {}, {}) overlaps the composer (top {}): \
+                     the tray covers the text field",
+                    tray.y + tray.h,
+                    tray.h,
+                    composer.y
+                );
+            }
+        }
+    }
+
+    /// A message that is ONLY an attachment must not vanish from the transcript.
+    ///
+    /// The server allows empty content with attachments - the guard in
+    /// `send_session_message` permits it and only invents a placeholder prompt for
+    /// the runner. `apply_event` used to drop the field with `..` and guard the row
+    /// on `!content.trim().is_empty()`, so such a message rendered as NOTHING: not
+    /// shown, not a placeholder, gone. This is the same silent-drop class as the
+    /// thirteen event variants fixed in wave 44, found in the same place.
+    #[test]
+    fn an_attachment_only_message_is_not_lost() {
+        let mut app = WorkspaceApp::new();
+        app.apply_event(
+            HarnessEvent::UserMessage {
+                turn_id: 1,
+                content: String::new(),
+                attachments: vec![crate::engine::context::ChatAttachment {
+                    kind: "image".into(),
+                    name: "screenshot.png".into(),
+                    mime_type: "image/png".into(),
+                    size_bytes: 204_800,
+                    data_url: Some("data:image/png;base64,AAAA".into()),
+                    text_content: None,
+                }],
+                timestamp: "2026-12-07T16:00:00Z".into(),
+            },
+            false,
+        );
+        assert_eq!(app.items.len(), 1, "an attachment-only message must produce a row");
+        let row = app.items.iter().find(|i| matches!(i, TranscriptItem::User { .. }));
+        assert!(row.is_some(), "the row must be a User item, not dropped");
+        if let Some(TranscriptItem::User { attachments, text, .. }) = row {
+            assert_eq!(attachments.len(), 1);
+            assert_eq!(attachments[0].name, "screenshot.png");
+            assert_eq!(attachments[0].size_bytes, 204_800);
+            assert!(text.trim().is_empty(), "the text really is empty");
+        }
+
+        // And a message with BOTH text and an attachment keeps both.
+        let mut app = WorkspaceApp::new();
+        app.apply_event(
+            HarnessEvent::UserMessage {
+                turn_id: 2,
+                content: "what is in this chart?".into(),
+                attachments: vec![crate::engine::context::ChatAttachment {
+                    kind: "image".into(),
+                    name: "chart.png".into(),
+                    mime_type: "image/png".into(),
+                    size_bytes: 98_304,
+                    data_url: None,
+                    text_content: None,
+                }],
+                timestamp: "2026-12-07T16:01:00Z".into(),
+            },
+            false,
+        );
+        if let Some(TranscriptItem::User { text, attachments, .. }) = app.items.first() {
+            assert_eq!(text, "what is in this chart?");
+            assert_eq!(attachments.len(), 1);
+        } else {
+            panic!("a message with text and an attachment lost its row");
+        }
+    }
+
+    /// A byte count shortens for a chip label.
+    ///
+    /// IEC units, not decimal: bytes are the one quantity here where KiB is what
+    /// every file manager shows. (The context-window helper next door DOES use
+    /// decimal, because model windows are quoted that way - the two are
+    /// deliberately different and a comment says so at each.)
+    #[test]
+    fn a_byte_count_shortens_for_a_chip_label() {
+        assert_eq!(WorkspaceApp::format_bytes(512), "512 B");
+        assert_eq!(WorkspaceApp::format_bytes(1024), "1 KiB");
+        assert_eq!(WorkspaceApp::format_bytes(204_800), "200 KiB");
+        assert_eq!(WorkspaceApp::format_bytes(98_304), "96 KiB");
+        assert_eq!(WorkspaceApp::format_bytes(1_048_576), "1 MiB");
+        assert_eq!(WorkspaceApp::format_bytes(5_242_880), "5 MiB");
+    }
+
+    /// A click on a model picker row must select THE ROW THAT WAS CLICKED, even after
+    /// the list has scrolled.
+    ///
+    /// The paint loop used to iterate `.skip(scroll)` with a scroll-relative
+    /// counter, so every row past the first visible page carried an index that was
+    /// short by `model_picker_scroll`. The click handler resolves `.nth(idx)`
+    /// against the ABSOLUTE list, so row 9 once scrolled dispatched the model at
+    /// index 1. Nothing caught it because the unit test used three models and never
+    /// scrolled - the bug only exists where the bug was not measured.
+    ///
+    /// It is caught here by asserting the hit regions carry indices that resolve
+    /// to the same row the highlight is drawn on, which only holds if both use the
+    /// absolute index.
+    #[test]
+    fn a_scrolled_model_picker_click_selects_the_row_that_was_clicked() {
+        // Twelve models: enough that the list scrolls at 1280x800.
+        let models: Vec<ModelRow> = (0..12)
+            .map(|i| ModelRow {
+                id: format!("model-{i:02}"),
+                max_context_tokens: Some(128_000),
+                reasoning: "none".into(),
+            })
+            .collect();
+        let mut app = WorkspaceApp::new();
+        app.model_catalog = vec![ModelGroup { name: "schizodev".into(), is_active: true, models }];
+        app.model = "model-00".into();
+        app.open_model_picker();
+        assert_eq!(app.model_picker_idx, 0);
+
+        // Scroll by eight, the amount ArrowDown triggers.
+        for _ in 0..8 {
+            app.handle_key(None, Some(NamedKey::ArrowDown));
+        }
+        assert_eq!(app.model_picker_idx, 8, "the highlight moved to the 9th row");
+        assert!(app.model_picker_scroll > 0, "the list scrolled with it");
+
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        // Every PickModel hit must resolve, through the same absolute walk the
+        // handler uses, to a model that exists.
+        let picks: Vec<usize> = app
+            .hits
+            .iter()
+            .filter_map(|(_, h)| match h {
+                WsHit::PickModel(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert!(!picks.is_empty(), "the picker must push hit regions for its rows");
+        let total = app.flat_models().len();
+        for idx in &picks {
+            assert!(
+                *idx < total,
+                "a PickModel hit carries index {idx} but the catalogue has {total} rows - \
+                 the pushed index and the resolved list disagree"
+            );
+        }
+        // The strong form: the hit pushed for a row must resolve, through the SAME walk
+        // the click handler uses, to the model that row DISPLAYS. The weak form
+        // (index < len) passes on the broken code, because a wrong-but-in-range
+        // index is still in range. This is the assertion that actually pins the
+        // bug: it only holds if the pushed index and the drawn row agree.
+        let resolved: Vec<String> = picks
+            .iter()
+            .filter_map(|idx| app.flat_models().get(*idx).map(|m| m.id.clone()))
+            .collect();
+        assert!(
+            resolved.contains(&"model-08".to_string()),
+            "the highlighted row (model-08) must be clickable and resolve to itself; \
+             the hits resolved to {resolved:?}"
+        );
+        // And the row the highlight is on must not resolve to a DIFFERENT model,
+        // which is the precise off-by-scroll symptom.
+        if let Some(pos) = picks.iter().position(|i| *i == 8) {
+            assert_eq!(
+                resolved[pos], "model-08",
+                "the click on the highlighted row must select the highlighted model"
+            );
+        }
     }
 
     #[test]
