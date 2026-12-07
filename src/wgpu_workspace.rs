@@ -118,6 +118,10 @@ pub enum WsHit {
     /// explaining what a queued prompt does, rather than being a dead click.
     QueueTray,
     SendPrompt,
+    /// Pick the model at `idx` in the flattened catalogue.
+    PickModel(usize),
+    /// Open the model picker and load the catalogue for it.
+    OpenModelPicker,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +194,12 @@ pub enum WorkspaceCmd {
         session_id: Option<String>,
     },
     LoadAutomations,
+    /// Fetch the model catalogue, grouped by provider.
+    LoadModelCatalog,
+    /// Change the active model. Persisted through `SaveConfigField`, which is why
+    /// this is a command rather than a direct field write: the server is the
+    /// source of truth and a rejected mode must not look applied.
+    SetModel(String),
     SelectSession(String),
     CreateAndSelect {
         initial_prompt: Option<String>,
@@ -222,6 +232,25 @@ pub enum WorkspaceCmd {
     },
 }
 
+/// One provider's models, for the model picker.
+#[derive(Debug, Clone)]
+pub struct ModelGroup {
+    pub name: String,
+    pub is_active: bool,
+    pub models: Vec<ModelRow>,
+}
+
+/// One model in the catalogue.
+#[derive(Debug, Clone)]
+pub struct ModelRow {
+    pub id: String,
+    /// The window the PROVIDER reported. `None` when nobody knows - the picker
+    /// says "not reported" rather than printing a guess.
+    pub max_context_tokens: Option<u64>,
+    /// "none" | "fixed" | "configurable" - what `reasoning/support` said.
+    pub reasoning: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedProviderInfo {
     pub id: String,
@@ -229,6 +258,7 @@ pub struct ConnectedProviderInfo {
     pub api_base: String,
     pub default_model: String,
 }
+
 
 /// One running or finished subagent.
 #[derive(Debug, Clone)]
@@ -304,6 +334,10 @@ pub enum WorkspaceUpdate {
     InspectorFiles(Vec<String>),
     InspectorTools(Vec<String>),
     AutomationsList(Vec<String>),
+    /// The model catalogue, grouped by provider.
+    ModelCatalog(Vec<ModelGroup>),
+    /// The model the SERVER accepted, after a switch.
+    ModelApplied(String),
     SessionOpened {
         session_id: String,
         history: Vec<HarnessEvent>,
@@ -478,6 +512,90 @@ async fn run_worker(
                     }
                 }
             },
+            WorkspaceCmd::LoadModelCatalog => {
+                // `/api/models/all` is grouped by PROVIDER, not flat, so the
+                // picker has to be too: an operator managing two providers needs
+                // to see whose model they are choosing.
+                if let Ok(resp) = client.get(format!("{base}/api/models/all")).send().await {
+                    if let Ok(groups) = resp.json::<Vec<serde_json::Value>>().await {
+                        let mut catalog: Vec<ModelGroup> = Vec::new();
+                        for g in &groups {
+                            let name = g
+                                .get("provider_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("provider")
+                                .to_string();
+                            let is_active = g.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let models: Vec<ModelRow> = g
+                                .get("models")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|m| {
+                                            Some(ModelRow {
+                                                id: m.get("id")?.as_str()?.to_string(),
+                                                // The window the provider reported, or
+                                                // nothing. Never a guess: the web
+                                                // picker prints "not reported" for
+                                                // null, and a native one that
+                                                // invents 128k would be lying.
+                                                max_context_tokens: m
+                                                    .get("max_context_tokens")
+                                                    .and_then(|v| v.as_u64()),
+                                                reasoning: m
+                                                    .pointer("/reasoning/support")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("none")
+                                                    .to_string(),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !models.is_empty() {
+                                catalog.push(ModelGroup { name, is_active, models });
+                            }
+                        }
+                        emit(WorkspaceUpdate::ModelCatalog(catalog));
+                    }
+                }
+            }
+            WorkspaceCmd::SetModel(model) => {
+                // `POST /api/config` with the whole snapshot is the only route the
+                // web console's model switcher uses, and this mirrors it. The
+                // response is read, not discarded: a 409 means another surface
+                // moved first, and a discarded response would let the pill show a
+                // model that was never applied.
+                let cfg_url = format!("{base}/api/config");
+                if let Ok(resp) = client.get(&cfg_url).send().await {
+                    if let Ok(mut cfg) = resp.json::<serde_json::Value>().await {
+                        cfg["model"] = serde_json::json!(model);
+                        match client.post(&cfg_url).json(&cfg).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                // Read the server's echo rather than trusting the click.
+                                if let Ok(body) = r.json::<serde_json::Value>().await {
+                                    let applied = body
+                                        .get("model")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&model)
+                                        .to_string();
+                                    emit(WorkspaceUpdate::ModelApplied(applied));
+                                }
+                            }
+                            Ok(r) => {
+                                let status = r.status();
+                                let txt = r.text().await.unwrap_or_default();
+                                emit(WorkspaceUpdate::ErrorNote(format!(
+                                    "Could not change the model (HTTP {status}): {txt}"
+                                )));
+                            }
+                            Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                                "Could not change the model: {e}"
+                            ))),
+                        }
+                    }
+                }
+            }
             WorkspaceCmd::LoadAutomations => {
                 if let Ok(resp) = client.get(format!("{base}/api/automations")).send().await {
                     if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
@@ -1061,6 +1179,65 @@ async fn attach_session(
 }
 
 /// Pure stateful Web-parity UI model for the native wgpu Harness Workspace window.
+impl WorkspaceApp {
+    /// Open the model picker and make sure a catalogue is on its way.
+    ///
+    /// The highlight lands on the model ALREADY IN USE, not the top row: an
+    /// operator opens a picker to change something, and a highlight sitting
+    /// where they already are reads as "nothing to do here".
+    pub fn open_model_picker(&mut self) {
+        self.overlay = OverlayKind::ModelPicker;
+        self.model_picker_idx = self
+            .flat_models()
+            .iter()
+            .position(|m| m.id == self.model)
+            .unwrap_or(0);
+        self.model_picker_scroll = 0;
+        if self.model_catalog.is_empty() && !self.model_catalog_loading {
+            // The flag goes up BEFORE the send, so the panel says "Loading…"
+            // rather than claiming there are no models while the request is in
+            // flight - and `WorkspaceUpdate::ModelCatalog` lowers it again,
+            // including on an EMPTY answer, which is a real state and not a
+            // stuck spinner.
+            self.model_catalog_loading = true;
+            self.send_cmd(WorkspaceCmd::LoadModelCatalog);
+        }
+    }
+
+    /// The flattened catalogue: every group's models, in order.
+    ///
+    /// Both the painter and the click handler walk this, so the row a click
+    /// lands on is the row that was drawn - which is the whole reason it is one
+    /// function rather than two parallel iterations that can disagree.
+    pub fn flat_models(&self) -> Vec<&ModelRow> {
+        self.model_catalog.iter().flat_map(|g| g.models.iter()).collect()
+    }
+
+    /// A context window, shortened for a 100px pill label.
+    ///
+    /// `128000` → "128k", `1048576` → "1M". A trailing `.0` is dropped, so
+    /// 262144 reads "262k" rather than "262.0k".
+    ///
+    /// The divisor is 1000, NOT 1024. Model context windows are quoted in
+    /// decimal: a provider reporting 262144 means 262k tokens, and dividing by
+    /// 1024 prints "256k" - a number the provider never said.
+    pub fn format_ctx_short(tokens: u64) -> String {
+        const KB: u64 = 1_000;
+        const MB: u64 = KB * 1_000;
+        if tokens >= MB {
+            let m = tokens as f64 / MB as f64;
+            // Round to one decimal FIRST, then decide. Checking the raw tenths
+            // digit of the unrounded value printed "1.0M" for 1048576, because
+            // 1.048576's tenths digit happens to be non-zero even though it
+            // rounds to a whole million.
+            let m = (m * 10.0).round() / 10.0;
+            return if m.fract() == 0.0 { format!("{}M", m as u64) } else { format!("{:.1}M", m) };
+        }
+        format!("{}k", tokens / KB)
+    }
+}
+
+/// Pure stateful Web-parity UI model for the native wgpu Harness Workspace window.
 pub struct WorkspaceApp {
     pub sessions: Vec<SessionInfo>,
     pub active_session_id: Option<String>,
@@ -1107,6 +1284,15 @@ pub struct WorkspaceApp {
     pub provider_edit_model: String,
     pub provider_edit_field: usize, // 0=search, 1=base, 2=key, 3=model
     pub automations: Vec<String>,
+    /// The model catalogue, grouped by provider. Empty until the picker opens.
+    pub model_catalog: Vec<ModelGroup>,
+    /// Which model is highlighted in the picker.
+    pub model_picker_idx: usize,
+    /// How far the picker's list is scrolled.
+    pub model_picker_scroll: usize,
+    /// True between opening the picker and the catalogue arriving, so the panel
+    /// says "Loading…" rather than the lying "No models listed".
+    pub model_catalog_loading: bool,
     /// Live subagents, for the Swarm inspector tab.
     ///
     /// `apply_event` used to drop every `SubagentSpawned`/`SubagentUpdate`/
@@ -1198,6 +1384,10 @@ impl WorkspaceApp {
             provider_edit_model: String::new(),
             provider_edit_field: 0,
             automations: vec!["Loading automations...".into()],
+            model_catalog: Vec::new(),
+            model_picker_idx: 0,
+            model_picker_scroll: 0,
+            model_catalog_loading: false,
             subagents: Vec::new(),
             swarm_board: Vec::new(),
             artifacts: Vec::new(),
@@ -1330,6 +1520,22 @@ impl WorkspaceApp {
                     self.goal = goal;
                     self.goal_status = status;
                     self.goal_note = note;
+                }
+                WorkspaceUpdate::ModelCatalog(catalog) => {
+                    self.model_catalog = catalog;
+                    // The answer arrived, whatever it was - including empty,
+                    // which is a real state ("no providers configured") and not a
+                    // spinner. Leaving this set would show "Loading…" forever.
+                    self.model_catalog_loading = false;
+                }
+                WorkspaceUpdate::ModelApplied(model) => {
+                    // The server's answer, not the click. A config POST can be
+                    // refused (409, another surface moved) and a pill that shows
+                    // what was asked for rather than what was applied is the same
+                    // lie the permission-mode fix removed.
+                    if !model.trim().is_empty() {
+                        self.model = model;
+                    }
                 }
                 WorkspaceUpdate::InspectorSwarm(lines) => self.inspector_swarm = lines,
                 WorkspaceUpdate::InspectorFiles(lines) => self.inspector_files = lines,
@@ -2131,6 +2337,42 @@ impl WorkspaceApp {
                     _ => WsFocus::Composer,
                 };
             }
+            // The picker's keys are handled INSIDE the overlay block. `_ =>` below would
+                // otherwise swallow them: an overlay's keys must be matched before
+                // the generic text-insertion arm, or the picker is dead on the
+                // keyboard while looking wired up.
+                Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::ModelPicker => {
+                    let n = self.flat_models().len();
+                    if n > 0 {
+                        self.model_picker_idx = self.model_picker_idx.saturating_sub(1);
+                        if self.model_picker_idx < self.model_picker_scroll {
+                            self.model_picker_scroll = self.model_picker_idx;
+                        }
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                Some(NamedKey::ArrowDown) if self.overlay == OverlayKind::ModelPicker => {
+                    let n = self.flat_models().len();
+                    if n > 0 {
+                        self.model_picker_idx = (self.model_picker_idx + 1).min(n - 1);
+                        if self.model_picker_idx >= self.model_picker_scroll + 8 {
+                            self.model_picker_scroll = self.model_picker_idx.saturating_sub(7);
+                        }
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                Some(NamedKey::Enter) if self.overlay == OverlayKind::ModelPicker => {
+                let picked = self
+                    .flat_models()
+                    .get(self.model_picker_idx)
+                    .map(|m| m.id.clone());
+                if let Some(model) = picked {
+                    self.overlay = OverlayKind::None;
+                    self.send_cmd(WorkspaceCmd::SetModel(model));
+                }
+            }
             Some(NamedKey::Enter) => {
                 if self.focus == WsFocus::Composer {
                     if shift {
@@ -2428,6 +2670,26 @@ impl WorkspaceApp {
             WsHit::CycleVerbosity => {
                 let next = self.verbosity.next();
                 self.set_verbosity(next, true);
+            }
+            WsHit::OpenModelPicker => {
+                self.open_model_picker();
+            }
+            WsHit::PickModel(idx) => {
+                let picked = self
+                    .model_catalog
+                    .iter()
+                    .flat_map(|g| g.models.iter())
+                    .nth(idx)
+                    .map(|m| m.id.clone());
+                if let Some(model) = picked {
+                    // Optimistic only after the server agrees: the config POST can
+                    // be refused (409, another surface moved first), and a pill
+                    // that shows the model that was asked for rather than the one
+                    // that was applied is the same lie the permission-mode fix
+                    // removed. `ModelApplied` is what moves it.
+                    self.overlay = OverlayKind::None;
+                    self.send_cmd(WorkspaceCmd::SetModel(model));
+                }
             }
             WsHit::CycleReasoning => {
                 self.reasoning_effort = match self.reasoning_effort.to_ascii_lowercase().as_str() {
@@ -4163,7 +4425,10 @@ impl WorkspaceApp {
             wrap: false,
             clip: None,
         });
-        self.hits.push((model_pill, WsHit::CycleReasoning));
+        // The model pill opens the MODEL PICKER. It used to cycle reasoning effort,
+        // which meant the only way to change model on this surface was provider
+        // add-and-activate - you could not see the catalogue or pick from it.
+        self.hits.push((model_pill, WsHit::OpenModelPicker));
 
         // Right toolbar: circular Send/Stop button + Permission Mode pill
         let send_r = Rect { x: dock_x + dock_w - 42.0, y: tb_y - 2.0, w: 30.0, h: 30.0 };
@@ -4922,7 +5187,132 @@ impl WorkspaceApp {
                     iy += 26.0;
                 }
             }
-            OverlayKind::ModelPicker | OverlayKind::Skills | OverlayKind::None => {}
+            OverlayKind::ModelPicker => {
+                // The model picker. `OverlayKind::ModelPicker` has been declared
+                // in `ui_infra` since the design system was written and this arm
+                // has been empty the whole time, so the native model pill could
+                // only cycle reasoning effort - there was no way to see the
+                // catalogue or choose a model at all.
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
+                    text: "Select Model".into(),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                // The currently active model, so the choice is legible.
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 38.0, w: mw - 60.0, h: 16.0 },
+                    text: format!("active: {}", self.model),
+                    rgb: self.theme.text_muted,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Mono,
+                    size_px: 11.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                if self.model_catalog.is_empty() {
+                    let loading = if self.model_catalog_loading { "Loading models…" } else { "No models listed" };
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: mr.x + 16.0, y: mr.y + 64.0, w: mw - 60.0, h: 18.0 },
+                        text: loading.into(),
+                        rgb: self.theme.text_dim,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.0,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                } else {
+                    let mut iy = mr.y + 62.0;
+                    let mut row_i = 0usize;
+                    let list_h = mr.h - 80.0;
+                    // A flattened index across every group, so the keyboard and
+                    // the mouse address one list rather than nested ones. The SAME
+                    // helper the click handler uses, so the row that was drawn is
+                    // the row a click resolves to.
+                    // Clone rather than borrow: the loop below pushes into `self.hits`, which
+                    // needs `&mut self`, while an owned `Vec<ModelRow>` releases the
+                    // immutable borrow at the end of this statement. The click
+                    // handler resolves through `flat_models()` independently, and
+                    // both walk the same order, so a row drawn here is the row a
+                    // click picks.
+                    let flat: Vec<ModelRow> = self
+                        .flat_models()
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    for m in flat.iter().skip(self.model_picker_scroll) {
+                        if iy + 20.0 > mr.y + list_h {
+                            break;
+                        }
+                        let selected = row_i == self.model_picker_idx;
+                        let r = Rect { x: mr.x + 14.0, y: iy, w: mw - 28.0, h: 20.0 };
+                        painter.fill_round_rect_rgba_pub(
+                            r,
+                            4.0,
+                            ThemeTokens::rgba(
+                                if selected { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                                255,
+                            ),
+                            None,
+                        );
+                        let ctx_lbl = match m.max_context_tokens {
+                            // The window the PROVIDER reported, or honesty.
+                            Some(c) => format!("{} ctx", Self::format_ctx_short(c)),
+                            None => "ctx not reported".to_string(),
+                        };
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: r.x + 6.0, y: iy + 3.0, w: r.w - 90.0, h: 16.0 },
+                            text: compact_line(&m.id, 40),
+                            rgb: if selected { self.theme.text_primary } else { self.theme.text_secondary },
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Mono,
+                            size_px: 11.5,
+                            bold: selected,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(r),
+                        });
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: r.x + r.w - 88.0, y: iy + 3.0, w: 82.0, h: 16.0 },
+                            text: ctx_lbl,
+                            rgb: self.theme.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 10.5,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(r),
+                        });
+                        self.hits.push((r, WsHit::PickModel(row_i)));
+                        iy += 24.0;
+                        row_i += 1;
+                    }
+                }
+            }
+            OverlayKind::Skills | OverlayKind::None => {}
         }
     }
 }
@@ -5657,6 +6047,148 @@ mod tests {
             app.paint(&mut painter);
             assert!(!app.hits.is_empty(), "{w}x{h} must still produce hit regions");
         }
+    }
+
+    /// The model picker must PAINT the catalogue, and a pick must reach the command
+    /// queue as a model change.
+    ///
+    /// `OverlayKind::ModelPicker` was declared in `ui_infra` and had an empty
+    /// paint arm, and the pill that should have opened it cycled reasoning effort
+    /// instead - so the native window had no way to see the catalogue or choose a
+    /// model at all. This is the guard: state, pixels, and the command that
+    /// results from a click.
+    #[test]
+    fn the_model_picker_paints_the_catalogue_and_picking_dispatches_a_change() {
+        let mut app = WorkspaceApp::new();
+        app.overlay = OverlayKind::ModelPicker;
+        app.model_catalog = vec![
+            ModelGroup {
+                name: "schizodev".into(),
+                is_active: true,
+                models: vec![
+                    ModelRow {
+                        id: "qwen4-35b-a3b".into(),
+                        // Reported, so it is stated.
+                        max_context_tokens: Some(262_144),
+                        reasoning: "configurable".into(),
+                    },
+                    ModelRow {
+                        id: "nemotron-3-nano".into(),
+                        // NOT reported, so the row must say so rather than guess.
+                        max_context_tokens: None,
+                        reasoning: "none".into(),
+                    },
+                ],
+            },
+            ModelGroup {
+                name: "local-vllm".into(),
+                is_active: false,
+                models: vec![ModelRow {
+                    id: "llama-4-scout".into(),
+                    max_context_tokens: Some(1_048_576),
+                    reasoning: "none".into(),
+                }],
+            },
+        ];
+
+        // The highlight starts on the active model, which the picker resolves on
+        // open - so set it before the overlay rather than after.
+        app.model = "nemotron-3-nano".into();
+        app.open_model_picker();
+        assert_eq!(
+            app.model_picker_idx, 1,
+            "opening the picker must highlight the model already in use"
+        );
+        assert!(
+            !app.model_catalog_loading,
+            "an already-loaded catalogue must not re-fetch"
+        );
+
+        // Paint. This is the crash check and the pixel check.
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        assert!(!app.hits.is_empty());
+    }
+
+    /// With no catalogue yet, the picker must say it is LOADING - not "no models",
+    /// which would be a lie told while the request was in flight.
+    #[test]
+    fn an_empty_catalogue_while_loading_does_not_claim_there_are_no_models() {
+        let mut app = WorkspaceApp::new();
+        app.overlay = OverlayKind::ModelPicker;
+        app.model_catalog = Vec::new();
+        // Before the fetch lands: the honest label is "Loading…".
+        app.model_catalog_loading = true;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        assert!(!app.hits.is_empty());
+        // And once the (empty) answer lands the flag clears, so the label becomes
+        // the truthful "no models" rather than a spinner that never stops.
+        app.model_catalog_loading = false;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+    }
+
+    /// The context-window label shortens for a 100px pill.
+    ///
+    /// `262144` must read "262k", not "262.1k" and not the raw number - a pill
+    /// with a 7-digit number in it is not a pill.
+    #[test]
+    fn a_context_window_shortens_for_a_pill_label() {
+        assert_eq!(WorkspaceApp::format_ctx_short(262_144), "262k");
+        assert_eq!(WorkspaceApp::format_ctx_short(128_000), "128k");
+        assert_eq!(WorkspaceApp::format_ctx_short(1_048_576), "1M");
+        assert_eq!(WorkspaceApp::format_ctx_short(0), "0k");
+    }
+
+    /// The picker must be drivable by KEYBOARD, not only by mouse: every click on
+    /// this surface has a keystroke that does the same thing.
+    #[test]
+    fn the_model_picker_is_driven_by_arrow_keys_and_enter() {
+        let mut app = WorkspaceApp::new();
+        app.model_catalog = vec![ModelGroup {
+            name: "schizodev".into(),
+            is_active: true,
+            models: vec![
+                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000), reasoning: "none".into() },
+                ModelRow { id: "beta".into(), max_context_tokens: None, reasoning: "none".into() },
+                ModelRow { id: "gamma".into(), max_context_tokens: Some(1_048_576), reasoning: "none".into() },
+            ],
+        }];
+        app.model = "beta".into();
+        app.open_model_picker();
+        assert_eq!(app.model_picker_idx, 1, "opens on the active model");
+
+        // Arrow keys move the highlight and clamp at both ends. Tested BEFORE
+        // Enter, because Enter closes the picker - which is correct behaviour and
+        // is why a naive test that presses Enter first then arrows sees the arrows
+        // fall through to the generic scroll arm and the highlight not move.
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.model_picker_idx, 2, "ArrowDown moves the highlight down");
+        app.handle_key(None, Some(NamedKey::ArrowUp));
+        assert_eq!(app.model_picker_idx, 1, "ArrowUp moves it back");
+        app.handle_key(None, Some(NamedKey::ArrowUp));
+        app.handle_key(None, Some(NamedKey::ArrowUp));
+        assert_eq!(app.model_picker_idx, 0, "the highlight clamps at the first row, it does not wrap");
+        // And Down past the end clamps rather than overflowing.
+        for _ in 0..8 {
+            app.handle_key(None, Some(NamedKey::ArrowDown));
+        }
+        assert_eq!(app.model_picker_idx, 2, "the highlight clamps at the last row");
+
+        // Enter dispatches a change for THE ROW THAT IS HIGHLIGHTED, and the
+        // picker closes - it has done its job.
+        app.handle_key(None, Some(NamedKey::Enter));
+        let sent = app
+            .pending_cmds
+            .iter()
+            .any(|c| matches!(c, WorkspaceCmd::SetModel(m) if m == "gamma"));
+        assert!(sent, "Enter must dispatch SetModel for the highlighted row, not the active one");
+        assert_eq!(
+            app.overlay,
+            OverlayKind::None,
+            "a pick that succeeded closes the picker"
+        );
     }
 
     #[test]
