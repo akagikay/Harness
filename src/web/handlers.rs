@@ -134,6 +134,11 @@ pub async fn route_not_found(uri: axum::http::Uri) -> ApiError {
 pub const INDEX_HTML: &str = include_str!("static/index.html");
 pub const STYLE_CSS: &str = include_str!("static/style.css");
 pub const APP_JS: &str = include_str!("static/app.js");
+/// The native window's source, pinned for the same reason as the web files above:
+/// a control can be wired to an endpoint the server ignores, and only the source
+/// shows it. `include_str!` is compile-time, so this is the shipped text.
+#[cfg(test)]
+pub const WGPU_SOURCE: &str = include_str!("../wgpu_workspace.rs");
 
 /// Serve the shell with the operator's chosen theme already on `<html>`.
 ///
@@ -3178,7 +3183,7 @@ mod reference_token_tests {
 
 #[cfg(test)]
 mod ui_structure_tests {
-    use super::{APP_JS, INDEX_HTML, STYLE_CSS};
+    use super::{APP_JS, INDEX_HTML, STYLE_CSS, WGPU_SOURCE};
 
     /// A permission prompt must survive a reload.
     ///
@@ -3400,6 +3405,50 @@ mod ui_structure_tests {
             APP_JS.contains("setPermissionMode(saved.permissions.mode, false)"),
             "the pill must adopt the mode the server echoes back"
         );
+    }
+
+    /// The NATIVE window must post the permission mode to the same dedicated
+    /// endpoint, not into a whole-config snapshot.
+    ///
+    /// This is the source-shape half of a bug that was live: the native pill
+    /// wrapped `permissions.mode` into a config snapshot and posted it, and
+    /// `merge_config_update` restores `existing.permissions` over the snapshot -
+    /// deliberately, so one request cannot flip the policy for every tool. The
+    /// write returned 200 and changed nothing, so the native window offered three
+    /// modes and all three were Safe. The web console already had this right
+    /// (`app.js` posts to `/api/security/permissions`); the test above pins that
+    /// half and this one pins the half that was broken.
+    ///
+    /// The mode vocabulary is checked too, because the read-back filter used to
+    /// accept three of the six modes the server speaks, which would have turned a
+    /// successful write into a pill that kept showing the old value.
+    #[test]
+    fn the_native_window_posts_the_permission_mode_to_the_dedicated_endpoint() {
+        assert!(
+            WGPU_SOURCE.contains("/api/security/permissions"),
+            "the native window must post the permission mode to its own endpoint, \
+             not to /api/config - a snapshot's `permissions` block is deliberately \
+             discarded by merge_config_update"
+        );
+        // And it must NOT still be writing the mode into the snapshot.
+        assert!(
+            !WGPU_SOURCE.contains("cfg[\"permissions\"][\"mode\"]"),
+            "the native window still writes `permissions.mode` into a config snapshot, \
+             which the server discards - the pill changes and the policy does not"
+        );
+        assert!(
+            WGPU_SOURCE.contains("WorkspaceUpdate::PermissionModeChanged"),
+            "the mode the SERVER echoes back must reach the painted state, not just \
+             be assumed"
+        );
+        // Every mode the server accepts must survive the read-back filter.
+        for mode in ["\"safe\"", "\"ask\"", "\"auto\"", "\"autonomous\"", "\"yolo\"", "\"read_only\""] {
+            assert!(
+                WGPU_SOURCE.contains(mode),
+                "the read-back filter must accept {mode}, or a mode the server set is \
+                 dropped and the pill keeps showing the previous one"
+            );
+        }
     }
 
     #[test]

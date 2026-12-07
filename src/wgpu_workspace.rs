@@ -249,6 +249,13 @@ pub enum WorkspaceUpdate {
         status: String,
         note: String,
     },
+    /// The server echoed back a permission mode it actually accepted.
+    ///
+    /// The native window used to set the mode through a whole-config snapshot,
+    /// which the server deliberately ignores - so the pill changed and the
+    /// policy did not. It goes through the dedicated endpoint now, and this
+    /// carries the mode the SERVER chose, not the one the operator clicked.
+    PermissionModeChanged(String),
     InspectorSwarm(Vec<String>),
     InspectorFiles(Vec<String>),
     InspectorTools(Vec<String>),
@@ -647,18 +654,73 @@ async fn run_worker(
                 }
             }
             WorkspaceCmd::SaveConfigField { key, value } => {
-                let cfg_url = format!("{base}/api/config");
-                if let Ok(resp) = client.get(&cfg_url).send().await {
-                    if let Ok(mut cfg) = resp.json::<serde_json::Value>().await {
-                        if key == "permissions_mode" {
-                            if !cfg.get("permissions").is_some_and(|p| p.is_object()) {
-                                cfg["permissions"] = serde_json::json!({});
+                // The permission mode does NOT go through `/api/config`.
+                //
+                // `merge_config_update` restores `existing.permissions` over the
+                // snapshot - deliberately, because honouring a client-supplied
+                // `permissions` block in a whole-config POST would let one request
+                // turn the entire harness into auto-approve for every tool. So this
+                // used to write `permissions.mode` into the snapshot, POST it, get a
+                // 200 back, and change NOTHING: the native pill offered three modes
+                // and all three were Safe, exactly the bug the web console already
+                // fixed and documented (`app.js:12011-12044`).
+                //
+                // The dedicated endpoint is the supported path, and it is the one
+                // the web console uses. POST the same shape there instead.
+                if key == "permissions_mode" {
+                    let url = format!("{base}/api/security/permissions");
+                    match client
+                        .post(&url)
+                        .json(&serde_json::json!({ "mode": value }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            // Read the mode back rather than assuming: the server
+                            // clamps, and a clamped mode must not be echoed as
+                            // what the operator asked for.
+                            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                                let mode = body
+                                    .pointer("/permissions/mode")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("safe")
+                                    .to_string();
+                                emit(WorkspaceUpdate::PermissionModeChanged(mode));
                             }
-                            cfg["permissions"]["mode"] = value;
-                        } else {
-                            cfg[key] = value;
                         }
-                        let _ = client.post(&cfg_url).json(&cfg).send().await;
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            emit(WorkspaceUpdate::ErrorNote(format!(
+                                "Could not set the permission mode: {txt}"
+                            )));
+                        }
+                        Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Permission mode error: {e}"
+                        ))),
+                    }
+                } else {
+                    let cfg_url = format!("{base}/api/config");
+                    if let Ok(resp) = client.get(&cfg_url).send().await {
+                        if let Ok(mut cfg) = resp.json::<serde_json::Value>().await {
+                            cfg[key] = value;
+                            // The POST result is read, not discarded: a 409 means
+                            // another surface changed the config first, and a
+                            // discarded response turned that into a silent no-op
+                            // while the UI showed the value it asked for.
+                            match client.post(&cfg_url).json(&cfg).send().await {
+                                Ok(r) if r.status().is_success() => {}
+                                Ok(r) => {
+                                    let status = r.status();
+                                    let txt = r.text().await.unwrap_or_default();
+                                    emit(WorkspaceUpdate::ErrorNote(format!(
+                                        "Could not save `{key}` (HTTP {status}): {txt}"
+                                    )));
+                                }
+                                Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                                    "Could not save `{key}`: {e}"
+                                ))),
+                            }
+                        }
                     }
                 }
             }
@@ -1179,6 +1241,21 @@ impl WorkspaceApp {
                     self.set_verbosity(VerbosityMode::from_str(&verbosity), false);
                 }
                 WorkspaceUpdate::GoalChanged(g) => self.goal = g,
+                WorkspaceUpdate::PermissionModeChanged(mode) => {
+                    // Only accept a mode the SERVER actually speaks. It accepts
+                    // six (`update_permissions`: safe, ask, auto, autonomous,
+                    // yolo, read_only), so a narrower list here would silently
+                    // drop a value the operator just set and leave the pill
+                    // showing the old one - the same shape of lie this fix is
+                    // removing, in the read-back direction.
+                    let m = mode.trim().to_ascii_lowercase();
+                    if matches!(
+                        m.as_str(),
+                        "safe" | "ask" | "auto" | "autonomous" | "yolo" | "read_only"
+                    ) {
+                        self.permission_mode = m;
+                    }
+                }
                 WorkspaceUpdate::GoalStatusChanged { goal, status, note } => {
                     self.goal = goal;
                     self.goal_status = status;
@@ -3643,9 +3720,12 @@ impl WorkspaceApp {
             h: (h - 48.0 - (text_top - (y + 12.0))).max(22.0),
         };
         if self.composer.is_empty() {
+            // Same trimmed placeholder the web composer shows, for the same
+            // reason: a 14-word tutorial is a wall of text where a sentence
+            // belongs, and the hint is one click away in the attach tooltip.
             texts.push(StyledTextDraw {
                 rect: input_r,
-                text: "Ask anything, @ to mention tools, / for skills & commands".into(),
+                text: "Ask anything".into(),
                 rgb: self.theme.text_dim,
                 centred: false,
                 left_pad: 2.0,

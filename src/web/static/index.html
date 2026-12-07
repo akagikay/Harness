@@ -184,22 +184,20 @@
                     <div class="task-running-indicator hidden" id="task-running-strip" title="Active session and swarm agents">
                         <span class="pulse-amber-dot"></span>
                         <span id="task-running-label">1 task running</span>
-                        <button type="button" class="btn-top-stop" id="btn-top-stop-session" title="Stop current task and subagents">⏹ Stop</button>
+                        <!-- The Stop button that used to sit here as well as in the composer is gone:
+                             both wired to the same `stopActiveSession`, so they were visible
+                             at once and both stopped the same thing. The composer one
+                             survives - it is where the eye already is while a turn runs -
+                             and this strip stays a passive status of dot + count. -->
                     </div>
 
-                    <!-- Compact Context Utilization Pill -->
-                    <div class="telemetry-pill ctx-token-pill" id="btn-token-analytics" title="Context Usage, Cache Hit Rate & Compaction">
-                        <span class="token-glyph">◈</span>
-                        <span id="stat-ctx-tokens">ctx ?</span>
-                        <span class="telemetry-sep">·</span>
-                        <span class="token-pct-badge" id="stat-ctx-pct">0%</span>
-                    </div>
-
-                    <!-- Condensed Settings Trigger (Server, Tools, Verbosity, Permissions, Providers) -->
-                    <button type="button" class="top-icon-btn" id="btn-open-settings-top" title="Settings &amp; Controls (Server, Verbosity, Providers, Tools)">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                    </button>
-
+                    <!-- Context utilisation and the Settings gear used to live here.
+                         The pill duplicated the inspector's analytics tab, which renders
+                         the same numbers plus the cache-hit rate the pill could not show;
+                         two live readouts of one figure disagree the moment either is
+                         stale. The gear opened the same Settings hub the sidebar footer
+                         button does, so the top bar had two controls for one destination.
+                         One door, one readout. -->
                     <!-- Inspector Panel Toggle -->
                     <button class="top-icon-btn inspector-toggle-btn" id="btn-toggle-drawer" title="Toggle Inspector Panel (Swarm, Browser & Files)">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
@@ -278,12 +276,12 @@
                                 id="task-input" 
                                 class="prompt-textarea" 
                                 rows="1" 
-                                placeholder="Ask anything, @ to mention tools, / for skills &amp; commands (drop/paste images or files)"
+                                placeholder="Ask anything"
                             ></textarea>
 
                             <div class="prompt-toolbar">
                                 <div class="toolbar-left">
-                                    <button class="tool-btn icon-plus" id="btn-prompt-attach" title="Attach images, video, audio, files, or browse workspace">+</button>
+                                    <button class="tool-btn icon-plus" id="btn-prompt-attach" title="Attach, drop or paste images and files · @ mentions tools · / opens skills and commands">+</button>
                                     
                                     <!-- Unified Model & Thinking Effort Picker Pill -->
                                     <div class="model-picker-pill" id="btn-model-dropdown" title="Select Model &amp; Thinking Effort">
@@ -294,14 +292,23 @@
                                 </div>
 
                                 <div class="toolbar-right">
-                                    <!-- Interactive Permission Mode Pill -->
-                                    <div class="permission-mode-pill" id="btn-perm-mode-dropdown" title="Adjust Permission &amp; Security Mode">
-                                        <span class="perm-mode-icon">🛡</span>
-                                        <span id="label-perm-mode">Safe (Ask)</span>
-                                        <span class="arrow-down">⌵</span>
-                                    </div>
+                                    <!-- The permission-mode pill that used to live
+                                         here is gone. Settings > Tools & Permissions
+                                         already owns "Global Permission Mode", so the
+                                         composer carried a second live control for
+                                         state that is global - a pill that can
+                                         disagree with its own setting is worse than no
+                                         pill. Safety is not lost: when the mode is
+                                         anything other than safe, the send button and
+                                         the composer border say so, which is the one
+                                         moment a reminder is wanted rather than a
+                                         permanent control. -->
 
-                                    <button type="button" class="tool-btn icon-mic" id="btn-mic" title="Voice Input">🎙</button>
+                                    <!-- The mic went with it: one niche control in
+                                         permanent real estate. Voice input is still
+                                         reachable by attaching an audio file, which is
+                                         the path that actually works headless. -->
+
                                     <button class="btn-send-circle" id="btn-submit" title="Send (Enter)">
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                                             <line x1="12" y1="19" x2="12" y2="5"></line>
@@ -717,31 +724,6 @@
             <button class="popover-item" data-perm-mode="read_only">
                 <span class="popover-item-title">🔒 Read Only (Strict)</span>
                 <span class="popover-item-sub">Blocks all bash execution and file writes; permits inspection only</span>
-            </button>
-        </div>
-    </div>
-
-    <!-- More Options Popover -->
-    <div id="more-popover" class="popover-menu hidden">
-        <div class="popover-list">
-            <button class="popover-item" id="opt-fork-session">
-                <span class="popover-item-title">⑂ Fork Conversation</span>
-            </button>
-            <button class="popover-item" id="opt-rename-session">
-                <span class="popover-item-title">✎ Rename Conversation</span>
-            </button>
-            <button class="popover-item" id="opt-export-md">
-                <span class="popover-item-title">📝 Export Markdown</span>
-            </button>
-            <button class="popover-item" id="opt-export-json">
-                <span class="popover-item-title">📤 Export Session JSON</span>
-            </button>
-            <button class="popover-item" id="opt-clear-chat">
-                <span class="popover-item-title">🗑 Clear Conversation</span>
-            </button>
-            <button class="popover-item" id="opt-toggle-mock">
-                <span class="popover-item-title">🧪 Offline Demo Mode</span>
-                <span class="popover-item-sub" id="opt-mock-status">Off</span>
             </button>
         </div>
     </div>

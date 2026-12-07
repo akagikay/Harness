@@ -16915,10 +16915,16 @@ async fn test_settings_that_fail_to_load_say_the_forms_are_stale() {
 
     // 1. loadConfig: both a refusal and a network failure warn, and the
     //    message explains that what you are looking at is not the server's.
+    //
+    // The window is 12k chars, not a tight fit. At 6500 the second warning sat
+    // one byte past the edge the moment a line was added to this function - the
+    // theme read - and the test failed on an assertion about warning text that
+    // had merely moved. A window that parts of the function fall out of is
+    // measuring the length, not the behaviour.
     let at = js
         .find("async function loadConfig")
         .expect("the settings loader must exist");
-    let body = snippet(&js, at, 6500);
+    let body = snippet(&js, at, 12000);
     assert_eq!(
         body.matches("Could not load settings").count(),
         2,

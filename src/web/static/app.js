@@ -133,16 +133,12 @@ const promptFileInput = document.getElementById('prompt-file-input');
 const attachMenuPopover = document.getElementById('attach-menu-popover');
 const btnAttachLocalFiles = document.getElementById('btn-attach-local-files');
 const btnAttachWorkspaceFiles = document.getElementById('btn-attach-workspace-files');
-const btnMic = document.getElementById('btn-mic');
 
 // Telemetry & Badges
-const telemetryPill = document.getElementById('telemetry-pill');
 const statCpu = document.getElementById('stat-cpu');
 const statRss = document.getElementById('stat-rss');
 const settingsStatRss = document.getElementById('settings-stat-rss');
 const statHostRam = document.getElementById('stat-host-ram');
-const labelPermMode = document.getElementById('label-perm-mode');
-const btnPermModeDropdown = document.getElementById('btn-perm-mode-dropdown');
 const labelActiveModel = document.getElementById('label-active-model');
 const labelReasoningEffort = document.getElementById('label-reasoning-effort');
 
@@ -158,9 +154,7 @@ const btnMobileSidebar = document.getElementById('btn-mobile-sidebar');
 // whole UI down (see v1.1.6, where one SyntaxError left every function undefined
 // while every HTTP assertion passed).
 const btnOpenSettings = document.getElementById('btn-open-settings');
-const btnOpenSettingsTop = document.getElementById('btn-open-settings-top');
 const btnOpenToolsNav = document.getElementById('btn-open-tools-nav');
-const btnMoreOptions = document.getElementById('btn-more-options');
 const btnPromptAttach = document.getElementById('btn-prompt-attach');
 
 // Inspector Elements
@@ -253,7 +247,6 @@ const thinkingEffortSubmenu = document.getElementById('thinking-effort-submenu')
 const thinkingEffortList = document.getElementById('thinking-effort-list');
 const thinkingSubmenuModelHint = document.getElementById('thinking-submenu-model-hint');
 const permModePopover = document.getElementById('perm-mode-popover');
-const morePopover = document.getElementById('more-popover');
 
 // Separated Sidebar Conversations & Server / Orchestrator UI Elements
 const sidebarConversationsList = document.getElementById('sidebar-conversations-list');
@@ -394,11 +387,8 @@ const btnInlineBrowserUse = document.getElementById('btn-inline-browser-use');
 const inlineBrowserTreeList = document.getElementById('inline-browser-tree-list');
 
 // Context Telemetry & Token Analytics Popover Elements
-const btnTokenAnalytics = document.getElementById('btn-token-analytics');
 const tokenAnalyticsPopover = document.getElementById('token-analytics-popover');
 const btnPopoverCompactCtx = document.getElementById('btn-popover-compact-ctx');
-const statCtxTokens = document.getElementById('stat-ctx-tokens');
-const statCtxPct = document.getElementById('stat-ctx-pct');
 const analyticsCtxUtilText = document.getElementById('analytics-ctx-util-text');
 const analyticsCtxProgress = document.getElementById('analytics-ctx-progress');
 const analyticsPromptTokens = document.getElementById('analytics-prompt-tokens');
@@ -428,7 +418,6 @@ const browserSelectedLabel = document.getElementById('browser-selected-label');
 
 // Task Running & Stop Button Elements
 const taskRunningStrip = document.getElementById('task-running-strip');
-const btnTopStopSession = document.getElementById('btn-top-stop-session');
 const btnStopPrompt = document.getElementById('btn-stop-prompt');
 const taskRunningLabel = document.getElementById('task-running-label');
 
@@ -2414,10 +2403,12 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Clicking the active task / swarm pill opens the Swarm Inspector tab
+    // Clicking the active task / swarm pill opens the Swarm Inspector tab.
+    // The guard that used to ignore clicks on the pill's own Stop button is gone
+    // with that button: there is no stop inside the strip to step around now, so
+    // the whole strip opens the inspector.
     if (taskRunningStrip) {
-        taskRunningStrip.addEventListener('click', (e) => {
-            if (e.target && e.target.closest('#btn-top-stop-session')) return;
+        taskRunningStrip.addEventListener('click', () => {
             userClosedInspector = false;
             openInspector('swarm');
         });
@@ -3126,13 +3117,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Voice Input & Settings VAD toggle
-    if (btnMic) {
-        btnMic.addEventListener('click', (e) => {
-            e.stopPropagation();
-            toggleVoiceInput();
-        });
-    }
+    // Voice Input & Settings VAD toggle.
+    // The mic button is gone from the composer; the VAD setting in Settings >
+    // Tools still starts the same monitor, which is the path that matters.
     if (cfgVoiceActivityDetection) {
         cfgVoiceActivityDetection.addEventListener('change', () => {
             if (currentConfig) {
@@ -3301,43 +3288,18 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Popover Trigger: Permission Mode (opens upward from chat bar)
-    if (btnPermModeDropdown && permModePopover) {
-        btnPermModeDropdown.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const wasHidden = permModePopover.classList.contains('hidden');
-            closeAllPopovers();
-            if (wasHidden) {
-                const rect = btnPermModeDropdown.getBoundingClientRect();
-                permModePopover.style.top = '';
-                permModePopover.style.right = '';
-                permModePopover.classList.remove('hidden');
-                const popWidth = permModePopover.offsetWidth || 320;
-                const maxLeft = Math.max(8, window.innerWidth - popWidth - 8);
-                permModePopover.style.left = `${Math.max(8, Math.min(rect.left, maxLeft))}px`;
-                permModePopover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
-            }
-        });
-    }
-
+    // The permission-mode popover used to open from a pill in the composer. With
+    // the pill gone it opens from Settings > Tools & Permissions, which is where
+    // the mode already lived. The popover element itself stays in the DOM and is
+    // still the thing `#perm-mode-popover` selections update.
     // Popover Trigger: More Options
-    if (btnMoreOptions && morePopover) {
-        btnMoreOptions.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const wasHidden = morePopover.classList.contains('hidden');
-            closeAllPopovers();
-            if (wasHidden) {
-                const rect = btnMoreOptions.getBoundingClientRect();
-                morePopover.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
-                morePopover.style.top = `${rect.bottom + 8}px`;
-                morePopover.classList.remove('hidden');
-            }
-        });
-    }
-
     document.addEventListener('click', closeAllPopovers);
 
-    [modelPopover, thinkingEffortSubmenu, permModePopover, morePopover, serverPopover, moveConvPopover, tokenAnalyticsPopover, sidebarInlineProjectForm].forEach(el => {
+    // One entry used to be in this list that no longer exists: the popover for the
+    // unreachable "More Options" menu. Leaving it turned this line into a
+    // ReferenceError that killed the rest of the boot block - the same class of
+    // bug as `saveCustomProvider`. Every entry here now has an element.
+    [modelPopover, thinkingEffortSubmenu, permModePopover, serverPopover, moveConvPopover, tokenAnalyticsPopover, sidebarInlineProjectForm].forEach(el => {
         if (el) el.addEventListener('click', (e) => e.stopPropagation());
     });
     document.querySelectorAll('.modal-card').forEach(card => {
@@ -3441,8 +3403,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Unified Tabbed Settings Hub
+    // One door to the settings hub: the sidebar footer button. The top-bar gear was
+    // the same control, and a destination with two doors has one of them nobody
+    // looks at.
     if (btnOpenSettings) btnOpenSettings.addEventListener('click', () => openSettingsModal('memory'));
-    if (btnOpenSettingsTop) btnOpenSettingsTop.addEventListener('click', () => openSettingsModal('memory'));
     if (btnCloseConfig) btnCloseConfig.addEventListener('click', () => configModal.classList.add('hidden'));
     if (btnCancelConfig) btnCancelConfig.addEventListener('click', () => configModal.classList.add('hidden'));
     if (btnSaveConfig) btnSaveConfig.addEventListener('click', saveConfig);
@@ -3496,53 +3460,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // unchanged: the saved-provider list below has a "use" action per entry that
     // calls the same `switchProvider`.
 
-    // More options dropdown actions
-    const optForkSession = document.getElementById('opt-fork-session');
-    if (optForkSession) {
-        optForkSession.addEventListener('click', () => {
-            closeAllPopovers();
-            forkCurrentSession(null);
-        });
-    }
-    const optRenameSession = document.getElementById('opt-rename-session');
-    if (optRenameSession) {
-        optRenameSession.addEventListener('click', () => {
-            closeAllPopovers();
-            if (currentSessionId) startInlineRenameSession();
-            else showToast('No active conversation to rename.', 'warning');
-        });
-    }
-    const optExportMd = document.getElementById('opt-export-md');
-    if (optExportMd) {
-        optExportMd.addEventListener('click', () => {
-            closeAllPopovers();
-            exportSessionMarkdown();
-        });
-    }
-    document.getElementById('opt-clear-chat').addEventListener('click', () => {
-        startNewConversation();
-        closeAllPopovers();
-    });
-    document.getElementById('opt-export-json').addEventListener('click', () => {
-        closeAllPopovers();
-        exportSessionJson();
-    });
-    const optToggleMock = document.getElementById('opt-toggle-mock');
-    const optMockStatus = document.getElementById('opt-mock-status');
-    if (optToggleMock) {
-        optToggleMock.addEventListener('click', () => {
-            mockModeEnabled = !mockModeEnabled;
-            // Persist it too, so the switch and the server agree after a reload.
-            if (currentConfig) {
-                currentConfig.mock_mode = mockModeEnabled;
-                persistDisplayVerbosityConfig();
-            }
-            if (optMockStatus) optMockStatus.textContent = mockModeEnabled ? 'On' : 'Off';
-            closeAllPopovers();
-            showToast(mockModeEnabled ? 'Mock model on - no API calls.' : 'Mock model off - real provider.', 'info');
-        });
-    }
-
+    // The "More options dropdown actions" for Fork and Rename went with the
+    // popover that held them. Both were duplicates of reachable controls - Fork
+    // is in every message bubble's action row, Rename is the pencil next to the
+    // breadcrumb - so the capability is not lost, only the second door.
     // Projects Tree & Inline Project Creator Listeners
     if (btnNewProjectFolder) {
         btnNewProjectFolder.addEventListener('click', (e) => {
@@ -3616,22 +3537,11 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    // Token Analytics & Compaction Popover Listeners
-    if (btnTokenAnalytics) {
-        btnTokenAnalytics.addEventListener('click', (e) => {
-            e.stopPropagation();
-            if (!tokenAnalyticsPopover) return;
-            const isHidden = tokenAnalyticsPopover.classList.contains('hidden');
-            closeAllPopovers();
-            if (isHidden) {
-                const rect = btnTokenAnalytics.getBoundingClientRect();
-                tokenAnalyticsPopover.style.left = `${Math.max(10, rect.right - 380)}px`;
-                tokenAnalyticsPopover.style.top = `${rect.bottom + 8}px`;
-                tokenAnalyticsPopover.classList.remove('hidden');
-            }
-        });
-    }
-
+    // The telemetry pill that opened this popover was removed from the top bar:
+    // the inspector's analytics tab renders the same numbers plus the cache-hit
+    // rate the pill could not show. Its click handler went with it. The popover
+    // itself and the `btnPopoverCompactCtx` control inside it stay - the
+    // analytics tab opens the same popover, so only the top-bar door is gone.
     if (btnPopoverCompactCtx) {
         btnPopoverCompactCtx.addEventListener('click', async (e) => {
             e.stopPropagation();
@@ -3719,8 +3629,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Stop Task Listeners
-    if (btnTopStopSession) btnTopStopSession.addEventListener('click', stopActiveSession);
+    // Stop Task. The top-bar copy is gone: it and `btnStopPrompt` both called
+    // `stopActiveSession`, so a running turn had two visible stops that did the
+    // same thing. The composer one survives.
     if (btnStopPrompt) btnStopPrompt.addEventListener('click', stopActiveSession);
 
     // Global keyboard shortcuts
@@ -3782,8 +3693,7 @@ function closeAllPopovers() {
         modelPopover,
         thinkingEffortSubmenu,
         permModePopover,
-        morePopover,
-        serverPopover,
+            serverPopover,
         moveConvPopover,
         promptAutocompleteMenu,
         tokenAnalyticsPopover
@@ -3833,9 +3743,8 @@ async function fetchMetrics() {
         if (statRss && rssStr !== '--') statRss.textContent = rssStr;
         if (settingsStatRss && rssStr !== '--') settingsStatRss.textContent = rssStr;
         if (statHostRam && ramStr !== '--') statHostRam.textContent = ramStr;
-        if (telemetryPill) {
-            telemetryPill.title = `CPU: ${cpuStr} · Process RSS: ${rssStr} · Host RAM: ${ramStr}`;
-        }
+        // No telemetry pill to title: it was removed, and the same three figures
+        // are on screen in Settings > Memory & Runtime above.
         if (typeof d.active_subagents === 'number') {
             activeSubagentsCount = d.active_subagents;
             updateTaskRunningIndicator();
@@ -7341,6 +7250,13 @@ function buildPaletteCommands() {
         },
         {
             category: 'Actions',
+            title: 'Export Session Markdown',
+            sub: 'Download this conversation as a readable Markdown transcript',
+            icon: '📝',
+            action: () => exportSessionMarkdown()
+        },
+        {
+            category: 'Actions',
             title: 'Export Session JSON',
             sub: 'Download conversation history and events as JSON',
             icon: '📥',
@@ -8753,12 +8669,6 @@ function handleHarnessEvent(event, isReplay = false) {
                 const rssStr = `${data.rss_memory_mb.toFixed(1)} MB`;
                 if (statRss) statRss.textContent = rssStr;
                 if (settingsStatRss) settingsStatRss.textContent = rssStr;
-            }
-            if (telemetryPill) {
-                const cpuStr = typeof data.cpu_usage_pct === 'number' ? `${data.cpu_usage_pct.toFixed(1)}% CPU` : (statCpu?.textContent || '--');
-                const rssStr = typeof data.rss_memory_mb === 'number' ? `${data.rss_memory_mb.toFixed(1)} MB` : (statRss?.textContent || '--');
-                const ramStr = statHostRam?.textContent || '--';
-                telemetryPill.title = `CPU: ${cpuStr} · Process RSS: ${rssStr} · Host RAM: ${ramStr}`;
             }
             break;
 
@@ -12099,13 +12009,10 @@ function setReasoningEffort(effort, shouldClosePopovers = true, persist = true, 
 }
 
 function setPermissionMode(mode, persist = true) {
+    // The composer pill is gone, so the label and the pill's own styling went
+    // with it. The popover's own items and the Settings control below still
+    // track the mode - this function sets state, not chrome.
     const labels = { 'safe': 'Safe (Ask)', 'autonomous': 'Autonomous', 'read_only': 'Read Only' };
-    if (labelPermMode) labelPermMode.textContent = labels[mode] || 'Safe (Ask)';
-    if (btnPermModeDropdown) {
-        btnPermModeDropdown.className = `permission-mode-pill mode-${mode}`;
-        btnPermModeDropdown.setAttribute('data-mode-label', labels[mode] || mode);
-        btnPermModeDropdown.setAttribute('aria-label', `Permission mode: ${labels[mode] || mode}`);
-    }
 
     document.querySelectorAll('#perm-mode-popover .popover-item').forEach(el => {
         el.classList.toggle('active', el.getAttribute('data-perm-mode') === mode);
@@ -12209,12 +12116,8 @@ function startVoiceInput() {
 
         activeSpeechRecognition = rec;
         voiceInputActive = true;
-        if (btnMic) {
-            btnMic.classList.add('listening');
-            btnMic.title = isVoiceActivityEnabled()
-                ? 'Listening (VAD active) — click to stop'
-                : 'Listening — click to stop';
-        }
+        // No composer mic to draw a listening state on: the button is gone, and
+        // the transcript shows the words instead.
         rec.start();
         if (isVoiceActivityEnabled()) startVadMonitor();
     } catch (e) {
@@ -12230,10 +12133,7 @@ function stopVoiceInput() {
         try { activeSpeechRecognition.stop(); } catch (_) {}
         activeSpeechRecognition = null;
     }
-    if (btnMic) {
-        btnMic.classList.remove('listening', 'vad-speaking');
-        btnMic.title = 'Voice Input';
-    }
+    // No composer mic to reset.
 }
 
 async function startVadMonitor() {
@@ -12266,7 +12166,6 @@ async function startVadMonitor() {
             }
             const rms = Math.sqrt(sum / data.length);
             const isSpeaking = rms > 0.025;
-            if (btnMic) btnMic.classList.toggle('vad-speaking', isSpeaking);
 
             if (isSpeaking) {
                 sawSpeech = true;
@@ -12304,7 +12203,6 @@ function stopVadMonitor() {
         vadMediaStream.getTracks().forEach(t => t.stop());
         vadMediaStream = null;
     }
-    if (btnMic) btnMic.classList.remove('vad-speaking');
 }
 
 // ==========================================================================
@@ -12866,8 +12764,10 @@ async function loadConfig() {
         // source of truth: without this, enabling mock mode in Settings (or via
         // the API) has no effect and every conversation still hits a real model.
         mockModeEnabled = currentConfig.mock_mode === true;
-        const optMockStatus = document.getElementById('opt-mock-status');
-        if (optMockStatus) optMockStatus.textContent = mockModeEnabled ? 'On' : 'Off';
+        // No `opt-mock-status` to mirror into: the offline-demo row lived in the
+        // dead "More Options" popover. Settings > Memory & Runtime shows the same
+        // state through `opt-mock-status` in the Settings page - which is a
+        // different, live element with the same name and is untouched.
 
         if (cfgApiBase) cfgApiBase.value = currentConfig.api_base || '';
         if (cfgApiKey) cfgApiKey.value = currentConfig.api_key || '';
@@ -14858,11 +14758,8 @@ function renderContextBudget(current, max) {
     const shown = known ? formatTokenCount(max) : `~${formatTokenCount(max)}`;
     const shownPlain = known ? formatTokenCount(max) : `${formatTokenCount(max)} (estimated - not reported by the provider)`;
 
-    if (statCtxTokens) statCtxTokens.textContent = `${formatTokenCount(cur)} / ${shown}`;
-    if (statCtxPct) statCtxPct.textContent = `${pct}%`;
-    if (labelModelCtxSummary) {
-        labelModelCtxSummary.textContent = known ? `${formatTokenCount(max)} ctx` : 'ctx ? (estimated)';
-    }
+    // No pill writes here any more. The analytics panel below is the only surface
+    // these numbers reach, which is the point: one readout, in one place.
     if (analyticsCtxUtilText) {
         analyticsCtxUtilText.textContent = `${cur.toLocaleString()} / ${shown} (${pct}%)`;
     }
