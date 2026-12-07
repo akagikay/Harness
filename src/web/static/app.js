@@ -3373,9 +3373,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const row = ev.target.closest('.provider-menu-row');
         if (row && row.dataset.providerId) selectProvider(row.dataset.providerId);
     });
-    if (btnCancelProviderEditor) btnCancelProviderEditor.addEventListener('click', hideAddProviderForm);
-    if (btnDismissProviderEditor) btnDismissProviderEditor.addEventListener('click', hideAddProviderForm);
-    if (btnSaveCustomProvider) btnSaveCustomProvider.addEventListener('click', saveCustomProvider);
+    // NOT `saveCustomProvider`: this button is already wired to `saveSelectedProvider`
+    // above, and the old modal-era name no longer exists. The second registration
+    // was not a harmless duplicate - `saveCustomProvider` is undeclared, so this
+    // line threw a ReferenceError on every page load, which killed the rest of
+    // the boot block and left every handler below it unwired. Caught live in the
+    // browser console; two sibling lines with the same shape were removed the
+    // same way (`hideAddProviderForm`).
     if (btnTestProviderConnection) btnTestProviderConnection.addEventListener('click', testProviderConnection);
     const peFetchBtn = document.getElementById('btn-edit-provider-fetch-models');
     if (peFetchBtn) peFetchBtn.addEventListener('click', loadProviderEditorModelChoices);
@@ -4613,15 +4617,15 @@ function renderSwarmGraph() {
         if (w.job_tag) {
             const lx = (pPos.x + cPos.x) / 2;
             const ly = midY - 3;
-            edgesSvg += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="#9ca3af" font-size="9" font-family="ui-monospace, monospace">${escapeHtml(compactPreviewText(w.job_tag, 16))}</text>`;
+            edgesSvg += `<text x="${lx}" y="${ly}" text-anchor="middle" fill="var(--neutral-500)" font-size="9" font-family="ui-monospace, monospace">${escapeHtml(compactPreviewText(w.job_tag, 16))}</text>`;
         }
     });
 
     const coordLive = isMainSessionRunning ? 'running' : 'completed';
     let nodesSvg = `
         <g transform="translate(${coordX}, ${coordY})">
-            <rect x="-56" y="-17" width="112" height="34" rx="9" fill="#171923" stroke="${statusColor(coordLive)}" stroke-width="1.5"/>
-            <text x="0" y="-2" text-anchor="middle" fill="#f9fafb" font-size="11" font-weight="600" font-family="ui-monospace, monospace">@coordinator</text>
+            <rect x="-56" y="-17" width="112" height="34" rx="9" fill="var(--bg-card-hover)" stroke="${statusColor(coordLive)}" stroke-width="1.5"/>
+            <text x="0" y="-2" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600" font-family="ui-monospace, monospace">@coordinator</text>
             <text x="0" y="10" text-anchor="middle" fill="#fbbf24" font-size="9">${isMainSessionRunning ? 'active' : 'coordinator'}</text>
         </g>
     `;
@@ -10345,7 +10349,7 @@ function appendSystemWarning(msg) {
     el.style.borderColor = 'var(--accent-amber)';
     el.innerHTML = `
         <div class="code-block-header" style="color: var(--accent-amber);"><span>Notice</span></div>
-        <div class="code-block-body" style="color: #fef08a;">${escapeHtml(msg)}</div>
+        <div class="code-block-body" style="color: var(--accent-amber-200);">${escapeHtml(msg)}</div>
     `;
     streamContainer.appendChild(el);
 }

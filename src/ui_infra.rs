@@ -673,11 +673,20 @@ mod tests {
     fn light_theme_tokens_match_web_style_css_and_cannot_leak() {
         let css = include_str!("web/static/style.css");
         let t = ThemeTokens::LIGHT;
-        // Every light value must live inside the light block.
-        let light_start = css
-            .find(":root[data-theme=\"light\"]")
-            .expect("style.css declares :root[data-theme=\"light\"]");
-        let light_block = &css[light_start..];
+        // The light block, SLICED to its closing brace. Asserting over
+        // "everything after the block opens" is what let the first version of
+        // this conversion hide a real bug: the light declarations were appended
+        // AFTER the closing brace, where CSS ignores a bare declaration
+        // entirely, so light mode silently kept the dark values while every
+        // assertion here passed. A block is between its braces, not after them.
+        let open = css
+            .find(":root[data-theme=\"light\"] {")
+            .expect("style.css declares :root[data-theme=\"light\"] {");
+        let close = css[open..]
+            .find("\n}")
+            .map(|i| open + i)
+            .expect("the light block closes");
+        let light_block = &css[open..close];
         for (var, rgb) in [
             ("--bg-base", t.bg_base),
             ("--bg-sidebar", t.bg_sidebar),
@@ -706,7 +715,7 @@ mod tests {
             );
             // And it must NOT be in the default `:root` block, or the light
             // palette would be the dark one.
-            let root_block = &css[..light_start];
+            let root_block = &css[..css.find(":root {").expect(":root exists") + 200];
             assert!(
                 !root_block.contains(&needle),
                 "light value {needle} leaked into the default palette"
@@ -731,6 +740,48 @@ mod tests {
     ///
     /// Re-theming an operator without being asked is not a neutral act, so a
     /// typo must fall back to what they already had rather than to a guess.
+    /// No custom-property declaration may live outside a ruleset.
+    ///
+    /// A bare `--foo: #fff;` between rules is IGNORED by CSS, so a conversion
+    /// that puts one there produces a variable that reads perfectly wired up
+    /// and silently never applies. That is exactly what happened here once: the
+    /// light block's own declarations were appended after its closing brace, and
+    /// light mode kept the dark values while the value test - which checked
+    /// "after the block opens" - passed. This is the structural half of that
+    /// pair: brace balance, per block, for every block in the file.
+    #[test]
+    fn no_custom_property_is_declared_outside_a_ruleset() {
+        let css = include_str!("web/static/style.css");
+        let mut depth: i32 = 0;
+        let mut in_block_comment = false;
+        for (ln, raw) in css.lines().enumerate() {
+            let line = raw.trim();
+            // Track comments so commented-out markup is not counted.
+            if in_block_comment {
+                if line.contains("*/") {
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if line.starts_with("/*") && !line.contains("*/") {
+                in_block_comment = true;
+                continue;
+            }
+            if line.starts_with("/*") {
+                continue;
+            }
+            assert!(
+                !line.starts_with("--") || depth > 0,
+                "style.css line {} declares a custom property outside any ruleset: {line}",
+                ln + 1
+            );
+            depth += line.matches('{').count() as i32;
+            depth -= line.matches('}').count() as i32;
+            assert!(depth >= 0, "style.css line {} closes a block that never opened", ln + 1);
+        }
+        assert_eq!(depth, 0, "style.css ends with {} unclosed blocks", depth);
+    }
+
     #[test]
     fn an_unknown_theme_name_answers_dark() {
         assert_eq!(ThemeTokens::by_name("light"), ThemeTokens::LIGHT);
