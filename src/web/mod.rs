@@ -135,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/:id/fork", post(handlers::fork_session))
         .route("/api/sessions/:id/swarm", get(handlers::get_session_swarm))
         .route("/api/sessions/:id/swarm/post", post(handlers::post_session_swarm))
+    .route("/api/sessions/:id/context", get(handlers::get_session_context))
         .route("/api/sessions/:id/subagents/:sub_id/stop", post(handlers::stop_subagent))
         .route("/api/artifacts/*path", get(handlers::get_artifact))
         .route("/api/workspace/tree", get(handlers::get_workspace_tree))

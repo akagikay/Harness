@@ -2352,6 +2352,100 @@ pub async fn get_cost(State(state): State<AppState>) -> Json<serde_json::Value> 
     }))
 }
 
+/// `GET /api/sessions/:id/context` — what the context is MADE OF.
+///
+/// The ring in the composer shows a total; clicking it has to answer "what took
+/// the space", and a total cannot. This walks the session's live `llm_messages`
+/// and attributes each to a category the operator recognises: the system prompt,
+/// their own turns, the model's replies, the skills and MCP instructions that
+/// ride in the system prompt, and the tool calls with their replies.
+///
+/// Every number is an ESTIMATE, and the response says so. `estimate_message_tokens`
+/// is calibrated against observed provider counts, but it is still a weighted
+/// character count, not a tokeniser. The UI labels it "estimated" because a
+/// confident-looking number nobody can check is worse than a hedged one.
+///
+/// Buckets, in order: `system` (base prompt), `skills` (injected instructions),
+/// `user`, `assistant`, `tool`. The system/skills split is by MARKER rather than
+/// by inspecting content, so it reflects provenance instead of a guess.
+pub async fn get_session_context(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.ensure_session_loaded(&id).await {
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+    }
+    let lock = state.sessions.read().await;
+    let Some(session) = lock.get(&id) else {
+        return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+    };
+
+    let mut buckets: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
+    for msg in &session.llm_messages {
+        let toks = crate::engine::context::estimate_message_tokens(msg);
+        let bucket = if msg.role == "system" {
+            if is_skill_or_mcp_instruction(msg.content.as_deref().unwrap_or("")) {
+                "skills"
+            } else {
+                "system"
+            }
+        } else {
+            msg.role.as_str()
+        };
+        let entry = buckets.entry(bucket).or_insert((0, 0));
+        entry.0 += toks;
+        entry.1 += 1;
+    }
+
+    let order = ["system", "skills", "user", "assistant", "tool"];
+    let rows: Vec<serde_json::Value> = order
+        .iter()
+        .map(|k| {
+            let (toks, count) = buckets.get(*k).copied().unwrap_or((0, 0));
+            serde_json::json!({ "bucket": k, "tokens": toks, "messages": count })
+        })
+        .collect();
+
+    let total: usize = rows.iter().map(|r| r["tokens"].as_u64().unwrap_or(0) as usize).sum();
+    // A census of the roles actually present: honest data the UI can show, and
+    // what revealed during development that the system prompt had not reached
+    // `llm_messages` yet mid-turn - the composition was answering correctly about
+    // a list that did not contain one.
+    let mut role_census: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for msg in &session.llm_messages {
+        *role_census.entry(msg.role.as_str()).or_insert(0) += 1;
+    }
+    Ok(Json(serde_json::json!({
+        "session_id": id,
+        "estimated_tokens": total,
+        "estimated": true,
+        "method": "weighted character count, calibrated against provider counts; not a tokeniser",
+        "buckets": rows,
+        "message_count": session.llm_messages.len(),
+        "role_census": role_census,
+    })))
+}
+
+/// True when a system message is one the harness injected for a skill, an MCP
+/// server or a custom tool, rather than the base prompt.
+///
+/// The markers are the strings the injectors write, so the split is by provenance.
+/// An empty or unknown system message counts as base prompt, which is the safe
+/// default: over-attributing to skills would make the ring claim instructions that
+/// are not there.
+fn is_skill_or_mcp_instruction(content: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "Skill /",
+        "[SKILL",
+        "MCP server tool",
+        "MCP tools",
+        "custom tool",
+        "Custom tool",
+    ];
+    let head = &content[..content.len().min(400)];
+    MARKERS.iter().any(|m| head.contains(m))
+}
+
 /// `GET /api/sessions/:id/cost` - one session's token / cost / compaction
 /// summary, with that session's own share of the ceiling.
 ///
@@ -10706,6 +10800,94 @@ mod login_throttle {
                 "a quiet period past the lockout must clear it even though the count never reset"
             );
         }
+    /// The context breakdown must attribute each role, split skills out of the
+    /// system prompt, and label itself an estimate.
+    ///
+    /// The web console's ring shows a total; the click behind it needs "what took
+    /// the space". This pins the attribution: a system message carrying an
+    /// injected-instruction marker counts as skills, not base prompt, and every
+    /// message lands in a bucket that exists.
+    #[tokio::test]
+    async fn a_context_breakdown_attributes_each_role_and_label_itself_an_estimate() {
+        use crate::engine::context::ChatMessage;
+        let state = crate::state::AppState::new(crate::config::HarnessConfig::default());
+        let sid = "ses-ctx-test".to_string();
+        state
+            .create_session_with_options(
+                sid.clone(),
+                "context".into(),
+                "harness".into(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        {
+            let mut lock = state.sessions.write().await;
+            if let Some(s) = lock.get_mut(&sid) {
+                s.llm_messages = vec![
+                    // The base prompt: long, and NOT carrying a skill marker.
+                    ChatMessage::system("You are the Harness agent. ".repeat(400)),
+                    // An injected instruction: must be counted as skills.
+                    ChatMessage::system("Skill /compaction applies here. ".repeat(40)),
+                    ChatMessage::user("audit the prefix"),
+                    ChatMessage::assistant(Some("reading files".into()), None, None),
+                    ChatMessage {
+                        role: "tool".into(),
+                        content: Some("file contents".into()),
+                        reasoning_content: None,
+                        tool_call_id: Some("c1".into()),
+                        tool_calls: None,
+                        attachments: Vec::new(),
+                    },
+                ];
+            }
+        }
+
+        let res = super::super::get_session_context(
+            axum::extract::State(state),
+            axum::extract::Path(sid.clone()),
+        )
+        .await;
+        let body = res.expect("the endpoint answers").0;
+        // It says plainly that it is an estimate.
+        assert_eq!(body["estimated"], serde_json::json!(true));
+        assert!(
+            body["method"].as_str().unwrap_or("").contains("not a tokeniser"),
+            "the method note must say it is not a tokeniser"
+        );
+        // Five buckets, in a stable order.
+        let buckets = body["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 5);
+        let names: Vec<&str> = buckets.iter().map(|b| b["bucket"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["system", "skills", "user", "assistant", "tool"]);
+        // The base prompt is attributed to system, the injected instruction to skills.
+        let sys = buckets.iter().find(|b| b["bucket"] == "system").unwrap();
+        let skl = buckets.iter().find(|b| b["bucket"] == "skills").unwrap();
+        assert!(sys["tokens"].as_u64().unwrap() > 0, "the base prompt is attributed to system");
+        assert!(skl["tokens"].as_u64().unwrap() > 0, "the injected instruction is attributed to skills");
+        assert_eq!(sys["messages"].as_u64().unwrap(), 1);
+        assert_eq!(skl["messages"].as_u64().unwrap(), 1);
+        // Each other role is attributed too.
+        for want in ["user", "assistant", "tool"] {
+            let b = buckets.iter().find(|x| x["bucket"] == want).unwrap();
+            assert_eq!(b["messages"].as_u64().unwrap(), 1, "{want} is attributed");
+            assert!(b["tokens"].as_u64().unwrap() > 0, "{want} has tokens");
+        }
+        // The buckets account for the whole total, so the breakdown cannot claim
+        // more or less than the total it explains.
+        let sum: u64 = buckets.iter().map(|b| b["tokens"].as_u64().unwrap()).sum();
+        assert_eq!(sum, body["estimated_tokens"].as_u64().unwrap());
+        // An unknown session is an error, not zeroes.
+        let missing = super::super::get_session_context(
+            axum::extract::State(crate::state::AppState::new(crate::config::HarnessConfig::default())),
+            axum::extract::Path("no-such".to_string()),
+        )
+        .await;
+        assert!(missing.is_err(), "an unknown session must 404");
+    }
+
     }
 }
 

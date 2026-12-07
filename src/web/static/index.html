@@ -292,6 +292,22 @@
                                 </div>
 
                                 <div class="toolbar-right">
+<!-- The context ring: a filled circle, not a number.
+                                 The old top-bar pill read "ctx ? · 0%" and was
+                                 removed for duplicating the inspector. This is not
+                                 that: a circle communicates FULLNESS at a glance,
+                                 which a fraction cannot, and clicking it answers
+                                 "what took the space" - the question a number
+                                 raises and cannot answer. The fill is an SVG
+                                 stroke-dasharray so it animates without a repaint
+                                 of the surrounding DOM. -->
+                    <button type="button" class="ctx-ring-btn" id="btn-ctx-ring" aria-label="Context usage — click for the breakdown" aria-expanded="false">
+                        <svg class="ctx-ring" viewBox="0 0 36 36" aria-hidden="true">
+                            <circle class="ctx-ring-track" cx="18" cy="18" r="15.5"></circle>
+                            <circle class="ctx-ring-fill" id="ctx-ring-fill" cx="18" cy="18" r="15.5"></circle>
+                        </svg>
+                        <span class="ctx-ring-label" id="ctx-ring-label">0%</span>
+                    </button>
                                     <!-- The permission-mode pill that used to live
                                          here is gone. Settings > Tools & Permissions
                                          already owns "Global Permission Mode", so the
@@ -348,6 +364,16 @@
                             <button type="button" class="inspector-tab" data-inspector-tab="rsi" role="tab">
                                 <span>RSI</span>
                                 <span class="tab-count-badge hidden" id="inspector-rsi-badge">0</span>
+                            </button>
+                            <!-- TAB 5: STATS. The conversation's own ledger - tokens
+                                 in / cached / out, cache hit rate, average prefill
+                                 and decode speed, compaction count. The top bar's
+                                 telemetry pill used to show a fraction of this and
+                                 was removed; the whole thing lives here instead,
+                                 because a running session needs the ledger and a
+                                 glance does not. -->
+                            <button type="button" class="inspector-tab" data-inspector-tab="stats" role="tab">
+                                <span>Stats</span>
                             </button>
                         </div>
                         <button type="button" class="top-icon-btn" id="btn-close-inspector" title="Close Inspector">✕</button>
@@ -598,6 +624,63 @@
                                 <div class="inspector-empty">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>
                             </div>
                         </section>
+
+                        <!-- STATS PANEL: this conversation's ledger.
+                             Every figure is measured from the SSE telemetry, not
+                             estimated - the only estimate in this tab is the
+                             context window's own total, which is labelled. -->
+                        <section class="inspector-tab-panel hidden" id="inspector-tab-stats">
+                            <div class="rsi-panel-head">
+                                <div class="rsi-panel-title-wrap">
+                                    <span class="rsi-panel-title">Conversation Stats</span>
+                                    <span class="rsi-panel-sub">Measured over this session</span>
+                                </div>
+                                <button type="button" class="btn-mini-ghost" id="btn-stats-reset" title="Reset the counters for a fresh measurement">Reset</button>
+                            </div>
+
+                            <div class="stats-grid">
+                                <div class="stats-cell">
+                                    <span class="stats-label">Tokens in</span>
+                                    <strong class="stats-value" id="stat-tokens-in">0</strong>
+                                    <span class="stats-sub" id="stat-tokens-in-sub">prompt tokens</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Cached</span>
+                                    <strong class="stats-value" id="stat-tokens-cached">0</strong>
+                                    <span class="stats-sub" id="stat-cache-rate">0.0% of prompt</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Tokens out</span>
+                                    <strong class="stats-value" id="stat-tokens-out">0</strong>
+                                    <span class="stats-sub">completion tokens</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Prefill</span>
+                                    <strong class="stats-value" id="stat-prefill-rate">&mdash;</strong>
+                                    <span class="stats-sub" id="stat-prefill-sub">tok/s to first token</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Decode</span>
+                                    <strong class="stats-value" id="stat-decode-rate">&mdash;</strong>
+                                    <span class="stats-sub" id="stat-decode-sub">tok/s generated</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Model calls</span>
+                                    <strong class="stats-value" id="stat-model-calls">0</strong>
+                                    <span class="stats-sub" id="stat-model-calls-sub">round-trips</span>
+                                </div>
+                            </div>
+
+                            <div class="rsi-panel-head stats-section-head">
+                                <div class="rsi-panel-title-wrap">
+                                    <span class="rsi-panel-title">Per turn</span>
+                                    <span class="rsi-panel-sub">Prefill and decode for each completed turn</span>
+                                </div>
+                            </div>
+                            <div class="stats-turns" id="stats-turns">
+                                <div class="inspector-empty">No finished turn yet. Speeds appear here as turns complete.</div>
+                            </div>
+                        </section>
                     </div>
                 </aside>
             </div>
@@ -618,6 +701,26 @@
                 <span class="popover-item-title">Browse Workspace Files</span>
                 <span class="popover-item-sub">Open the Files inspector to view or inspect repository files</span>
             </button>
+        </div>
+    </div>
+
+    <!-- CONTEXT BREAKDOWN POPOVER: what is actually taking the window.
+         Opened by the ring. A total is a number; this is the answer to "why". -->
+    <div id="ctx-breakdown-popover" class="popover-menu ctx-breakdown-popover hidden" role="dialog" aria-label="Context composition">
+        <div class="popover-header">
+            <span>Context Composition</span>
+            <button type="button" class="close-icon-small" id="btn-close-ctx-breakdown" title="Close">✕</button>
+        </div>
+        <div class="popover-list">
+            <div class="ctx-break-total">
+                <strong id="ctx-break-total-tokens">0</strong>
+                <span id="ctx-break-total-hint">estimated tokens in window</span>
+            </div>
+            <div class="ctx-break-rows" id="ctx-break-rows"></div>
+            <p class="ctx-break-note">
+                Estimated by a calibrated character count, not a tokeniser. The
+                model's own count differs slightly; the shape is what matters.
+            </p>
         </div>
     </div>
 
