@@ -1724,6 +1724,267 @@ a.md-url-link:hover {
     overflow-y: auto;
 }
 
+/* ==========================================================================
+   CONTEXT RING — a filled circle, not a number.
+
+   The old top-bar pill read "ctx ? · 0%" and was removed in wave 46 for
+   duplicating the inspector. This is not that coming back: a circle communicates
+   FULLNESS at a glance, which a fraction cannot. Two circles stacked, the track
+   under the fill, and the fill is a stroke-dasharray so it animates without a
+   repaint of the surrounding DOM.
+
+   The colour bands match the analytics bar's own thresholds (65 / 85) so the two
+   surfaces agree on what "nearly full" means.
+   ========================================================================== */
+.ctx-ring-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    width: 30px;
+    height: 26px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+.ctx-ring-btn:hover {
+    background: var(--bg-card-hover);
+}
+.ctx-ring-btn:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
+}
+.ctx-ring {
+    width: 22px;
+    height: 22px;
+    /* Rotate so the dash starts at 12 o'clock rather than 3 o'clock. */
+    transform: rotate(-90deg);
+}
+.ctx-ring-track {
+    fill: none;
+    stroke: var(--border-card);
+    stroke-width: 3;
+}
+.ctx-ring-fill {
+    fill: none;
+    stroke: var(--accent-blue);
+    stroke-width: 3;
+    stroke-linecap: round;
+    /* A full circle's circumference for r=15.5. JS sets the dasharray. */
+    stroke-dasharray: 97.4;
+    stroke-dashoffset: 97.4;
+    transition: stroke-dashoffset 0.35s ease, stroke 0.35s ease;
+}
+/* Nearly full / critical teal, matching the analytics bar's thresholds. */
+.ctx-ring-fill.warn {
+    stroke: var(--accent-amber);
+}
+.ctx-ring-fill.crit {
+    stroke: var(--accent-red);
+}
+.ctx-ring-label {
+    position: absolute;
+    font-size: 0.5rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    letter-spacing: -0.02em;
+    /* The SVG is rotated; the label must not be. */
+    pointer-events: none;
+}
+
+/* ==========================================================================
+   CONTEXT BREAKDOWN POPOVER — what is taking the window.
+   ========================================================================== */
+.ctx-breakdown-popover {
+    width: 320px;
+}
+.ctx-break-total {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 8px 10px 10px;
+}
+.ctx-break-total strong {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+}
+.ctx-break-total span {
+    font-size: 0.68rem;
+    color: var(--text-dim);
+}
+.ctx-break-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 4px 10px 8px;
+}
+.ctx-break-row {
+    display: grid;
+    grid-template-columns: 62px 1fr auto;
+    align-items: center;
+    gap: 8px;
+}
+.ctx-break-row-name {
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+    text-transform: capitalize;
+}
+.ctx-break-row-bar {
+    height: 5px;
+    background: var(--border-subtle);
+    border-radius: 3px;
+    overflow: hidden;
+}
+.ctx-break-row-fill {
+    height: 100%;
+    border-radius: 3px;
+    background: var(--accent-blue);
+    transition: width 0.35s ease;
+}
+.ctx-break-row-tokens {
+    font-size: 0.66rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    min-width: 52px;
+}
+.ctx-break-row.zero .ctx-break-row-fill {
+    background: var(--border-card);
+}
+.ctx-break-note {
+    margin: 0;
+    padding: 6px 10px 10px;
+    font-size: 0.63rem;
+    line-height: 1.45;
+    color: var(--text-dim);
+    border-top: 1px solid var(--border-subtle);
+}
+
+/* ==========================================================================
+   STATS TAB — this conversation's ledger.
+   ========================================================================== */
+.stats-section-head {
+    margin-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 8px;
+}
+.stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding: 10px 12px;
+}
+.stats-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    min-width: 0;
+}
+.stats-label {
+    font-size: 0.62rem;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+.stats-value {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+}
+.stats-sub {
+    font-size: 0.6rem;
+    color: var(--text-muted);
+}
+.stats-turns {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px 12px 12px;
+    overflow-y: auto;
+    max-height: 220px;
+}
+.stats-turn-row {
+    display: grid;
+    grid-template-columns: 30px 1fr auto;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 7px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    font-size: 0.68rem;
+}
+.stats-turn-idx {
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+}
+.stats-turn-speeds {
+    display: flex;
+    gap: 10px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+.stats-turn-speed b {
+    color: var(--text-primary);
+    font-weight: 600;
+}
+.stats-turn-meta {
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   PER-TURN SPEED ON ASSISTANT MESSAGES — revealed on hover.
+
+   The numbers are attached to the message's existing footer bar rather than a
+   new element, so a turn that has not finished shows nothing rather than a
+   placeholder that would be a lie.
+   ========================================================================== */
+.msg-footer-bar {
+    position: relative;
+}
+.msg-turn-speeds {
+    display: none;
+    gap: 10px;
+    align-items: center;
+    font-variant-numeric: tabular-nums;
+}
+.msg-footer-bar:hover .msg-turn-speeds,
+.msg-footer-bar:focus-within .msg-turn-speeds {
+    display: inline-flex;
+}
+.msg-turn-speeds .speed-prefill b,
+.msg-turn-speeds .speed-decode b {
+    color: var(--text-primary);
+    font-weight: 600;
+}
+.msg-turn-speeds .speed-prefill,
+.msg-turn-speeds .speed-decode {
+    color: var(--text-muted);
+    font-size: 0.68rem;
+}
+/* While the turn is still running the speeds are a live estimate, not a
+   measurement, and must be marked as one. */
+.msg-turn-speeds.live::after {
+    content: "live";
+    margin-left: 2px;
+    font-size: 0.55rem;
+    color: var(--accent-amber);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
 .rsi-current-card {
     display: flex;
     flex-direction: column;

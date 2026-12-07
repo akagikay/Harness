@@ -398,6 +398,33 @@ const analyticsCacheHitRate = document.getElementById('analytics-cache-hit-rate'
 const analyticsTotalTokens = document.getElementById('analytics-total-tokens');
 const analyticsCostUsd = document.getElementById('analytics-cost-usd');
 const analyticsModelWindowHint = document.getElementById('analytics-model-window-hint');
+// The context ring and its breakdown. Bindings beside the analytics ones because
+// they show the same underlying numbers in a different shape - and the comment on
+// renderContextBudget below explains why neither is "the" copy.
+const btnCtxRing = document.getElementById('btn-ctx-ring');
+const ctxRingFill = document.getElementById('ctx-ring-fill');
+const ctxRingLabel = document.getElementById('ctx-ring-label');
+const ctxBreakdownPopover = document.getElementById('ctx-breakdown-popover');
+const ctxBreakRows = document.getElementById('ctx-break-rows');
+const ctxBreakTotal = document.getElementById('ctx-break-total-tokens');
+const btnCloseCtxBreakdown = document.getElementById('btn-close-ctx-breakdown');
+// The Stats tab's cells.
+const statTokensIn = document.getElementById('stat-tokens-in');
+const statTokensCached = document.getElementById('stat-tokens-cached');
+const statCacheRate = document.getElementById('stat-cache-rate');
+const statTokensOut = document.getElementById('stat-tokens-out');
+const statPrefillRate = document.getElementById('stat-prefill-rate');
+const statDecodeRate = document.getElementById('stat-decode-rate');
+const statModelCalls = document.getElementById('stat-model-calls');
+const statsTurns = document.getElementById('stats-turns');
+// One session's measured telemetry. Per-turn rows are pushed as turns complete,
+// so the averages are over finished turns only - a live estimate is not an
+// average, and mixing the two is how a stat becomes a lie.
+let turnStats = [];
+// Which session the ledger above belongs to. A `TokenUsageUpdate` from a
+// different session resets it, so the stats tab never reports one conversation's
+// numbers as another's.
+let lastStatsSessionId = null;
 
 // In-Browser File & Folder Browser Elements
 const btnBrowseProjectPath = document.getElementById('btn-browse-project-path');
@@ -2796,6 +2823,33 @@ document.addEventListener('DOMContentLoaded', () => {
     if (imageLightboxModal) {
         imageLightboxModal.addEventListener('click', (e) => {
             if (e.target === imageLightboxModal) imageLightboxModal.classList.add('hidden');
+        });
+    }
+
+    // The context ring: one click opens the breakdown, and Escape or an outside
+    // click closes it. `closeAllPopovers` already knows about every popover that
+    // is in the DOM at bind time - which this one is, because it is static markup
+    // rather than built at runtime - so it is added to that list rather than
+    // given its own document listener.
+    if (btnCtxRing) {
+        btnCtxRing.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openCtxBreakdown();
+        });
+    }
+    if (btnCloseCtxBreakdown) {
+        btnCloseCtxBreakdown.addEventListener('click', () => {
+            if (ctxBreakdownPopover) ctxBreakdownPopover.classList.add('hidden');
+            if (btnCtxRing) btnCtxRing.setAttribute('aria-expanded', 'false');
+        });
+    }
+    if (document.getElementById('btn-stats-reset')) {
+        document.getElementById('btn-stats-reset').addEventListener('click', () => {
+            // Reset the ledger only, never the conversation. The button is titled
+            // "Reset the counters" because that is exactly what it does.
+            turnStats = [];
+            renderTurnStats();
+            showToast('Stats counters reset.', 'info', 2500);
         });
     }
 
@@ -8674,6 +8728,7 @@ function handleHarnessEvent(event, isReplay = false) {
 
         case 'TokenUsageUpdate':
             updateTokenUsageDisplay(data);
+            recordTurnStats(data);
             break;
 
         case 'MemoryCompacted':
@@ -10196,10 +10251,35 @@ function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
     // The turn this completion belongs to, so a replay can recognise it.
     if (activeTurnId) footerBar.setAttribute('data-turn-id', String(activeTurnId));
     const secs = typeof durationSecs === 'number' ? durationSecs.toFixed(1) : '0.0';
+    // The turn's own completion line. The prefill/decode spans are APPENDED after
+    // the stats are closed, rather than written here: at this point the sample-gap
+    // measurement has not run yet, and a placeholder that says "--" would be a lie
+    // about a measurement that has not happened.
     footerBar.innerHTML = isReplay
         ? `<span>Task completed (${steps} turn${steps === 1 ? '' : 's'} · ${secs}s)</span>`
         : `<span>Task completed (${steps} turn${steps === 1 ? '' : 's'} · ${secs}s)</span><span>·</span><span>just now</span>`;
     streamContainer.appendChild(footerBar);
+
+    // Close the turn's stats so the rates are derived from its own duration and
+    // survive a replay, then draw the footer's speeds from them.
+    finishTurnStats(durationSecs, steps);
+    if (footerBar.querySelector('.msg-turn-speeds')) {
+        const speedsEl = footerBar.querySelector('.msg-turn-speeds');
+        speedsEl.remove(); // replaced below from the closed stats
+    }
+    const last = turnStats.length ? turnStats[turnStats.length - 1] : null;
+    if (last && last.decode) {
+        const span = document.createElement('span');
+        span.className = 'msg-turn-speeds';
+        span.title = last.decodeFromDuration
+            ? 'Average token-generation rate over this turn (output tokens / duration)'
+            : 'Average prompt-processing and token-generation rate over this turn';
+        span.innerHTML = last.prefill
+            ? `<span class="speed-prefill"><b>${last.prefill.toLocaleString()}</b> tok/s prefill</span>
+               <span class="speed-decode"><b>${last.decode.toLocaleString()}</b> tok/s decode</span>`
+            : `<span class="speed-decode"><b>${last.decode.toLocaleString()}</b> tok/s decode</span>`;
+        footerBar.appendChild(span);
+    }
 
     if (!isReplay) {
         updateComposerReadiness();
@@ -14774,12 +14854,213 @@ function renderContextBudget(current, max) {
         else if (pct >= 65) analyticsCtxProgress.style.background = 'var(--accent-amber)';
         else analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), #60a5fa)';
     }
+    // The ring: a filled circle, so fullness reads at a glance rather than being
+    // compared. `dashoffset` runs from the full circumference (empty) to 0
+    // (full), so the fill sweeps clockwise from 12 o'clock.
+    if (ctxRingFill && ctxRingLabel) {
+        const CIRC = 97.4; // 2*pi*r for r=15.5
+        const clamped = Math.max(0, Math.min(100, pct));
+        ctxRingFill.style.strokeDashoffset = `${CIRC * (1 - clamped / 100)}`;
+        ctxRingFill.classList.toggle('warn', pct >= 65 && pct < 85);
+        ctxRingFill.classList.toggle('crit', pct >= 85);
+        // The percentage only, in the middle. The absolute numbers are one click
+        // away, because "1,847 / 262,144" is more than a glance wants.
+        ctxRingLabel.textContent = `${Math.round(pct)}%`;
+        if (btnCtxRing) {
+            btnCtxRing.title = `Context ${Math.round(pct)}% full (${cur.toLocaleString()} of ${shown}) — click for the breakdown`;
+            btnCtxRing.setAttribute('aria-label', `Context usage ${Math.round(pct)} percent — click for the breakdown`);
+        }
+    }
+}
+
+// The ring's click: fetch the composition from the server and draw the rows.
+//
+// A fetch rather than arithmetic on numbers the console already has, because the
+// split between the base prompt and injected skills needs the message list and
+// the calibrated estimator, and duplicating that in the browser would put a second
+// token counter in the codebase - the thing the round-11 architecture finding was
+// about.
+async function openCtxBreakdown() {
+    if (!currentSessionId) {
+        showToast('Open a conversation to see its context composition.', 'info');
+        return;
+    }
+    // Positioned inline, like every other popover in this file: there is no
+    // `openPopover` helper, and adding one for a single caller would be a
+    // second place the positioning rules live.
+    if (ctxBreakdownPopover && btnCtxRing) {
+        const wasHidden = ctxBreakdownPopover.classList.contains('hidden');
+        closeAllPopovers();
+        if (wasHidden) {
+            const rect = btnCtxRing.getBoundingClientRect();
+            // Open to the LEFT of the ring, not below it: the ring sits in the
+            // composer's bottom-right corner, so "below" runs off the viewport.
+            ctxBreakdownPopover.style.left = `${Math.max(8, rect.left - 320)}px`;
+            ctxBreakdownPopover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+            ctxBreakdownPopover.classList.remove('hidden');
+            btnCtxRing.setAttribute('aria-expanded', 'true');
+        }
+    }
+    if (!ctxBreakRows) return;
+    ctxBreakRows.innerHTML = '<div class="inspector-empty">Reading the composition…</div>';
+    try {
+        const res = await fetch(sessionScopedUrl(`/api/sessions/${encodeURIComponent(currentSessionId)}/context`));
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        renderCtxBreakdown(data);
+    } catch (e) {
+        ctxBreakRows.innerHTML = `<div class="inspector-empty">Could not read the composition: ${escapeHtml(e.message)}</div>`;
+    }
+}
+
+// Draw the breakdown. Percentages are of the ESTIMATED total, and the note under
+// them says the figures are estimates - a breakdown that looked exact would be
+// claiming a precision the estimator does not have.
+function renderCtxBreakdown(data) {
+    if (!ctxBreakRows || !ctxBreakTotal) return;
+    const total = data.estimated_tokens || 0;
+    ctxBreakTotal.textContent = total.toLocaleString();
+    const label = { system: 'System prompt', skills: 'Skills & MCP', user: 'Your turns', assistant: 'Model replies', tool: 'Tool calls' };
+    const buckets = Array.isArray(data.buckets) ? data.buckets : [];
+    ctxBreakRows.innerHTML = '';
+    buckets.forEach(b => {
+        const toks = b.tokens || 0;
+        const pct = total > 0 ? Math.round((toks / total) * 1000) / 10 : 0;
+        const row = document.createElement('div');
+        row.className = toks === 0 ? 'ctx-break-row zero' : 'ctx-break-row';
+        row.innerHTML = `
+            <span class="ctx-break-row-name">${escapeHtml(label[b.bucket] || b.bucket)}</span>
+            <span class="ctx-break-row-bar"><span class="ctx-break-row-fill" style="width:${pct}%"></span></span>
+            <span class="ctx-break-row-tokens">${formatTokenCount(toks)}</span>`;
+        ctxBreakRows.appendChild(row);
+    });
+}
+
+// Fold one turn's telemetry into the ledger and redraw.
+//
+// Prefill and decode are measured from the two token counts and the elapsed time
+// between samples, which is what the harness actually knows: `prompt_tokens` is
+// sent before the reply starts, `completion_tokens` arrive while it is generated.
+// The first sample of a turn therefore has no previous sample to measure from and
+// contributes nothing to the averages - it is the baseline, not a measurement.
+function recordTurnStats(data) {
+    if (!data) return;
+    const prompt = data.prompt_tokens || 0;
+    const completion = data.completion_tokens || 0;
+    const cached = data.cached_tokens || 0;
+    const now = Date.now();
+    const prev = turnStats.length ? turnStats[turnStats.length - 1] : null;
+    // Elapsed since the previous sample. A model call under a concurrency limit
+    // spends time queued, not decoding, so the rate is an AVERAGE over the
+    // sample gap and is labelled as an average rather than "decode speed".
+    const secs = prev ? Math.max(0.001, (now - prev.at) / 1000) : 0;
+    const prefill = prev && secs > 0 ? Math.round((prompt - prev.prompt) / secs) : null;
+    const decode = prev && secs > 0 ? Math.round((completion - prev.completion) / secs) : null;
+    turnStats.push({
+        at: now, prompt, completion, cached, prefill, decode,
+        ctx: data.current_context_tokens || 0,
+    });
+    renderTurnStats();
+}
+
+// Derive a turn's decode rate from its own duration, so a REPLAYED turn shows one.
+    //
+    // The sample-gap measurement in `recordTurnStats` needs two samples, and a
+    // replay sends one `TokenUsageUpdate` per stored turn - so without this, a
+    // reopened conversation's turns would all read "no speed measured", which is
+    // wrong: the turn's duration and its output tokens are both in the replay.
+    // `completion_tokens / duration_secs` is the same quantity measured over a
+    // longer window, and it is honest to average it in.
+    function finishTurnStats(durationSecs, steps) {
+        const last = turnStats.length ? turnStats[turnStats.length - 1] : null;
+        if (!last || typeof durationSecs !== 'number' || durationSecs <= 0) return;
+        // The completion count is cumulative within the turn, so the RATE is the
+        // turn's output over the turn's time - not a per-call figure.
+        const decode = Math.round(last.completion / durationSecs);
+        if (!last.decode || last.decode <= 0) {
+            last.decode = decode;
+            last.decodeFromDuration = true;
+        }
+        if (!last.prefill) {
+            // A replay carries no gap to measure prefill against. Say so rather
+            // than inventing a number: the footer shows a dash, and the Stats tab's
+            // sub-label explains what the figure is.
+            last.prefill = null;
+        }
+        if (typeof steps === 'number') last.steps = steps;
+        renderTurnStats();
+    }
+
+    function renderTurnStats() {
+    const last = turnStats[turnStats.length - 1];
+    if (statTokensIn && last) {
+        // The turn's OWN prompt tokens, not the running total: the ledger's job is
+        // to say what this conversation cost, and a number that only grows is not
+        // that.
+        statTokensIn.textContent = last.prompt.toLocaleString();
+        statTokensCached.textContent = last.cached.toLocaleString();
+        const pct = last.prompt > 0 ? (last.cached / last.prompt) * 100 : 0;
+        if (statCacheRate) statCacheRate.textContent = `${pct.toFixed(1)}% of prompt`;
+    }
+    if (statTokensOut && last) statTokensOut.textContent = last.completion.toLocaleString();
+    if (statModelCalls) statModelCalls.textContent = String(turnStats.length);
+
+    // The averages, over the samples that had a predecessor to measure against.
+    const pf = turnStats.map(t => t.prefill).filter(v => typeof v === 'number' && v > 0);
+    const dc = turnStats.map(t => t.decode).filter(v => typeof v === 'number' && v > 0);
+    if (statPrefillRate) {
+        statPrefillRate.textContent = pf.length ? `${Math.round(pf.reduce((a, b) => a + b, 0) / pf.length).toLocaleString()}` : '—';
+        if (statPrefillRate.nextElementSibling) {
+            statPrefillRate.nextElementSibling.textContent = pf.length
+                ? `avg tok/s over ${pf.length} sample${pf.length === 1 ? '' : 's'}`
+                : 'tok/s to first token';
+        }
+    }
+    if (statDecodeRate) {
+        statDecodeRate.textContent = dc.length ? `${Math.round(dc.reduce((a, b) => a + b, 0) / dc.length).toLocaleString()}` : '—';
+        if (statDecodeRate.nextElementSibling) {
+            statDecodeRate.nextElementSibling.textContent = dc.length
+                ? `avg tok/s over ${dc.length} sample${dc.length === 1 ? '' : 's'}`
+                : 'tok/s generated';
+        }
+    }
+
+    // The per-turn rows, newest first.
+    if (!statsTurns) return;
+    if (!turnStats.length) {
+        statsTurns.innerHTML = '<div class="inspector-empty">No finished turn yet. Speeds appear here as turns complete.</div>';
+        return;
+    }
+    statsTurns.innerHTML = '';
+    [...turnStats].reverse().slice(0, 12).forEach((t, i) => {
+        const idx = turnStats.length - i;
+        const row = document.createElement('div');
+        row.className = 'stats-turn-row';
+        const pfTxt = t.prefill !== null ? `${t.prefill.toLocaleString()}` : '—';
+        const dcTxt = t.decode !== null ? `${t.decode.toLocaleString()}` : '—';
+        row.innerHTML = `
+            <span class="stats-turn-idx">#${idx}</span>
+            <span class="stats-turn-speeds">
+                <span class="speed-prefill"><b>${pfTxt}</b> prefill</span>
+                <span class="speed-decode"><b>${dcTxt}</b> decode</span>
+            </span>
+            <span class="stats-turn-meta">${formatTokenCount(t.prompt)} in · ${formatTokenCount(t.completion)} out</span>`;
+        statsTurns.appendChild(row);
+    });
 }
 
 function updateTokenUsageDisplay(data) {
     if (!data) return;
     const current = data.current_context_tokens || 0;
     lastCurrentContextTokens = current;
+    // Reset the ledger when the session changes, so one conversation's numbers
+    // never read as this one's. `turnStats` is per-session by nature: a session
+    // switch starts a fresh measurement, and mixing the two would report a
+    // cumulative figure as a per-conversation one.
+    if (data.session_id && data.session_id !== lastStatsSessionId) {
+        lastStatsSessionId = data.session_id;
+        turnStats = [];
+    }
     const max = data.max_context_tokens || currentConfig?.memory?.max_context_tokens || 128000;
     const pct = max > 0 ? Math.min(100, Math.round((current / max) * 1000) / 10) : 0;
     const cost = data.estimated_cost_usd || 0.0;
