@@ -1389,6 +1389,13 @@ pub struct WorkspaceApp {
     pub last_shape_hits: u64,
     pub last_shape_misses: u64,
     seen_replay_perm_ids: HashSet<String>,
+    /// Every text this paint drew, for tests that assert state reached the screen.
+    ///
+    /// Recording it costs one `String` clone per draw on a frame that already
+    /// allocates them, and it is the only way a test can tell "the field was
+    /// populated" from "the operator can see it". The two are different claims and
+    /// conflating them is how a feature ships correct and invisible.
+    last_drawn_texts: Vec<String>,
     last_max_stream_scroll: usize,
 }
 
@@ -1472,6 +1479,7 @@ impl WorkspaceApp {
             last_shape_hits: 0,
             last_shape_misses: 0,
             seen_replay_perm_ids: HashSet::new(),
+            last_drawn_texts: Vec::new(),
             last_max_stream_scroll: 0,
         }
     }
@@ -3021,6 +3029,11 @@ impl WorkspaceApp {
         }
 
         painter.draw_styled_text_batch_pub(&texts);
+        // What this frame drew, kept so a test can assert the STATE reached the
+        // SCREEN. Without it, "apply_event populated the field" and "the operator
+        // can see it" are indistinguishable, which is exactly how wave 44's Swarm
+        // tab passed its test while rendering nothing.
+        self.last_drawn_texts = texts.iter().map(|t| t.text.clone()).collect();
         let (pbytes, sc_len, hits, misses) = painter.stats_pub();
         self.last_painter_bytes = pbytes;
         self.last_shape_cache_len = sc_len;
@@ -4726,8 +4739,85 @@ impl WorkspaceApp {
             self.hits.push((tr, hit));
         }
 
-        let lines = match self.inspector_tab {
-            InspectorTab::Swarm => &self.inspector_swarm,
+        // Build the row list for the active tab from REAL state.
+        //
+        // The Swarm tab used to read only `inspector_swarm`, which is fed by a
+        // fetch that returns nothing while a turn runs. So a swarm that spawned
+        // six workers showed the main thread only - `apply_event` fully populated
+        // `subagents`, `artifacts`, `last_browser` and `iteration_step`, and NO
+        // painter read any of them. That was wave 44's claim, and it was true of
+        // the state and false of the screen.
+        //
+        // The rows are owned rather than borrowed because three of the four
+        // sources are different types and only `Vec<String>` is what the loop
+        // below consumes; formatting them here is the one place the shapes meet.
+        let swarm_rows: Vec<String> = {
+            let mut rows = Vec::new();
+            if !self.subagents.is_empty() {
+                rows.push(format!("Subagents ({}):", self.subagents.len()));
+                for s in &self.subagents {
+                    let mark = match s.success {
+                        Some(true) => "ok",
+                        Some(false) => "FAIL",
+                        None => "…",
+                    };
+                    // role + status + mark: the three facts an operator needs
+                    // without opening anything, and nothing else.
+                    rows.push(format!(
+                        "  [{}] {} — {}{}",
+                        mark,
+                        s.role,
+                        s.status,
+                        if s.duration_secs > 0.0 { format!(" ({:.1}s)", s.duration_secs) } else { String::new() }
+                    ));
+                    if !s.summary.trim().is_empty() {
+                        rows.push(format!("      {}", compact_line(&s.summary, 66)));
+                    }
+                }
+            }
+            if !self.artifacts.is_empty() {
+                rows.push(format!("Artifacts ({}):", self.artifacts.len()));
+                for a in self.artifacts.iter().take(6) {
+                    rows.push(format!(
+                        "  {} [{}]{}",
+                        a.title,
+                        a.kind,
+                        if a.path.trim().is_empty() { String::new() } else { format!(" — {}", compact_line(&a.path, 44)) }
+                    ));
+                }
+                if self.artifacts.len() > 6 {
+                    rows.push(format!("  … and {} more", self.artifacts.len() - 6));
+                }
+            }
+            if let Some(b) = &self.last_browser {
+                rows.push("Browser:".into());
+                rows.push(format!("  {}", compact_line(&b.title, 60)));
+                rows.push(format!("  {}", compact_line(&b.url, 60)));
+                if b.console_errors > 0 {
+                    rows.push(format!("  {} console error(s)", b.console_errors));
+                }
+            }
+            if self.iteration_step > 0 {
+                rows.push(format!(
+                    "Step {} of {}",
+                    self.iteration_step,
+                    if self.iteration_max > 0 { self.iteration_max.to_string() } else { "?".into() }
+                ));
+            }
+            if rows.is_empty() {
+                // An empty tab says WHY it is empty. "Nothing here yet" with a
+                // swarm visibly running is a lie by omission.
+                rows.push(if self.session_running {
+                    "No swarm activity on this session yet.".into()
+                } else {
+                    "Run /swarm or spawn a subagent to see it here.".into()
+                });
+            }
+            rows.extend(self.inspector_swarm.iter().cloned());
+            rows
+        };
+        let lines: &Vec<String> = match self.inspector_tab {
+            InspectorTab::Swarm => &swarm_rows,
             InspectorTab::Files => &self.inspector_files,
             InspectorTab::Tools => &self.inspector_tools,
         };
@@ -4777,6 +4867,17 @@ impl WorkspaceApp {
             w: mw,
             h: mh,
         };
+        // The scrim is drawn just above; what was missing is a HIT REGION for it.
+        //
+        // `handle_click` scans `hits` in reverse and takes the first match, and
+        // with no scrim hit pushed, a click on the dimmed backdrop landed on the
+        // control BEHIND the modal — the Stop pill, a session row, the send
+        // button. So Settings' backdrop was click-through, and clicking it did
+        // nothing at all rather than the dismissal every modal convention says it
+        // should be. Pushed FIRST so the card (pushed after) still wins.
+        let scrim = Rect { x: 0.0, y: 0.0, w, h };
+        self.hits.push((scrim, WsHit::CloseOverlay));
+
         if self.overlay != OverlayKind::Providers {
             painter.fill_round_rect_rgba_pub(mr, L.radius_lg, ThemeTokens::rgba(self.theme.bg_card, 255), None);
             painter.stroke_round_rect_rgba_pub(mr, L.radius_lg, self.theme.border_hover, None);
@@ -6626,6 +6727,188 @@ mod tests {
                 resolved[pos], "model-08",
                 "the click on the highlighted row must select the highlighted model"
             );
+        }
+    }
+
+    /// A spawned subagent must reach the SCREEN, not only the state.
+    ///
+    /// This is the test wave 44 needed and did not have. `apply_event` populated
+    /// `subagents` correctly and the existing test asserted exactly that - so the
+    /// suite was green while the Swarm tab rendered nothing, because
+    /// `paint_inspector_drawer` read only `inspector_swarm`, which a fetch that
+    /// returns nothing mid-turn feeds. State and pixels are different claims.
+    ///
+    /// It is caught here by counting the text draws the Swarm tab produces: a
+    /// spawn with a role must add at least one row that names the role, which is
+    /// only true if a painter reads the state.
+    #[test]
+    fn a_spawned_subagent_reaches_the_swarm_tab_on_screen() {
+        let mut app = WorkspaceApp::new();
+        app.active_session_id = Some("ses_1".into());
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Swarm;
+
+        // Paint with nothing spawned: the tab must still produce a row (the
+        // "run /swarm" hint), so the count below is meaningful rather than zero.
+        let baseline = count_draws_with(&mut app, "Subagents (0):");
+        assert_eq!(baseline, 0, "no subagents means no Subagents header");
+
+        // Spawn one, complete it with a summary.
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                task: "Audit the compaction prefix".into(),
+                parent_id: None,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::SubagentCompleted {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                success: true,
+                summary: "Found three regressions in the runner".into(),
+                duration_secs: 41.7,
+            },
+            false,
+        );
+        assert_eq!(app.subagents.len(), 1, "the state is populated");
+
+        // Now the pixels must follow.
+        let header = count_draws_with(&mut app, "Subagents (1):");
+        assert_eq!(header, 1, "the Swarm tab must draw a subagents header");
+        assert_eq!(count_draws_with(&mut app, "researcher"), 1, "the role must be drawn");
+        assert_eq!(count_draws_with(&mut app, "[ok]"), 1, "the completion mark must be drawn");
+        assert_eq!(count_draws_with(&mut app, "41.7s"), 1, "the duration must be drawn");
+        assert_eq!(
+            count_draws_with(&mut app, "Found three regressions"),
+            1,
+            "the summary must be drawn, not only stored"
+        );
+    }
+
+    /// An artifact and a browser snapshot must reach the screen too.
+    #[test]
+    fn an_artifact_and_a_browser_snapshot_reach_the_swarm_tab() {
+        let mut app = WorkspaceApp::new();
+        app.active_session_id = Some("ses_1".into());
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Swarm;
+
+        app.apply_event(
+            HarnessEvent::ArtifactCreated {
+                id: "art_1".into(),
+                title: "Compaction audit".into(),
+                kind: "report".into(),
+                path: ".harness/artifacts/audit.md".into(),
+                preview: String::new(),
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::BrowserSnapshot {
+                url: "http://127.0.0.1:8743/".into(),
+                title: "Harness".into(),
+                screenshot_url: None,
+                console_errors: vec!["one".into(), "two".into()],
+                dom_summary: "A workspace".into(),
+            },
+            false,
+        );
+        assert_eq!(app.artifacts.len(), 1, "the artifact state is populated");
+        assert!(app.last_browser.is_some(), "the browser state is populated");
+
+        // >= 1, not == 1: the artifact title legitimately appears TWICE — once in the
+        // transcript notice `apply_event` pushes, once as a Swarm-tab row. Both are
+        // correct, and asserting exactly once would fail on working code.
+        assert!(count_draws_with(&mut app, "Artifacts (1):") >= 1, "the artifacts header must be drawn");
+        assert!(count_draws_with(&mut app, "Compaction audit") >= 1, "the artifact title must be drawn");
+        assert!(count_draws_with(&mut app, "Browser:") >= 1, "the browser section must be drawn");
+        assert!(count_draws_with(&mut app, "2 console error(s)") >= 1, "the console error count must be drawn");
+    }
+
+    /// A tab with nothing in it must not claim there is nothing while a turn runs.
+    ///
+    /// "Nothing here yet" under a visibly running swarm is a lie by omission: the
+    /// operator cannot tell "the swarm is idle" from "the swarm's events never
+    /// arrived". The two cases must draw different text.
+    #[test]
+    fn an_empty_swarm_tab_says_why_it_is_empty() {
+        let mut app = WorkspaceApp::new();
+        app.active_session_id = Some("ses_1".into());
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Swarm;
+
+        let idle = count_draws_with(&mut app, "Run /swarm");
+        assert_eq!(idle, 1, "an idle session's empty tab must say how to populate it");
+
+        app.session_running = true;
+        let running = count_draws_with(&mut app, "No swarm activity on this session yet");
+        assert_eq!(running, 1, "a running session's empty tab must say the swarm is quiet, not absent");
+        assert_eq!(count_draws_with(&mut app, "Run /swarm"), 0, "the idle hint must not persist while running");
+    }
+
+    /// Count how many text draws in a full paint contain `needle`.
+    ///
+    /// A helper rather than an assertion per test: the property under test is
+    /// always "the state reached a draw", and repeating the paint-and-scan
+    /// machinery in every test is how the two drift apart.
+    fn count_draws_with(app: &mut WorkspaceApp, needle: &str) -> usize {
+        let mut painter = Painter::new(1280, 800, 1.0);
+        // A fresh draw list per call, so the count is for THIS paint.
+        app.paint(&mut painter);
+        app.last_drawn_texts
+            .iter()
+            .filter(|t| t.contains(needle))
+            .count()
+    }
+
+    /// A click on the dimmed backdrop must reach the scrim, not the control behind
+    /// the modal.
+    ///
+    /// `paint_overlay` drew the dim but never pushed a hit region for it, and
+    /// `handle_click` scans `hits` in reverse taking the first match - so a click
+    /// on Settings' backdrop landed on the Stop pill, a session row or the send
+    /// button behind it, and clicking empty backdrop did nothing rather than
+    /// dismissing. Both halves are checked here: a scrim hit exists, and it is
+    /// found BEFORE the card's own controls.
+    #[test]
+    fn a_click_on_the_modal_backdrop_reaches_the_scrim_not_the_control_behind_it() {
+        for overlay in [OverlayKind::Settings, OverlayKind::Automations, OverlayKind::ModelPicker] {
+            let mut app = sample_app();
+            app.active_session_id = Some("ses_1".into());
+            app.overlay = overlay;
+            // Populate the controls that used to steal the click.
+            app.automations = vec!["nightly audit".into()];
+
+            let mut painter = Painter::new(1280, 800, 1.0);
+            app.paint(&mut painter);
+
+            // The scrim must be found at the top-left corner — dead centre of
+            // "clicked the empty backdrop".
+            let scrim = app
+                .hits
+                .iter()
+                .find(|(r, hit)| matches!(hit, WsHit::CloseOverlay) && r.x <= 0.5 && r.y <= 0.5);
+            assert!(
+                scrim.is_some(),
+                "{overlay:?} must push a scrim hit covering the window, or the backdrop is click-through"
+            );
+            let (r, _) = scrim.unwrap();
+            assert_eq!((r.w, r.h), (1280.0, 800.0), "the scrim must cover the whole window");
+
+            // And resolving a click on it must close the overlay, not mutate the
+            // control underneath. `handle_click` scans in REVERSE, which is
+            // exactly the order that made the old behaviour wrong.
+            let before = app.automations.clone();
+            app.handle_click(20.0, 20.0);
+            assert_eq!(app.overlay, OverlayKind::None, "clicking the backdrop must dismiss the modal");
+            assert_eq!(app.automations, before, "the backdrop click must not touch the state behind it");
+            // And it must report the click as handled, so the window does not also
+            // treat it as a click on the window itself.
+            let handled = app.handle_click(20.0, 20.0);
+            assert!(handled, "a click on the scrim must be reported as handled");
         }
     }
 
