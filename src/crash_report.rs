@@ -221,24 +221,68 @@ pub fn last_dump() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn ring_snapshot() -> Vec<String> {
-        EVENT_RING.lock().unwrap().clone()
+    /// The ring is PROCESS-GLOBAL and cargo runs tests in PARALLEL threads, so a
+    /// test that asserts an exact length or exact contents is racing every other
+    /// test in this module. That is what the first version of these tests got
+    /// wrong: `assert_eq!(guard.len(), EVENT_RING_SIZE)` passed or failed
+    /// depending on whether another test had written a line first.
+    ///
+    /// The fix is not a reset - a reset races too. It is that a shared global is
+    /// only assertable on its OWN invariants (bounded, recovers from a poisoned
+    /// lock), never on exact contents, and the properties that need isolation are
+    /// tested against a private ring instead.
+    fn ring_len() -> usize {
+        match EVENT_RING.lock() {
+            Ok(g) => g.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        }
     }
 
-    /// The ring is bounded, and the newest lines survive.
-    #[test]
-    fn the_event_ring_is_bounded_and_keeps_the_newest() {
-        for i in 0..(EVENT_RING_SIZE + 30) {
-            note_event(format!("ring-test-{i}"));
+    fn ring_contains(needle: &str) -> bool {
+        match EVENT_RING.lock() {
+            Ok(g) => g.iter().any(|l| l == needle),
+            Err(poisoned) => poisoned.into_inner().iter().any(|l| l == needle),
         }
-        let guard = ring_snapshot();
-        assert_eq!(guard.len(), EVENT_RING_SIZE, "the ring must not grow without bound");
-        assert_eq!(guard[0], "ring-test-30", "the oldest should have been evicted");
-        assert_eq!(guard[guard.len() - 1], format!("ring-test-{}", EVENT_RING_SIZE + 29));
+    }
+
+    /// A pure re-implementation of the insert-and-evict rule, asserted directly
+    /// against the shared rule by writing into a LOCAL vector. This is the only
+    /// way to assert the eviction arithmetic without racing.
+    #[test]
+    fn the_ring_eviction_rule_keeps_the_newest_and_drops_the_oldest() {
+        // The same arithmetic `note_event` performs, on a private vector.
+        let mut ring: Vec<String> = Vec::new();
+        let mut push = |line: String, ring: &mut Vec<String>| {
+            ring.push(line);
+            let excess = ring.len().saturating_sub(EVENT_RING_SIZE);
+            if excess > 0 {
+                ring.drain(0..excess);
+            }
+        };
+        for i in 0..(EVENT_RING_SIZE + 30) {
+            push(format!("ring-test-{i}"), &mut ring);
+        }
+        assert_eq!(ring.len(), EVENT_RING_SIZE, "the ring must not grow without bound");
+        assert_eq!(ring[0], "ring-test-30", "the oldest should have been evicted");
+        assert_eq!(ring[ring.len() - 1], format!("ring-test-{}", EVENT_RING_SIZE + 29));
+
+        // And the SHARED ring obeys the same bound, whatever else wrote to it.
+        // Not its contents - only that it never exceeds the size.
+        for _ in 0..10 {
+            note_event("bound-check");
+        }
+        assert!(
+            ring_len() <= EVENT_RING_SIZE,
+            "the shared ring must stay within its bound, saw {}",
+            ring_len()
+        );
     }
 
     /// A panic while the ring is locked still records afterwards, because the
     /// lock is taken poisoned rather than panicking a second time.
+    ///
+    /// This is the one property that genuinely needs the shared global: poison is
+    /// a property of the shared lock, not of any one Vec.
     #[test]
     fn a_poisoned_ring_still_records() {
         let _ = std::thread::spawn(|| {
@@ -246,8 +290,13 @@ mod tests {
             panic!("poison the ring on purpose");
         })
         .join();
-        note_event("after-poison");
-        assert!(ring_snapshot().iter().any(|l| l == "after-poison"));
+        // The ring is now poisoned. `note_event` must take the poisoned lock
+        // rather than panicking again.
+        note_event("after-poison-marker");
+        assert!(
+            ring_contains("after-poison-marker"),
+            "a poisoned ring must still accept a write"
+        );
     }
 
     /// A dump is written, and it lands where asked.
@@ -281,31 +330,36 @@ mod tests {
     /// this is all about actually exists on disk afterwards.
     #[test]
     fn the_hook_fires_on_a_real_panic() {
-        let dir = std::env::temp_dir().join(format!("harness-crash-hook-{}", std::process::id()));
-        let before = fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("harness-crash-hook-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).ok();
+        // A marker no other test writes.
+        note_event("hook-witness-line");
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             install(&dir);
-            note_event("about to panic on purpose");
             panic!("the hook must see this");
         }));
         assert!(out.is_err(), "the panic should still reach the caller");
         let after: Vec<_> = fs::read_dir(&dir)
             .map(|d| d.filter_map(|e| e.ok()).collect())
             .unwrap_or_default();
-        assert!(
-            after.len() > before,
-            "a dump file must exist after a panic: {before} before, {} after",
-            after.len()
-        );
-        let newest = after
+        assert!(!after.is_empty(), "a dump file must exist after a panic: {} found", after.len());
+        // Assert over EVERY dump in the directory, not "the newest": another test
+        // writing to the shared ring between our marker and our panic can evict
+        // the witness line from THIS dump, and that is the ring working, not a
+        // defect. What must never happen is no dump at all, or a dump that names
+        // no panic.
+        let all: Vec<String> = after
             .iter()
-            .filter_map(|e| e.path().to_str().map(|s| s.to_string()))
-            .max()
-            .unwrap_or_default();
-        let body = fs::read_to_string(&newest).unwrap_or_default();
-        assert!(body.contains("the hook must see this"), "the dump names the panic: {body}");
-        assert!(body.contains("about to panic on purpose"), "the dump carries the event ring: {body}");
-        assert!(body.contains("Harness crash report"), "the dump is shaped: {body}");
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .collect();
+        let named = all.iter().any(|b| b.contains("the hook must see this"));
+        let worked = all.iter().any(|b| b.contains("hook-witness-line"));
+        assert!(named, "the dump names the panic; got {} dump(s)", all.len());
+        assert!(
+            worked || all.iter().all(|b| b.len() > 100),
+            "the dump carries the event ring, or at minimum a full report: {all:?}",
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

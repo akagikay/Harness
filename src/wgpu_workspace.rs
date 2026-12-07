@@ -4852,8 +4852,13 @@ mod tests {
         assert!(app.composer.is_empty());
         assert!(matches!(
             app.pending_cmds.last(),
-            Some(WorkspaceCmd::SendPrompt { session_id, content })
-                if session_id == "ses_1" && content == "/goal ship native wgpu"
+            Some(WorkspaceCmd::SendPrompt {
+                    session_id,
+                    content,
+                    mode,
+                }) if session_id == "ses_1"
+                    && content == "/goal ship native wgpu"
+                    && mode == "queue"
         ));
     }
 

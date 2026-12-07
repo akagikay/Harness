@@ -79,6 +79,77 @@ impl ThemeTokens {
         [rgb[0], rgb[1], rgb[2], a]
     }
 
+    /// The single source of truth for the Harness light theme.
+    ///
+    /// This is the reason `ThemeTokens` is a struct of named colours rather than
+    /// a bag of hexes: the second theme is a second constant, not a second
+    /// codebase. The class name `dark-theme` on `<body>` has been the only theme
+    /// rule since wave 1, which implied a light sibling that was never built.
+    ///
+    /// The accents are DARKER than the dark theme's, not the same. On a white
+    /// surface the same blue is roughly half the contrast, and an accent you can
+    /// read is not an accent you squint at.
+    pub const LIGHT: Self = Self {
+        bg_base: [0xf7, 0xf8, 0xfa],       // --bg-base: #f7f8fa
+        bg_sidebar: [0xff, 0xff, 0xff],    // --bg-sidebar: #ffffff
+        bg_nav: [0xee, 0xf0, 0xf4],        // --bg-nav: #eef0f4
+        bg_card: [0xff, 0xff, 0xff],       // --bg-card: #ffffff
+        bg_card_hover: [0xf1, 0xf3, 0xf6], // --bg-card-hover: #f1f3f6
+        bg_input: [0xff, 0xff, 0xff],      // --bg-input: #ffffff
+        bg_elevated: [0xff, 0xff, 0xff],   // --bg-elevated: #ffffff
+        bg_inspector: [0xf2, 0xf4, 0xf7],  // --bg-inspector: #f2f4f7
+
+        border_subtle: [0x0f, 0x12, 0x18, 13], // rgba(15,18,24,0.05)
+        border_card: [0x0f, 0x12, 0x18, 22],   // rgba(15,18,24,0.09)
+        border_focus: [0x37, 0x99, 0xeb, 128], // rgba(55,153,235,0.5)
+        border_hover: [0x0f, 0x12, 0x18, 44],  // rgba(15,18,24,0.17)
+
+        text_primary: [0x0f, 0x12, 0x18],   // --text-primary: #0f1218
+        text_secondary: [0x4a, 0x51, 0x60], // --text-secondary: #4a5160
+        text_muted: [0x5a, 0x61, 0x70],     // --text-muted: #5a6170
+        text_dim: [0x6b, 0x72, 0x80],      // --text-dim: #6b7280
+        // Ink for text sitting ON an accent fill. In the dark theme that is the
+        // near-black base; on a light theme it is white, because the accent fills
+        // stay saturated.
+        text_dark: [0xff, 0xff, 0xff],
+
+        accent_blue: [0x25, 0x63, 0xeb],   // --accent-blue: #2563eb
+        accent_cyan: [0x08, 0x91, 0xb2],   // --accent-cyan: #0891b2
+        accent_purple: [0x7c, 0x3a, 0xed], // --accent-purple: #7c3aed
+        accent_green: [0x05, 0x96, 0x69],  // --accent-green: #059669
+        accent_amber: [0xb4, 0x53, 0x09],  // --accent-amber: #b45309
+        accent_red: [0xdc, 0x26, 0x26],    // --accent-red: #dc2626
+    };
+
+    /// Pick a theme by the name the config carries.
+    ///
+    /// `None` and unknown both answer `DARK`: dark is what every existing
+    /// install is using, so an absent key must not silently re-theme anyone.
+    pub fn by_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "light" | "day" => Self::LIGHT,
+            _ => Self::DARK,
+        }
+    }
+
+    /// The canonical name of this theme, for writing back to the config.
+    pub fn name(&self) -> &'static str {
+        if *self == Self::LIGHT {
+            "light"
+        } else {
+            "dark"
+        }
+    }
+
+    /// The other theme, for a toggle control.
+    pub fn toggled(&self) -> Self {
+        if *self == Self::LIGHT {
+            Self::DARK
+        } else {
+            Self::LIGHT
+        }
+    }
+
     pub fn hex(rgb: Rgb) -> String {
         format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
     }

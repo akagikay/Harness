@@ -44,6 +44,31 @@ const TRANSIENT_BACKOFF_CAP_MS: u64 = 20_000;
 /// those end on their own schedule rather than immediately.
 const RATE_LIMIT_BACKOFF_BASE_MS: u64 = 4_000;
 
+/// Append the turn's own task to the message list, unless it is already there.
+///
+/// `begin_turn_with_command_and_attachments` now pushes the user's prompt into
+/// `session.llm_messages` at turn start so a recovered turn still has its task,
+/// and `prior_messages` is a clone of that. The runner then pushed it AGAIN -
+/// two identical user messages at the end of every request, which
+/// `the_standing_goal_lands_directly_before_each_turns_user_message` caught
+/// immediately: the penultimate message was the turn's prompt rather than the
+/// goal banner, because there were two of them.
+///
+/// So the push is conditional: if the messages already end with this task, the
+/// turn is already in the list and appending again would send it twice.
+fn push_turn_task(messages: &mut Vec<ChatMessage>, task: &str, attachments: &[ChatAttachment]) {
+    if task.trim().is_empty() && attachments.is_empty() {
+        return;
+    }
+    let already = messages
+        .last()
+        .is_some_and(|m| m.role == "user" && m.content.as_deref() == Some(task));
+    if already {
+        return;
+    }
+    messages.push(ChatMessage::user_with_attachments(task, attachments.to_vec()));
+}
+
 /// How long to wait before transient retry `attempt` (1-based).
 ///
 /// Exponential from a base, capped, and with a rate limit starting higher than
@@ -790,23 +815,13 @@ impl AgentLoopRunner {
             } else {
                 ctx.messages.insert(0, ChatMessage::system(self.build_system_prompt()));
             }
-            if !self.task.trim().is_empty() || !self.task_attachments.is_empty() {
-                ctx.messages.push(ChatMessage::user_with_attachments(
-                    &self.task,
-                    self.task_attachments.clone(),
-                ));
-            }
+            push_turn_task(ctx.messages.as_mut(), &self.task, &self.task_attachments);
             ctx
         } else {
             let mut ctx = ConversationContext::new(self.config.max_tool_output_bytes)
                 .with_memory_config(effective_mem.clone());
             ctx.messages.push(ChatMessage::system(self.build_system_prompt()));
-            if !self.task.trim().is_empty() || !self.task_attachments.is_empty() {
-                ctx.messages.push(ChatMessage::user_with_attachments(
-                    &self.task,
-                    self.task_attachments.clone(),
-                ));
-            }
+            push_turn_task(ctx.messages.as_mut(), &self.task, &self.task_attachments);
             ctx
         };
 

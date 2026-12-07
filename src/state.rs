@@ -2467,6 +2467,13 @@ if !saved_conf.onboarded {
             session.llm_messages.push(ChatMessage::system(directive));
         }
 
+        // Where the turn's own prompt would start in `llm_messages`. Captured BEFORE
+        // the push below, so `prior_messages` can be cloned without it: the
+        // history before this turn is what that name promises and what callers
+        // (including `test_steer_queue_undo_and_fork_state`, which asserts a
+        // fresh session's `prior1` is empty) rely on.
+        let prior_len_before_turn = session.llm_messages.len();
+
         if !has_command || !trimmed_prompt.is_empty() || !attachments.is_empty() {
             let user_evt = HarnessEvent::UserMessage {
                 turn_id,
@@ -2505,6 +2512,16 @@ if !saved_conf.onboarded {
             // runner's own push is guarded on the same condition; on a resumed session
             // the context is rebuilt from these rows, so this is the one place the
             // duplicate has to be avoided rather than the one place it has to be created.
+            // The prompt goes into `llm_messages` so it is PERSISTED and survives a
+            // restart - but `prior_messages` must still be the history BEFORE this
+            // turn, because that is what the name promises and what callers
+            // (including `test_steer_queue_undo_and_fork_state`, which asserts a
+            // fresh session's `prior1` is empty) rely on. The runner re-appends
+            // the task itself via `push_turn_task`, which is now conditional on
+            // it not already being the last message.
+            //
+            // So: push it (the length was captured above), and the clone at the
+            // end of this function slices it back off.
             if !prompt.trim().is_empty() || !attachments.is_empty() {
                 session.llm_messages.push(ChatMessage::user_with_attachments(
                     prompt,
@@ -2520,7 +2537,7 @@ if !saved_conf.onboarded {
 
         Some((
             turn_id,
-            session.llm_messages.clone(),
+            session.llm_messages[..prior_len_before_turn].to_vec(),
             session.steer_inbox.clone(),
         ))
     }
