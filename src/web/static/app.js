@@ -314,12 +314,10 @@ const editServerDefault = document.getElementById('edit-server-default');
 
 // Settings Hub - Providers Section
 const btnShowAddProviderForm = document.getElementById('btn-show-add-provider-form');
-const providerEditorCard = document.getElementById('provider-editor-card');
 const btnCancelProviderEditor = document.getElementById('btn-cancel-provider-editor');
 const btnDismissProviderEditor = document.getElementById('btn-dismiss-provider-editor');
 const btnSaveCustomProvider = document.getElementById('btn-save-custom-provider');
 const btnTestProviderConnection = document.getElementById('btn-test-provider-connection');
-const providerTestStatus = document.getElementById('provider-test-status');
 const configuredProvidersContainer = document.getElementById('configured-providers-container');
 
 // Settings Hub - MCP Section & Google AI Search Spotlight
@@ -3091,7 +3089,7 @@ document.addEventListener('DOMContentLoaded', () => {
         btnOpenAddProviderPill.addEventListener('click', (e) => {
             e.stopPropagation();
             openProvidersAction();
-            showAddProviderForm();
+            showAddProviderCard();
         });
     }
     if (btnOpenProvidersModal) btnOpenProvidersModal.addEventListener('click', openProvidersAction);
@@ -3340,7 +3338,27 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Provider Manager Actions
-    if (btnShowAddProviderForm) btnShowAddProviderForm.addEventListener('click', showAddProviderForm);
+    if (btnShowAddProviderForm) btnShowAddProviderForm.addEventListener('click', showAddProviderCard);
+    const btnAddProviderMenu = document.getElementById('btn-add-provider-menu');
+    if (btnAddProviderMenu) btnAddProviderMenu.addEventListener('click', showAddProviderCard);
+    const btnCancelProviderEditor = document.getElementById('btn-cancel-provider-editor');
+    if (btnCancelProviderEditor) btnCancelProviderEditor.addEventListener('click', hideAddProviderCard);
+    const btnDismissProviderEditor = document.getElementById('btn-dismiss-provider-editor');
+    if (btnDismissProviderEditor) btnDismissProviderEditor.addEventListener('click', hideAddProviderCard);
+    const btnSaveNewProvider = document.getElementById('btn-save-new-provider');
+    if (btnSaveNewProvider) btnSaveNewProvider.addEventListener('click', saveNewProvider);
+    const btnSaveCustomProvider = document.getElementById('btn-save-custom-provider');
+    if (btnSaveCustomProvider) btnSaveCustomProvider.addEventListener('click', saveSelectedProvider);
+    const btnDeleteSelectedProvider = document.getElementById('btn-delete-selected-provider');
+    if (btnDeleteSelectedProvider) btnDeleteSelectedProvider.addEventListener('click', deleteSelectedProvider);
+    // A click anywhere on a provider row selects it. The delegated action
+    // buttons sit inside the same row, so they are matched first and this arm
+    // only fires for a click that landed on the card itself.
+    if (configuredProvidersContainer) configuredProvidersContainer.addEventListener('click', (ev) => {
+        if (ev.target.closest('[data-provider-action]')) return;
+        const row = ev.target.closest('.provider-menu-row');
+        if (row && row.dataset.providerId) selectProvider(row.dataset.providerId);
+    });
     if (btnCancelProviderEditor) btnCancelProviderEditor.addEventListener('click', hideAddProviderForm);
     if (btnDismissProviderEditor) btnDismissProviderEditor.addEventListener('click', hideAddProviderForm);
     if (btnSaveCustomProvider) btnSaveCustomProvider.addEventListener('click', saveCustomProvider);
@@ -6936,6 +6954,11 @@ async function submitPromptText(rawTask, clearInput = false) {
                         // queued. It is upgraded to a real turn below when the
                         // prompt is dequeued.
                         markUserBubbleQueued(optBubble);
+                        // Stamp the queue id, exactly as the running branch below does.
+                        // Without it this bubble is invisible to every id-keyed lookup, and
+                        // the tray's Remove/Steer would act on the FIRST badged bubble in the
+                        // DOM instead of this one - which is how a pill outlives its tray row.
+                        if (optBubble && data.queue_id) optBubble.dataset.queueId = data.queue_id;
                         queuedPrompts = Array.isArray(data.queue) ? data.queue : queuedPrompts;
                         renderQueuedPromptsTray();
                     }
@@ -7009,7 +7032,11 @@ async function submitPromptText(rawTask, clearInput = false) {
                         setSessionRunning(true);
                         activeTurnId = Number(data.turn_id);
                         if (queuedBubble) upgradeUserBubbleTurnId(queuedBubble, data.turn_id);
-                        else if (!slashCommand && (content || attachmentsToSend.length > 0)) {
+                        else if (data.turn_id && !slashCommand && (content || attachmentsToSend.length > 0)) {
+                            // Only when the server named a turn: upgrading with no turn id
+                            // strips `data-optimistic` without stamping `data-turn-id`, and the
+                            // real UserMessage event then finds no bubble to upgrade and appends
+                            // a SECOND one - one send, two bubbles.
                             renderOrUpgradeUserMessage(data.turn_id, content, attachmentsToSend);
                         }
                     }
@@ -7966,7 +7993,18 @@ function findQueuedBubble(queueId) {
         );
         if (byId) return byId;
     }
-    return streamContainer.querySelector('.user-msg-bubble[data-queued="1"]');
+    // The fallback must not take the first badged bubble in the DOM, because that is a
+    // different prompt whenever more than one is queued. Match by text when a queue id is
+    // given; only fall back to the single badged bubble when it is unambiguously the only
+    // one. Retiring a stranger's bubble is how the wrong pill disappears and the real one
+    // stays.
+    const badged = [...streamContainer.querySelectorAll('.user-msg-bubble[data-queued="1"]')];
+    if (badged.length === 1) return badged[0];
+    if (queueId) {
+        const byText = badged.find(b => (b.dataset.rawText || '').trim() === String(queueId).trim());
+        if (byText) return byText;
+    }
+    return null;
 }
 
 /// Retire the inline chip for a prompt that left the queue.
@@ -8557,10 +8595,13 @@ function handleHarnessEvent(event, isReplay = false) {
                     queuedPrompts = queuedPrompts.filter(q => (q.id || q.queue_id) !== qid);
                     renderQueuedPromptsTray();
                 }
-                // It is running now: drop the queued badge from its bubble. The
-                // UserMessage event that follows will stamp the real turn id.
-                const dequeuedBubble = streamContainer.querySelector('.user-msg-bubble[data-queued="1"]');
-                if (dequeuedBubble) clearUserBubbleQueuedBadge(dequeuedBubble);
+                // It is running now: drop the queued badge from ITS bubble. The UserMessage
+                // event that follows will stamp the real turn id.
+                //
+                // Keyed by queue id, never by first-match: the tray filter above is keyed, and
+                // a de-badge that is not leaves the wrong bubble's pill behind whenever DOM
+                // order and queue order disagree.
+                retireQueuedBubble(qid, true);
             }
             break;
 
@@ -11437,12 +11478,33 @@ async function fetchRemoteModels() {
 // ==========================================================================
 // Custom Provider Management
 // ==========================================================================
+// ---------------------------------------------------------------------------
+// The provider menu: a list on the left, the selected provider on the right.
+//
+// The previous shape popped a panel holding the vendor catalog AND the edit form
+// over the page, so "Edit" on a provider hid the very list you were reading. The
+// catalog is gone from this surface and the form moved into the right pane, so
+// editing a provider is now a SELECTION: click it, and its settings appear beside
+// the list instead of on top of it.
+//
+// Two things this file must not do, both learned the hard way:
+//   * invent a per-model output-token number. None exists anywhere in this
+//     codebase - no table, no config field, no route. `max_output` has zero
+//     matches in src/. So the model detail SAYS the harness does not cap output
+//     rather than printing a plausible-looking figure.
+//   * state a context window that nobody reported. `max_context_tokens` is
+//     Option<usize> and is null on most providers; the honest answer is
+//     "not reported", which is what the existing picker already does.
+// ---------------------------------------------------------------------------
+
+/// The provider the right pane is showing. `null` before anything is clicked.
+let selectedProviderId = null;
+
 function renderConfiguredProviders() {
     if (!configuredProvidersContainer) return;
     const providers = (currentConfig && currentConfig.custom_providers) || [];
     configuredProvidersContainer.innerHTML = '';
 
-    // No providers yet: show a clear call to action instead of an empty box.
     if (providers.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'provider-card-item';
@@ -11455,34 +11517,38 @@ function renderConfiguredProviders() {
         hint.textContent = 'Add a provider to start chatting — nothing is configured by default.';
         const cta = document.createElement('button');
         cta.className = 'btn-card-action primary';
-        cta.textContent = 'Add Provider';
-        cta.addEventListener('click', showAddProviderForm);
+        cta.textContent = '+ Add Provider';
+        cta.addEventListener('click', showAddProviderCard);
         empty.append(title, hint, cta);
         configuredProvidersContainer.appendChild(empty);
+        hideProviderDetail();
         return;
     }
 
-    const currentBase = (currentConfig && currentConfig.api_base) || '';
-    const isLocalUrl = (u) => {
-        const s = String(u || '').toLowerCase();
-        return s.includes('localhost') || s.includes('127.0.0.1') || s.includes('[::1]') || s.includes('0.0.0.0') || s.includes('host.docker.internal');
-    };
+    // "Whose model is in force" is the top-level `provider`, NOT `is_active`:
+    // `activate_provider` sets that flag true and never clears the others, so it
+    // is not a selector. This was the bug behind the old dead "Use" button.
+    const inForce = (currentConfig && currentConfig.provider) || '';
     providers.forEach(p => {
         const card = document.createElement('div');
-        const isActive = (currentConfig && currentConfig.provider === p.id)
-            || (p.api_base === currentBase && currentConfig.provider === p.id);
-        card.className = `provider-card-item ${isActive ? 'active' : ''}`;
-        const local = isLocalUrl(p.api_base);
+        const isSelected = p.id === selectedProviderId;
+        const isInUse = Boolean(p.id) && p.id === inForce;
+        card.className = `provider-card-item provider-menu-row${isSelected ? ' selected' : ''}${isInUse ? ' active' : ''}`;
+        const local = isLocalProviderUrl(p.api_base);
         const keyState = local ? ' · local' : (p.api_key ? '' : ' · no API key');
+        const models = providerModelCount(p.id);
 
+        // The whole row is the click target: a provider list where only a small
+        // button selects is a list you have to aim at.
+        card.dataset.providerId = p.id;
         card.innerHTML = `
             <div class="provider-card-meta">
                 <div class="provider-card-title-row">
                     <span class="provider-card-name">${escapeHtml(p.name)}</span>
-                    ${isActive ? `<span class="badge-active-provider" title="The model currently selected comes from this provider">model in use</span>` : ''}
+                    ${isInUse ? `<span class="badge-active-provider" title="The model currently selected comes from this provider">model in use</span>` : ''}
                 </div>
                 <span class="provider-card-url">${escapeHtml(p.api_base)}</span>
-                <span class="provider-card-model">Default: ${escapeHtml(p.default_model || 'auto')}${escapeHtml(keyState)}</span>
+                <span class="provider-card-model">${escapeHtml(p.default_model || 'no default model')}${escapeHtml(keyState)}${models > 0 ? ` · ${models} models` : ''}</span>
             </div>
             <div class="provider-card-actions">
                 <button class="btn-card-action" data-provider-action="test" data-provider-id="${escapeHtml(p.id)}">Test</button>
@@ -11494,6 +11560,222 @@ function renderConfiguredProviders() {
     });
 }
 
+/// How many of this provider's models the browser already knows about.
+function providerModelCount(providerId) {
+    return (allProviderModelGroups || []).reduce((n, g) => (
+        g.provider_id === providerId ? n + (g.models || []).length : n), 0);
+}
+
+function isLocalProviderUrl(u) {
+    const s = String(u || '').toLowerCase();
+    return s.includes('localhost') || s.includes('127.0.0.1') || s.includes('[::1]') || s.includes('0.0.0.0') || s.includes('host.docker.internal');
+}
+
+/// SELECT a provider: fill the right pane and list its models.
+///
+/// This is what "Edit" now does. It does not open anything, hide anything, or
+/// navigate - the list stays exactly where it was.
+window.selectProvider = function (pId) {
+    const p = ((currentConfig && currentConfig.custom_providers) || []).find(x => x.id === pId);
+    if (!p) return;
+    selectedProviderId = pId;
+    renderConfiguredProviders();
+
+    const detail = document.getElementById('provider-menu-col-detail');
+    const emptyCol = document.getElementById('provider-menu-col-empty');
+    if (emptyCol) emptyCol.classList.add('hidden');
+    if (detail) detail.classList.remove('hidden');
+
+    document.getElementById('provider-detail-title').textContent = p.name || p.id;
+    const inUse = document.getElementById('provider-detail-in-use');
+    if (inUse) inUse.classList.toggle('hidden', !(p.id && p.id === ((currentConfig && currentConfig.provider) || '')));
+
+    editProviderName.value = p.name || '';
+    editProviderId.value = p.id || '';
+    editProviderBase.value = p.api_base || '';
+    // A stored key is never put back in the box: the redaction marker in the
+    // config is what a round-trip would store as the credential. Blank keeps it.
+    editProviderKey.value = '';
+    const stored = Boolean(p.api_key) && p.api_key !== '__harness_redacted__';
+    const local = isLocalProviderUrl(p.api_base);
+    editProviderKey.placeholder = stored
+        ? (local ? 'Local endpoint - key optional' : 'Stored key - leave blank to keep')
+        : (local ? 'Optional for a local endpoint' : 'No key stored - one is required');
+    const keyState = document.getElementById('provider-key-state');
+    if (keyState) {
+        keyState.textContent = stored
+            ? (local ? 'Local endpoint - a stored key is present but usually unnecessary.' : 'A key is stored. Leave the box empty to keep it, or paste a new one.')
+            : (local ? 'Local endpoints do not need a key.' : 'Required when the base URL is not a local endpoint.');
+    }
+    editProviderModel.value = p.default_model || '';
+
+    renderProviderModels(pId);
+};
+
+function hideProviderDetail() {
+    selectedProviderId = null;
+    const detail = document.getElementById('provider-menu-col-detail');
+    const emptyCol = document.getElementById('provider-menu-col-empty');
+    if (detail) detail.classList.add('hidden');
+    if (emptyCol) emptyCol.classList.remove('hidden');
+    const md = document.getElementById('provider-model-detail');
+    if (md) md.classList.add('hidden');
+}
+
+/// This provider's models, from what `/api/models/all` already returned.
+///
+/// Models are never stored per provider anywhere in this codebase - every model
+/// list is fetched live from `{api_base}/models` - so this is a snapshot of the
+/// last fetch, and the status line says so rather than implying a record.
+function renderProviderModels(providerId) {
+    const list = document.getElementById('provider-models-list');
+    const status = document.getElementById('provider-models-status');
+    if (!list) return;
+    list.innerHTML = '';
+    const group = (allProviderModelGroups || []).find(g => g.provider_id === providerId);
+    const models = (group && group.models) || [];
+    if (models.length === 0) {
+        if (status) status.textContent = 'No models listed yet — press "Fetch models" to ask this provider.';
+        return;
+    }
+    if (status) status.textContent = `${models.length} model${models.length === 1 ? '' : 's'} · from ${group.provider_name || providerId}`;
+    models.forEach(m => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'btn-card-action provider-model-row';
+        row.dataset.modelId = m.id;
+        const ctx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
+            ? formatTokenCount(m.max_context_tokens) : 'ctx ?';
+        row.innerHTML = `<span class="provider-model-row-id">${escapeHtml(m.id)}</span><span class="provider-model-row-ctx">${escapeHtml(ctx)}</span>`;
+        row.addEventListener('click', () => showModelDetail(m, group.provider_name || providerId));
+        list.appendChild(row);
+    });
+}
+
+/// A model's specification: what it can do, how big its window is, and what the
+/// harness does NOT know about it.
+window.showModelDetail = function (m, providerName) {
+    const pane = document.getElementById('provider-model-detail');
+    if (!pane) return;
+    pane.classList.remove('hidden');
+    document.getElementById('provider-model-detail-name').textContent = m.id;
+
+    const mods = m.modalities || {};
+    const caps = ['text', 'vision', 'tools', 'audio', 'video', 'pdf', 'files']
+        .filter(c => mods[c])
+        .map(c => `<span class="cap-pill supported">${escapeHtml(c)}</span>`)
+        .join('');
+    document.getElementById('provider-model-caps').innerHTML = caps || '<span class="form-hint">not reported</span>';
+
+    const spec = m.reasoning || {};
+    const thinking = spec.support && spec.support !== 'none'
+        ? `${escapeHtml(spec.support)}${spec.levels && spec.levels.length ? ' · ' + escapeHtml(spec.levels.join(' / ')) : ''}`
+        : 'standard (no thinking levels)';
+    document.getElementById('provider-model-reasoning').innerHTML = escapeHtml(thinking);
+
+    const ctxEl = document.getElementById('provider-model-ctx');
+    if (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0) {
+        ctxEl.innerHTML = `${m.max_context_tokens.toLocaleString()} tokens <span class="form-hint">(${escapeHtml(formatTokenCount(m.max_context_tokens))})</span>`;
+    } else {
+        ctxEl.innerHTML = '<span class="form-hint">not reported by the provider</span>';
+    }
+
+    // There is no output-token limit in this codebase. Saying so is the only
+    // honest answer; a number here would be invented.
+    document.getElementById('provider-model-output').innerHTML =
+        '<span class="form-hint">not capped by the harness — the provider\'s own limit applies</span>';
+
+    const src = mods.source || spec.source;
+    document.getElementById('provider-model-source').textContent =
+        `${providerName ? providerName + ' · ' : ''}reported by the model list${src ? ' · source: ' + src : ''}. ` +
+        'Context windows come from the provider\'s own /models response; where it says nothing, nothing is claimed.';
+};
+
+// ---------------------------------------------------------------------------
+// The add flow: its own inline card.
+// ---------------------------------------------------------------------------
+
+function showAddProviderCard() {
+    const card = document.getElementById('provider-add-card');
+    if (!card) return;
+    card.classList.remove('hidden');
+    selectedProviderId = null;
+    renderConfiguredProviders();
+    const nameEl = document.getElementById('add-provider-name');
+    if (nameEl) nameEl.focus();
+}
+
+function hideAddProviderCard() {
+    const card = document.getElementById('provider-add-card');
+    if (card) card.classList.add('hidden');
+}
+
+async function saveNewProvider() {
+    const name = document.getElementById('add-provider-name').value.trim();
+    const base = document.getElementById('add-provider-base').value.trim();
+    const key = document.getElementById('add-provider-key').value.trim();
+    const model = document.getElementById('add-provider-model').value.trim() || 'default';
+    if (!name || !base) {
+        showToast('A display name and an API base URL are required.', 'warning');
+        return;
+    }
+    try {
+        const res = await fetch('/api/providers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), name, api_base: base, api_key: key, default_model: model, enabled: true, activate: true })
+        });
+        if (!res.ok) throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
+        await loadConfig();
+        hideAddProviderCard();
+        renderConfiguredProviders();
+        if (typeof refreshRemoteModels === 'function') refreshRemoteModels();
+        showToast(`Provider '${name}' added.`, 'success');
+    } catch (e) {
+        showToast('Failed to add the provider: ' + e.message, 'error', 7000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Saving the selected provider's edit.
+// ---------------------------------------------------------------------------
+
+async function saveSelectedProvider() {
+    const p = ((currentConfig && currentConfig.custom_providers) || []).find(x => x.id === selectedProviderId);
+    if (!p) { showToast('Select a provider first.', 'warning'); return; }
+    const name = editProviderName.value.trim();
+    const base = editProviderBase.value.trim();
+    const key = editProviderKey.value.trim();
+    const model = editProviderModel.value.trim() || 'default';
+    if (!name || !base) {
+        showToast('A display name and an API base URL are required.', 'warning');
+        return;
+    }
+    const body = { name, api_base: base, default_model: model, activate: true };
+    if (key) body.api_key = key;
+    try {
+        const res = await fetch(`/api/providers/${encodeURIComponent(selectedProviderId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (!res.ok) throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
+        await loadConfig();
+        renderConfiguredProviders();
+        renderProviderModels(selectedProviderId);
+        if (typeof refreshRemoteModels === 'function') refreshRemoteModels();
+        showToast(`Provider '${name}' saved.`, 'success');
+    } catch (e) {
+        showToast('Failed to save the provider: ' + e.message, 'error', 7000);
+    }
+}
+
+/// Delete the selected provider, from the detail pane.
+async function deleteSelectedProvider() {
+    const p = ((currentConfig && currentConfig.custom_providers) || []).find(x => x.id === selectedProviderId);
+    if (!p) return;
+    window.deleteCustomProvider(p.id);
+}
 // Delegated handler for provider card actions (avoids inline onclick with
 // interpolated values, which was an XSS sink for api_base/api_key).
 configuredProvidersContainer.addEventListener('click', (ev) => {
@@ -11505,7 +11787,7 @@ configuredProvidersContainer.addEventListener('click', (ev) => {
         case 'test':
             if (provider) testSpecificProvider(provider.api_base, '', provider.id, provider.name);
             break;
-        case 'edit': editCustomProvider(id); break;
+        case 'edit': selectProvider(id); break;
         case 'delete': deleteCustomProvider(id); break;
     }
 });
@@ -11532,84 +11814,8 @@ const PROVIDER_INTEGRATION_CATALOG = [
 let editingProviderId = null;
 let providerAutoProbeTimer = null;
 
-function renderProviderCatalogPicker(filterText = '') {
-    const listEl = document.getElementById('provider-catalog-list');
-    if (!listEl) return;
-    const q = (filterText || '').trim().toLowerCase();
-    listEl.innerHTML = '';
 
-    const connected = (currentConfig && currentConfig.custom_providers) || [];
-    const matchingConnected = connected.filter(p => !q || (p.name || '').toLowerCase().includes(q) || (p.id || '').toLowerCase().includes(q));
-    if (matchingConnected.length > 0) {
-        const lbl = document.createElement('div');
-        lbl.className = 'provider-section-label';
-        lbl.textContent = 'Connected';
-        listEl.appendChild(lbl);
-        matchingConnected.forEach(p => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'provider-pick-row';
-            btn.innerHTML = `<span class="provider-pick-left"><span>●</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.id)}</span>`;
-            btn.addEventListener('click', () => editCustomProvider(p.id));
-            listEl.appendChild(btn);
-        });
-    }
-
-    const popularItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'popular' && (!q || p.name.toLowerCase().includes(q) || p.badge.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)));
-    if (popularItems.length > 0) {
-        const lbl = document.createElement('div');
-        lbl.className = 'provider-section-label';
-        lbl.textContent = 'Popular Cloud';
-        listEl.appendChild(lbl);
-        popularItems.forEach(p => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'provider-pick-row';
-            btn.dataset.preset = p.id;
-            btn.innerHTML = `<span class="provider-pick-left"><span>◇</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.badge)}</span>`;
-            listEl.appendChild(btn);
-        });
-    }
-
-    const localItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'local' && (!q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || 'local'.includes(q)));
-    if (localItems.length > 0) {
-        const lbl = document.createElement('div');
-        lbl.className = 'provider-section-label';
-        lbl.textContent = 'Local (No Key Needed)';
-        listEl.appendChild(lbl);
-        localItems.forEach(p => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'provider-pick-row';
-            btn.dataset.preset = p.id;
-            btn.innerHTML = `<span class="provider-pick-left"><span>⬡</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">Local</span>`;
-            listEl.appendChild(btn);
-        });
-    }
-
-    const customItems = PROVIDER_INTEGRATION_CATALOG.filter(p => p.category === 'custom' && (!q || p.name.toLowerCase().includes(q)));
-    if (customItems.length > 0) {
-        const lbl = document.createElement('div');
-        lbl.className = 'provider-section-label';
-        lbl.textContent = 'Custom';
-        listEl.appendChild(lbl);
-        customItems.forEach(p => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'provider-pick-row';
-            btn.dataset.preset = p.id;
-            btn.innerHTML = `<span class="provider-pick-left"><span>◈</span><span>${escapeHtml(p.name)}</span></span><span class="provider-pick-badge">${escapeHtml(p.badge)}</span>`;
-            listEl.appendChild(btn);
-        });
-    }
-}
-
-const providerCatalogSearchInput = document.getElementById('provider-catalog-search');
-if (providerCatalogSearchInput) {
-    providerCatalogSearchInput.addEventListener('input', () => {
-        renderProviderCatalogPicker(providerCatalogSearchInput.value);
-    });
-}
+// The in-panel search box went with the catalog it filtered.
 
 if (editProviderKey) {
     editProviderKey.addEventListener('input', () => {
@@ -11624,43 +11830,8 @@ if (editProviderKey) {
     });
 }
 
-function showAddProviderForm() {
-    editingProviderId = null;
-    providerEditorCard.classList.remove('hidden');
-    editProviderName.value = '';
-    editProviderId.value = '';
-    editProviderBase.value = '';
-    editProviderKey.value = '';
-    editProviderKey.placeholder = 'sk-... (optional for localhost)';
-    editProviderModel.value = '';
-    providerTestStatus.classList.add('hidden');
-    document.getElementById('provider-editor-title').textContent = 'Add AI Provider';
-    if (providerCatalogSearchInput) providerCatalogSearchInput.value = '';
-    renderProviderCatalogPicker('');
-    if (providerCatalogSearchInput) providerCatalogSearchInput.focus();
-    else editProviderName.focus();
-}
 
-function hideAddProviderForm() {
-    editingProviderId = null;
-    providerEditorCard.classList.add('hidden');
-}
 
-window.editCustomProvider = function(pId) {
-    if (!currentConfig || !currentConfig.custom_providers) return;
-    const p = currentConfig.custom_providers.find(x => x.id === pId);
-    if (!p) return;
-    showAddProviderForm();
-    editingProviderId = p.id;
-    document.getElementById('provider-editor-title').textContent = `Edit Provider: ${p.name}`;
-    editProviderName.value = p.name;
-    editProviderId.value = p.id;
-    editProviderBase.value = p.api_base;
-    // Never pre-fill `__harness_redacted__` into the password box; blank keeps stored key.
-    editProviderKey.value = '';
-    editProviderKey.placeholder = 'Stored key — leave blank to keep (required if changing Base URL)';
-    editProviderModel.value = p.default_model;
-};
 
 window.deleteCustomProvider = async function(pId) {
     if (!currentConfig || !currentConfig.custom_providers) {
@@ -11794,9 +11965,7 @@ async function testProviderConnection() {
     }
 
     btnTestProviderConnection.textContent = "Testing...";
-    providerTestStatus.classList.remove('hidden');
-    providerTestStatus.className = 'provider-test-status';
-    providerTestStatus.textContent = `Probing ${apiBase}...`;
+    setProviderProbe('probing', `Probing ${apiBase}...`);
 
     try {
         const res = await fetch('/api/providers/test', {
@@ -11815,20 +11984,17 @@ async function testProviderConnection() {
         }
         if (data.ok) {
             const models = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
-            providerTestStatus.className = 'provider-test-status success';
-            providerTestStatus.textContent = `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${models.length} models)`}`;
+            setProviderProbe("success", `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${models.length} models)`}`);
             btnTestProviderConnection.textContent = `✓ ${data.latency_ms}ms · ${models.length} Models`;
             if (!editProviderModel.value && models.length > 0) editProviderModel.value = models[0].id;
             providerEditorModelChoices = models;
             refreshProviderEditorReasoningUi();
         } else {
-            providerTestStatus.className = 'provider-test-status error';
-            providerTestStatus.textContent = `✕ ${data.hint || 'Connection failed'}`;
+            setProviderProbe("error", `✕ ${data.hint || 'Connection failed'}`);
             btnTestProviderConnection.textContent = "Test Failed";
         }
     } catch (e) {
-        providerTestStatus.className = 'provider-test-status error';
-        providerTestStatus.textContent = `✕ Connection failed: ${e.message}`;
+        setProviderProbe('error', `✕ Connection failed: ${e.message}`);
         btnTestProviderConnection.textContent = "Test Failed";
     }
 }
@@ -11876,67 +12042,6 @@ window.testSpecificProvider = async function(base, key, providerId, providerName
     }
 };
 
-async function saveCustomProvider() {
-    const name = editProviderName.value.trim();
-    const id = (editProviderId.value.trim() || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''));
-    const base = editProviderBase.value.trim();
-    const key = editProviderKey.value.trim();
-    const defaultModel = editProviderModel.value.trim() || 'default';
-
-    if (!name || !base) {
-        showToast('Provider Name and API Base URL are required.', 'warning');
-        return;
-    }
-
-    btnSaveCustomProvider.disabled = true;
-    const originalLabel = btnSaveCustomProvider.textContent;
-    btnSaveCustomProvider.textContent = 'Saving...';
-    try {
-        const isEditing = Boolean(editingProviderId) || ((currentConfig && currentConfig.custom_providers) || []).some(x => x.id === id);
-        let res;
-        if (isEditing) {
-            const targetId = editingProviderId || id;
-            const body = { name, api_base: base, default_model: defaultModel, activate: true };
-            if (key) body.api_key = key;
-            res = await fetch(`/api/providers/${encodeURIComponent(targetId)}`, {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body)
-            });
-        } else {
-            res = await fetch('/api/providers', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    id,
-                    name,
-                    api_base: base,
-                    api_key: key,
-                    default_model: defaultModel,
-                    enabled: true,
-                    activate: true
-                })
-            });
-        }
-        if (!res.ok) {
-            throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
-        }
-        const editorEffort = document.getElementById('edit-provider-effort');
-        await loadConfig();
-        if (editorEffort && editorEffort.value && currentConfig) {
-            setReasoningEffort(editorEffort.value, false, true, defaultModel);
-        }
-        renderConfiguredProviders();
-        if (typeof refreshRemoteModels === 'function') refreshRemoteModels();
-        showToast(`Provider '${name}' saved and activated.`, 'success');
-        hideAddProviderForm();
-    } catch (e) {
-        showToast('Failed to save provider: ' + e.message, 'error', 7000);
-    } finally {
-        btnSaveCustomProvider.disabled = false;
-        btnSaveCustomProvider.textContent = originalLabel;
-    }
-}
 
 // Reasoning Effort & Permission Mode
 function setReasoningEffort(effort, shouldClosePopovers = true, persist = true, modelIdOverride = null) {

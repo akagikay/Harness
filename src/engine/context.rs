@@ -437,6 +437,14 @@ pub fn compact_messages_with_extra(
     force: bool,
     extra_tokens: usize,
 ) -> Option<CompactionReport> {
+        // A fold is the single most expensive thing this engine does and the
+        // one a crash is most likely to be inside, so it is recorded.
+        crate::crash_report::note_event(format!(
+            "compaction: {} messages, forced={}",
+            messages.len(),
+            force
+        ));
+
     // Per-message estimates are computed once per mutation phase and reused by
     // the fold loop below, which used to re-estimate the WHOLE vector (re-
     // serializing every tool_calls array with serde_json) once per candidate

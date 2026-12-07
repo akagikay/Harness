@@ -1165,67 +1165,156 @@
                             </div>
                         </div>
 
-                        <div id="provider-editor-card" class="provider-editor-card provider-picker-panel hidden">
-                            <div class="editor-header provider-picker-head">
-                                <div>
-                                    <strong id="provider-editor-title">Providers</strong>
-                                    <div class="provider-picker-sub">Connect services so Harness can use them.</div>
-                                </div>
-                                <button type="button" class="close-icon-small" id="btn-cancel-provider-editor">✕</button>
-                            </div>
-                            <div class="provider-search-bar">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                                <input type="text" id="provider-catalog-search" class="provider-search-input" placeholder="Search" autocomplete="off">
-                            </div>
-                            <div id="provider-catalog-list" class="provider-catalog-list"></div>
-                            <div class="provider-editor-fields" id="provider-editor-fields">
-                                <div class="form-grid">
-                                    <div class="form-group">
-                                        <label for="edit-provider-name">Display Name</label>
-                                        <input type="text" id="edit-provider-name" class="form-input" placeholder="e.g. Custom OpenAI, Anthropic, OpenAI">
-                                    </div>
-                                    <div class="form-group">
-                                        <label for="edit-provider-id">Provider ID</label>
-                                        <input type="text" id="edit-provider-id" class="form-input" placeholder="e.g. custom-openai, anthropic, openai">
-                                    </div>
-                                </div>
-                                <div class="form-grid">
-                                    <div class="form-group">
-                                        <label for="edit-provider-base">API Base URL</label>
-                                        <input type="text" id="edit-provider-base" class="form-input" placeholder="https://api.openai.com/v1">
-                                    </div>
-                                    <div class="form-group">
-                                        <label for="edit-provider-key">API Key (optional for local)</label>
-                                        <input type="password" id="edit-provider-key" class="form-input" placeholder="sk-...">
-                                    </div>
-                                </div>
-                            <div class="form-group">
-                                <div class="label-with-action">
-                                    <label for="edit-provider-model">Default Model</label>
-                                    <button type="button" class="btn-text-action" id="btn-edit-provider-fetch-models">↻ Fetch models</button>
-                                </div>
-                                <!-- Same searchable combobox as Settings and onboarding:
-                                     "Test Connection" lists the provider's models. -->
-                                <div class="ui-combobox" id="edit-provider-model-combobox">
-                                    <input type="text" id="edit-provider-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="e.g. deepseek/deepseek-r1">
-                                    <button type="button" class="ui-combobox-chevron" id="btn-edit-provider-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
-                                    <div class="ui-combobox-menu hidden" id="edit-provider-model-menu"></div>
-                                </div>
-                                <input type="hidden" id="edit-provider-effort" value="high">
-                                <span class="cb-selection-label hidden" id="edit-provider-model-selection"></span>
-                            </div>
-                            <div class="editor-actions">
-                                <button type="button" class="btn-secondary" id="btn-test-provider-connection">⚡ Test Connection</button>
-                                <div class="editor-save-group">
-                                    <button type="button" class="btn-secondary" id="btn-dismiss-provider-editor">Cancel</button>
-                                    <button type="button" class="btn-primary" id="btn-save-custom-provider">Save &amp; Set Active</button>
-                                </div>
-                            </div>
-                            <div id="provider-test-status" class="provider-test-status hidden"></div>
-                            </div>
-                        </div>
+                        <!-- PROVIDERS ARE A MENU, NOT A MODAL.
+     Left: the providers, one row each. Right: the one you clicked, with its
+     settings, its models, and a model's specification. "Edit" SELECTS a provider
+     here instead of popping the catalog-and-form panel open over the page,
+     because a settings surface that hides what you were reading in order to
+     show you something else is not navigation.
 
-                        <div class="configured-providers-list" id="configured-providers-container"></div>
+     The left column is the existing #configured-providers-container, kept whole:
+     it already renders, and it already owns the delegated listener that answers
+     Test / Edit / Delete. Making a new list would have meant moving that
+     listener, and a listener nobody rebinds is a set of dead buttons. -->
+<div class="provider-menu" id="provider-menu">
+    <div class="provider-menu-col provider-menu-col-list">
+        <div class="provider-menu-col-head">
+            <span class="provider-menu-col-title">Providers</span>
+            <button type="button" class="btn-card-action primary" id="btn-add-provider-menu" title="Add a provider">+ Add</button>
+        </div>
+        <div class="configured-providers-list" id="configured-providers-container"></div>
+    </div>
+
+    <div class="provider-menu-col provider-menu-col-detail hidden" id="provider-menu-col-detail">
+        <!-- The selected provider: identity, credentials, default model. -->
+        <div class="provider-menu-col-head">
+            <span class="provider-menu-col-title" id="provider-detail-title">Provider</span>
+            <span class="badge-active-provider hidden" id="provider-detail-in-use" title="The model currently selected comes from this provider">model in use</span>
+        </div>
+        <div class="provider-menu-detail-body">
+            <div class="form-grid">
+                <div class="form-group">
+                    <label for="edit-provider-name">Display Name</label>
+                    <input type="text" id="edit-provider-name" class="form-input" placeholder="e.g. Custom OpenAI">
+                </div>
+                <div class="form-group">
+                    <label for="edit-provider-id">Provider ID</label>
+                    <input type="text" id="edit-provider-id" class="form-input" placeholder="e.g. custom-openai">
+                </div>
+            </div>
+            <div class="form-grid">
+                <div class="form-group">
+                    <label for="edit-provider-base">API Base URL</label>
+                    <input type="text" id="edit-provider-base" class="form-input" placeholder="https://api.openai.com/v1">
+                </div>
+                <div class="form-group">
+                    <label for="edit-provider-key">API Key</label>
+                    <input type="password" id="edit-provider-key" class="form-input" placeholder="Stored key — leave blank to keep">
+                    <span class="form-hint" id="provider-key-state">Required when changing the base URL.</span>
+                </div>
+            </div>
+            <div class="form-group">
+                <div class="label-with-action">
+                    <label for="edit-provider-model">Default Model</label>
+                    <button type="button" class="btn-card-action" id="btn-edit-provider-fetch-models">↻ Fetch models</button>
+                </div>
+                <div class="ui-combobox" id="edit-provider-model-combobox">
+                    <input type="text" id="edit-provider-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="e.g. deepseek/deepseek-r1">
+                    <button type="button" class="ui-combobox-chevron" id="btn-edit-provider-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
+                    <div class="ui-combobox-menu hidden" id="edit-provider-model-menu"></div>
+                </div>
+                <input type="hidden" id="edit-provider-effort" value="high">
+            </div>
+        </div>
+
+        <!-- This provider's models. Fetched live from its own /models; nothing is
+             stored per provider, so the list is a snapshot, not a record. -->
+        <div class="provider-menu-section-head">
+            <span class="provider-menu-col-title">Models</span>
+            <span class="form-hint" id="provider-models-status">Select a provider to list its models.</span>
+        </div>
+        <div class="provider-models-list" id="provider-models-list"></div>
+
+        <!-- A model's specification. The three things an operator actually asks
+             about a model, in the order they ask them. -->
+        <div class="provider-model-detail hidden" id="provider-model-detail">
+            <div class="provider-menu-col-head">
+                <span class="provider-menu-col-title" id="provider-model-detail-name">Model</span>
+            </div>
+            <dl class="provider-model-spec">
+                <div class="provider-model-spec-row">
+                    <dt>Capability</dt>
+                    <dd id="provider-model-caps">—</dd>
+                </div>
+                <div class="provider-model-spec-row">
+                    <dt>Thinking</dt>
+                    <dd id="provider-model-reasoning">—</dd>
+                </div>
+                <div class="provider-model-spec-row">
+                    <dt>Max context</dt>
+                    <dd id="provider-model-ctx">—</dd>
+                </div>
+                <div class="provider-model-spec-row">
+                    <dt>Max output</dt>
+                    <dd id="provider-model-output">—</dd>
+                </div>
+            </dl>
+            <p class="form-hint" id="provider-model-source"></p>
+        </div>
+
+        <div class="provider-menu-actions">
+            <button type="button" class="btn-card-action" id="btn-test-provider-connection">⚡ Test Connection</button>
+            <div class="provider-menu-actions-right">
+                <button type="button" class="btn-card-action danger" id="btn-delete-selected-provider">Delete</button>
+                <button type="button" class="btn-primary btn-small" id="btn-save-custom-provider">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="provider-menu-col provider-menu-col-empty" id="provider-menu-col-empty">
+        <span class="provider-menu-col-title">No provider selected</span>
+        <p class="form-hint">Pick a provider on the left to see and change its settings, its models, and what each model can do.</p>
+    </div>
+</div>
+
+<!-- ADD: its own inline card. The old popup held the vendor catalog AND the form
+     in one panel, so adding a provider and editing one looked identical. Keep
+     the presets as their own surface; the two jobs are not the same job. -->
+<div id="provider-add-card" class="provider-editor-card provider-add-card hidden">
+    <div class="editor-header">
+        <div>
+            <strong>Add a provider</strong>
+            <div class="provider-picker-sub">Connect a service so Harness can use it.</div>
+        </div>
+        <button type="button" class="close-icon-small" id="btn-cancel-provider-editor">✕</button>
+    </div>
+    <div class="form-grid">
+        <div class="form-group">
+            <label for="add-provider-name">Display Name</label>
+            <input type="text" id="add-provider-name" class="form-input" placeholder="e.g. My OpenAI">
+        </div>
+        <div class="form-group">
+            <label for="add-provider-base">API Base URL</label>
+            <input type="text" id="add-provider-base" class="form-input" placeholder="https://api.openai.com/v1">
+        </div>
+    </div>
+    <div class="form-grid">
+        <div class="form-group">
+            <label for="add-provider-key">API Key</label>
+            <input type="password" id="add-provider-key" class="form-input" placeholder="sk-... (optional for local)">
+        </div>
+        <div class="form-group">
+            <label for="add-provider-model">Default Model</label>
+            <input type="text" id="add-provider-model" class="form-input" placeholder="e.g. gpt-4o">
+        </div>
+    </div>
+    <div class="editor-actions">
+        <div class="editor-save-group">
+            <button type="button" class="btn-secondary" id="btn-dismiss-provider-editor">Cancel</button>
+            <button type="button" class="btn-primary" id="btn-save-new-provider">Add provider</button>
+        </div>
+    </div>
+</div><div class="configured-providers-list" id="configured-providers-container"></div>
                     </section>
 
                     <!-- PAGE 2B: ORCHESTRATOR MODE & SUBAGENT ROUTING -->

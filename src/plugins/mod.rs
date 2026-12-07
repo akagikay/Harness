@@ -449,6 +449,17 @@ impl PluginRegistry {
         sandbox: &Path,
         ctx: Option<&SessionToolContext>,
     ) -> Result<String, String> {
+
+        // One line per tool execution: the tool, and how large the arguments
+        // were. A crash inside a tool is the case where the harness had no way
+        // to say WHICH tool it was in - and a large argument is exactly the
+        // shape the operator reported crashing on a big write_file.
+        let __harness_tool_args = args.to_string();
+        crate::crash_report::note_event(format!(
+            "tool {}: {} arg bytes",
+            name,
+            __harness_tool_args.len()
+        ));
         let tool = self.tools.get(name).ok_or_else(|| {
             let mut names: Vec<&str> = self.tools.keys().map(|k| k.as_str()).collect();
             names.sort_unstable();

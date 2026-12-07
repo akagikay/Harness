@@ -179,6 +179,14 @@ impl ModelAdapter for OpenAiClient {
         // Fail with an actionable message instead of sending an unauthenticated
         // request that comes back as a bare upstream 401.
         let base = self.config.api_base.trim();
+        // Recorded so a crash dump can say what the harness was asking the
+        // model for, and with which model, rather than only where it died.
+        crate::crash_report::note_event(format!(
+            "model call: {} msgs={} tools={}",
+            if self.config.model.trim().is_empty() { "(no model)" } else { self.config.model.trim() },
+            messages.len(),
+            tools.as_array().map(|a| a.len()).unwrap_or(0)
+        ));
         let is_local = crate::config::is_local_provider_endpoint(base);
         let key = self.config.api_key.trim();
         if base.is_empty() {
