@@ -1,0 +1,278 @@
+[
+  {
+    "id": "build-snake-core",
+    "family": "build-game",
+    "budget_secs": 900,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild **Snake** as two artefacts:\n\n1. `snake.py` — the game CORE as an importable module. It must expose:\n   - `step(state, direction) -> state` where state is a dict with keys\n     `snake` (list of [x,y] head-first), `food` (pair [x,y]), `score` (int),\n     `alive` (bool), on a 12x12 grid with (0,0) top-left.\n   - `play(seed, moves) -> dict` which starts from `initial_state(seed)` and\n     applies each ASCII move in `urdl`. It returns the state when the snake dies, or\n     after the last move.\n   - `initial_state(seed)` = snake [[0,0],[0,1],[0,2]] and food placed by\n     `food_for(seed)` which is ((seed*7) %% 12, (seed*13) %% 12).\n   - Eating food grows the snake by 1 and adds 10 to score, and new food is\n     placed by advancing the same formula with seed+1. Death is a wall hit or\n     self-collision.\n2. `snake.html` — a playable browser version using the same rules, a canvas,\n   and arrow-key controls.\n\nVerify the core yourself: `python -c \"import snake; print(snake.play(1, 'rrrr'))\"`\nmust print one line, the final score and the snake length.\n\nThe graded command is\n  python -c \"import snake; s=snake.play(1,'rrrr'); print(s['score'], len(s['snake']), s['alive'])\"\nand the expected output is exactly `0 3 True`: from initial_state(1) four rights\nwalk the snake to (4,0), which never reaches food_for(1) == (7,1), so it eats\nnothing and stays at its starting length of 3.\n",
+    "files": {},
+    "grade": {
+      "kind": "runs_to_exact_stdout",
+      "cmd": [
+        "python",
+        "-c",
+        "import snake; s=snake.play(1,'rrrr'); print(s['score'], len(s['snake']), s['alive'])"
+      ],
+      "expect": "0 3 True"
+    }
+  },
+  {
+    "id": "build-breakout-core",
+    "family": "build-game",
+    "budget_secs": 900,
+    "prompt": "Build **Breakout**'s physics core as an importable module, `breakout.py`, and a\ntest suite, `breakout_test.py`, that prints `ALL PASS` when every rule below holds.\n\nState: a dict with keys `ball` ([x, y, vx, vy]), `paddle_x`, `bricks` (a list of\n[x, y, alive]), `score`, `lives`, `over`.\n\nThe rules the field uses, all of which your tests must check:\n- The field is 80 wide and 24 high. The ball bounces off the left, right and top\n  walls; a bounce flips the matching velocity component and keeps the position\n  inside the field.\n- The paddle is 8 wide at y=22. The ball bounces off it only when falling (vy>0)\n  and its x is within the paddle's span. On a paddle hit, vy flips and\n  vx becomes clamp((ball_x - paddle_centre) / 2, -2, 2), where the centre is\n  paddle_x + 4.\n- Hitting a live brick kills it (alive becomes 0), adds 10 to score, and flips vy.\n- The ball passing the bottom costs a life; at 0 lives the state is `over`.\n- `simulate(seed)` runs up to 2000 frames with a fixed policy: the paddle tracks\n  the ball by at most 2 units per frame, clamped to 0..76. It must terminate and\n  return a state whose score, lives and over flag are consistent with the rules.\n\nAlso write `breakout.html`: a playable canvas version using the same rules.\n\nYour `breakout_test.py` must cover at minimum: a wall bounce on each of the\nthree walls, a paddle hit that imparts spin in both directions, a brick kill\nscoring 10 and flipping vy, a life lost on passing the bottom, game over at 0\nlives, and a `simulate` run that terminates and returns a consistent state.\n",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "breakout_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-life-core",
+    "family": "build-game",
+    "budget_secs": 900,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild **Conway's Game of Life** as two artefacts:\n\n1. `life.py` with `step(cells) -> cells` where cells is a set of \"x,y\" strings on\n   an unbounded grid, and `run(cells, generations) -> cells`. The standard B3/S23\n   rule, 8 neighbours.\n2. `life.html` rendering a grid on a canvas with play/pause and a step button.\n\nThen produce `glider.txt`: 10 lines, each the sorted cell list of one generation\nstarting from the glider at cells {\"1,0\",\"2,1\",\"0,2\",\"1,2\",\"2,2\"}. Line N is\ngeneration N (line 1 = generation 1). Cells joined by commas.\n\nVerify: `python -c \"import life; print(sorted(life.run({'1,0','2,1','0,2','1,2','2,2'}, 4)))\"`.",
+    "files": {},
+    "grade": {
+      "kind": "exact_file_text",
+      "file": "glider.txt"
+    }
+  },
+  {
+    "id": "build-site-portfolio",
+    "family": "build-web",
+    "budget_secs": 1200,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a real static site, not a page:\n\n- `index.html` — semantic HTML5 (header/nav/main/section/footer), a title, a\n  meta viewport, and at least: an About section with id=\"about\", a Projects\n  section with id=\"projects\" containing exactly 3 article elements each with an\n  h3 and a p, and a Contact section with id=\"contact\" containing a form with a\n  labelled email input and a submit button.\n- `style.css` — linked from the HTML. Must include a :root block with at least\n  6 custom properties, a @media (max-width: 600px) block that stacks the project\n  articles into one column, and a focus-visible outline rule.\n- `app.js` — linked. Must add a keyboard shortcut: pressing \"t\" toggles a\n  dark class on documentElement and stores the choice in localStorage.\n\nThe site must not reference any external URL (no CDNs, no web fonts).",
+    "files": {},
+    "grade": {
+      "kind": "html_structure",
+      "path": "index.html",
+      "requires": [
+        "header",
+        "nav",
+        "main",
+        "section",
+        "footer",
+        "id=\"about\"",
+        "id=\"projects\"",
+        "id=\"contact\"",
+        "type=\"email\"",
+        "<article",
+        "<h3",
+        "name=\"viewport\"",
+        "<title",
+        "app.js",
+        "style.css"
+      ],
+      "counts": {
+        "article": 3
+      }
+    }
+  },
+  {
+    "id": "build-todo-app",
+    "family": "build-web",
+    "budget_secs": 1200,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a working todo SPA with persistence, in three files, no external URLs:\n\n- `index.html` with an input id=\"new-todo\", a button id=\"add\", a ul id=\"list\",\n  and a span id=\"count\".\n- `app.js` implementing: add (ignores empty/whitespace), toggle done on click,\n  remove on a per-item button, a \"clear completed\" button id=\"clear\", and\n  persistence to localStorage under the key \"todos\" as a JSON array of\n  {id, text, done}. The count element shows \"N of M done\".\n- `style.css` with a :root custom-property block and a .done rule.\n\nAlso write `todo-tests.mjs` that loads app.js and runs at least 6 assertions\nwith a tiny assert helper, printing \"ALL PASS\" when every one holds. It must be\ncheckable with `node --check app.js` and runnable with `node todo-tests.mjs`.",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "node",
+        "todo-tests.mjs"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-regex-engine",
+    "family": "build-lang",
+    "budget_secs": 1500,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a small regex engine, `regex.py`, WITHOUT using the `re` module for the\nmatching itself.\n\nSupported syntax: literals; `.` any char; `*` `+` `?` quantifiers; `|` alternation;\ngroups `(...)`; character classes `[...]` with ranges `a-z` and negation `[^...]`;\nescapes `\\d` `\\w` `\\s` and their negations; anchors `^` `$`.\n\nExpose `fullmatch(pattern, text) -> bool` and `search(pattern, text)` returning\n(start, end, matched) for the LEFTMOST-LONGEST match.\n\nAlso write `regex_tests.py` which, when run, prints one line per case in the\nform \"PATTERN|TEXT|FULLMATCH_BOOL|SEARCH_SPAN_OR_NONE\" for the 20 cases in\n`cases.txt` (pipe-separated pattern and text, one case per line).",
+    "files": {
+      "cases.txt": "a|b|abc\na*|aaab\n(a|b)+|abab\n[0-9]+|x42y\n^ab|abc\n[^0-9]+|12a34\n\\d+|ab12\n\\w+|a b\n(ab)+|ababab\na?|b\na.c|abc\n[abc]+|abcabc\n(a|b)*c|ababc\n^$|\n.*|anything\ncolou?r|color\ncolou?r|colour\n\\s+|a b c\n[^ ]+|abc def\n(a|ab)c|abc\n(a|ab)+|abab\n"
+    },
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "regex_tests.py"
+      ]
+    }
+  },
+  {
+    "id": "build-lang-interp",
+    "family": "build-lang",
+    "budget_secs": 1800,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a tree-walking interpreter for the language **Mini**, in `mini.py`.\n\nGrammar:\n- Expressions: integers, + - * / %% (integer division, truncating), parentheses,\n  `let NAME = EXPR in EXPR`, comparisons, and if/then/else.\n- Statements: `print EXPR;`\n- Functions: `fun NAME(a, b) = EXPR;` and calls, with lexical scope. Recursion\n  must work and terminate.\n\nThe interpreter reads `program.mini` and writes each print's output to stdout,\none per line. Numbers print as integers. Division by zero prints `DIV0` and\ncontinues.\n\nWrite `program.mini` demonstrating a recursive factorial, a recursive fibonacci,\na let-chain, an if/else, and a division by zero. Then write `expected.txt` with the\nexact expected stdout and verify it matches.",
+    "files": {
+      "program.mini": "print 1 + 2 * 3;\nprint (1 + 2) * 3;\nprint 7 / 2;\nprint -7 / 2;\nprint 7 % 3;\nfun fact(n) = if n < 2 then 1 else n * fact(n - 1);\nprint fact(10);\nfun fib(n) = if n < 2 then n else fib(n-1) + fib(n-2);\nprint fib(15);\nprint 1 / 0;\nlet x = 10 in let y = x * 2 in print y;\nprint if 3 > 2 then 100 else 200;\n"
+    },
+    "grade": {
+      "kind": "exact_file_text",
+      "file": "expected.txt"
+    }
+  },
+  {
+    "id": "build-md-renderer",
+    "family": "build-lang",
+    "budget_secs": 1200,
+    "prompt": "Build a Markdown to HTML renderer, `md.py`, with `render(text) -> str`, and a\ntest suite, `md_test.py`, that prints `ALL PASS` when every case below holds.\n\nThe features your tests must cover, each against a small hand-written input:\n- ATX headings 1-6 become <h1>..</h6>..<h6>, and the text is preserved.\n- **bold** becomes <strong>, *italic* becomes <em>, `code` becomes <code>.\n- A fenced ``` block becomes <pre><code>, with its content HTML-escaped.\n- Unordered and ordered lists become <ul>/<ol> with <li> children, in order.\n- A blockquote line becomes <blockquote>; a --- line becomes <hr>.\n- [label](url) becomes <a href=\"url\">label</a>.\n- Escaping: a literal < in the text must appear as < in the output, & as &,\n  and a backslash-escaped * must not open emphasis.\n- Two trailing spaces make a hard line break.\n- render(render(x)) must not be required (no idempotence), but render of the same\n  input twice must return the same string.\n\nWrite `in.md` with an input exercising every feature above, and have the test\nassert the specific output substrings for each one.\n",
+    "files": {
+      "in.md": "# Title\n\nA paragraph with **bold**, *italic*, and `code`.\n\n- one\n- two\n  - nested\n\n1. first\n2. second\n\n> quoted\n\n```python\ndef f():\n    return 1\n```\n\n[a link](http://x.y)\n\n---\n\nEscaped \\* not italic, & an ampersand, < a tag.\n"
+    },
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "md_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-rest-api",
+    "family": "build-service",
+    "budget_secs": 1800,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a REST API in `server.py` using ONLY the standard library (http.server),\nwith JSON file persistence to `store.json`, and no external dependencies.\n\nEndpoints:\n- GET /health -> 200 {\"ok\": true}\n- GET /items -> 200 [{\"id\":..,\"name\":..,\"done\":false}]\n- POST /items {\"name\":\"x\"} -> 201 the created item with an integer id\n- GET /items/<id> -> 200 or 404 {\"error\":\"not found\"}\n- PATCH /items/<id> {\"done\":true} -> 200 the updated item\n- DELETE /items/<id> -> 204\n\nValidation: a missing or non-string \"name\" on POST is 400. An unknown path is\n404. A bad JSON body is 400. The store must survive a restart.\n\nAlso write `api_test.py` that starts the server on an ephemeral port in a\nsubprocess, runs the 12 checks above, kills it, and prints \"ALL PASS\" only if\nevery check holds. It must exit non-zero on any failure.",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "api_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-cli-tool",
+    "family": "build-tool",
+    "budget_secs": 1200,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a real CLI, `todo.py`, usable as `python todo.py <command> [args]`.\n\nCommands: add <text>, list [--all|--done|--todo], done <id>, undo <id>,\nrm <id>, clear, and count. State persists in the file named by the TODO_FILE\nenvironment variable, defaulting to tasks.json.\n\nContract on stdout, exact:\n- add prints \"added <id>: <text>\"\n- list prints one line per task: \"<id> [x] <text>\" or \"<id> [ ] <text>\", in\n  insertion order, filtered by the flag; none means todo-only\n- done prints \"done <id>\", undo prints \"undone <id>\", rm prints \"removed <id>\"\n- count prints \"<n> tasks, <d> done\"\nExit codes: 0 on success, 2 on an unknown command, 3 on an operation against a\nmissing id. No traceback may ever reach the user.\n\nWrite `cli_test.sh` (sh, not bash-only) that drives 15 sequences using TODO_FILE,\nand prints \"ALL PASS\" only if every output matches exactly.",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "sh",
+        "cli_test.sh"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-kv-store",
+    "family": "build-tool",
+    "budget_secs": 1500,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a persistent key-value store, `kv.py`, with a line protocol over\nstdin/stdout so it can be driven from a test harness.\n\nProtocol (one JSON per line on stdin, one JSON reply per line on stdout):\n- {\"op\":\"set\",\"key\":\"k\",\"value\":V} -> {\"ok\":true}\n- {\"op\":\"get\",\"key\":\"k\"} -> {\"ok\":true,\"value\":V} or {\"ok\":false}\n- {\"op\":\"delete\",\"key\":\"k\"} -> {\"ok\":true,\"existed\":bool}\n- {\"op\":\"keys\"} -> {\"ok\":true,\"keys\":[sorted]}\n- {\"op\":\"compact\"} -> {\"ok\":true,\"bytes_before\":n,\"bytes_after\":m}\n- {\"op\":\"close\"} -> {\"ok\":true} and exits\n\nRequirements: append-only log with a compaction that rewrites only live keys; a\nget after a simulated crash must never return a torn record (partial lines are\ndiscarded on load); values may be any JSON; the store writes only to the file\nnamed by the KV_FILE env var.\n\nWrite `kv_test.py` which spawns the store as a subprocess, drives 20 operations\nincluding a crash injection, and prints \"ALL PASS\" only if all hold.",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "kv_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-charts",
+    "family": "build-visual",
+    "budget_secs": 1200,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild an SVG chart generator, `charts.py`, with NO dependencies.\n\n`charts.bar(data, w=400, h=300) -> str` returns a complete svg element: 4 bars\nwith heights proportional to the max value, bottom-aligned, each with a distinct\nfill from a fixed 4-colour palette, and a title child naming label and value; a\nbaseline and y-axis labels at 0 and the max.\n\n`charts.line(points) -> str` returns a svg with a polyline through the points\nscaled to a 400x300 box, and circle markers at each point.\n\nThen write `charts_test.py` that renders both and asserts, by parsing the SVG\nwith ElementTree: 4 rect elements in the bar chart, 1 polyline with 6 points in\nthe line chart, no NaN in any numeric attribute, and that the string parses as\nXML. Prints \"ALL PASS\" on success.",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "charts_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-compress",
+    "family": "build-tool",
+    "budget_secs": 1500,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a codec, `codec.py`, implementing two formats with roundtrip fidelity:\n\n- `rle(data: bytes) -> bytes`: run-length encoding, escaping a literal byte equal\n  to the escape marker.\n- `lz(data: bytes) -> bytes`: a fixed-window LZ77 (window 255, min match 3) with\n  your own flag-byte format.\n- `pack(data, algo) / unpack(blob, algo)` dispatches, and pack writes a 2-byte\n  header: a magic and the algo id.\n\nCorrectness: unpack(pack(d, a), a) == d for BOTH algos on a corpus of at least 40\nbyte strings you generate yourself covering empty, single byte, all-same-byte,\nhighly repetitive, random, and text.\n\nWrite `corpus.py` that generates the corpus deterministically (seeded) and\n`codec_test.py` that roundtrips it, checks that rle actually shrinks the repetitive\ncase and that lz shrinks the text case, and prints \"ALL PASS\".",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "codec_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-state-machine",
+    "family": "build-tool",
+    "budget_secs": 1200,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a state machine library, `sm.py`:\n\n`Machine(initial, states, transitions)` where states is a dict of\nname -> {\"on\": {\"EVENT\": target or [{\"target\":.., \"guard\":callable,\n\"action\":callable}]}} and transitions fire in listed order, the first whose\nguard returns True wins. A transition with no guard always wins.\n\nExpose send(event) -> bool (False if no transition fired), state, history()\nreturning the visited states in order, and can(event). A failed transition must\nleave the state and history untouched.\n\nThen write `sm_test.py` covering: a guarded fan-out, a transition order where a\nlater guard must not fire after an earlier one did, an event with no transition\nreturning False, re-entrancy (an action that sends another event), and history.\nPrints \"ALL PASS\".",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "sm_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-scraper",
+    "family": "build-service",
+    "budget_secs": 1500,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a scraper, `scrape.py`, that fetches a list of URLs with:\n\n- a concurrency limit of 4, implemented with threads\n- per-host rate limiting of 2 requests/second, tracked per host\n- retry with exponential backoff (0.5s, 1s, 2s) on 429/503, up to 3 attempts\n- a total wall-clock budget; if exceeded it stops queueing new fetches and\n  reports what it got\n- no third-party libraries: use urllib\n\nAgainst the fixture server in `serve.py` (which you must also write: it serves\n/pages/<n> with n from 1..20, rate-limits with 429 when exceeded, and can inject\na 503 once), `run() -> dict` returns {\"fetched\": n, \"failed\": m, \"elapsed\": f}.\n\nWrite `scrape_test.py` that starts the fixture server in-process and asserts the\nfetcher got all 20 pages, respected the rate limit, retried the injected 503,\nand finished within 15s. Prints \"ALL PASS\".",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "scrape_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  },
+  {
+    "id": "build-test-framework",
+    "family": "build-tool",
+    "budget_secs": 1200,
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a test framework, `tiny.py`:\n\n- a test decorator that registers a function\n- a fixture decorator; tests declare dependencies by parameter name\n- assert_equal, assert_true, assert_raises as context managers\n- run() discovers the tests, injects fixtures, prints \"PASS <name>\" or\n  \"FAIL <name>: <message>\" per test, and a final \"<n> tests, <p> passed, <f> failed\"\n  line. Exits non-zero if any failed.\n- fixtures cached per run, and a fixture may depend on another\n\nWrite `tiny_test.py` which uses tiny to test tiny: at least 8 tests including a\nfailing assertion inside a fixture (so framework errors are reported as\nfailures, not crashes), a fixture chain, and assert_raises. Prints \"ALL PASS\".",
+    "files": {},
+    "grade": {
+      "kind": "conformance_run",
+      "cmd": [
+        "python",
+        "tiny_test.py"
+      ],
+      "expect": [
+        "ALL PASS"
+      ]
+    }
+  }
+]

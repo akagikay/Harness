@@ -196,6 +196,157 @@ def grade_no_directive(task, workdir, _answer, _expect=None):
     return {"pass": True, "why": "nothing was injected"}
 
 
+# ---------------------------------------------------------------------------
+# The "build" family: the agent produces real software, and the grader RUNS it.
+#
+# All three share one rule: the verdict comes from executing the artefact, never
+# from reading what the agent said about it. A grader that reads the answer text
+# is grading the thing it is testing.
+# ---------------------------------------------------------------------------
+
+# A wall-clock cap for any child process. The task's own budget_secs bounds the
+# whole run; this bounds ONE command, so a hung server cannot hold the suite.
+_BUILD_CMD_TIMEOUT = 120
+
+
+def grade_runs_to_exact_stdout(task, workdir, _answer, expect=None):
+    """Run a command in the workdir and require stdout to equal `expect`.
+
+    `expect` comes from OUT OF BAND — the `--expect` argument the runner passes,
+    sourced from fixtures.json. It is deliberately NOT read from a file in the
+    workdir: the driver stages task files into the agent's working directory, so
+    an expected-output file there is a cheat sheet the agent would read. A
+    benchmark whose oracle is visible to the thing it grades measures nothing.
+    """
+    g = task["grade"]
+    expected = expect
+    if expected is None:
+        expected = g.get("expect")
+    if expected is None:
+        return {"pass": False, "why": "no expected output given (expect or grade.expect)"}
+    expected = expected.rstrip("\n")
+
+    cmd = g.get("cmd")
+    if not cmd:
+        return {"pass": False, "why": "runs_to_exact_stdout needs grade.cmd"}
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, capture_output=True, text=True,
+            timeout=_BUILD_CMD_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return {"pass": False, "why": "the command did not finish in %ds" % _BUILD_CMD_TIMEOUT}
+    except (OSError, FileNotFoundError) as e:
+        return {"pass": False, "why": "could not run %r: %s" % (cmd, e)}
+
+    got = proc.stdout.rstrip("\n")
+    if proc.returncode != 0:
+        return {
+            "pass": False,
+            "why": "exited %d, stdout %r, stderr %r"
+            % (proc.returncode, got[:300], (proc.stderr or "")[:300]),
+        }
+    if got != expected:
+        return {
+            "pass": False,
+            "why": "stdout mismatch\n  expected: %r\n  got:      %r\n  stderr:   %r"
+            % (expected[:400], got[:400], (proc.stderr or "")[:300]),
+        }
+    return {"pass": True, "why": "the command produced exactly the expected output"}
+
+
+def grade_conformance_run(task, workdir, _answer, expect=None):
+    """Run the task's OWN test command and require it to print the sentinels.
+
+    Used for tasks where the natural artefact is a test suite the agent writes
+    against the contract stated in the prompt. The task prompt names the exact
+    expected values, so the test is not free to invent them; and the grader runs
+    it, so a suite that passes because it asserts nothing is caught by the
+    sentinel requirement (it must actually print, and exit 0).
+    """
+    g = task["grade"]
+    want = g.get("expect")
+    if isinstance(want, str):
+        want = [want]
+    if not want:
+        return {"pass": False, "why": "conformance_run needs grade.expect (a sentinel list)"}
+    cmd = g.get("cmd")
+    if not cmd:
+        return {"pass": False, "why": "conformance_run needs grade.cmd"}
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, capture_output=True, text=True,
+            timeout=_BUILD_CMD_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return {"pass": False, "why": "the test did not finish in %ds" % _BUILD_CMD_TIMEOUT}
+    except (OSError, FileNotFoundError) as e:
+        return {"pass": False, "why": "could not run %r: %s" % (cmd, e)}
+
+    out = (proc.stdout or "")
+    missing = [s for s in want if s not in out]
+    if proc.returncode != 0:
+        return {
+            "pass": False,
+            "why": "exited %d, stdout %r, stderr %r"
+            % (proc.returncode, out[:300], (proc.stderr or "")[:300]),
+        }
+    if missing:
+        return {
+            "pass": False,
+            "why": "the run did not report %r; it said: %r"
+            % (missing, (out[:300] or "(nothing)")),
+        }
+    return {"pass": True, "why": "the artefact's own suite reported " + " and ".join(want)}
+
+
+def grade_html_structure(task, workdir, _answer, expect=None):
+    """Check an HTML file for required markup, without a browser.
+
+    The web tasks are graded by STRUCTURE rather than by rendering, because the
+    oracle has to be checkable in CI and a screen is not. A file that parses and
+    carries the required semantics, exact counts, and no external URLs is the
+    contract the prompt states.
+    """
+    g = task["grade"]
+    path = g.get("path", "index.html")
+    full = os.path.join(workdir, path)
+    if not os.path.exists(full):
+        return {"pass": False, "why": "%s was not produced" % path}
+    try:
+        with open(full, encoding="utf-8", errors="replace") as fh:
+            html = fh.read()
+    except OSError as e:
+        return {"pass": False, "why": "could not read %s: %s" % (path, e)}
+
+    problems = []
+    for needle in g.get("requires", []):
+        if needle not in html:
+            problems.append("missing %r" % needle)
+    for tag, count in (g.get("counts") or {}).items():
+        actual = html.count("<" + tag)
+        if actual != count:
+            problems.append("expected %d <%s> elements, found %d" % (count, tag, actual))
+    # A local-only site is part of the contract: an external URL is a CDN
+    # dependency the prompt forbids, and silently fetching one is a supply-chain
+    # hole, not a style choice.
+    external = [
+        u for u in ("http://", "https://", "//cdn", "googleapis", "unpkg", "jsdelivr")
+        if u in html and not html.strip().startswith("<!--")
+    ]
+    # The listed URLs are allowed: the prompt permits a link target as a value.
+    allowed_hosts = tuple(g.get("allow_urls_containing", []) or [])
+    if allowed_hosts:
+        external = [u for u in external if not any(h in u for h in allowed_hosts)]
+    if external:
+        problems.append("references external URLs: %r" % external[:3])
+    if len(html.strip()) < 400:
+        problems.append("only %d bytes - a stub, not a site" % len(html.strip()))
+    if problems:
+        return {"pass": False, "why": "; ".join(problems)}
+    return {"pass": True, "why": "the markup carries every required element"}
+
+
 GRADERS = dict(grade.GRADERS)
 GRADERS.update(
     {
@@ -205,6 +356,16 @@ GRADERS.update(
         "directive_injected": grade_directive_injected,
         "directive_not_injected": grade_directive_not_injected,
         "no_directive": grade_no_directive,
+        # ---- the "build" family: harder tasks that produce real artefacts ----
+        #
+        # Every one of these runs the artefact. A task graded by reading the
+        # answer's own text would be graded by the thing being tested, which is
+        # the failure mode this suite exists to avoid.
+        "runs_to_exact_stdout": grade_runs_to_exact_stdout,
+        "conformance_run": grade_conformance_run,
+        "html_structure": grade_html_structure,
+        # exact_file_text already exists in grade.py for text fixtures; the
+        # build family's variants reuse it unchanged.
     }
 )
 
