@@ -138,6 +138,10 @@ pub enum WsHit {
     PickTheme(usize),
     /// Take a staged attachment back off the composer.
     AttachRemove(usize),
+    /// Promote the queued prompt with this id to a mid-run steer.
+    QueueSteer(String),
+    /// Take the queued prompt with this id back out of the queue.
+    QueueRemove(String),
     // Rename and delete deliberately NOT declared here yet. A hit variant with
     // no handler is a control that looks clickable and does nothing, which is the
     // bug class this session keeps finding; they land with their own waves.
@@ -302,6 +306,17 @@ pub enum WorkspaceCmd {
         key: &'static str,
         value: serde_json::Value,
     },
+    /// Promote a queued prompt into a mid-run steer. The server answers with the
+    /// queue as it now stands, so no read-back command is needed.
+    SteerQueued {
+        session_id: String,
+        queue_id: String,
+    },
+    /// Take a queued prompt back out of the queue.
+    RemoveQueued {
+        session_id: String,
+        queue_id: String,
+    },
     /// Fetch a session's context composition for the breakdown overlay. The id
     /// rides with the command because the worker holds no session state: a
     /// "current session" lookup there would be the window reading a fact it
@@ -439,6 +454,8 @@ pub enum WorkspaceUpdate {
     InspectorFiles(Vec<String>),
     InspectorTools(Vec<String>),
     AutomationsList(Vec<String>),
+    /// A queue action finished, so the tray accepts clicks again.
+    QueueBusy(bool),
     /// The context composition of the active session: one row per bucket, the
     /// same numbers `GET /api/sessions/:id/context` answers the web ring with.
     ContextBreakdown {
@@ -745,6 +762,54 @@ async fn run_worker(
                         emit(WorkspaceUpdate::AutomationsList(lines));
                     }
                 }
+            }
+            WorkspaceCmd::SteerQueued {
+                session_id,
+                queue_id,
+            } => {
+                let url = format!("{base}/api/sessions/{session_id}/queue/{queue_id}/steer");
+                match client.post(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        // NO read-back here: the server emits its own QueueUpdated
+                        // into the session's event stream, which the worker already
+                        // follows, so the tray repaints from the server's list
+                        // rather than from a guessed copy of this response.
+                        emit(WorkspaceUpdate::StatusNote("Prompt promoted to steer".to_string()));
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Could not steer the queued prompt: {txt}"
+                        )));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                        "Steer request failed: {e}"
+                    ))),
+                }
+                emit(WorkspaceUpdate::QueueBusy(false));
+            }
+            WorkspaceCmd::RemoveQueued {
+                session_id,
+                queue_id,
+            } => {
+                let url = format!("{base}/api/sessions/{session_id}/queue/{queue_id}");
+                match client.delete(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        // Ditto: the server's own QueueUpdated arrives on the
+                        // stream this worker already follows.
+                        emit(WorkspaceUpdate::StatusNote("Prompt taken out of the queue".to_string()));
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Could not remove the queued prompt: {txt}"
+                        )));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                        "Remove request failed: {e}"
+                    ))),
+                }
+                emit(WorkspaceUpdate::QueueBusy(false));
             }
             WorkspaceCmd::LoadContextBreakdown { session_id } => {
                 let sid = session_id;
@@ -1564,6 +1629,9 @@ pub struct WorkspaceApp {
     /// `Option` because a rename is a momentary thing, and a `String` would be a
     /// field silently stale whenever no overlay is open.
     pub rename_session_id: Option<String>,
+    /// True while a queue steer/remove is in flight, so a second click cannot send
+    /// a second one for the same prompt.
+    pub queue_busy: bool,
     /// The session a pending delete-card is about, or None when no card is open.
     /// `take()` on the confirm button so a second click cannot double-delete.
     pub pending_delete_session: Option<String>,
@@ -1706,6 +1774,7 @@ impl WorkspaceApp {
         send_mode: "queue".to_string(),
             rename_session_id: None,
             pending_delete_session: None,
+            queue_busy: false,
             rename_draft: String::new(),
             rename_caret: 0,
         theme: Theme::builtin("dark", "Midnight", ThemeTokens::DARK),
@@ -1910,6 +1979,7 @@ impl WorkspaceApp {
                 WorkspaceUpdate::InspectorFiles(lines) => self.inspector_files = lines,
                 WorkspaceUpdate::InspectorTools(lines) => self.inspector_tools = lines,
                 WorkspaceUpdate::AutomationsList(lines) => self.automations = lines,
+                WorkspaceUpdate::QueueBusy(busy) => self.queue_busy = busy,
                 WorkspaceUpdate::ContextBreakdown {
                     session_id,
                     buckets,
@@ -3535,16 +3605,51 @@ WsHit::RenameSave => {
             }
             WsHit::ComposerBox => self.focus = WsFocus::Composer,
             WsHit::QueueTray => {
-                // Not a dead click: the tray is read-only, so clicking it explains
-                // what it is rather than opening a mutator that does not exist.
-                // A tray that cannot be acted on should at least say why.
+                // The row's own background: not a dead click, but not a mutator
+                // either - clicking the text explains what the tray is while
+                // its two buttons (pushed after this hit, so the reverse scan
+                // finds them first) do the acting.
                 self.items.push(TranscriptItem::Notice {
                     is_error: false,
                     text: "Queued prompts run in order when the current turn ends. \
-                           Send mode is set in Settings (Queue waits, Steer injects mid-run)."
+                           Use the row's buttons to steer one now or take it back out."
                         .to_string(),
                 });
                 self.auto_follow = true;
+                self.dirty = true;
+            }
+            WsHit::QueueSteer(qid) => {
+                // Promote this prompt to a mid-run steer.
+                //
+                // The busy guard is not decoration: two clicks on a slow link
+                // would send two promotions for one prompt, and the second
+                // answers 404 for a queue entry that no longer exists - a
+                // confusing error for a control that looked like it worked.
+                if self.queue_busy {
+                    self.status_note = "Already talking to the server about this queue...".into();
+                    return false;
+                }
+                        if let Some(sid) = self.active_session_id.clone() {
+                    self.queue_busy = true;
+                    self.send_cmd(WorkspaceCmd::SteerQueued {
+                        session_id: sid,
+                        queue_id: qid,
+                    });
+                }
+                self.dirty = true;
+            }
+            WsHit::QueueRemove(qid) => {
+                if self.queue_busy {
+                    self.status_note = "Already talking to the server about this queue...".into();
+                    return false;
+                }
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.queue_busy = true;
+                    self.send_cmd(WorkspaceCmd::RemoveQueued {
+                        session_id: sid,
+                        queue_id: qid,
+                    });
+                }
                 self.dirty = true;
             }
             WsHit::SendPrompt => self.submit_composer(),
@@ -3764,10 +3869,6 @@ WsHit::RenameSave => {
         // before it ran. It now paints what the server says is queued, so an
         // operator who typed three prompts while a turn ran can see all three and
         // what order they will fire in.
-        if !self.queue.is_empty() {
-            self.paint_queue_tray(painter, &mut texts, shell_x, center_w, composer_y, &is_hovered);
-        }
-
         self.paint_floating_composer(
             painter,
             &mut texts,
@@ -3777,6 +3878,16 @@ WsHit::RenameSave => {
             composer_h,
             &is_hovered,
         );
+
+        // The tray is painted AFTER the dock because `handle_click` scans `hits`
+        // in REVERSE and takes the first match: painted before, the dock's own
+        // hit covered the same pixels and won, which made the tray's buttons
+        // unclickable - a control that drew and did nothing, the exact class of
+        // bug the WsHit comment warns about. Nothing is covered by the change:
+        // the tray sits ABOVE the dock, so the two rects do not overlap.
+        if !self.queue.is_empty() {
+            self.paint_queue_tray(painter, &mut texts, shell_x, center_w, composer_y, &is_hovered);
+        }
 
         if show_inspector {
             self.paint_inspector_drawer(
@@ -5370,19 +5481,81 @@ WsHit::RenameSave => {
         );
         painter.stroke_round_rect_rgba_pub(tray, L.radius_md, self.theme.border_subtle, None);
 
+        // The tray's own hit goes FIRST, not last: pushed last it covers every button
+        // inside it, and the reverse scan resolves a click on a button to this
+        // tray-wide hit instead - the buttons drawn and did nothing.
+        self.hits.push((tray, WsHit::QueueTray));
+
         let mut y = tray_y + 4.0;
-        for q in self.queue.iter().take(3) {
+        // The ids the rows belong to, cloned up front: the loop below borrows
+        // `self.queue` while the hits borrow `self.hits`.
+        let rows: Vec<(String, usize, String)> = self
+            .queue
+            .iter()
+            .take(3)
+            .map(|q| (q.queue_id.clone(), q.position, q.content.clone()))
+            .collect();
+        for (qid, position, content) in rows {
             let r = Rect { x: dock_x + 8.0, y, w: dock_w - 16.0, h: row_h - 4.0 };
             if is_hovered(&WsHit::QueueTray) {
                 painter.fill_round_rect_rgba_pub(r, 4.0, ThemeTokens::rgba(self.theme.bg_card_hover, 255), None);
             }
+            // Two 20px buttons at the row's right edge, the same placement the
+            // sidebar rows use for their glyphs. Pushed AFTER the row's own hit
+            // so handle_click's reverse scan resolves to the button, not the row.
+            let btn = 20.0;
+            let steer_r = Rect { x: r.x + r.w - btn * 2.0 - 4.0, y: r.y + (r.h - btn) * 0.5, w: btn, h: btn };
+            let remove_r = Rect { x: r.x + r.w - btn - 2.0, y: r.y + (r.h - btn) * 0.5, w: btn, h: btn };
+            let steer_hovered = is_hovered(&WsHit::QueueSteer(qid.clone()));
+            let remove_hovered = is_hovered(&WsHit::QueueRemove(qid.clone()));
+            for (rect, hovered, glyph, rgb) in [
+                (
+                    steer_r,
+                    steer_hovered,
+                    "\u{26a1}",
+                    if steer_hovered { self.theme.accent_amber } else { self.theme.text_dim },
+                ),
+                (
+                    remove_r,
+                    remove_hovered,
+                    "x",
+                    if remove_hovered { self.theme.accent_red } else { self.theme.text_dim },
+                ),
+            ] {
+                painter.fill_round_rect_rgba_pub(
+                    rect,
+                    5.0,
+                    ThemeTokens::rgba(
+                        if hovered { self.theme.bg_elevated } else { self.theme.bg_card },
+                        255,
+                    ),
+                    None,
+                );
+                texts.push(StyledTextDraw {
+                    rect,
+                    text: glyph.into(),
+                    rgb,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+            }
+            // The text leaves room for the two buttons: the row is 300-500px
+            // wide and the buttons cost 44 of it.
+            let text_r = Rect { x: r.x, y, w: r.w - btn * 2.0 - 8.0, h: row_h - 4.0 };
             texts.push(StyledTextDraw {
-                rect: r,
+                rect: text_r,
                 text: format!(
                     "{}  {}",
                     // A one-based position, because "0 waiting" is nonsense.
-                    q.position.max(q.position),
-                    q.content
+                    position.max(position),
+                    content
                 ),
                 rgb: self.theme.text_secondary,
                 centred: false,
@@ -5393,11 +5566,13 @@ WsHit::RenameSave => {
                 bold: false,
                 italic: false,
                 wrap: false,
-                clip: Some(r),
+                clip: Some(text_r),
             });
+            self.hits.push((r, WsHit::QueueTray));
+            self.hits.push((steer_r, WsHit::QueueSteer(qid.clone())));
+            self.hits.push((remove_r, WsHit::QueueRemove(qid)));
             y += row_h;
         }
-        self.hits.push((tray, WsHit::QueueTray));
     }
 
     fn paint_floating_composer(
@@ -8902,6 +9077,88 @@ mod tests {
     /// nobody can reach.
     /// The context pill answers the question it asks: WHAT THE CONTEXT IS, not
     /// "open settings" - which is where its click used to land.
+    /// The queue tray acts: the row's steer button promotes THIS prompt, the remove
+    /// button takes it back out, and the busy guard stops a double-click from
+    /// sending two of the same request.
+    #[test]
+    fn the_queue_tray_steers_and_removes() {
+        let mut app = sample_app();
+        app.queue = vec![QueueRow {
+            queue_id: "q2".into(),
+            content: "second thing".into(),
+            position: 2,
+        }];
+        app.active_session_id = Some("ses_1".into());
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+
+        let steer = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::QueueSteer(q) if q == "q2"))
+            .map(|(r, _)| *r)
+            .expect("the steer button for THAT prompt");
+        assert!(app.handle_click(steer.x + steer.w * 0.5, steer.y + steer.h * 0.5));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::SteerQueued { session_id, queue_id }
+                    if session_id == "ses_1" && queue_id == "q2"
+            )),
+            "the steer button must promote the row's own prompt"
+        );
+
+        // Remove. The steer above set the busy guard, exactly as a real
+        // request would, so it has to be cleared the way the worker's answer
+        // clears it - otherwise the second click is the guard working, not a bug.
+        app.queue_busy = false;
+        let remove = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::QueueRemove(q) if q == "q2"))
+            .map(|(r, _)| *r)
+            .expect("the remove button");
+        assert!(app.handle_click(remove.x + remove.w * 0.5, remove.y + remove.h * 0.5));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::RemoveQueued { session_id, queue_id }
+                    if session_id == "ses_1" && queue_id == "q2"
+            )),
+            "the remove button must take out the row's own prompt"
+        );
+    }
+
+    /// A second click while a request is in flight is refused, not sent: the
+    /// server would answer 404 for a prompt that has already left the queue.
+    #[test]
+    fn a_busy_queue_refuses_a_second_action() {
+        let mut app = sample_app();
+        app.queue = vec![QueueRow {
+            queue_id: "q2".into(),
+            content: "second thing".into(),
+            position: 2,
+        }];
+        app.active_session_id = Some("ses_1".into());
+        app.queue_busy = true;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let steer = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::QueueSteer(q) if q == "q2"))
+            .map(|(r, _)| *r)
+            .expect("the steer button");
+        app.handle_click(steer.x + steer.w * 0.5, steer.y + steer.h * 0.5);
+        assert!(
+            !app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::SteerQueued { .. })),
+            "a busy queue must not send a second promotion"
+        );
+        assert!(
+            app.status_note.contains("Already talking"),
+            "and must say why: {}",
+            app.status_note
+        );
+    }
+
     #[test]
     fn the_context_pill_opens_the_breakdown_not_settings() {
         let mut app = sample_app();
