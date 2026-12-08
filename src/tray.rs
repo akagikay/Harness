@@ -5178,18 +5178,10 @@ impl TrayApp {
             }
             WindowEvent::DroppedFile(path_buf) => {
                 self.workspace.dragging_file = false;
-                match self.workspace.stage_file_path(&path_buf) {
-                    Ok(()) => {
-                        self.workspace.status_note = format!(
-                            "Attached {} — send to include it.",
-                            path_buf
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file")
-                        );
-                    }
-                    Err(e) => self.workspace.status_note = e,
-                }
+                // Staging AND its verdict both land in the transcript: see
+                // `WorkspaceApp::stage_file_and_report` for why status_note is
+                // not the destination.
+                self.workspace.stage_file_and_report(&path_buf);
                 if let Some(win) = self.workspace_window.as_ref() {
                     win.set_cursor(self.workspace.cursor_icon());
                 }

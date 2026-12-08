@@ -302,6 +302,11 @@ pub enum WorkspaceCmd {
         key: &'static str,
         value: serde_json::Value,
     },
+    /// Fetch a session's context composition for the breakdown overlay. The id
+    /// rides with the command because the worker holds no session state: a
+    /// "current session" lookup there would be the window reading a fact it
+    /// does not own.
+    LoadContextBreakdown { session_id: String },
     SaveAndActivateProvider {
         id: String,
         name: String,
@@ -434,6 +439,16 @@ pub enum WorkspaceUpdate {
     InspectorFiles(Vec<String>),
     InspectorTools(Vec<String>),
     AutomationsList(Vec<String>),
+    /// The context composition of the active session: one row per bucket, the
+    /// same numbers `GET /api/sessions/:id/context` answers the web ring with.
+    ContextBreakdown {
+        session_id: String,
+        /// (bucket label, estimated tokens, message count), in the server's
+        /// order: system, skills, user, assistant, tool.
+        buckets: Vec<(String, usize, usize)>,
+        total_tokens: usize,
+        message_count: usize,
+    },
     /// The model catalogue, grouped by provider.
     ModelCatalog(Vec<ModelGroup>),
     /// The model the SERVER accepted, after a switch.
@@ -482,6 +497,19 @@ impl WorkspaceLink {
 
     pub fn send(&self, cmd: WorkspaceCmd) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// A link with no worker behind it, for tests that feed updates in.
+    ///
+    /// Returns the link plus the sender the test writes updates into; there is
+    /// no thread and no network, so `drain_updates` is exercised with the real
+    /// match arms and nothing else.
+    #[cfg(test)]
+    pub fn test_channels() -> (Self, Sender<WorkspaceUpdate>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkspaceCmd>();
+        let (upd_tx, upd_rx) = mpsc::channel::<WorkspaceUpdate>();
+        std::mem::forget(cmd_rx);
+        (Self { cmd_tx, upd_rx }, upd_tx)
     }
 
     pub fn drain(&self) -> Vec<WorkspaceUpdate> {
@@ -716,6 +744,47 @@ async fn run_worker(
                         }
                         emit(WorkspaceUpdate::AutomationsList(lines));
                     }
+                }
+            }
+            WorkspaceCmd::LoadContextBreakdown { session_id } => {
+                let sid = session_id;
+                let url = format!("{base}/api/sessions/{sid}/context");
+                match client.get(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                        let mut buckets = Vec::new();
+                        if let Some(arr) = body.get("buckets").and_then(|b| b.as_array()) {
+                            for row in arr {
+                                let label = row
+                                    .get("bucket")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("other")
+                                    .to_string();
+                                let toks = row.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let msgs = row.get("messages").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                buckets.push((label, toks, msgs));
+                            }
+                        }
+                        emit(WorkspaceUpdate::ContextBreakdown {
+                            session_id: sid,
+                            buckets,
+                            total_tokens: body
+                                .get("estimated_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize,
+                            message_count: body
+                                .get("message_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize,
+                        });
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Could not read this conversation's context: {txt}"
+                        )));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Context request failed: {e}"))),
                 }
             }
             WorkspaceCmd::SelectSession(session_id) => {
@@ -1515,6 +1584,13 @@ pub struct WorkspaceApp {
     /// paste; the native window has the one affordance a wgpu window can offer
     /// without a dialog dependency - the OS drop.
     pub staged_attachments: Vec<crate::engine::context::ChatAttachment>,
+    /// The context composition rows for the breakdown overlay. Empty until the
+    /// worker answers `LoadContextBreakdown`; the overlay says so rather than
+    /// drawing an empty frame.
+    pub ctx_rows: Vec<(String, usize, usize)>,
+    pub ctx_total_tokens: usize,
+    pub ctx_message_count: usize,
+    pub ctx_loaded: bool,
     /// True while the OS is dragging a file over the window, so the cursor and
     /// the composer say "drop it here" instead of the default arrow.
     pub dragging_file: bool,
@@ -1636,6 +1712,10 @@ impl WorkspaceApp {
             theme_picker_idx: 0,
             staged_attachments: Vec::new(),
             dragging_file: false,
+            ctx_rows: Vec::new(),
+            ctx_total_tokens: 0,
+            ctx_message_count: 0,
+            ctx_loaded: false,
             writing_tool: None,
             theme_name: "dark".to_string(),
             sandbox_label: "Workspace".to_string(),
@@ -1830,6 +1910,23 @@ impl WorkspaceApp {
                 WorkspaceUpdate::InspectorFiles(lines) => self.inspector_files = lines,
                 WorkspaceUpdate::InspectorTools(lines) => self.inspector_tools = lines,
                 WorkspaceUpdate::AutomationsList(lines) => self.automations = lines,
+                WorkspaceUpdate::ContextBreakdown {
+                    session_id,
+                    buckets,
+                    total_tokens,
+                    message_count,
+                } => {
+                    // Only the session the overlay was opened for: a slow answer
+                    // for a conversation the operator already left is not this
+                    // conversation's composition.
+                    if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.ctx_rows = buckets;
+                        self.ctx_total_tokens = total_tokens;
+                        self.ctx_message_count = message_count;
+                        self.ctx_loaded = true;
+                        self.dirty = true;
+                    }
+                }
                 WorkspaceUpdate::SessionOpened {
                     session_id,
                     history,
@@ -2464,7 +2561,12 @@ impl WorkspaceApp {
 
     pub fn submit_composer(&mut self) {
         let trimmed = self.composer.trim().to_string();
-        if trimmed.is_empty() {
+        // An attachment-only message is legal on the server - the guard in
+        // `send_session_message` allows empty content with attachments - so
+        // refusing to send here dropped an image the operator staged and left
+        // the chips on screen with nothing happening. A dropped file that
+        // cannot be sent is a lie either way.
+        if trimmed.is_empty() && self.staged_attachments.is_empty() {
             return;
         }
         self.composer.clear();
@@ -2501,9 +2603,37 @@ impl WorkspaceApp {
             self.dirty = true;
         } else {
             self.session_running = true;
-            self.send_cmd(WorkspaceCmd::CreateAndSelect {
-                initial_prompt: Some(prompt),
-            });
+            if prompt.is_empty() && self.staged_attachments.is_empty() {
+                // Nothing at all: creating an empty conversation from Enter on
+                // a blank composer is a wasted session nobody asked for.
+                self.dirty = true;
+                return;
+            }
+            // No session yet, and something to send: `CreateAndSelect` carries a
+            // prompt, and the attachments the operator staged would be
+            // abandoned here while their chips stayed on screen. Put them in
+            // the composer instead: the send path then carries them, which is
+            // where the chips say they will go.
+            let staged = std::mem::take(&mut self.staged_attachments);
+            if !staged.is_empty() {
+                let names: Vec<String> =
+                    staged.iter().map(|a| a.name.clone()).collect();
+                let note = format!(
+                    "Attached {} first — open the conversation, then send again to include {}.",
+                    names.join(", "),
+                    if names.len() == 1 { "it".to_string() } else { "them".to_string() }
+                );
+                self.items.push(TranscriptItem::Notice {
+                    is_error: false,
+                    text: note,
+                });
+                self.staged_attachments = staged;
+            }
+            if !prompt.is_empty() {
+                self.send_cmd(WorkspaceCmd::CreateAndSelect {
+                    initial_prompt: Some(prompt),
+                });
+            }
         }
         self.dirty = true;
     }
@@ -3101,6 +3231,18 @@ impl WorkspaceApp {
                         .iter()
                         .position(|(slug, _, _)| *slug == self.theme_name)
                         .unwrap_or(0);
+                } else if kind == OverlayKind::ContextBreakdown {
+                    // Fresh numbers every open: the composition moves as the
+                    // turn runs, and a stale card is a wrong card.
+                    self.ctx_loaded = false;
+                    self.ctx_rows.clear();
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.send_cmd(WorkspaceCmd::LoadContextBreakdown { session_id: sid });
+                    } else {
+                        // The pill asked a question with no session to answer
+                        // about: say that, rather than leaving the card blank.
+                        self.ctx_loaded = true;
+                    }
                 }
             }
             WsHit::SelectProviderPreset(idx) => {
@@ -3498,6 +3640,32 @@ WsHit::RenameSave => {
             self.staged_attachments.remove(idx);
             self.dirty = true;
         }
+    }
+
+    /// Stage a dropped file and SAY SO in the transcript, either way.
+    ///
+    /// Both outcomes are Notices because `status_note` has no reader in this
+    /// crate - it is written seven times and painted zero - so a refusal routed
+    /// there is a refusal the operator cannot see, and an acceptance routed
+    /// there is a chip that appears with no explanation. The transcript is
+    /// where both belong.
+    pub fn stage_file_and_report(&mut self, path: &std::path::Path) {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        match self.stage_file_path(path) {
+            Ok(()) => self.items.push(TranscriptItem::Notice {
+                is_error: false,
+                text: format!("Attached {label} — send to include it."),
+            }),
+            Err(e) => self.items.push(TranscriptItem::Notice {
+                is_error: true,
+                text: e,
+            }),
+        }
+        self.dirty = true;
     }
 
     /// Apply the shipped theme at this index of the catalog, locally and persisted.
@@ -4212,7 +4380,11 @@ WsHit::RenameSave => {
             wrap: false,
             clip: None,
         });
-        self.hits.push((ctx_rect, WsHit::OpenOverlay(OverlayKind::Settings)));
+        // Clicking the pill answers the question it asks: WHAT IS THE CONTEXT, not
+            // "change some settings". It used to open the Settings modal - a
+            // control for a different question - so the breakdown is the
+            // destination now, and it fetches fresh numbers on the way in.
+            self.hits.push((ctx_rect, WsHit::OpenOverlay(OverlayKind::ContextBreakdown)));
         rx = ctx_rect.x - 8.0;
 
         // 3. Condensed Settings button in top bar (hosts Server, Verbosity, Compact Context, Providers)
@@ -6052,6 +6224,162 @@ WsHit::RenameSave => {
                         clip: None,
                     });
                     iy += 26.0;
+                }
+            }
+            OverlayKind::ContextBreakdown => {
+                // What the current context is made of, from the server's own
+                // census - the same numbers the web ring's breakdown shows.
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 12.0, w: mw - 60.0, h: 22.0 },
+                    text: "Context".into(),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 18.0, y: mr.y + 44.0, w: mw - 64.0, h: 18.0 },
+                    text: "What this conversation's prompt is made of.".into(),
+                    rgb: self.theme.text_muted,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                let row_h = 30.0;
+                let list_top = mr.y + 70.0;
+                let bar_x = mr.x + mw - 190.0;
+                let bar_w = 120.0;
+                if self.ctx_loaded && !self.ctx_rows.is_empty() {
+                    // Scaled by the TOTAL, not by the largest bucket: the bars then read as
+                    // parts of one whole, which is what a composition IS. The web
+                    // breakdown scales the same way, so the two surfaces agree on
+                    // what a bar means rather than each inventing a scale.
+                    let max = self.ctx_total_tokens.max(1);
+                    for (i, (label, toks, msgs)) in self.ctx_rows.iter().enumerate().take(6) {
+                        let row = Rect { x: mr.x + 14.0, y: list_top + i as f32 * row_h, w: mw - 28.0, h: 24.0 };
+                        let frac = *toks as f32 / max as f32;
+                        // A bar sized by the largest bucket: the shape is what
+                        // carries the meaning, the numbers under it are exact.
+                        painter.fill_round_rect_rgba_pub(
+                            Rect { x: bar_x, y: row.y + 6.0, w: bar_w, h: 12.0 },
+                            6.0,
+                            ThemeTokens::rgba(self.theme.bg_input, 255),
+                            None,
+                        );
+                        if *toks > 0 {
+                            let fill = (bar_w * frac).max(3.0);
+                            painter.fill_round_rect_rgba_pub(
+                                Rect { x: bar_x, y: row.y + 6.0, w: fill, h: 12.0 },
+                                6.0,
+                                ThemeTokens::rgba(self.theme.accent_blue, 220),
+                                None,
+                            );
+                        }
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: row.x + 8.0, y: row.y + 4.0, w: 150.0, h: 14.0 },
+                            text: label.clone(),
+                            rgb: self.theme.text_primary,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 12.0,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: None,
+                        });
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: row.x + 8.0, y: row.y + 16.0, w: 150.0, h: 12.0 },
+                            text: format!("{msgs} messages"),
+                            rgb: self.theme.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 10.0,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: None,
+                        });
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: bar_x + bar_w + 8.0, y: row.y + 6.0, w: 96.0, h: 12.0 },
+                            text: format!("~{} tok", toks),
+                            rgb: self.theme.text_secondary,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Mono,
+                            size_px: 11.0,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: None,
+                        });
+                    }
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: mr.x + 16.0, y: mr.y + mh - 32.0, w: mw - 60.0, h: 14.0 },
+                        text: format!(
+                            "~{} tokens over {} messages  ·  estimated, not a tokeniser",
+                            self.ctx_total_tokens, self.ctx_message_count
+                        ),
+                        rgb: self.theme.text_dim,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 10.5,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                } else if self.ctx_loaded {
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: mr.x + 16.0, y: list_top + 8.0, w: mw - 60.0, h: 18.0 },
+                        text: "This conversation has no context recorded yet.".into(),
+                        rgb: self.theme.text_muted,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.0,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                } else {
+                    // Not loaded yet: say so, with the same three-dot pattern
+                    // the transcript uses while the model works.
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: mr.x + 16.0, y: list_top + 8.0, w: mw - 60.0, h: 18.0 },
+                        text: "Reading this conversation's context…".into(),
+                        rgb: self.theme.text_muted,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.0,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
                 }
             }
             OverlayKind::ThemePicker => {
@@ -8572,6 +8900,74 @@ mod tests {
 
     /// Settings must expose the door: a picker with no way in is a feature
     /// nobody can reach.
+    /// The context pill answers the question it asks: WHAT THE CONTEXT IS, not
+    /// "open settings" - which is where its click used to land.
+    #[test]
+    fn the_context_pill_opens_the_breakdown_not_settings() {
+        let mut app = sample_app();
+        app.max_ctx_tokens = 128_000;
+        app.ctx_tokens = 28_400;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let pill = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::OpenOverlay(OverlayKind::ContextBreakdown)))
+            .map(|(r, _)| *r)
+            .expect("the context pill must open the breakdown");
+        app.handle_click(pill.x + pill.w * 0.5, pill.y + pill.h * 0.5);
+        assert_eq!(app.overlay, OverlayKind::ContextBreakdown);
+        assert!(
+            app.overlay != OverlayKind::Settings,
+            "the pill must not open Settings any more"
+        );
+        // And it asks for fresh numbers, with the id riding along.
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::LoadContextBreakdown { session_id } if session_id == "ses_1"
+            )),
+            "opening the breakdown must fetch this session's composition"
+        );
+    }
+
+    /// A composition answer for a session the operator has left is not this
+    /// conversation's numbers, so it is dropped rather than drawn.
+    #[test]
+    fn a_context_answer_for_another_session_is_dropped() {
+        let mut app = sample_app();
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+
+        upd_tx
+            .send(WorkspaceUpdate::ContextBreakdown {
+                session_id: "ses_someone_else".into(),
+                buckets: vec![("user".into(), 42, 1)],
+                total_tokens: 42,
+                message_count: 1,
+            })
+            .expect("queue the update");
+        app.drain_updates();
+        assert!(
+            app.ctx_rows.is_empty(),
+            "another session's composition must not appear on this one"
+        );
+
+        // The same answer for THIS session lands.
+        let sid = app.active_session_id.clone().unwrap();
+        upd_tx
+            .send(WorkspaceUpdate::ContextBreakdown {
+                session_id: sid,
+                buckets: vec![("user".into(), 42, 1)],
+                total_tokens: 42,
+                message_count: 1,
+            })
+            .expect("queue the update");
+        app.drain_updates();
+        assert_eq!(app.ctx_rows.len(), 1);
+        assert_eq!(app.ctx_rows[0].1, 42);
+        assert!(app.ctx_loaded, "the rows are loaded, so the overlay draws them");
+    }
+
     #[test]
     fn settings_opens_the_theme_picker() {
         let mut app = sample_app();
@@ -8680,6 +9076,44 @@ mod tests {
         assert!(
             app.staged_attachments.is_empty(),
             "a refused file must not be staged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dropped file's verdict lands in the transcript, either way - and the
+    /// REFUSAL lands as an error Notice. Before this, the refusal was written to
+    /// `status_note`, which has no reader, so an over-cap drop was silent.
+    #[test]
+    fn a_dropped_files_verdict_is_reported_in_the_transcript() {
+        let dir = std::env::temp_dir().join(format!("harness-attach-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good.txt");
+        std::fs::write(&good, "readable").unwrap();
+        let mut app = sample_app();
+        app.stage_file_and_report(&good);
+        assert_eq!(app.staged_attachments.len(), 1);
+        assert!(
+            app.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::Notice { is_error: false, text } if text.contains("Attached good.txt")
+            )),
+            "an accepted drop must say so in the transcript"
+        );
+
+        // Over the cap: the refusal must be VISIBLE, not merely returned.
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![b'x'; WorkspaceApp::MAX_ATTACH_BYTES + 16]).unwrap();
+        let mut app2 = sample_app();
+        app2.stage_file_and_report(&big);
+        assert!(app2.staged_attachments.is_empty());
+        assert!(
+            app2.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::Notice { is_error: true, text } if text.contains("MiB")
+            )),
+            "an over-cap drop must report the refusal in the transcript, not drop it silently"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

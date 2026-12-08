@@ -3794,10 +3794,16 @@ function closeAllPopovers() {
             serverPopover,
         moveConvPopover,
         promptAutocompleteMenu,
-        tokenAnalyticsPopover
+        tokenAnalyticsPopover,
+        // The context breakdown was the one popover missing from this list: it
+        // closed on its own x and on Escape, but NOT when the operator opened
+        // the model picker or the attach menu - so two popovers could be open
+        // at once, and the stale one kept answering clicks meant for the other.
+        ctxBreakdownPopover
     ].forEach(el => {
         if (el) el.classList.add('hidden');
     });
+    if (btnCtxRing) btnCtxRing.setAttribute('aria-expanded', 'false');
     activeModelPickerContext = null;
     hideThinkingEffortSubmenu();
     closeAllCustomDropdowns();

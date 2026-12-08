@@ -1106,6 +1106,10 @@ pub enum OverlayKind {
     /// window lists the shipped palettes and applies one, which is the part of
     /// the choice that changes how the window looks.
     ThemePicker,
+    /// What the current context is made of: the composition breakdown the web
+    /// ring opens. The native pill used to open Settings instead, which is a
+    /// control that answers a different question than the one it was asked.
+    ContextBreakdown,
 }
 
 /// Typography role used by cross-surface renderers.
