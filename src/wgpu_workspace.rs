@@ -136,6 +136,8 @@ pub enum WsHit {
     /// Apply the theme at this index of the shipped catalog.
     /// (src/ui_infra.rs `BUILTIN_THEMES`).
     PickTheme(usize),
+    /// Take a staged attachment back off the composer.
+    AttachRemove(usize),
     // Rename and delete deliberately NOT declared here yet. A hit variant with
     // no handler is a control that looks clickable and does nothing, which is the
     // bug class this session keeps finding; they land with their own waves.
@@ -1508,6 +1510,14 @@ pub struct WorkspaceApp {
     /// The highlighted row of the theme picker, for the keyboard half of a
     /// control that is also clickable (the model picker's pattern).
     pub theme_picker_idx: usize,
+    /// Files the operator dropped onto the window, waiting to be sent with the
+    /// next prompt. The web console has a picker, drag-and-drop and clipboard
+    /// paste; the native window has the one affordance a wgpu window can offer
+    /// without a dialog dependency - the OS drop.
+    pub staged_attachments: Vec<crate::engine::context::ChatAttachment>,
+    /// True while the OS is dragging a file over the window, so the cursor and
+    /// the composer say "drop it here" instead of the default arrow.
+    pub dragging_file: bool,
     /// The tool the model is currently writing, while a tool call streams in
     /// but cannot run yet. Web parity for the progress row; drawn as a status
     /// line beside the composer and cleared when the call is complete.
@@ -1624,6 +1634,8 @@ impl WorkspaceApp {
             rename_caret: 0,
         theme: Theme::builtin("dark", "Midnight", ThemeTokens::DARK),
             theme_picker_idx: 0,
+            staged_attachments: Vec::new(),
+            dragging_file: false,
             writing_tool: None,
             theme_name: "dark".to_string(),
             sandbox_label: "Workspace".to_string(),
@@ -2477,16 +2489,16 @@ impl WorkspaceApp {
         if let Some(ref sid) = self.active_session_id {
             self.session_running = true;
             self.session_failed = false;
+            // Whatever was dropped onto the window goes with the prompt, and goes only
+            // once: the staged list is cleared as it is sent.
+            let attachments = std::mem::take(&mut self.staged_attachments);
             self.send_cmd(WorkspaceCmd::SendPrompt {
                 session_id: sid.clone(),
                 content: prompt,
                 mode: self.send_mode.clone(),
-                // The native composer has no file picker (no dialog crate, no
-                // `DroppedFile` arm - see Cargo.toml and the design report), so
-                // the composer cannot stage one yet. Empty is the truthful value,
-                // and the wire shape is now in place for when it can.
-                attachments: Vec::new(),
+                attachments,
             });
+            self.dirty = true;
         } else {
             self.session_running = true;
             self.send_cmd(WorkspaceCmd::CreateAndSelect {
@@ -2497,6 +2509,10 @@ impl WorkspaceApp {
     }
 
     pub fn cursor_icon(&self) -> winit::window::CursorIcon {
+        if self.dragging_file {
+            // The OS has a file over the window: the cursor is the invitation.
+            return winit::window::CursorIcon::Copy;
+        }
         match &self.hover {
             Some(WsHit::ComposerBox | WsHit::FocusProviderField(_)) => {
                 winit::window::CursorIcon::Text
@@ -3076,6 +3092,15 @@ impl WorkspaceApp {
                     self.focus = WsFocus::OverlaySearch;
                 } else if kind == OverlayKind::Automations {
                     self.send_cmd(WorkspaceCmd::LoadAutomations);
+                } else if kind == OverlayKind::ThemePicker {
+                    // Seed the keyboard highlight from the theme that is LIVE,
+                    // not from the top of the list: opening Appearance on a
+                    // light install and seeing "Midnight" highlighted is the
+                    // picker lying about what is applied.
+                    self.theme_picker_idx = crate::ui_infra::BUILTIN_THEMES
+                        .iter()
+                        .position(|(slug, _, _)| *slug == self.theme_name)
+                        .unwrap_or(0);
                 }
             }
             WsHit::SelectProviderPreset(idx) => {
@@ -3143,6 +3168,7 @@ impl WorkspaceApp {
             }
             WsHit::SetVerbosity(mode) => self.set_verbosity(mode, true),
             WsHit::PickTheme(idx) => self.apply_theme_at(idx),
+            WsHit::AttachRemove(idx) => self.remove_staged_attachment(idx),
             WsHit::CycleVerbosity => {
                 let next = self.verbosity.next();
                 self.set_verbosity(next, true);
@@ -3383,6 +3409,95 @@ WsHit::RenameSave => {
         }
         self.dirty = true;
         true
+    }
+
+    /// The largest file the native window will attach.
+    ///
+    /// The web console's picker has no byte cap of its own; this is the native
+    /// side's guard, sized so the base64 payload stays sane on the wire (one
+    /// byte of file becomes ~1.37 of data URL). The refusal is a Notice in
+    /// words, never a silent drop.
+    pub const MAX_ATTACH_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Read a dropped file into a staged attachment.
+    ///
+    /// Images are inlined as `data_url` (that is what a model call takes);
+    /// anything that decodes as UTF-8 is inlined as `text_content` so the model
+    /// can actually read it; a binary that is neither is staged as a named
+    /// placeholder rather than pretending it was understood.
+    pub fn stage_file_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        use base64::Engine as _;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() as usize > Self::MAX_ATTACH_BYTES {
+            let mb = Self::MAX_ATTACH_BYTES / (1024 * 1024);
+            return Err(format!(
+                "{} is {} - over the {mb} MiB attachment cap.",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("that file"),
+                Self::format_bytes(meta.len() as usize)
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_image = matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+        );
+        let attachment = if is_image {
+            let mime = if ext == "jpg" { "jpeg".to_string() } else { ext.clone() };
+            crate::engine::context::ChatAttachment {
+                kind: "image".into(),
+                mime_type: format!("image/{mime}"),
+                name,
+                size_bytes: bytes.len(),
+                data_url: Some(format!(
+                    "data:image/{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                )),
+                text_content: None,
+            }
+        } else {
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) => crate::engine::context::ChatAttachment {
+                    kind: "file".into(),
+                    mime_type: "text/plain".into(),
+                    name,
+                    size_bytes: bytes.len(),
+                    data_url: None,
+                    text_content: Some(text),
+                },
+                // A binary that is not an image: name it, so the model is told
+                // something arrived even if it cannot read the bytes.
+                Err(_) => crate::engine::context::ChatAttachment {
+                    kind: "file".into(),
+                    mime_type: "application/octet-stream".into(),
+                    name,
+                    size_bytes: bytes.len(),
+                    data_url: None,
+                    text_content: None,
+                },
+            }
+        };
+        self.staged_attachments.push(attachment);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Drop a staged attachment, by index.
+    pub fn remove_staged_attachment(&mut self, idx: usize) {
+        if idx < self.staged_attachments.len() {
+            self.staged_attachments.remove(idx);
+            self.dirty = true;
+        }
     }
 
     /// Apply the shipped theme at this index of the catalog, locally and persisted.
@@ -5048,7 +5163,8 @@ WsHit::RenameSave => {
         let cols = ((dock_w - 32.0) / 7.5).max(16.0) as usize;
         let lines = wrap_text(&self.composer, cols).len().clamp(1, 5);
         let slash_h = if self.composer.trim_start().starts_with('/') { 26.0 } else { 0.0 };
-        56.0 + (lines as f32) * 20.0 + slash_h
+        let attach_h = if self.staged_attachments.is_empty() { 0.0 } else { 34.0 };
+        56.0 + (lines as f32) * 20.0 + slash_h + attach_h
     }
 
     /// The queued-prompt tray: what is waiting, and in what order.
@@ -5155,6 +5271,113 @@ WsHit::RenameSave => {
                 clip: None,
             });
             text_top += 26.0;
+        }
+
+        // Staged attachments: one chip per dropped file, name + size, with an x to
+        // take it back off. They sit directly above the input so the next send
+        // visibly carries them (and the dock grew by the same height in
+        // compute_composer_height).
+        if !self.staged_attachments.is_empty() {
+            let mut cx = dock_x + 14.0;
+            let chip_y = text_top;
+            let indices: Vec<usize> = (0..self.staged_attachments.len()).collect();
+            for i in indices {
+                if cx + 92.0 > dock_x + dock_w - 14.0 {
+                    // No room on this row: the dock is narrow, so a single chip
+                    // is shown rather than a wrapped shelf nobody can read.
+                    break;
+                }
+                let (name, size, kind) = {
+                    let a = &self.staged_attachments[i];
+                    (
+                        if a.name.chars().count() > 12 {
+                            let mut s: String = a.name.chars().take(10).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            a.name.clone()
+                        },
+                        Self::format_bytes(a.size_bytes),
+                        a.kind.clone(),
+                    )
+                };
+                let chip = Rect { x: cx, y: chip_y, w: 92.0, h: 26.0 };
+                let hovered = is_hovered(&WsHit::AttachRemove(i));
+                painter.fill_round_rect_rgba_pub(
+                    chip,
+                    6.0,
+                    ThemeTokens::rgba(
+                        if hovered { self.theme.bg_card_hover } else { self.theme.bg_input },
+                        255,
+                    ),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(chip, 6.0, self.theme.border_card, None);
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: chip.x + 7.0, y: chip.y + 5.0, w: 78.0, h: 12.0 },
+                    text: name,
+                    rgb: self.theme.text_secondary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 10.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(chip),
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: chip.x + 7.0, y: chip.y + 15.0, w: 78.0, h: 10.0 },
+                    text: format!("{kind} · {size}"),
+                    rgb: self.theme.text_dim,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 9.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(chip),
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: chip.x + chip.w - 16.0, y: chip.y + 4.0, w: 12.0, h: 12.0 },
+                    text: "x".into(),
+                    rgb: self.theme.text_muted,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 10.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((chip, WsHit::AttachRemove(i)));
+                cx += chip.w + 6.0;
+            }
+            text_top += 34.0;
+        }
+        // A drop in flight announces itself in the composer, the way the web
+        // page highlights its drop zone.
+        if self.dragging_file {
+            texts.push(StyledTextDraw {
+                rect: Rect { x: dock_x + 14.0, y: text_top, w: dock_w - 28.0, h: 16.0 },
+                text: "Drop to attach".into(),
+                rgb: self.theme.accent_blue,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            text_top += 20.0;
         }
 
         let input_r = Rect {
@@ -8359,6 +8582,141 @@ mod tests {
             "the Settings card must have a way into the theme picker"
         );
     }
+
+    /// Opening Appearance on a themed window highlights the LIVE theme, not
+    /// the first row.
+    #[test]
+    fn opening_the_picker_highlights_the_live_theme() {
+        let mut app = sample_app();
+        app.theme_name = "forest".into();
+        app.overlay = OverlayKind::Settings;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        let door = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::OpenOverlay(OverlayKind::ThemePicker)))
+            .map(|(r, _)| *r)
+            .expect("the Appearance row");
+        app.handle_click(door.x + door.w * 0.5, door.y + door.h * 0.5);
+        assert_eq!(app.overlay, OverlayKind::ThemePicker);
+        let expected = crate::ui_infra::BUILTIN_THEMES
+            .iter()
+            .position(|(slug, _, _)| *slug == "forest")
+            .unwrap();
+        assert_eq!(
+            app.theme_picker_idx, expected,
+            "the highlight must start on the theme that is live"
+        );
+    }
+
+    /// A dropped TEXT file is attached as text the model can actually read.
+    #[test]
+    fn a_dropped_text_file_is_staged_as_text() {
+        let dir = std::env::temp_dir().join(format!("harness-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "the audit findings live here").unwrap();
+
+        let mut app = sample_app();
+        app.stage_file_path(&path).expect("a small text file stages");
+        assert_eq!(app.staged_attachments.len(), 1);
+        let a = &app.staged_attachments[0];
+        assert_eq!(a.name, "notes.txt");
+        assert_eq!(a.text_content.as_deref(), Some("the audit findings live here"));
+        assert!(a.data_url.is_none(), "text is inlined, not base64'd");
+
+        // The chips are drawn, with a way to take one back off.
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        assert!(
+            app.hits.iter().any(|(_, h)| matches!(h, WsHit::AttachRemove(0))),
+            "the staged file must have a removable chip"
+        );
+
+        app.remove_staged_attachment(0);
+        assert!(app.staged_attachments.is_empty());
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        assert!(
+            !app.hits.iter().any(|(_, h)| matches!(h, WsHit::AttachRemove(_))),
+            "a removed attachment must leave no chip behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dropped IMAGE is attached as a data URL, which is what a model call takes.
+    #[test]
+    fn a_dropped_image_is_staged_as_a_data_url() {
+        let dir = std::env::temp_dir().join(format!("harness-attach-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chart.png");
+        std::fs::write(&path, [0x89, 0x50, 0x4e, 0x47, 1, 2, 3]).unwrap();
+
+        let mut app = sample_app();
+        app.stage_file_path(&path).expect("a small image stages");
+        let a = &app.staged_attachments[0];
+        assert_eq!(a.kind, "image");
+        assert_eq!(a.mime_type, "image/png");
+        let url = a.data_url.as_deref().unwrap_or("");
+        let prefix = "data:image/png;base64,";
+        assert!(url.starts_with(prefix), "got {url}");
+        assert!(url.len() > prefix.len(), "the bytes must be in the URL");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Over the cap, the file is REFUSED in words rather than silently dropped.
+    #[test]
+    fn an_oversize_drop_is_refused_with_a_message() {
+        let dir = std::env::temp_dir().join(format!("harness-attach-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.txt");
+        let big = vec![b'x'; WorkspaceApp::MAX_ATTACH_BYTES + 1];
+        std::fs::write(&path, &big).unwrap();
+
+        let mut app = sample_app();
+        let err = app.stage_file_path(&path).expect_err("an oversize file must be refused");
+        assert!(err.contains("MiB"), "the refusal must name the cap: {err}");
+        assert!(
+            app.staged_attachments.is_empty(),
+            "a refused file must not be staged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The send path carries the staged files exactly once, and clears them.
+    #[test]
+    fn sending_carries_the_staged_files_once() {
+        let dir = std::env::temp_dir().join(format!("harness-attach-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ctx.rs");
+        std::fs::write(&path, "fn main() {}").unwrap();
+
+        let mut app = sample_app();
+        app.stage_file_path(&path).unwrap();
+        app.composer = "look at this".into();
+        app.active_session_id = Some("ses_1".into());
+        app.submit_composer();
+
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::SendPrompt { session_id, content, attachments, .. }
+                    if session_id == "ses_1"
+                        && content == "look at this"
+                        && attachments.len() == 1
+                        && attachments[0].name == "ctx.rs"
+            )),
+            "the send must carry the staged attachment with the prompt"
+        );
+        assert!(
+            app.staged_attachments.is_empty(),
+            "a staged attachment must not be sent twice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    ///
     /// A click on the fork glyph must fork THAT row's conversation.
     ///
     /// The glyph is pushed after the row's own hit so the reverse scan resolves

@@ -5162,6 +5162,48 @@ impl TrayApp {
                 self.workspace.handle_wheel(delta);
                 self.repaint_workspace_if_needed();
             }
+            // A file dragged onto the window is the native composer's attach
+            // path (the web has a picker, drag-and-drop and paste; this window
+            // has no dialog crate, so the OS drop is the honest affordance).
+            // `HoveredFile` keeps the cursor and the composer honest while the
+            // file is over us; `DroppedFile` stages it.
+            WindowEvent::HoveredFile(_) => {
+                if !self.workspace.dragging_file {
+                    self.workspace.dragging_file = true;
+                    if let Some(win) = self.workspace_window.as_ref() {
+                        win.set_cursor(self.workspace.cursor_icon());
+                    }
+                    self.redraw_workspace_now();
+                }
+            }
+            WindowEvent::DroppedFile(path_buf) => {
+                self.workspace.dragging_file = false;
+                match self.workspace.stage_file_path(&path_buf) {
+                    Ok(()) => {
+                        self.workspace.status_note = format!(
+                            "Attached {} — send to include it.",
+                            path_buf
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                        );
+                    }
+                    Err(e) => self.workspace.status_note = e,
+                }
+                if let Some(win) = self.workspace_window.as_ref() {
+                    win.set_cursor(self.workspace.cursor_icon());
+                }
+                self.redraw_workspace_now();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if self.workspace.dragging_file {
+                    self.workspace.dragging_file = false;
+                    if let Some(win) = self.workspace_window.as_ref() {
+                        win.set_cursor(self.workspace.cursor_icon());
+                    }
+                    self.redraw_workspace_now();
+                }
+            }
             _ => {}
         }
     }
