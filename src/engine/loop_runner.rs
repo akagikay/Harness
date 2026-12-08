@@ -751,7 +751,12 @@ impl AgentLoopRunner {
             let _ = event_tx
                 .send(HarnessEvent::SteeringApplied { content: s.clone() })
                 .await;
-            context.messages.push(ChatMessage::user(format!("[USER STEERING]: {}", s)));
+            // The steer message is just a user message. It used to carry a
+            // "[USER STEERING]:" prefix into the model's context and the
+            // transcript, which made a normal send look like a system event
+            // and leaked a UI label into the prompt. The operator's own
+            // words, nothing else.
+            context.messages.push(ChatMessage::user(s));
             applied += 1;
         }
         applied

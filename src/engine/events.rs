@@ -41,6 +41,13 @@ pub enum HarnessEvent {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// The model is streaming a tool call and its name is already known, before
+    /// the call is complete enough to run. The transcript uses this to name
+    /// what the model is writing ("Writing edit_file"), which used to be a
+    /// silent window between the answer starting and a finished card.
+    ToolCallWriting {
+        tool: String,
+    },
     ToolCallStarted {
         call_id: String,
         tool: String,

@@ -1502,6 +1502,10 @@ pub struct WorkspaceApp {
     /// The slug of `theme`, kept beside it so the settings surface can show
     /// which palette is live without reverse-engineering the palette.
     pub theme_name: String,
+    /// The tool the model is currently writing, while a tool call streams in
+    /// but cannot run yet. Web parity for the progress row; drawn as a status
+    /// line beside the composer and cleared when the call is complete.
+    pub writing_tool: Option<String>,
     pub sandbox_label: String,
     pub ctx_tokens: usize,
     pub max_ctx_tokens: usize,
@@ -1613,6 +1617,7 @@ impl WorkspaceApp {
             rename_draft: String::new(),
             rename_caret: 0,
         theme: Theme::builtin("dark", "Midnight", ThemeTokens::DARK),
+            writing_tool: None,
             theme_name: "dark".to_string(),
             sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
@@ -1939,6 +1944,15 @@ impl WorkspaceApp {
 
     pub fn apply_event(&mut self, event: HarnessEvent, is_replay: bool) {
         match event {
+            HarnessEvent::ToolCallWriting { tool } => {
+                // Web parity: while the model's tool call is being written the
+                // status line names it, and the finished card (ToolCallStarted)
+                // replaces the line.
+                if !is_replay {
+                    self.writing_tool = Some(tool);
+                    self.dirty = true;
+                }
+            }
             HarnessEvent::SessionStarted { .. } => {
                 if !is_replay {
                     self.session_running = true;
@@ -2018,6 +2032,8 @@ impl WorkspaceApp {
                 args,
             } => {
                 let idx = self.ensure_activity_group(is_replay);
+                // The call is complete enough to run: the writing line is done.
+                self.writing_tool = None;
                 let arg_summary = summarize_tool_args(&tool, &args);
                 if let TranscriptItem::ActivityGroup { tools, .. } = &mut self.items[idx] {
                     if !tools.iter().any(|t| t.call_id == call_id) {
@@ -2168,6 +2184,8 @@ impl WorkspaceApp {
             } => {
                 self.seal_activity_group();
                 self.session_running = false;
+                // A finished turn means no tool call is being written.
+                self.writing_tool = None;
                 self.status_note = format!("Done · {total_steps} steps · {duration_secs:.1}s");
                 if !is_replay {
                     self.send_cmd(WorkspaceCmd::RefreshSessions);
@@ -5086,6 +5104,26 @@ WsHit::RenameSave => {
             w: dock_w - 28.0,
             h: (h - 48.0 - (text_top - (y + 12.0))).max(22.0),
         };
+        // While the model writes a tool call, the dock says which one - the
+        // web transcript's progress row does the same thing (this is the
+        // native side of it), and it clears when the call runs.
+        if let Some(tool) = &self.writing_tool {
+            let line_r = Rect { x: dock_x + 14.0, y: input_r.y - 18.0, w: dock_w - 28.0, h: 16.0 };
+            texts.push(StyledTextDraw {
+                rect: line_r,
+                text: format!("Writing {tool}..."),
+                rgb: self.theme.text_secondary,
+                centred: false,
+                left_pad: 2.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(line_r),
+            });
+        }
         if self.composer.is_empty() {
             // Same trimmed placeholder the web composer shows, for the same
             // reason: a 14-word tutorial is a wall of text where a sentence

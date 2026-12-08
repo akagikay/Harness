@@ -10079,7 +10079,7 @@ async fn test_web_ui_uses_adaptive_polls_not_fixed_clocks() {
 }
 
 #[tokio::test]
-async fn test_queued_followup_keeps_a_badged_bubble_in_the_running_path() {
+async fn test_queued_followup_lives_in_the_tray_until_sent() {
     let state = AppState::new(HarnessConfig::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -10095,19 +10095,31 @@ async fn test_queued_followup_keeps_a_badged_bubble_in_the_running_path() {
         .text()
         .await
         .unwrap();
-    // The running branch of submitPrompt must create and badge a bubble before
-    // POSTing, exactly like the idle branch does.
+    // A follow-up sent while a turn is running is QUEUED, not sent, so the
+    // queue tray owns the words until the server dequeues them and that
+    // turn's UserMessage event arrives. The transcript must NOT also render
+    // it: one prompt drawn twice (a stream bubble and a tray row) read as
+    // two messages, which is exactly what the operator reported.
     let running_branch = js
         .find("A follow-up sent while a turn is running")
         .expect("the running branch must carry its own comment");
-    let body = &js[running_branch..(running_branch + 2600).min(js.len())];
+    let body = &js[running_branch..(running_branch + 3200).min(js.len())];
     assert!(
-        body.contains("const queuedBubble = (!slashCommand && (content || attachmentsToSend.length > 0))"),
-        "the running branch must append the user's bubble: {body}"
+        !body.contains("const queuedBubble = (!slashCommand && (content || attachmentsToSend.length > 0))"),
+        "the running branch must not unconditionally append a transcript bubble for a \
+         queued follow-up: {body}"
     );
+    // A STEER is the documented exception: the server emits no UserMessage
+    // for it, so the words need a plain bubble or they would never be drawn.
     assert!(
-        body.contains("markUserBubbleQueued(queuedBubble)"),
-        "the running branch must badge it as queued: {body}"
+        body.contains("activeSendMode === 'steer'"),
+        "the running branch must keep a plain bubble for steer mode, the one case the \
+         server never echoes: {body}"
+    );
+    // The queue itself must still be rendered.
+    assert!(
+        body.contains("renderQueuedPromptsTray()"),
+        "the running branch must render the queue tray: {body}"
     );
 
     srv.abort();

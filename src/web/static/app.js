@@ -435,10 +435,39 @@ const statsTurns = document.getElementById('stats-turns');
 // so the averages are over finished turns only - a live estimate is not an
 // average, and mixing the two is how a stat becomes a lie.
 let turnStats = [];
-// Which session the ledger above belongs to. A `TokenUsageUpdate` from a
-// different session resets it, so the stats tab never reports one conversation's
-// numbers as another's.
+// Which session the ledger above belongs to. The engine's TokenUsageUpdate
+// carries NO session id, so the reset is driven by the SESSION SWITCH itself
+// (loadHistoricalSession / startNewConversation / the history replay), which is
+// the only place the client learns which conversation it is looking at.
 let lastStatsSessionId = null;
+// The conversation's own totals: prompt/completion/cached tokens summed across
+// every model call SERVER-side for this session, plus how many calls that was.
+// The engine's counters are cumulative within ONE run and restart on the next,
+// so the totals use the server's own restart rule (a sample below the previous
+// one means "new run", and the whole value counts) - see `record_cost_event`.
+let sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
+// The previous sample's counters, used for the deltas above.
+let lastUsageSample = null;
+// A reconnect to the same session replays the whole stored transcript, usage
+// events included. That replay must not ADD to the ledger again - it is the
+// same numbers the client already folded in - so the first replay after an
+// attach is skipped and only live events record.
+let skipReplayUsage = false;
+
+/// Scope the ledger to one conversation and blank the cells.
+///
+/// Called from every place the session identity changes, because
+/// `TokenUsageUpdate` has no session id to key off (see above). Without this,
+/// one conversation's totals read as another's - the reported bug - and the
+/// reset button left Numbers on screen that belonged to a session that was
+/// closed.
+function resetTurnStats(sessionId) {
+    lastStatsSessionId = sessionId || null;
+    turnStats = [];
+    sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
+    lastUsageSample = null;
+    renderTurnStats();
+}
 
 // In-Browser File & Folder Browser Elements
 const btnBrowseProjectPath = document.getElementById('btn-browse-project-path');
@@ -7024,6 +7053,9 @@ function startNewConversation(knowledgeMode = false) {
     renderProjectsList();
     streamContainer.innerHTML = '';
     reasoningBlocksDrawn.clear();
+    // No conversation: no ledger. Leaving the previous one's totals on the
+    // panel is how one chat's numbers read as another's.
+    resetTurnStats(null);
     // The approvals still outstanding on the SERVER are not affected by opening a
     // different chat, so the badge must stay machine-wide (round-10 UX P2-6).
     refreshPermissionBadge();
@@ -7393,15 +7425,13 @@ async function submitPromptText(rawTask, clearInput = false) {
                         activeTurnId = Number(data.turn_id);
                         if (optBubble) upgradeUserBubbleTurnId(optBubble, data.turn_id);
                     } else if (data.status === 'queued') {
-                        // The server accepted it: KEEP the bubble and badge it as
-                        // queued. It is upgraded to a real turn below when the
-                        // prompt is dequeued.
-                        markUserBubbleQueued(optBubble);
-                        // Stamp the queue id, exactly as the running branch below does.
-                        // Without it this bubble is invisible to every id-keyed lookup, and
-                        // the tray's Remove/Steer would act on the FIRST badged bubble in the
-                        // DOM instead of this one - which is how a pill outlives its tray row.
-                        if (optBubble && data.queue_id) optBubble.dataset.queueId = data.queue_id;
+                        // Queued, not sent: the queue tray owns the words until
+                        // the server dequeues them and the turn's real
+                        // UserMessage event arrives. An optimistic transcript
+                        // echo here is what made one queued prompt render
+                        // twice (bubble in the stream + row in the tray), so it
+                        // comes back off.
+                        if (optBubble && optBubble.parentNode) optBubble.remove();
                         queuedPrompts = Array.isArray(data.queue) ? data.queue : queuedPrompts;
                         renderQueuedPromptsTray();
                     }
@@ -7413,17 +7443,21 @@ async function submitPromptText(rawTask, clearInput = false) {
                     appendSystemError('Error: ' + err.message);
                 }
             } else {
-                // A follow-up sent while a turn is running: the user's words must
-                // stay on screen, badged "Queued - runs next", until the prompt
-                // is dequeued. The optimistic bubble is created BEFORE the POST,
-                // exactly as the idle branch does - the round-15 fix added the
-                // badge but only the idle path ever created a bubble for it, so
-                // the running path still showed the message nowhere but the
-                // tray (round-17 P2-1).
-                const queuedBubble = (!slashCommand && (content || attachmentsToSend.length > 0))
+                // A follow-up sent while a turn is running lives ONLY in the
+                // queue tray until it actually runs. The transcript gets one
+                // bubble per prompt - when the server dequeues it and that
+                // turn's UserMessage event arrives - because two renders of
+                // one queued prompt (a stream bubble and a tray row) read as
+                // two messages.
+                //
+                // A STEER is the exception: it reaches the model immediately
+                // and the server emits no UserMessage for it, so the words
+                // need a plain user bubble here or they would exist only in
+                // the model's context. No yellow, no badge - a steer is a
+                // normal send.
+                const queuedBubble = (activeSendMode === 'steer' && !slashCommand && (content || attachmentsToSend.length > 0))
                     ? appendUserMessage(content, null, true, attachmentsToSend)
                     : null;
-                if (queuedBubble) markUserBubbleQueued(queuedBubble);
                 try {
                     const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/message`, {
                         method: 'POST',
@@ -8473,10 +8507,88 @@ function retireQueuedBubble(queueId, keepBubble) {
 
 /// Find the optimistic (not yet turn-id'd) bubble whose text matches, so an
 /// event about this message can upgrade the right element.
+///
+/// The match is by NORMALIZED text across every in-flight bubble, not by
+/// exact text on the first one: a slash command or attachments can make the
+/// server's echo differ from what was typed, and an unmatched echo fell
+/// through to a second append - "sometimes one send, two bubbles". Whitespace
+/// is collapsed because the server trims and re-flows what the user typed.
 function findOptimisticUserBubble(text) {
-    const opt = streamContainer.querySelector('.user-msg-bubble[data-optimistic="1"]');
-    if (opt && (opt.dataset.rawText || '').trim() === (text || '').trim()) return opt;
+    if (!streamContainer) return null;
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const want = norm(text);
+    if (!want) return null;
+    const candidates = [...streamContainer.querySelectorAll('.user-msg-bubble[data-optimistic="1"]')];
+    // The newest in-flight bubble first: a stale one from an earlier abandoned
+    // send must not be upgraded by a later turn's event.
+    for (let i = candidates.length - 1; i >= 0; i--) {
+        if (norm(candidates[i].dataset.rawText) === want) return candidates[i];
+    }
     return null;
+}
+
+/// Draw a user message when nothing like it is on screen yet.
+///
+/// The steer path is the one path the server never echoes with a UserMessage
+/// event, so a steer-mode send and a tray Steer both append here. The "same
+/// words already on screen" guard is the whole rule against a duplicated send:
+/// the replay path keys on turn ids, and a steer has none.
+function renderUserMessageOnce(content) {
+    if (!streamContainer) return null;
+    const text = String(content || '');
+    if (!text.trim()) return null;
+    const bubbles = [...streamContainer.querySelectorAll('.user-msg-bubble')];
+    const last = bubbles.length ? bubbles[bubbles.length - 1] : null;
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    // Only an IN-FLIGHT bubble counts as "already drawn": one with a turn id is
+    // a persisted message, and sending the same words twice on purpose is a
+    // legitimate second turn, not a duplicate to swallow.
+    if (last && !last.dataset.turnId && norm(last.dataset.rawText) === norm(text)) return last;
+    return appendUserMessage(text, null, false, []);
+}
+
+/// The single progress row between a user message and the model's output.
+///
+/// It carries the prefill state ("Prefilling your request") and the tool-writing
+/// state ("Writing edit_file"), which are the two windows where the UI had
+/// nothing to say while the model was plainly busy. Exactly one row exists; the
+/// next state overwrites it, and every end-of-turn path clears it.
+function showProgressIndicator(label) {
+    clearProgressIndicator();
+    if (!streamContainer) return;
+    const row = document.createElement('div');
+    row.className = 'msg-progress';
+    row.id = 'turn-progress';
+    // The label is caller-owned markup (the tool name is escaped by the caller),
+    // so this inserts it as-is rather than escaping again.
+    row.innerHTML = `
+        <span class="pulse-dot"></span>
+        <span class="pulse-dot"></span>
+        <span class="pulse-dot"></span>
+        <span class="msg-progress-label">${label || 'Working'}</span>
+    `;
+    streamContainer.appendChild(row);
+    scrollToBottom(true);
+}
+
+function clearProgressIndicator() {
+    const row = document.getElementById('turn-progress');
+    if (row) row.remove();
+}
+
+/// Name the tool the model is currently writing, from its own partial output.
+///
+/// The engine emits ToolCallStarted only once a call is COMPLETE, which left the
+/// writing window silent: the user saw nothing between "the answer started" and
+/// a finished card. The streamed text carries the tool name first (the tag and
+/// the name lead the JSON), so the name is known before the call is.
+function toolCallNameBeingWritten(raw) {
+    if (!raw) return null;
+    const writing = raw.indexOf('<harness_tool_call>');
+    if (writing < 0) return null;
+    const tail = raw.slice(writing);
+    const m = tail.match(/"name"\s*:\s*"([a-zA-Z_][\w]*)"/);
+    return m ? m[1] : null;
 }
 
 function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
@@ -8487,8 +8599,12 @@ function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
             return existing;
         }
     }
-    const opt = streamContainer.querySelector('.user-msg-bubble[data-optimistic="1"]');
-    if (opt && (opt.dataset.rawText || '').trim() === (content || '').trim()) {
+    // The server's echo of an in-flight send. Match the newest in-flight bubble
+    // by normalized text (whitespace collapsed): an exact-text-first-match
+    // lookup fails whenever the server trims or reflows what was typed, and an
+    // unmatched echo fell through to the append below - one send, two bubbles.
+    const opt = findOptimisticUserBubble(content);
+    if (opt) {
         upgradeUserBubbleTurnId(opt, turnId);
         return opt;
     }
@@ -8592,12 +8708,10 @@ function wireAssistantBubbleActions(bubble) {
     }
 }
 
-function appendSteeringPill(content) {
-    const pill = document.createElement('div');
-    pill.className = 'steering-applied-pill';
-    pill.innerHTML = `<span>⚡</span><span><strong>Steer:</strong> ${escapeHtml(content)}</span>`;
-    streamContainer.appendChild(pill);
-}
+// A steered message is a normal user message: the steer path appends the real
+// user bubble via UserMessage like any other turn, and there is deliberately
+// no yellow "Steer:" pill any more - the operator's words in the transcript
+// are the record.
 
 function renderQueuedPromptsTray() {
     if (!queuedPromptsTray) return;
@@ -8667,8 +8781,11 @@ async function promoteQueuedPromptToSteer(queueId) {
             const data = await res.json();
             queuedPrompts = Array.isArray(data.queue) ? data.queue : [];
             // The prompt has left the queue and is on its way to the model as a
-            // steer injection. Its chip must stop claiming "runs next"; the words
-            // themselves stay in the transcript, because they really are being used.
+            // steer injection. A steer is the one path the server never echoes
+            // with a UserMessage event, so the words must be drawn here or they
+            // would exist only in the model's context. A plain user bubble, no
+            // badge and no colouring - a steer is a normal send.
+            if (data.content) renderUserMessageOnce(data.content);
             retireQueuedBubble(queueId, true);
             renderQueuedPromptsTray();
         } else {
@@ -8814,6 +8931,12 @@ function replayHistoryEvents(events) {
     }
 
     if (welcomeCanvas) welcomeCanvas.style.display = 'none';
+    // The replay is the single source of truth for THIS session's ledger: it
+    // replaces what was there (a replay is every stored usage sample in order),
+    // so it starts from empty rather than adding to a stale array.
+    turnStats = [];
+    sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
+    lastUsageSample = null;
     events.forEach(ev => handleHarnessEvent(ev, true));
     scrollToBottom(true);
 }
@@ -8905,6 +9028,12 @@ function connectEventStream(sessionId) {
     es.onopen = () => {
         if (activeEventSource === es) {
             sseReconnectAttempts = 0;
+            // The tray is the only home a queued prompt has before it runs, so
+            // an attach (first or reconnect) re-reads the queue from the server.
+            // Without this a reconnect showed an empty tray over prompts that
+            // were really still waiting.
+            skipReplayUsage = currentSessionId === sessionId && turnStats.length > 0;
+            fetchSessionQueue(sessionId);
         }
     };
 
@@ -8919,6 +9048,7 @@ function connectEventStream(sessionId) {
             if (evt && evt.__replay && evt.event) {
                 handleHarnessEvent(evt.event, true);
             } else {
+                skipReplayUsage = false; // a live event ends any replay skip
                 handleHarnessEvent(evt);
             }
         } catch (_) {}
@@ -9005,6 +9135,11 @@ function handleHarnessEvent(event, isReplay = false) {
                 sealActivityGroup(isReplay);
                 renderOrUpgradeUserMessage(turnId || null, data.content || '', atts);
             }
+            // A turn has no output yet, so the row where the answer will be says
+            // so: three pulsing dots and "Prefilling your request". Cleared by
+            // the first output event, or by the turn ending - never left on
+            // screen over a finished turn.
+            if (!isReplay) showProgressIndicator('Prefilling your request');
             if (!isReplay) setSessionRunning(true);
             break;
         }
@@ -9031,10 +9166,10 @@ function handleHarnessEvent(event, isReplay = false) {
                     queuedPrompts.push({ id: qid, content: data.content || '' });
                     renderQueuedPromptsTray();
                 }
-                // The same message the optimistic bubble is showing: badge it so
-                // the user still sees their own words in the transcript.
-                const queuedBubble = findOptimisticUserBubble(data.content || '');
-                if (queuedBubble) markUserBubbleQueued(queuedBubble);
+                // Nothing in the transcript: a queued prompt lives ONLY in this
+                // tray until the server dequeues it. The optimistic bubble that
+                // used to be found and badged here was the second half of the
+                // "one prompt, two displays" bug.
             }
             break;
 
@@ -9063,7 +9198,9 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'SteeringApplied':
-            appendSteeringPill(data.content || '');
+            // Intentionally no pill. A steer is a plain user message, drawn by
+            // the UserMessage event that follows it; a special yellow pill made
+            // one ordinary send look like a system event.
             break;
 
         case 'IterationStep':
@@ -9078,6 +9215,7 @@ function handleHarnessEvent(event, isReplay = false) {
         case 'ThoughtDelta':
             // `isReplay` is passed through so the accordion gets the same guard
             // the answer bubble has (see `appendReasoningDelta`).
+            if (!isReplay) clearProgressIndicator(); // reasoning is real output
             appendReasoningDelta(data.delta || '', isReplay);
             break;
 
@@ -9103,6 +9241,15 @@ function handleHarnessEvent(event, isReplay = false) {
             // "Approved" (round-10 UX P2-8).
             updatePermissionPromptDecision(data.perm_id, data.approved, !!data.always_allow, data.reason);
             break;
+
+        case 'ToolCallWriting': {
+            // The model is mid-tool-call: the name is already known from the
+            // streamed tool_calls delta, so the progress row names it. The
+            // finished card (ToolCallStarted) replaces this row.
+            const writing = String(data.tool || '').trim();
+            if (writing && !isReplay) showProgressIndicator(`Writing <b>${escapeHtml(writing)}</b>`);
+            break;
+        }
 
         case 'ToolCallStarted':
             const _tcCard = appendToolCall(data.call_id, data.tool, data.args || {});
@@ -9165,7 +9312,11 @@ function handleHarnessEvent(event, isReplay = false) {
 
         case 'TokenUsageUpdate':
             updateTokenUsageDisplay(data);
-            recordTurnStats(data);
+            // A reconnect replay must not be counted twice. The history replay path
+            // (replayHistoryEvents) clears the ledger first and REBUILDS it, which
+            // is a replace; this guard covers the SSE reconnect replay, which
+            // arrives as __replay events on an already-populated ledger.
+            if (!isReplay || !skipReplayUsage) recordTurnStats(data, isReplay);
             break;
 
         case 'MemoryCompacted':
@@ -9233,6 +9384,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // dead, so clear the badge rather than leaving a prompt the agent has
             // abandoned on screen claiming it is still awaiting approval.
             clearAllPendingPermissions();
+            if (!isReplay) clearProgressIndicator(); // the turn is over
             finishSession(data.final_answer || '', data.total_steps || 0, data.duration_secs || 0, isReplay);
             break;
     }
@@ -9560,6 +9712,14 @@ function appendMessageDelta(delta, isReplay = false) {
     const raw = (content.getAttribute('data-raw') || '') + delta;
     content.setAttribute('data-raw', raw);
     content.innerHTML = renderMarkdown(raw);
+    // The model is mid-tool-call: the name is already in the streamed text, so
+    // the progress row names it ("Writing edit_file") instead of sitting blank
+    // until the finished card arrives. No name yet (the tag has not streamed)
+    // means the row keeps its prefill state.
+    const writingTool = isReplay ? null : toolCallNameBeingWritten(raw);
+    if (writingTool) {
+        showProgressIndicator(`Writing <b>${escapeHtml(writingTool)}</b>`);
+    }
     // A `/rsi` wave ends with an `rsi-report` block, and the transcript is the
     // only place it can come from, so the panel is fed from here - live and on
     // replay alike. A message with no block is a no-op, which is what keeps the
@@ -10641,6 +10801,7 @@ function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, r
 /// finalised first so the footer sits under a settled stream.
 function finishSessionWithError(message, isReplay = false) {
     finalizeOrphanedStreamStates('failed');
+    if (!isReplay) clearProgressIndicator(); // the turn is over
     const footerBar = document.createElement('div');
     footerBar.className = 'msg-footer-bar msg-footer-bar-error';
     // The turn this failure belongs to, so a replay can recognise it and refuse
@@ -10663,6 +10824,7 @@ function finishSessionWithError(message, isReplay = false) {
 
 function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
     sealActivityGroup(isReplay);
+    if (!isReplay) clearProgressIndicator();
     streamContainer.querySelectorAll('.reasoning-accordion .pulse-dot').forEach(dot => {
         dot.classList.add('idle');
     });
@@ -10794,6 +10956,9 @@ async function loadHistoricalSession(id, task) {
     }
     activeEventStreamSessionId = null;
     currentSessionId = id;
+    // A different conversation: its stats ledger starts empty. The engine's
+    // TokenUsageUpdate carries no session id, so the switch is the reset.
+    resetTurnStats(id);
     activeTurnId = null;
     queuedPrompts = [];
     renderQueuedPromptsTray();
@@ -15383,21 +15548,49 @@ function renderCtxBreakdown(data) {
 // sent before the reply starts, `completion_tokens` arrive while it is generated.
 // The first sample of a turn therefore has no previous sample to measure from and
 // contributes nothing to the averages - it is the baseline, not a measurement.
-function recordTurnStats(data) {
+function recordTurnStats(data, isReplay = false) {
     if (!data) return;
     const prompt = data.prompt_tokens || 0;
     const completion = data.completion_tokens || 0;
     const cached = data.cached_tokens || 0;
     const now = Date.now();
+
+    // The conversation's totals. The engine's counters are cumulative within
+    // ONE run and restart on the next user message, so a sample that goes
+    // DOWN means a new run and the whole value counts; otherwise it is the
+    // delta. `lastUsageSample` is the previous SERVER sample for the same
+    // comparison, and it follows the same one-run boundary.
+    if (lastUsageSample) {
+        const dPrompt = prompt >= lastUsageSample.prompt ? prompt - lastUsageSample.prompt : prompt;
+        const dCompletion = completion >= lastUsageSample.completion ? completion - lastUsageSample.completion : completion;
+        sessionTotals.prompt += dPrompt;
+        sessionTotals.completion += dCompletion;
+        sessionTotals.cached += cached >= lastUsageSample.cached ? cached - lastUsageSample.cached : cached;
+        sessionTotals.modelCalls += 1;
+    } else {
+        // The first sample of a run: its whole value is the run's first call.
+        sessionTotals.prompt += prompt;
+        sessionTotals.completion += completion;
+        sessionTotals.cached += cached;
+        sessionTotals.modelCalls += 1;
+    }
+    lastUsageSample = { prompt, completion, cached };
+
     const prev = turnStats.length ? turnStats[turnStats.length - 1] : null;
     // Elapsed since the previous sample. A model call under a concurrency limit
     // spends time queued, not decoding, so the rate is an AVERAGE over the
     // sample gap and is labelled as an average rather than "decode speed".
-    const secs = prev ? Math.max(0.001, (now - prev.at) / 1000) : 0;
-    const prefill = prev && secs > 0 ? Math.round((prompt - prev.prompt) / secs) : null;
-    const decode = prev && secs > 0 ? Math.round((completion - prev.completion) / secs) : null;
+    //
+    // A REPLAYED sample has no gap to measure: the whole stored history
+    // arrives in milliseconds, so a rate computed from it would be a
+    // fabricated number. Those samples record null and keep their row.
+    const secs = (prev && !prev.replay && !isReplay) ? Math.max(0.001, (now - prev.at) / 1000) : 0;
+    const sameRun = prev && prompt >= prev.prompt && completion >= prev.completion;
+    const prefill = (secs > 0 && sameRun) ? Math.round((prompt - prev.prompt) / secs) : null;
+    const decode = (secs > 0 && sameRun) ? Math.round((completion - prev.completion) / secs) : null;
     turnStats.push({
         at: now, prompt, completion, cached, prefill, decode,
+        replay: Boolean(isReplay),
         ctx: data.current_context_tokens || 0,
     });
     renderTurnStats();
@@ -15432,18 +15625,16 @@ function recordTurnStats(data) {
     }
 
     function renderTurnStats() {
-    const last = turnStats[turnStats.length - 1];
-    if (statTokensIn && last) {
-        // The turn's OWN prompt tokens, not the running total: the ledger's job is
-        // to say what this conversation cost, and a number that only grows is not
-        // that.
-        statTokensIn.textContent = last.prompt.toLocaleString();
-        statTokensCached.textContent = last.cached.toLocaleString();
-        const pct = last.prompt > 0 ? (last.cached / last.prompt) * 100 : 0;
-        if (statCacheRate) statCacheRate.textContent = `${pct.toFixed(1)}% of prompt`;
-    }
-    if (statTokensOut && last) statTokensOut.textContent = last.completion.toLocaleString();
-    if (statModelCalls) statModelCalls.textContent = String(turnStats.length);
+    // The conversation's OWN totals, not the last turn's: the panel is titled
+    // "Measured over this session" and must say that. Written even when empty
+    // (0s, not stale values) - a reset that leaves the previous numbers on
+    // screen is a reset that looks like it failed.
+    const pct = sessionTotals.prompt > 0 ? (sessionTotals.cached / sessionTotals.prompt) * 100 : 0;
+    if (statTokensIn) statTokensIn.textContent = sessionTotals.prompt.toLocaleString();
+    if (statTokensCached) statTokensCached.textContent = sessionTotals.cached.toLocaleString();
+    if (statCacheRate) statCacheRate.textContent = `${pct.toFixed(1)}% of prompt`;
+    if (statTokensOut) statTokensOut.textContent = sessionTotals.completion.toLocaleString();
+    if (statModelCalls) statModelCalls.textContent = String(sessionTotals.modelCalls);
 
     // The averages, over the samples that had a predecessor to measure against.
     const pf = turnStats.map(t => t.prefill).filter(v => typeof v === 'number' && v > 0);
@@ -15493,14 +15684,10 @@ function updateTokenUsageDisplay(data) {
     if (!data) return;
     const current = data.current_context_tokens || 0;
     lastCurrentContextTokens = current;
-    // Reset the ledger when the session changes, so one conversation's numbers
-    // never read as this one's. `turnStats` is per-session by nature: a session
-    // switch starts a fresh measurement, and mixing the two would report a
-    // cumulative figure as a per-conversation one.
-    if (data.session_id && data.session_id !== lastStatsSessionId) {
-        lastStatsSessionId = data.session_id;
-        turnStats = [];
-    }
+    // The reset that used to live here was dead code: TokenUsageUpdate has NO
+    // session_id field, so it could never fire. The ledger is scoped where the
+    // client actually learns the session: resetTurnStats(), called from the
+    // session-switch paths and the history replay.
     const max = data.max_context_tokens || currentConfig?.memory?.max_context_tokens || 128000;
     const pct = max > 0 ? Math.min(100, Math.round((current / max) * 1000) / 10) : 0;
     const cost = data.estimated_cost_usd || 0.0;

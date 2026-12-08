@@ -537,6 +537,15 @@ impl ModelAdapter for OpenAiClient {
                                                     if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
                                                         if entry.1.is_empty() {
                                                             entry.1.push_str(name);
+                                                            // The name is known but the arguments are still
+                                                            // streaming, so the call cannot run yet. Say what
+                                                            // the model is writing rather than leaving the
+                                                            // transcript silent until the call is complete.
+                                                            let _ = event_tx
+                                                                .send(HarnessEvent::ToolCallWriting {
+                                                                    tool: name.to_string(),
+                                                                })
+                                                                .await;
                                                         }
                                                     }
                                                     if let Some(args_val) = func.get("arguments") {
