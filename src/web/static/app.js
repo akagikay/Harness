@@ -113,7 +113,21 @@ const currentTaskBreadcrumb = document.getElementById('current-task-breadcrumb')
 const btnRenameSession = document.getElementById('btn-rename-session');
 const queuedPromptsTray = document.getElementById('queued-prompts-tray');
 const settingsSendMode = document.getElementById('settings-send-mode');
-const settingsThemeSelect = document.getElementById('settings-theme');
+// The theme catalog is fetched from /api/themes (single source of truth for
+// both the picker and the live preview), so there is no hand-maintained list
+// of theme names in the page any more.
+const themeGrid = document.getElementById('theme-grid');
+const themeGridStatus = document.getElementById('theme-grid-status');
+const themeEditorGroups = document.getElementById('theme-editor-groups');
+const themeEditorStatus = document.getElementById('theme-editor-status');
+const themeCustomSlug = document.getElementById('theme-custom-slug');
+const themeJsonBox = document.getElementById('theme-json');
+const themeJsonStatus = document.getElementById('theme-json-status');
+const btnThemeSaveCustom = document.getElementById('btn-theme-save-custom');
+const btnThemeDelete = document.getElementById('btn-theme-delete');
+const btnThemeReset = document.getElementById('btn-theme-reset');
+const btnThemeExport = document.getElementById('btn-theme-export');
+const btnThemeImport = document.getElementById('btn-theme-import');
 const settingsDisplayVerbosity = document.getElementById('settings-display-verbosity');
 const standingGoalBanner = document.getElementById('standing-goal-banner');
 const standingGoalBadge = document.getElementById('standing-goal-badge');
@@ -2522,13 +2536,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     setSendMode(activeSendMode, false);
 
-    // Theme (Settings > Appearance). A `change` listener rather than a click
-    // handler: a `<select>` is one control, and the click-per-option pattern the
-    // segmented controls use would mean one listener per `<option>`.
-    if (settingsThemeSelect) {
-        settingsThemeSelect.addEventListener('change', () => {
-            setTheme(settingsThemeSelect.value, true);
-        });
+    // Theme catalog: fetch once, render the picker, apply the saved theme.
+    if (themeGrid) {
+        loadThemeCatalog().catch(() => {});
+        if (btnThemeSaveCustom) btnThemeSaveCustom.addEventListener('click', () => saveCustomTheme());
+        if (btnThemeDelete) btnThemeDelete.addEventListener('click', () => deleteCustomTheme());
+        if (btnThemeReset) btnThemeReset.addEventListener('click', () => { resetThemeDraft(); setThemeEditorStatus('Edits discarded.', false); });
+        if (btnThemeExport) btnThemeExport.addEventListener('click', () => exportThemeJson());
+        if (btnThemeImport) btnThemeImport.addEventListener('click', () => importThemeJson());
     }
 
     // Inline Session Rename (Double-click breadcrumb or click rename icon)
@@ -3844,24 +3859,446 @@ function setSendMode(mode, persist = false) {
     }
 }
 
+// ── Theme engine ───────────────────────────────────────────────────────────
+// The catalog comes from GET /api/themes: the Rust side owns the palettes, the
+// same table the native window reads, so the two surfaces cannot disagree
+// about what a theme is. Customer-authored themes ride along in the config
+// (`custom_themes`) and are validated by the server, never by the browser.
+
+const THEME_BG_FIELDS = [
+    ['bg_base', 'Canvas'], ['bg_sidebar', 'Sidebar'], ['bg_nav', 'Top bar'],
+    ['bg_card', 'Cards'], ['bg_card_hover', 'Card hover'], ['bg_input', 'Inputs'],
+    ['bg_elevated', 'Elevated panels'], ['bg_inspector', 'Inspector'],
+];
+const THEME_TEXT_FIELDS = [
+    ['text_primary', 'Primary'], ['text_secondary', 'Secondary'], ['text_muted', 'Muted'],
+    ['text_dim', 'Dim'], ['text_dark', 'On-accent ink'],
+];
+const THEME_ACCENT_FIELDS = [
+    ['accent_blue', 'Blue'], ['accent_cyan', 'Cyan'], ['accent_purple', 'Purple'],
+    ['accent_green', 'Green'], ['accent_amber', 'Amber'], ['accent_red', 'Red'],
+];
+const THEME_BORDER_FIELDS = [
+    ['border_subtle', 'Subtle'], ['border_card', 'Cards'], ['border_focus', 'Focus ring'], ['border_hover', 'Hover'],
+];
+const THEME_FIELD_GROUPS = [
+    ['Backgrounds', THEME_BG_FIELDS, true],
+    ['Text', THEME_TEXT_FIELDS, false],
+    ['Accents', THEME_ACCENT_FIELDS, false],
+    ['Borders', THEME_BORDER_FIELDS, false],
+];
+
+let themeCatalog = [];
+let themeDraft = null;
+let themeSlug = 'dark';
+
+const themeCssVar = (field) => '--' + field.replace(/_/g, '-');
+
+function parseHexColor(color) {
+    if (typeof color !== 'string') return null;
+    let h = color.trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(h)) h = h.split('').map((c) => c + c).join('');
+    if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+    const n = parseInt(h, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function toHex([r, g, b]) {
+    return '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
+
+function parseColor(value) {
+    const s = String(value || '').trim();
+    if (s.startsWith('#')) {
+        const rgb = parseHexColor(s);
+        if (!rgb) return null;
+        return { r: rgb[0], g: rgb[1], b: rgb[2], a: 1 };
+    }
+    const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/i);
+    if (!m) return null;
+    const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+    return { r: +m[1], g: +m[2], b: +m[3], a: Number.isFinite(a) ? a : 1 };
+}
+
+function formatColor(c) {
+    const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    if (c.a === undefined || c.a >= 0.999) return toHex([clamp(c.r), clamp(c.g), clamp(c.b)]);
+    return `rgba(${clamp(c.r)}, ${clamp(c.g)}, ${clamp(c.b)}, ${Math.round(c.a * 1000) / 1000})`;
+}
+
+/// Border fields are stored as `rgba(r, g, b, a)`; everything else is #rrggbb.
+function colorForInput(value) {
+    const c = parseColor(value);
+    if (!c) return '#000000';
+    return toHex([c.r, c.g, c.b]);
+}
+
+function alphaOf(value) {
+    const c = parseColor(value);
+    return c ? c.a : 1;
+}
+
+function withAlpha(value, a) {
+    const c = parseColor(value);
+    if (!c) return value;
+    return formatColor({ ...c, a });
+}
+
+/// Build the custom-property map for a draft theme. Mirrors the Rust
+/// `Theme::css_variables()`; the `-paint` twins are what actually paint the
+/// surfaces, so a gradient lands wherever a flat colour did.
+// The draft is the FLAT theme shape the server speaks: bg_* and the other
+// colours sit at the top level, gradients live in `<field>_gradient`.
+function themeToCss(theme) {
+    const css = {};
+    if (!theme) return css;
+    for (const fields of [THEME_BG_FIELDS, THEME_TEXT_FIELDS, THEME_ACCENT_FIELDS, THEME_BORDER_FIELDS]) {
+        for (const [field] of fields) {
+            if (theme[field] != null) css[themeCssVar(field)] = theme[field];
+        }
+    }
+    for (const [field] of THEME_BG_FIELDS) {
+        const grad = theme[`${field}_gradient`];
+        css[`${themeCssVar(field)}-paint`] = grad
+            ? `linear-gradient(${grad.angle_deg ?? 180}deg, ${grad.from}, ${grad.to})`
+            : (theme[field] || '');
+    }
+    return css;
+}
+
+function applyThemeCss(css) {
+    const root = document.documentElement;
+    if (!root || !css) return;
+    for (const [name, value] of Object.entries(css)) {
+        root.style.setProperty(name, value);
+    }
+}
+
+function catalogEntry(slug) {
+    return themeCatalog.find((t) => t.slug === slug) || null;
+}
+
+function currentThemeEntry() {
+    const slug = (currentConfig && currentConfig.theme) || 'dark';
+    return catalogEntry(slug) || catalogEntry('dark');
+}
+
+function cloneTheme(t) {
+    return t ? JSON.parse(JSON.stringify(t)) : null;
+}
+
+function resetThemeDraft() {
+    const entry = currentThemeEntry();
+    themeDraft = entry ? cloneTheme(entry.theme) : null;
+    themeSlug = entry && entry.kind === 'custom' ? entry.slug : '';
+    if (themeCustomSlug) themeCustomSlug.value = themeSlug || '';
+    renderThemeEditor();
+    if (themeDraft) applyThemeCss(themeToCss(themeDraft));
+}
+
+function persistActiveTheme(slug) {
+    currentConfig.theme = slug;
+    saveCurrentConfig().catch(() => {});
+}
+
 function setTheme(theme, persist = false) {
-    // Only two names exist. Anything else resolves to dark rather than silently
-    // painting a theme whose variables do not exist.
-    currentTheme = String(theme || '').trim().toLowerCase() === 'light' ? 'light' : 'dark';
-    if (document.documentElement) {
-        // The attribute is the whole mechanism: `:root[data-theme="light"]`
-        // overrides the custom properties, and every rule in style.css that
-        // reads one follows automatically. No second palette of rules.
-        document.documentElement.dataset.theme = currentTheme;
+    const name = String(theme || '').trim().toLowerCase();
+    if (!themeCatalog.length) {
+        // Catalog not in yet (first paint): leave the stylesheet default alone.
+        currentTheme = name || 'dark';
+        if (persist && currentConfig) persistActiveTheme(currentTheme);
+        return;
     }
-    const sel = document.getElementById('settings-theme');
-    if (sel) sel.value = currentTheme;
-    if (persist && currentConfig) {
-        currentConfig.theme = currentTheme;
-        // `saveCurrentConfig` posts the whole config, which is why `theme` only
-        // had to be added to the struct for this to reach the server.
-        saveCurrentConfig().catch(() => {});
+    const entry = catalogEntry(name) || catalogEntry('dark');
+    currentTheme = entry ? entry.slug : 'dark';
+    if (entry) applyThemeCss(entry.css);
+    if (document.documentElement) document.documentElement.dataset.theme = currentTheme;
+    updateThemeGridSelection();
+    if (persist && currentConfig) persistActiveTheme(currentTheme);
+}
+
+function updateThemeGridSelection() {
+    const entry = currentThemeEntry();
+    themeGrid && themeGrid.querySelectorAll('.theme-card').forEach((card) => {
+        const active = entry && card.dataset.slug === entry.slug;
+        card.classList.toggle('is-active', !!active);
+        card.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+}
+
+function renderThemeGrid() {
+    if (!themeGrid) return;
+    themeGrid.innerHTML = '';
+    for (const t of themeCatalog) {
+        // Catalog themes are the flat shape ({bg_base, ..., <field>_gradient?})
+        const tokens = (t.theme) || {};
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'theme-card';
+        btn.dataset.slug = t.slug;
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', 'false');
+        const swatches = [tokens.bg_base, tokens.bg_card, tokens.accent_blue, tokens.accent_amber];
+        btn.innerHTML = `
+            <span class="theme-card-swatches">${swatches.map((c) => `<span style="background:${escapeHtml(c || '#000')}"></span>`).join('')}</span>
+            <span class="theme-card-name">${escapeHtml(t.label || t.slug)}</span>
+            <span class="theme-card-kind">${t.kind === 'custom' ? 'Custom' : 'Built-in'}</span>
+        `;
+        btn.addEventListener('click', () => {
+            setTheme(t.slug, true);
+            resetThemeDraft();
+            themeGridStatus.textContent = `Applied “${t.label}”.`;
+        });
+        themeGrid.appendChild(btn);
     }
+    updateThemeGridSelection();
+}
+
+function themeToFlatJson(t) {
+    // The draft is already the flat wire format; only the ordering differs.
+    const out = {};
+    for (const key of ['slug', 'label', ...Object.keys(t).filter((k) => k !== 'slug' && k !== 'label' && !k.endsWith('_gradient'))]) {
+        out[key] = t[key];
+    }
+    for (const [key, value] of Object.entries(t)) {
+        if (key.endsWith('_gradient')) out[key] = value;
+    }
+    return JSON.stringify(out, null, 2);
+}
+
+async function loadThemeCatalog(force) {
+    if (!themeCatalog.length || force) {
+        try {
+            const res = await fetch('/api/themes');
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const body = await res.json();
+            themeCatalog = Array.isArray(body.themes) ? body.themes : [];
+        } catch (e) {
+            themeCatalog = [];
+            if (themeGridStatus) themeGridStatus.textContent = `Theme catalog unavailable: ${e.message}`;
+            return;
+        }
+        renderThemeGrid();
+    }
+    // Always re-apply: at DOMContentLoaded there is no config yet, and the
+    // persisted theme would never reach the page. setTheme is cheap.
+    const active = (currentConfig && currentConfig.theme) || 'dark';
+    setTheme(active, false);
+    resetThemeDraft();
+}
+
+function renderThemeEditor() {
+    if (!themeEditorGroups) return;
+    themeEditorGroups.innerHTML = '';
+    if (!themeDraft) {
+        themeEditorGroups.innerHTML = '<p class="theme-editor-empty">Pick a theme above to edit a copy.</p>';
+        return;
+    }
+    const t = themeDraft;
+    for (const [groupLabel, fields, withGradient] of THEME_FIELD_GROUPS) {
+        const group = document.createElement('div');
+        group.className = 'theme-editor-group';
+        const head = document.createElement('div');
+        head.className = 'theme-editor-group-title';
+        head.textContent = groupLabel;
+        group.appendChild(head);
+        for (const [field, label] of fields) {
+            const value = t[field] || '#000000';
+            const row = document.createElement('div');
+            row.className = 'theme-field-row';
+            const isBorder = field.startsWith('border_');
+            row.innerHTML = `
+                <label class="theme-field-label" for="tf-${field}">${label}</label>
+                <input type="color" class="theme-color" id="tf-${field}" value="${colorForInput(value)}">
+                <code class="theme-hex">${escapeHtml(String(value))}</code>
+                ${isBorder ? `<input type="range" class="theme-alpha" min="0" max="100" value="${Math.round(alphaOf(value) * 100)}" aria-label="${escapeHtml(label)} opacity">` : ''}
+            `;
+            const colorInput = row.querySelector('.theme-color');
+            const hexOut = row.querySelector('.theme-hex');
+            const apply = () => {
+                const next = isBorder
+                    ? withAlpha(colorInput.value, alphaOf(t[field]))
+                    : colorInput.value;
+                t[field] = next;
+                hexOut.textContent = next;
+                applyThemeCss(themeToCss(themeDraft));
+            };
+            colorInput.addEventListener('input', apply);
+            const alphaInput = row.querySelector('.theme-alpha');
+            if (alphaInput) {
+                alphaInput.addEventListener('input', () => {
+                    t[field] = withAlpha(colorInput.value, Number(alphaInput.value) / 100);
+                    hexOut.textContent = t[field];
+                    applyThemeCss(themeToCss(themeDraft));
+                });
+            }
+            // Gradient support: one per background field, toggleable.
+            if (withGradient) {
+                const gradKey = `${field}_gradient`;
+                const grad = t[gradKey];
+                const gradRow = document.createElement('div');
+                gradRow.className = 'theme-gradient-row';
+                const on = !!grad;
+                gradRow.innerHTML = `
+                    <label class="theme-gradient-toggle"><input type="checkbox" class="theme-gradient-on" ${on ? 'checked' : ''}> gradient</label>
+                    <span class="theme-gradient-fields ${on ? '' : 'hidden'}">
+                        <input type="color" class="theme-gradient-from" value="${(grad && grad.from) || t[field]}" aria-label="Gradient from">
+                        <span class="theme-gradient-arrow">→</span>
+                        <input type="color" class="theme-gradient-to" value="${(grad && grad.to) || '#000000'}" aria-label="Gradient to">
+                        <input type="number" class="theme-gradient-angle" min="0" max="360" step="15" value="${(grad && grad.angle_deg) ?? 180}" aria-label="Angle in degrees">°
+                    </span>`;
+                const toggle = gradRow.querySelector('.theme-gradient-on');
+                const fields = gradRow.querySelector('.theme-gradient-fields');
+                const fromInput = gradRow.querySelector('.theme-gradient-from');
+                const toInput = gradRow.querySelector('.theme-gradient-to');
+                const angleInput = gradRow.querySelector('.theme-gradient-angle');
+                const syncGradient = () => {
+                    if (toggle.checked) {
+                        t[gradKey] = { from: fromInput.value, to: toInput.value, angle_deg: Number(angleInput.value) || 180 };
+                        fields.classList.remove('hidden');
+                    } else {
+                        delete t[gradKey];
+                        fields.classList.add('hidden');
+                    }
+                    applyThemeCss(themeToCss(themeDraft));
+                };
+                toggle.addEventListener('change', syncGradient);
+                fromInput.addEventListener('input', syncGradient);
+                toInput.addEventListener('input', syncGradient);
+                angleInput.addEventListener('input', syncGradient);
+                row.appendChild(gradRow);
+            }
+            group.appendChild(row);
+        }
+        themeEditorGroups.appendChild(group);
+    }
+    const isCustom = themeCustomSlug && themeCustomSlug.value && currentConfig && currentConfig.custom_themes && currentConfig.custom_themes[themeCustomSlug.value];
+    if (btnThemeDelete) btnThemeDelete.classList.toggle('hidden', !isCustom);
+}
+
+function setThemeEditorStatus(message, isError) {
+    if (!themeEditorStatus) return;
+    themeEditorStatus.textContent = message || '';
+    themeEditorStatus.classList.toggle('is-error', !!isError);
+}
+
+async function saveCustomTheme() {
+    if (!themeDraft || !currentConfig) return;
+    const slug = (themeCustomSlug.value || '').trim().toLowerCase();
+    if (!/^[a-z0-9-]{1,32}$/.test(slug)) {
+        setThemeEditorStatus('Slug must be 1-32 characters: a-z, 0-9, "-".', true);
+        return;
+    }
+    if (themeCatalog.some((t) => t.kind === 'builtin' && t.slug === slug)) {
+        setThemeEditorStatus(`"${slug}" is a built-in theme name - pick your own.`, true);
+        return;
+    }
+    const theme = { ...themeDraft, slug, label: themeDraft.label || slug };
+    // Server-side validation first: the same code path the save uses, so the
+    // operator sees the real error instead of a config that silently didn't stick.
+    try {
+        const v = await fetch('/api/themes/validate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slug, json: themeToFlatJson(theme) }),
+        });
+        const body = await v.json().catch(() => ({}));
+        if (!v.ok) {
+            setThemeEditorStatus(body.error || 'The theme was refused by the server.', true);
+            return;
+        }
+    } catch (e) {
+        setThemeEditorStatus(`Could not validate the theme: ${e.message}`, true);
+        return;
+    }
+    currentConfig.custom_themes = { ...(currentConfig.custom_themes || {}), [slug]: theme };
+    currentConfig.theme = slug;
+    const res = await saveCurrentConfig();
+    if (!res.ok) {
+        setThemeEditorStatus('The theme was validated but the config save failed - see the toast above.', true);
+        return;
+    }
+    await loadThemeCatalog(true);
+    setThemeEditorStatus(`Saved as "${slug}" and applied.`, false);
+}
+
+async function deleteCustomTheme() {
+    if (!currentConfig) return;
+    const slug = (themeCustomSlug.value || '').trim().toLowerCase();
+    const custom = { ...(currentConfig.custom_themes || {}) };
+    if (!slug || !custom[slug]) return;
+    const ok = await openUiDialog({
+        title: 'Delete theme',
+        message: `Delete the custom theme "${slug}"? This cannot be undone.`,
+        confirmText: 'Delete',
+        danger: true,
+    });
+    if (!ok) return;
+    delete custom[slug];
+    currentConfig.custom_themes = custom;
+    if (currentConfig.theme === slug) currentConfig.theme = 'dark';
+    await saveCurrentConfig();
+    await loadThemeCatalog(true);
+    setThemeEditorStatus(`Deleted "${slug}".`, false);
+}
+
+function exportThemeJson() {
+    if (!themeDraft) return;
+    const text = themeToFlatJson(themeDraft);
+    if (themeJsonBox) themeJsonBox.value = text;
+    const done = () => { if (themeJsonStatus) { themeJsonStatus.textContent = 'Theme JSON copied to the clipboard.'; themeJsonStatus.classList.remove('is-error'); } };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, done);
+    } else {
+        done();
+    }
+}
+
+async function importThemeJson() {
+    if (!themeJsonBox) return;
+    const json = themeJsonBox.value.trim();
+    if (!json) { setJsonStatus('Paste a theme first.', true); return; }
+    let slug = (themeCustomSlug.value || '').trim().toLowerCase();
+    if (!slug) {
+        try {
+            const parsed = JSON.parse(json);
+            slug = String(parsed.label || 'my-theme').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'my-theme';
+        } catch (_) {
+            slug = 'my-theme';
+        }
+        if (themeCustomSlug) themeCustomSlug.value = slug;
+    }
+    try {
+        const res = await fetch('/api/themes/validate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slug, json }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            setJsonStatus(body.error || 'The server refused this theme.', true);
+            return;
+        }
+        const theme = body.theme;
+        currentConfig.custom_themes = { ...(currentConfig.custom_themes || {}), [slug]: theme };
+        currentConfig.theme = slug;
+        const saved = await saveCurrentConfig();
+        if (!saved.ok) {
+            setJsonStatus('Validated, but saving the config failed — see the toast above.', true);
+            return;
+        }
+        await loadThemeCatalog(true);
+        setTheme(slug, false);
+        setJsonStatus(`Imported and applied "${slug}".`, false);
+    } catch (e) {
+        setJsonStatus(`Could not import: ${e.message}`, true);
+    }
+}
+
+function setJsonStatus(message, isError) {
+    if (!themeJsonStatus) return;
+    themeJsonStatus.textContent = message || '';
+    themeJsonStatus.classList.toggle('is-error', !!isError);
 }
 
 function updateSubmitButtonState() {
@@ -12911,7 +13348,10 @@ async function loadConfig() {
         // Theme goes on `documentElement`, not `body`, so the light palette
         // applies to the whole document including anything that sets its own
         // background on `html`.
-        setTheme(currentConfig.theme || 'dark', false);
+        // Themes are applied by the catalog (see loadThemeCatalog): it is the
+        // only place that knows a slug's CSS vars, so re-fetch it here too -
+        // `loadConfig` runs after a save, and a just-saved theme must apply.
+        loadThemeCatalog().catch(() => {});
 
         allServers = Array.isArray(currentConfig.servers) ? currentConfig.servers : [];
         updateModelPillDisplay();

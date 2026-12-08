@@ -536,6 +536,15 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/skills" if !read => Some(ManageSkills),
         "/api/accounts" if !read => Some(ManageAccounts),
 
+        // The theme catalog. Reading it is what the picker renders, so a
+        // viewer needs it; WRITING a theme goes through `POST /api/config`,
+        // which is `ManageSettings` - this route exists to keep the palette
+        // single-sourced in Rust rather than duplicated in the frontend.
+        "/api/themes" if read => Some(View),
+        // Validating a pasted theme is exactly as private as the read: it
+        // answers nothing the operator could not already see in their own
+        // config. It is NOT a settings write.
+        "/api/themes/validate" => Some(View),
         // Machine-wide settings.
         "/api/config" => Some(ManageSettings),
         // Reading the resolved policy is safe - it is a description, not a decision -

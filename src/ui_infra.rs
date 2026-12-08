@@ -13,6 +13,23 @@ pub type Rgba = [u8; 4];
 /// Canonical RGB color helper (`[r, g, b]`).
 pub type Rgb = [u8; 3];
 
+use std::collections::BTreeMap;
+
+/// The shipped palettes, in the order a picker shows them.
+///
+/// Dark first because it is the default and what every existing install is
+/// showing; the accessibility theme last because it is the one an operator
+/// reaches for deliberately, not the one they browse past.
+pub const BUILTIN_THEMES: [(&str, &str, ThemeTokens); 7] = [
+    ("dark", "Midnight", ThemeTokens::DARK),
+    ("sepia", "Amber Sepia", ThemeTokens::SEPIA),
+    ("indigo", "Midnight Indigo", ThemeTokens::INDIGO),
+    ("forest", "Quiet Forest", ThemeTokens::FOREST),
+    ("solar", "Solarized Daylight", ThemeTokens::SOLAR),
+    ("contrast", "High Contrast", ThemeTokens::CONTRAST),
+    ("light", "Daylight", ThemeTokens::LIGHT),
+];
+
 /// Single source of truth for the Harness dark theme (`src/web/static/style.css` `:root`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeTokens {
@@ -114,11 +131,180 @@ impl ThemeTokens {
         text_dark: [0xff, 0xff, 0xff],
 
         accent_blue: [0x25, 0x63, 0xeb],   // --accent-blue: #2563eb
-        accent_cyan: [0x08, 0x91, 0xb2],   // --accent-cyan: #0891b2
+        accent_cyan: [0x0e, 0x74, 0x90],   // --accent-cyan: #0e7490 (darkened: white ink must clear 4.5:1)
         accent_purple: [0x7c, 0x3a, 0xed], // --accent-purple: #7c3aed
-        accent_green: [0x05, 0x96, 0x69],  // --accent-green: #059669
+        accent_green: [0x04, 0x78, 0x57],  // --accent-green: #047857 (darkened: white ink must clear 4.5:1)
         accent_amber: [0xb4, 0x53, 0x09],  // --accent-amber: #b45309
         accent_red: [0xdc, 0x26, 0x26],    // --accent-red: #dc2626
+    };
+
+    /// A warm, paper-toned dark reading theme for long writing sessions and
+    /// low-light evening use, when cold white light feels harsh. Roasted-umber
+    /// surfaces rather than grey-black, so the whole console reads as paper
+    /// under a lamp instead of a screen in a dark room.
+    pub const SEPIA: Self = Self {
+        bg_base: [0x1b, 0x15, 0x10],
+        bg_sidebar: [0x22, 0x1a, 0x13],
+        bg_nav: [0x17, 0x11, 0x0c],
+        bg_card: [0x24, 0x1c, 0x14],
+        bg_card_hover: [0x2d, 0x24, 0x18],
+        bg_input: [0x1f, 0x18, 0x11],
+        bg_elevated: [0x2a, 0x21, 0x18],
+        bg_inspector: [0x1e, 0x18, 0x12],
+
+        border_subtle: [0xff, 0xf0, 0xd6, 23],
+        border_card: [0xff, 0xf0, 0xd6, 36],
+        border_focus: [0xe0, 0xa3, 0x3e, 128],
+        border_hover: [0xff, 0xf0, 0xd6, 61],
+
+        text_primary: [0xf2, 0xe6, 0xd3],
+        text_secondary: [0xcb, 0xb6, 0x8f],
+        text_muted: [0xb8, 0xa3, 0x82],
+        text_dim: [0x9c, 0x8a, 0x6a],
+        text_dark: [0x24, 0x17, 0x08],
+
+        accent_blue: [0x7b, 0x9d, 0xf2],
+        accent_cyan: [0x56, 0xb8, 0xc2],
+        accent_purple: [0xa7, 0x8b, 0xfa],
+        accent_green: [0x8a, 0xa5, 0x4f],
+        accent_amber: [0xe0, 0xa3, 0x3e],
+        accent_red: [0xd4, 0x67, 0x4a],
+    };
+
+    /// A deep cool navy dark theme with one warm amber accent, for focus work
+    /// at night when near-black feels empty. Indigo instead of black buys depth
+    /// for free, and keeping exactly ONE warm accent is what makes the amber
+    /// read as a signal rather than as another colour.
+    pub const INDIGO: Self = Self {
+        bg_base: [0x0a, 0x10, 0x26],
+        bg_sidebar: [0x0d, 0x15, 0x33],
+        bg_nav: [0x09, 0x10, 0x22],
+        bg_card: [0x10, 0x1a, 0x3a],
+        bg_card_hover: [0x16, 0x22, 0x47],
+        bg_input: [0x0f, 0x18, 0x37],
+        bg_elevated: [0x18, 0x26, 0x48],
+        bg_inspector: [0x0d, 0x15, 0x33],
+
+        border_subtle: [0xdb, 0xe4, 0xff, 23],
+        border_card: [0xdb, 0xe4, 0xff, 36],
+        border_focus: [0x6e, 0xa8, 0xfe, 128],
+        border_hover: [0xdb, 0xe4, 0xff, 61],
+
+        text_primary: [0xe6, 0xeb, 0xf7],
+        text_secondary: [0xa9, 0xb6, 0xd6],
+        text_muted: [0x95, 0xa2, 0xc4],
+        text_dim: [0x78, 0x86, 0xab],
+        text_dark: [0x07, 0x11, 0x28],
+
+        accent_blue: [0x6e, 0xa8, 0xfe],
+        accent_cyan: [0x3f, 0xc9, 0xd9],
+        accent_purple: [0xa7, 0x8b, 0xfa],
+        accent_green: [0x3f, 0xd3, 0x9b],
+        accent_amber: [0xf0, 0xb4, 0x29],
+        // Rose rather than alarm red: a cool palette keeps its warm accents
+        // counted, and the third warm one gets a hue of its own.
+        accent_red: [0xf2, 0x71, 0x7f],
+    };
+
+    /// An off-white working theme with the Solarized palette's hues tuned for
+    /// contrast. Canonical Solarized accents fail AA on their own base3
+    /// (3.1-3.4:1), so this is the palette with the accents DARKENED rather
+    /// than the palette as published - a citation is not a licence to ship
+    /// unreadable buttons.
+    pub const SOLAR: Self = Self {
+        bg_base: [0xfd, 0xf6, 0xe3],
+        bg_sidebar: [0xf6, 0xef, 0xdc],
+        bg_nav: [0xee, 0xe8, 0xd5],
+        bg_card: [0xfd, 0xf6, 0xe3],
+        bg_card_hover: [0xf3, 0xe9, 0xd0],
+        bg_input: [0xff, 0xfd, 0xf3],
+        bg_elevated: [0xf8, 0xf0, 0xd8],
+        bg_inspector: [0xf2, 0xea, 0xd3],
+
+        border_subtle: [0x2b, 0x35, 0x3c, 26],
+        border_card: [0x2b, 0x35, 0x3c, 41],
+        border_focus: [0x1c, 0x6d, 0xc0, 140],
+        border_hover: [0x2b, 0x35, 0x3c, 61],
+
+        text_primary: [0x00, 0x2b, 0x36],
+        text_secondary: [0x3a, 0x5a, 0x61],
+        text_muted: [0x4e, 0x64, 0x69],
+        text_dim: [0x5f, 0x70, 0x75],
+        text_dark: [0xff, 0xff, 0xff],
+
+        accent_blue: [0x1c, 0x6d, 0xc0],
+        accent_cyan: [0x12, 0x73, 0x6e],
+        accent_purple: [0x5b, 0x5c, 0xb8],
+        accent_green: [0x5f, 0x7a, 0x1a],
+        accent_amber: [0xa8, 0x56, 0x04],
+        accent_red: [0xb2, 0x2b, 0x27],
+    };
+
+    /// A calm natural dark theme built from desaturated moss, sage and clay
+    /// tones, for long stretches of reading logs and code with less visual
+    /// heat. Accents are held at 28-50% saturation while their HUE POSITIONS
+    /// stay put, so green still reads as green and red still reads as stop.
+    pub const FOREST: Self = Self {
+        bg_base: [0x0e, 0x14, 0x10],
+        bg_sidebar: [0x12, 0x1b, 0x14],
+        bg_nav: [0x0d, 0x13, 0x0f],
+        bg_card: [0x16, 0x21, 0x1a],
+        bg_card_hover: [0x1c, 0x2a, 0x20],
+        bg_input: [0x13, 0x1d, 0x15],
+        bg_elevated: [0x1a, 0x27, 0x1d],
+        bg_inspector: [0x12, 0x1b, 0x14],
+
+        border_subtle: [0xd6, 0xe8, 0xd6, 20],
+        border_card: [0xd6, 0xe8, 0xd6, 33],
+        border_focus: [0x84, 0xa8, 0x60, 128],
+        border_hover: [0xd6, 0xe8, 0xd6, 56],
+
+        text_primary: [0xdf, 0xe9, 0xdc],
+        text_secondary: [0xa9, 0xbd, 0xa6],
+        text_muted: [0x92, 0xa6, 0x8f],
+        text_dim: [0x74, 0x82, 0x6f],
+        text_dark: [0x10, 0x1a, 0x12],
+
+        accent_blue: [0x7b, 0xa7, 0xc9],
+        accent_cyan: [0x5a, 0xa9, 0xa2],
+        accent_purple: [0xa5, 0x8f, 0xc0],
+        accent_green: [0x84, 0xa8, 0x60],
+        accent_amber: [0xc9, 0xa4, 0x5c],
+        accent_red: [0xc9, 0x73, 0x5f],
+    };
+
+    /// A maximum-contrast theme for glare, low vision and bright rooms:
+    /// pure black, a 21:1 body text ratio, and borders loud enough to be
+    /// found without being read. Stock `#ef4444` on black is only 4.4:1, so
+    /// the red here is lightened to `#ff7575` - the exception being the whole
+    /// point of the theme.
+    pub const CONTRAST: Self = Self {
+        bg_base: [0x00, 0x00, 0x00],
+        bg_sidebar: [0x05, 0x05, 0x05],
+        bg_nav: [0x00, 0x00, 0x00],
+        bg_card: [0x0b, 0x0b, 0x0b],
+        bg_card_hover: [0x15, 0x15, 0x15],
+        bg_input: [0x0a, 0x0a, 0x0a],
+        bg_elevated: [0x17, 0x17, 0x17],
+        bg_inspector: [0x06, 0x06, 0x06],
+
+        border_subtle: [0xff, 0xff, 0xff, 77],
+        border_card: [0xff, 0xff, 0xff, 115],
+        border_focus: [0xff, 0xff, 0xff, 217],
+        border_hover: [0xff, 0xff, 0xff, 153],
+
+        text_primary: [0xff, 0xff, 0xff],
+        text_secondary: [0xd4, 0xd4, 0xd4],
+        text_muted: [0xba, 0xba, 0xba],
+        text_dim: [0xa5, 0xa5, 0xa5],
+        text_dark: [0x00, 0x00, 0x00],
+
+        accent_blue: [0x6b, 0xa5, 0xff],
+        accent_cyan: [0x3e, 0xe0, 0xe8],
+        accent_purple: [0xcd, 0xa6, 0xff],
+        accent_green: [0x4f, 0xe0, 0x85],
+        accent_amber: [0xff, 0xb4, 0x3d],
+        accent_red: [0xff, 0x75, 0x75],
     };
 
     /// Pick a theme by the name the config carries.
@@ -159,7 +345,9 @@ impl ThemeTokens {
         format!(
             "--bg-base: {}; --bg-sidebar: {}; --bg-nav: {}; --bg-card: {}; \
              --bg-card-hover: {}; --bg-input: {}; --bg-elevated: {}; --bg-inspector: {}; \
+             --border-subtle: {}; --border-card: {}; --border-focus: {}; --border-hover: {}; \
              --text-primary: {}; --text-secondary: {}; --text-muted: {}; --text-dim: {}; \
+             --text-dark: {}; \
              --accent-blue: {}; --accent-cyan: {}; --accent-purple: {}; \
              --accent-green: {}; --accent-amber: {}; --accent-red: {};",
             Self::hex(self.bg_base),
@@ -170,10 +358,15 @@ impl ThemeTokens {
             Self::hex(self.bg_input),
             Self::hex(self.bg_elevated),
             Self::hex(self.bg_inspector),
+            rgba_css(self.border_subtle),
+            rgba_css(self.border_card),
+            rgba_css(self.border_focus),
+            rgba_css(self.border_hover),
             Self::hex(self.text_primary),
             Self::hex(self.text_secondary),
             Self::hex(self.text_muted),
             Self::hex(self.text_dim),
+            Self::hex(self.text_dark),
             Self::hex(self.accent_blue),
             Self::hex(self.accent_cyan),
             Self::hex(self.accent_purple),
@@ -182,6 +375,452 @@ impl ThemeTokens {
             Self::hex(self.accent_red),
         )
     }
+
+    /// A theme's `label()` is the display name; `slug()` is the stable key.
+    ///
+    /// Both exist because they fail differently: a label can be reworded without
+    /// breaking a saved config, while a slug that changes silently re-themes
+    /// nobody and loudly re-themes nobody who wrote it down.
+    pub fn slug(&self) -> &'static str {
+        for (s, _, tokens) in BUILTIN_THEMES {
+            if tokens == *self {
+                return s;
+            }
+        }
+        "dark"
+    }
+}
+
+/// One gradient painted behind a surface, for themes that want one.
+///
+/// The native painter has no gradient primitive, so it paints the bands itself
+/// (see `wgpu_workspace::paint_surface`); the web turns this into a
+/// `linear-gradient()` custom property. Both come from this one struct so the
+/// two surfaces cannot disagree about a theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeGradient {
+    pub from: Rgb,
+    pub to: Rgb,
+    /// Degrees clockwise from "to top". 180 is the usual top-to-bottom.
+    pub angle_deg: u16,
+}
+
+impl ThemeGradient {
+    pub fn css(&self) -> String {
+        format!(
+            "linear-gradient({}deg, {}, {})",
+            self.angle_deg,
+            ThemeTokens::hex(self.from),
+            ThemeTokens::hex(self.to)
+        )
+    }
+}
+
+/// A theme is a slug, a label, its tokens, and any gradients it carries.
+///
+/// `Deref` to `ThemeTokens` is deliberate: every existing call site reads
+/// `self.theme.bg_card` and friends, and making them all `self.theme.tokens.*`
+/// would touch hundreds of lines for no gain. Field access auto-derefs, so the
+/// tokens stay reachable as `theme.<field>` and the new parts are
+/// `theme.<slug|label|gradients>`.
+///
+/// Serialization is deliberately FLAT and hand-written (see the impls below):
+/// the JSON a theme is stored in is the same JSON an operator pastes into the
+/// validator, hex strings and all - one shape, one parser, no second format
+/// to drift from the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theme {
+    pub slug: String,
+    pub label: String,
+    pub tokens: ThemeTokens,
+    /// Keyed by token field name (`bg_base`, `bg_sidebar`, ...). A background
+    /// with an entry here paints as a gradient everywhere it is the surface;
+    /// everywhere else it falls back to its flat colour, because a gradient
+    /// used as a border colour is not a thing.
+    pub gradients: BTreeMap<String, ThemeGradient>,
+}
+
+const BG_FIELDS: [&str; 8] = [
+    "bg_base",
+    "bg_sidebar",
+    "bg_nav",
+    "bg_card",
+    "bg_card_hover",
+    "bg_input",
+    "bg_elevated",
+    "bg_inspector",
+];
+
+const HEX_FIELDS: [&str; 19] = [
+    "bg_base",
+    "bg_sidebar",
+    "bg_nav",
+    "bg_card",
+    "bg_card_hover",
+    "bg_input",
+    "bg_elevated",
+    "bg_inspector",
+    "text_primary",
+    "text_secondary",
+    "text_muted",
+    "text_dim",
+    "text_dark",
+    "accent_blue",
+    "accent_cyan",
+    "accent_purple",
+    "accent_green",
+    "accent_amber",
+    "accent_red",
+];
+const BORDER_FIELDS: [&str; 4] = ["border_subtle", "border_card", "border_focus", "border_hover"];
+
+impl std::ops::Deref for Theme {
+    type Target = ThemeTokens;
+    fn deref(&self) -> &ThemeTokens {
+        &self.tokens
+    }
+}
+
+impl Theme {
+    pub fn builtin(slug: &str, label: &str, tokens: ThemeTokens) -> Self {
+        Self {
+            slug: slug.to_string(),
+            label: label.to_string(),
+            tokens,
+            gradients: BTreeMap::new(),
+        }
+    }
+
+    /// Resolve a theme by the slug the config carries.
+    ///
+    /// `None`, an empty string and an unknown slug all answer `dark`: dark is
+    /// what every existing install is showing, so a typo must not silently
+    /// re-theme anybody. A custom theme is matched by its slug elsewhere (the
+    /// config owns those); this is the builtin half.
+    pub fn by_name(name: &str) -> Self {
+        let lowered = name.trim().to_ascii_lowercase();
+        let slug = match lowered.as_str() {
+            "" => "dark",
+            // The alias light's config has always accepted.
+            "day" => "light",
+            other => other,
+        };
+        for (s, label, tokens) in BUILTIN_THEMES {
+            if s == slug {
+                return Self::builtin(s, label, tokens);
+            }
+        }
+        Self::builtin("dark", "Midnight", ThemeTokens::DARK)
+    }
+
+    /// The `:root` custom properties this theme paints, as name/value pairs.
+    ///
+    /// Every background gets a `-paint` twin alongside its flat colour. The CSS
+    /// paints surfaces from the twin, so a pasted gradient works with no
+    /// per-theme stylesheet, and a theme with no gradient simply twin-paints its
+    /// own flat colour. Borders and text keep using the flat name, because
+    /// `border: 1px solid var(--...)` cannot take a gradient and a browser
+    /// handed one silently drops the whole declaration.
+    pub fn css_variables(&self) -> Vec<(String, String)> {
+        let t = &self.tokens;
+        let flat = t.to_css_variables();
+        let mut out: Vec<(String, String)> = flat
+            .split(';')
+            .map(|pair| pair.trim())
+            .filter(|pair| !pair.is_empty())
+            .filter_map(|pair| pair.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+
+        for field in [
+            "bg_base",
+            "bg_sidebar",
+            "bg_nav",
+            "bg_card",
+            "bg_card_hover",
+            "bg_input",
+            "bg_elevated",
+            "bg_inspector",
+        ] {
+            let name = format!("--{}", field.replace('_', "-"));
+            let flat = match field {
+                "bg_base" => t.bg_base,
+                "bg_sidebar" => t.bg_sidebar,
+                "bg_nav" => t.bg_nav,
+                "bg_card" => t.bg_card,
+                "bg_card_hover" => t.bg_card_hover,
+                "bg_input" => t.bg_input,
+                "bg_elevated" => t.bg_elevated,
+                _ => t.bg_inspector,
+            };
+            let paint = self
+                .gradients
+                .get(field)
+                .map(|g| g.css())
+                .unwrap_or_else(|| ThemeTokens::hex(flat));
+            out.push((format!("{name}-paint"), paint));
+        }
+        out
+    }
+
+    /// Parse a pasted theme. Strict on purpose: an unknown key or a malformed
+    /// hex answers an error naming the field, because a half-applied theme
+    /// fails in the middle of a repaint rather than at the door.
+    pub fn from_json(slug: &str, json: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("theme JSON: {e}"))?;
+        let mut theme = Self::from_value(&value)?;
+        theme.slug = slug.to_string();
+        Ok(theme)
+    }
+
+    // The one parser every entry point shares: the web's validate endpoint,
+    // config load, and config save all funnel through here, so a theme that
+    // loads is a theme that validates and vice versa.
+    //
+    // Accepted shape (flat, one JSON object). Any of the 19 hex colour fields
+    // (3, 6 or 8 hex digits, hash-prefixed). The 4 border fields additionally
+    // accept rgba(r, g, b, a). Optional <bg_field>_gradient objects with
+    // from, to and angle_deg (defaults 180). Optional label and slug.
+    //
+    // Unknown keys are rejected so a typo in a hand-written theme cannot smuggle
+    // a field the renderer ignores while the author believes it is applied.
+    pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "theme must be a JSON object".to_string())?;
+
+        let mut gradients: BTreeMap<String, ThemeGradient> = BTreeMap::new();
+        let mut label: Option<String> = None;
+        let mut slug: Option<String> = None;
+
+        for key in obj.keys() {
+            if key == "label" || key == "slug" {
+                continue;
+            }
+            if let Some(bg) = key.strip_suffix("_gradient") {
+                if !BG_FIELDS.contains(&bg) {
+                    return Err(format!("{key} is not a gradientable background field"));
+                }
+                continue;
+            }
+            if !HEX_FIELDS.contains(&key.as_str()) && !BORDER_FIELDS.contains(&key.as_str()) {
+                return Err(format!("unknown theme field {key}"));
+            }
+        }
+
+        let str_field = |k: &str| -> Result<&str, String> {
+            obj.get(k)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("missing field {k}"))
+        };
+        let rgb = |k: &str| -> Result<Rgb, String> {
+            parse_color(str_field(k)?)
+                .map(|c| [c[0], c[1], c[2]])
+                .map_err(|e| format!("{k}: {e}"))
+        };
+        let border = |k: &str| -> Result<Rgba, String> {
+            parse_color(str_field(k)?).map_err(|e| format!("{k}: {e}"))
+        };
+
+        for field in BG_FIELDS {
+            if let Some(g) = obj.get(&format!("{field}_gradient")) {
+                let go = g
+                    .as_object()
+                    .ok_or_else(|| format!("{field}_gradient must be an object"))?;
+                for gk in go.keys() {
+                    if !matches!(gk.as_str(), "from" | "to" | "angle_deg") {
+                        return Err(format!("unknown key {gk} in {field}_gradient"));
+                    }
+                }
+                let from = go.get("from").and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("{field}_gradient is missing from"))?;
+                let to = go.get("to").and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("{field}_gradient is missing to"))?;
+                let angle_deg = match go.get("angle_deg") {
+                    None => 180,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|v| *v <= 360)
+                        .ok_or_else(|| format!("{field}_gradient.angle_deg must be an integer 0-360"))?
+                        as u16,
+                };
+                gradients.insert(
+                    field.to_string(),
+                    ThemeGradient {
+                        from: parse_color(from)
+                            .map(|c| [c[0], c[1], c[2]])
+                            .map_err(|e| format!("{field}_gradient.from: {e}"))?,
+                        to: parse_color(to)
+                            .map(|c| [c[0], c[1], c[2]])
+                            .map_err(|e| format!("{field}_gradient.to: {e}"))?,
+                        angle_deg,
+                    },
+                );
+            }
+        }
+        if let Some(v) = obj.get("label") {
+            label = Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "label must be a non-empty string".to_string())?
+                    .to_string(),
+            );
+        }
+        if let Some(v) = obj.get("slug") {
+            slug = Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "slug must be a non-empty string".to_string())?
+                    .to_ascii_lowercase(),
+            );
+        }
+
+        Ok(Self {
+            slug: slug.unwrap_or_else(|| "custom".to_string()),
+            label: label.unwrap_or_else(|| "Custom theme".to_string()),
+            tokens: ThemeTokens {
+                bg_base: rgb("bg_base")?,
+                bg_sidebar: rgb("bg_sidebar")?,
+                bg_nav: rgb("bg_nav")?,
+                bg_card: rgb("bg_card")?,
+                bg_card_hover: rgb("bg_card_hover")?,
+                bg_input: rgb("bg_input")?,
+                bg_elevated: rgb("bg_elevated")?,
+                bg_inspector: rgb("bg_inspector")?,
+                border_subtle: border("border_subtle")?,
+                border_card: border("border_card")?,
+                border_focus: border("border_focus")?,
+                border_hover: border("border_hover")?,
+                text_primary: rgb("text_primary")?,
+                text_secondary: rgb("text_secondary")?,
+                text_muted: rgb("text_muted")?,
+                text_dim: rgb("text_dim")?,
+                text_dark: rgb("text_dark")?,
+                accent_blue: rgb("accent_blue")?,
+                accent_cyan: rgb("accent_cyan")?,
+                accent_purple: rgb("accent_purple")?,
+                accent_green: rgb("accent_green")?,
+                accent_amber: rgb("accent_amber")?,
+                accent_red: rgb("accent_red")?,
+            },
+            gradients,
+        })
+    }
+
+    /// The canonical flat JSON for a theme: the exact shape from_value
+    /// accepts, so export -> edit -> import is a fixed point.
+    pub fn to_value(&self) -> serde_json::Value {
+        let t = &self.tokens;
+        let mut map = serde_json::Map::new();
+        map.insert("slug".into(), serde_json::Value::String(self.slug.clone()));
+        map.insert("label".into(), serde_json::Value::String(self.label.clone()));
+        for (field, value) in [
+            ("bg_base", t.bg_base), ("bg_sidebar", t.bg_sidebar), ("bg_nav", t.bg_nav),
+            ("bg_card", t.bg_card), ("bg_card_hover", t.bg_card_hover), ("bg_input", t.bg_input),
+            ("bg_elevated", t.bg_elevated), ("bg_inspector", t.bg_inspector),
+            ("text_primary", t.text_primary), ("text_secondary", t.text_secondary),
+            ("text_muted", t.text_muted), ("text_dim", t.text_dim), ("text_dark", t.text_dark),
+            ("accent_blue", t.accent_blue), ("accent_cyan", t.accent_cyan),
+            ("accent_purple", t.accent_purple), ("accent_green", t.accent_green),
+            ("accent_amber", t.accent_amber), ("accent_red", t.accent_red),
+        ] {
+            map.insert(field.to_string(), serde_json::Value::String(ThemeTokens::hex(value)));
+        }
+        for (field, value) in [
+            ("border_subtle", t.border_subtle), ("border_card", t.border_card),
+            ("border_focus", t.border_focus), ("border_hover", t.border_hover),
+        ] {
+            map.insert(field.to_string(), serde_json::Value::String(rgba_css(value)));
+        }
+        for (field, gradient) in &self.gradients {
+            map.insert(
+                format!("{field}_gradient"),
+                serde_json::json!({
+                    "from": ThemeTokens::hex(gradient.from),
+                    "to": ThemeTokens::hex(gradient.to),
+                    "angle_deg": gradient.angle_deg,
+                }),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&self.to_value()).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+impl serde::Serialize for Theme {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Theme {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Theme::from_value(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+
+/// `rgba(r, g, b, a)` as a CSS string, with the alpha trimmed to at most two
+/// decimals so the emitted value reads like the hand-written palette in
+/// `style.css` rather than `0.06666667`.
+pub fn rgba_css(c: Rgba) -> String {
+    let a = (c[3] as f32 / 255.0 * 1000.0).round() / 1000.0;
+    let alpha = format!("{a:.3}");
+    let alpha = alpha.trim_end_matches('0').trim_end_matches('.');
+    format!("rgba({}, {}, {}, {})", c[0], c[1], c[2], alpha)
+}
+
+/// Parse `#rgb`, `#rrggbb`, `#rrggbbaa` or `rgba(r, g, b, a)` into an Rgba.
+///
+/// The border fields are alpha-carrying, which is why every colour in a theme
+/// JSON accepts the `rgba()` form as well as a hex one.
+pub fn parse_color(s: &str) -> Result<Rgba, String> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix('#') {
+        if !rest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("`{s}` is not a hex colour"));
+        }
+        let wide = |i: usize, s: &str| -> Result<u8, String> {
+            let hex = &s[i * 2..i * 2 + 2];
+            u8::from_str_radix(hex, 16).map_err(|_| format!("`{s}` is not a hex colour"))
+        };
+        return match rest.len() {
+            3 => {
+                let one = |i: usize| -> Result<u8, String> {
+                    let c = rest.as_bytes()[i] as char;
+                    u8::from_str_radix(&format!("{c}{c}"), 16)
+                        .map_err(|_| format!("`{s}` is not a hex colour"))
+                };
+                Ok([one(0)?, one(1)?, one(2)?, 255])
+            }
+            6 => Ok([wide(0, rest)?, wide(1, rest)?, wide(2, rest)?, 255]),
+            8 => Ok([wide(0, rest)?, wide(1, rest)?, wide(2, rest)?, wide(3, rest)?]),
+            _ => Err(format!("`{s}` is not a hex colour")),
+        };
+    }
+    if let Some(rest) = t.strip_prefix("rgba(").and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<&str> = rest.split(',').map(|p| p.trim()).collect();
+        if parts.len() == 4 {
+            let n = |p: &str| p.parse::<f32>().map_err(|_| format!("`{s}` is not rgba()"));
+            let (r, g, b, a) = (n(parts[0])?, n(parts[1])?, n(parts[2])?, n(parts[3])?);
+            let a8 = if a <= 1.0 { (a * 255.0).round() as u8 } else { a as u8 };
+            return Ok([r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8, a8]);
+        }
+    }
+    Err(format!("`{s}` is not a colour"))
 }
 
 /// Shared layout geometry matching `src/web/static/style.css`.
@@ -813,5 +1452,204 @@ mod tests {
         assert!(matches!(blocks[1], MarkdownBlock::Bullet { ref text } if text == "Fixed root cause"));
         assert!(matches!(blocks[2], MarkdownBlock::CodeBlock { ref lang, ref lines } if lang == "rust" && lines == &["let x = 1;"]));
         assert!(matches!(blocks[3], MarkdownBlock::Paragraph { ref text } if text == "Done."));
+    }
+
+    /// WCAG relative-luminance contrast, for the floor tests below. Implemented
+    /// here rather than pulled from a crate so the assertion is auditable.
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+        fn lum(c: [u8; 3]) -> f64 {
+            let f = |v: u8| {
+                let c = v as f64 / 255.0;
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+        }
+        let (hi, lo) = {
+            let (a, b) = (lum(a), lum(b));
+            if a > b { (a, b) } else { (b, a) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn bg_pairs(t: &ThemeTokens) -> [(&'static str, Rgb); 8] {
+        [
+            ("bg_base", t.bg_base),
+            ("bg_sidebar", t.bg_sidebar),
+            ("bg_nav", t.bg_nav),
+            ("bg_card", t.bg_card),
+            ("bg_card_hover", t.bg_card_hover),
+            ("bg_input", t.bg_input),
+            ("bg_elevated", t.bg_elevated),
+            ("bg_inspector", t.bg_inspector),
+        ]
+    }
+
+    /// Every builtin theme must clear the same contrast floors, or shipping it
+    /// is shipping a theme nobody can read. These are the numbers the design
+    /// review measured by hand; here they are enforced, so a future palette
+    /// edit cannot drift a theme out of readable territory silently.
+    #[test]
+    fn every_builtin_theme_meets_its_contrast_floors() {
+        for (slug, _label, tokens) in BUILTIN_THEMES {
+            for (name, bg) in bg_pairs(&tokens) {
+                let ratio = |text: Rgb| contrast(text, bg);
+                assert!(
+                    ratio(tokens.text_primary) >= 4.5,
+                    "{slug}: text_primary on {name} is {:.2}:1",
+                    ratio(tokens.text_primary)
+                );
+                assert!(
+                    ratio(tokens.text_secondary) >= 4.5,
+                    "{slug}: text_secondary on {name} is {:.2}:1",
+                    ratio(tokens.text_secondary)
+                );
+                assert!(
+                    ratio(tokens.text_muted) >= 4.5,
+                    "{slug}: text_muted on {name} is {:.2}:1",
+                    ratio(tokens.text_muted)
+                );
+                assert!(
+                    ratio(tokens.text_dim) >= 3.0,
+                    "{slug}: text_dim on {name} is {:.2}:1",
+                    ratio(tokens.text_dim)
+                );
+            }
+            for accent in [
+                tokens.accent_blue,
+                tokens.accent_cyan,
+                tokens.accent_purple,
+                tokens.accent_green,
+                tokens.accent_amber,
+                tokens.accent_red,
+            ] {
+                assert!(
+                    contrast(accent, tokens.bg_base) >= 3.0,
+                    "{slug}: an accent is under 3.0:1 on bg_base"
+                );
+                assert!(
+                    contrast(tokens.text_dark, accent) >= 4.5,
+                    "{slug}: text_dark is under 4.5:1 on an accent fill"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_builtin_catalog_is_unique_labelled_and_resolvable() {
+        let mut seen = std::collections::HashSet::new();
+        for (slug, label, _) in BUILTIN_THEMES {
+            assert!(seen.insert(slug), "duplicate slug {slug}");
+            assert!(!label.trim().is_empty(), "{slug} has an empty label");
+            let resolved = Theme::by_name(slug);
+            assert_eq!(resolved.slug, slug, "round-trip through by_name");
+        }
+        assert_eq!(BUILTIN_THEMES.len(), 7);
+        // The aliases the old config accepted still hold.
+        assert_eq!(Theme::by_name("day").slug, "light");
+        assert_eq!(Theme::by_name("Midnight").slug, "dark");
+        assert_eq!(Theme::by_name("neon").slug, "dark");
+        assert_eq!(Theme::by_name("").slug, "dark");
+    }
+
+    #[test]
+    fn a_theme_json_round_trips() {
+        let json = r##"{
+            "label": "Roundtrip",
+            "bg_base": "#090a0e",
+            "bg_sidebar": "#0d0e13",
+            "bg_nav": "#0b0c11",
+            "bg_card": "#12131a",
+            "bg_card_hover": "#171923",
+            "bg_input": "#13141c",
+            "bg_elevated": "#191b25",
+            "bg_inspector": "#0d0e14",
+            "border_subtle": "rgba(255, 255, 255, 0.065)",
+            "border_card": "rgba(255, 255, 255, 0.095)",
+            "border_focus": "rgba(96, 165, 250, 0.45)",
+            "border_hover": "rgba(255, 255, 255, 0.16)",
+            "text_primary": "#eceef2",
+            "text_secondary": "#a1a6b4",
+            "text_muted": "#9aa0b0",
+            "text_dim": "#7c8290",
+            "text_dark": "#090a0e",
+            "accent_blue": "#3b82f6",
+            "accent_cyan": "#06b6d4",
+            "accent_purple": "#8b5cf6",
+            "accent_green": "#10b981",
+            "accent_amber": "#f59e0b",
+            "accent_red": "#ef4444",
+            "bg_base_gradient": { "from": "#090a0e", "to": "#1a1b26", "angle_deg": 180 }
+        }"##;
+        let back = Theme::from_json("roundtrip", json).expect("a valid theme parses");
+        assert_eq!(back.label, "Roundtrip");
+        assert_eq!(back.slug, "roundtrip");
+        assert_eq!(back.tokens.bg_base, [0x09, 0x0a, 0x0e]);
+        assert_eq!(back.gradients.len(), 1);
+        let json2 = back.to_json();
+        let again = Theme::from_json("roundtrip", &json2).expect("the written JSON parses");
+        assert_eq!(again, back);
+    }
+
+    #[test]
+    fn a_broken_theme_json_says_which_field() {
+        // Missing a field.
+        let err = Theme::from_json("t", r##"{"bg_base": "#000000"}"##).unwrap_err();
+        assert!(err.contains("missing field"), "{err}");
+        // Unknown key - a typo must not be silently ignored.
+        let full = String::from(
+            r##"{
+            "bg_base": "#090a0e", "bg_sidebar": "#0d0e13", "bg_nav": "#0b0c11",
+            "bg_card": "#12131a", "bg_card_hover": "#171923", "bg_input": "#13141c",
+            "bg_elevated": "#191b25", "bg_inspector": "#0d0e14",
+            "border_subtle": "rgba(255, 255, 255, 0.065)", "border_card": "rgba(255, 255, 255, 0.095)",
+            "border_focus": "rgba(96, 165, 250, 0.45)", "border_hover": "rgba(255, 255, 255, 0.16)",
+            "text_primary": "#eceef2", "text_secondary": "#a1a6b4", "text_muted": "#9aa0b0",
+            "text_dim": "#7c8290", "text_dark": "#090a0e",
+            "accent_blue": "#3b82f6", "accent_cyan": "#06b6d4", "accent_purple": "#8b5cf6",
+            "accent_green": "#10b981", "accent_amber": "#f59e0b", "accent_red": "#ef4444"
+        }"##,
+        );
+        let pos = full.rfind('}').expect("the test JSON has a closing brace");
+        let with_unknown = format!("{}, \"colr\": \"#ffffff\"}}", &full[..pos]);
+        let err = Theme::from_json("t", &with_unknown).unwrap_err();
+        assert!(err.contains("colr"), "{err}");
+        // A bad hex in a named field must name the field.
+        let bad = full.replacen("#3b82f6", "#zz82f6", 1);
+        let err = Theme::from_json("t", &bad).unwrap_err();
+        assert!(err.contains("accent_blue"), "{err}");
+        // A malformed rgba alpha.
+        let bad = full.replacen("0.065", "nope", 1);
+        let err = Theme::from_json("t", &bad).unwrap_err();
+        assert!(err.contains("border_subtle"), "{err}");
+    }
+
+    #[test]
+    fn css_variables_carry_gradient_paints_without_touching_colour_uses() {
+        let mut t = Theme::builtin("dark", "Midnight", ThemeTokens::DARK);
+        let vars: std::collections::HashMap<String, String> =
+            t.css_variables().into_iter().collect();
+        // A flat theme's twin is the same colour, so CSS written against the
+        // twin behaves exactly as it did against the flat variable.
+        assert_eq!(vars["--bg-base-paint"], "#090a0e");
+        t.gradients.insert(
+            "bg_base".to_string(),
+            ThemeGradient {
+                from: [0x09, 0x0a, 0x0e],
+                to: [0x1a, 0x1b, 0x26],
+                angle_deg: 180,
+            },
+        );
+        let vars: std::collections::HashMap<String, String> =
+            t.css_variables().into_iter().collect();
+        assert_eq!(
+            vars["--bg-base-paint"],
+            "linear-gradient(180deg, #090a0e, #1a1b26)"
+        );
+        // Borders are never repainted by a gradient.
+        assert!(vars["--border-subtle"].starts_with("rgba("));
     }
 }

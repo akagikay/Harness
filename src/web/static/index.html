@@ -899,23 +899,59 @@
                             <h4>Appearance</h4>
                         </div>
                         <p class="settings-page-intro">
-                            The web console and the native window read the same two palettes, so a choice
-                            made here applies to both surfaces.
+                            One palette drives both the web console and the native window. Pick a built-in,
+                            tune one of yours, or paste a theme as JSON &mdash; your themes are stored with the
+                            rest of the config and travel with it.
                         </p>
+
+                        <div class="settings-pref-card theme-catalog-card">
+                            <div class="settings-pref-meta">
+                                <span class="settings-pref-title">Themes</span>
+                                <span class="settings-pref-desc">Click to apply. Your own themes are marked &ldquo;Custom&rdquo; and can be edited, exported or deleted.</span>
+                            </div>
+                            <div class="theme-grid" id="theme-grid" role="radiogroup" aria-label="Application theme"></div>
+                            <p class="theme-editor-status" id="theme-grid-status" role="status"></p>
+                        </div>
 
                         <div class="settings-pref-card">
                             <div class="settings-pref-meta">
-                                <span class="settings-pref-title">Theme</span>
+                                <span class="settings-pref-title">Edit this theme</span>
                                 <span class="settings-pref-desc">
-                                    Dark is the default. Light is the sibling palette the dark theme always
-                                    implied. Accents are darker on light, not the same &mdash; the same blue on
-                                    white is half the contrast.
+                                    Every colour the interface paints with. Edits apply live as a preview; saving
+                                    stores them as your own copy, the built-in is never overwritten.
                                 </span>
                             </div>
-                            <select id="settings-theme" class="form-control" aria-label="Theme">
-                                <option value="dark">Dark</option>
-                                <option value="light">Light</option>
-                            </select>
+                            <div class="theme-editor" id="theme-editor">
+                                <div class="theme-editor-groups" id="theme-editor-groups"></div>
+                                <div class="theme-editor-foot">
+                                    <label class="theme-slug-field">Slug for your copy
+                                        <input type="text" id="theme-custom-slug" class="form-control" spellcheck="false" autocomplete="off" maxlength="32" placeholder="my-theme">
+                                    </label>
+                                    <div class="theme-editor-actions">
+                                        <button type="button" class="btn-secondary" id="btn-theme-reset" title="Discard unsaved edits to this copy">Reset edits</button>
+                                        <button type="button" class="btn-secondary danger-btn" id="btn-theme-delete" title="Delete your copy (built-ins cannot be deleted)">Delete copy</button>
+                                        <button type="button" class="btn-primary" id="btn-theme-save-custom">Save as my theme</button>
+                                    </div>
+                                    <p class="theme-editor-status" id="theme-editor-status" role="status"></p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-pref-card">
+                            <div class="settings-pref-meta">
+                                <span class="settings-pref-title">Theme JSON</span>
+                                <span class="settings-pref-desc">
+                                    Paste a theme here to import it (validated on the server, exact error and all),
+                                    or copy the current theme out to share it. Gradients go on the background fields
+                                    as <code>&quot;bg_base_gradient&quot;: {&quot;from&quot;: &hellip;, &quot;to&quot;: &hellip;, &quot;angle_deg&quot;: 180}</code>.
+                                </span>
+                            </div>
+                            <textarea id="theme-json" class="form-control theme-json-paste" rows="9" spellcheck="false" placeholder='{"label": "My Theme", "bg_base": "#090a0e", ...}'></textarea>
+                            <div class="theme-editor-actions">
+                                <button type="button" class="btn-secondary" id="btn-theme-export">Copy current theme JSON</button>
+                                <button type="button" class="btn-primary" id="btn-theme-import">Validate &amp; import</button>
+                            </div>
+                            <p class="theme-editor-status" id="theme-json-status" role="status"></p>
                         </div>
                     </section>
 

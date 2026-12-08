@@ -140,26 +140,55 @@ pub const APP_JS: &str = include_str!("static/app.js");
 #[cfg(test)]
 pub const WGPU_SOURCE: &str = include_str!("../wgpu_workspace.rs");
 
-/// Serve the shell with the operator's chosen theme already on `<html>`.
+/// Serve the shell with the active theme already painted.
 ///
 /// The CSP forbids inline script, so the page cannot read the theme before its
-/// stylesheet applies. Without this, a light-theme operator sees a dark flash
-/// on every page load - the browser paints the default palette, then
-/// `loadConfig()` answers from the server and flips it.
+/// stylesheet applies; without help it paints dark, then flips when
+/// `loadConfig()` answers - a flash every load. So the handler injects one
+/// `<style>` block with the resolved theme's custom properties, straight from
+/// the same `Theme` the native window reads. `style-src 'unsafe-inline'` is
+/// already in the UI CSP; `script-src` is untouched.
 ///
-/// `INDEX_HTML` stays the compile-time constant every existing test asserts
-/// against; only this handler's response carries the attribute.
+/// `INDEX_HTML` stays the compile-time constant; only this handler's response
+/// carries the injection. Values are machine-generated from validated theme
+/// JSON (hex colours), never raw user strings, so there is nothing to escape.
+/// The `data-theme` attribute is still set for the one theme the stylesheet
+/// knows how to select statically ("light"), which keeps the pre-paint and
+/// post-paint selectors agreeing.
 pub async fn get_index(State(state): State<AppState>) -> Html<String> {
-    let theme = {
+    let (theme_name, resolved) = {
         let cfg = state.config.read().await;
-        crate::config::normalize_theme(&cfg.theme)
+        let name = crate::config::normalize_theme(&cfg.theme, &cfg.custom_themes);
+        let resolved = cfg
+            .custom_themes
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| crate::ui_infra::Theme::by_name(&name));
+        (name, resolved)
     };
-    if theme == "dark" {
+    if theme_name == "dark" {
+        // The default install: the stylesheet's `:root` IS the dark palette, so
+        // there is nothing to inject - anything we add would be a second copy
+        // of the same values drifting out of sync.
         return Html(INDEX_HTML.to_string());
     }
-    // `data-theme` on `:root` is the whole mechanism; one attribute on the
-    // document element is enough for the CSS to pick the palette.
-    let injected = INDEX_HTML.replace("<html lang=\"en\">", &format!("<html lang=\"en\" data-theme=\"{theme}\">"));
+    let mut vars = String::new();
+    for (k, v) in resolved.css_variables() {
+        // Both the flat var and its `-paint` twin go in: the first in cascade
+        // order wins for the twin, and the stylesheet's copies come earlier in
+        // the document than this block.
+        vars.push_str(&format!("{k}:{v};"));
+    }
+    let css = format!(":root{{{vars}}}:root[data-theme=\"{theme_name}\"]{{{vars}}}");
+    let injected = INDEX_HTML.replace(
+        "</head>",
+        &format!("<style id=\"theme-ssr\">{css}</style>\n</head>"),
+    );
+    let injected = if theme_name == "light" {
+        injected.replace("<html lang=\"en\">", "<html lang=\"en\" data-theme=\"light\">")
+    } else {
+        injected
+    };
     Html(injected)
 }
 
@@ -2501,6 +2530,100 @@ fn session_cost_json(id: &str, rollup: &SessionCostRollup) -> serde_json::Value 
     serde_json::Value::Object(row)
 }
 
+/// The theme catalog the web picker renders: the seven builtins plus every
+/// operator-authored theme in the config, with the CSS custom properties each
+/// one paints precomputed.
+///
+/// The web does NOT own a copy of the palette. It cannot: the native window
+/// resolves the same theme from the same JSON, and a palette the browser had
+/// but the workspace did not would be two themes with one name.
+#[derive(serde::Serialize)]
+pub struct ThemeCatalogEntry {
+    pub slug: String,
+    pub label: String,
+    /// `builtin` or `custom`.
+    pub kind: &'static str,
+    /// `true` for the theme the operator's config names.
+    pub active: bool,
+    /// Custom properties, ready to `style.setProperty` onto `:root`.
+    pub css: std::collections::BTreeMap<String, String>,
+    /// The full theme as flat hex JSON (the same shape /api/themes/validate
+    /// accepts), so the editor can seed its fields straight from the catalog.
+    pub theme: serde_json::Value,
+}
+
+pub async fn list_themes(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let cfg = state.config.read().await;
+    let active = crate::config::normalize_theme(&cfg.theme, &cfg.custom_themes);
+    let mut out: Vec<ThemeCatalogEntry> = Vec::new();
+    let flat = |t: &crate::ui_infra::Theme| -> serde_json::Value {
+        serde_json::from_str(&t.to_json()).unwrap_or_else(|_| serde_json::json!({}))
+    };
+    for (slug, label, tokens) in crate::ui_infra::BUILTIN_THEMES {
+        let theme = crate::ui_infra::Theme::builtin(slug, label, tokens);
+        out.push(ThemeCatalogEntry {
+            slug: theme.slug.clone(),
+            label: theme.label.clone(),
+            kind: "builtin",
+            active: active == theme.slug,
+            css: theme.css_variables().into_iter().collect(),
+            theme: flat(&theme),
+        });
+    }
+    for (slug, theme) in cfg.custom_themes.iter() {
+        out.push(ThemeCatalogEntry {
+            slug: slug.clone(),
+            label: theme.label.clone(),
+            kind: "custom",
+            active: active == *slug,
+            css: theme.css_variables().into_iter().collect(),
+            theme: flat(theme),
+        });
+    }
+    Json(serde_json::json!({ "themes": out, "active": active }))
+}
+
+/// Validate a pasted theme WITHOUT storing it.
+///
+/// The web editor calls this on paste so the operator sees the exact reason a
+/// theme was refused before it is saved to the config. The same parser runs on
+/// the write path, so what this accepts is exactly what the config will accept:
+/// there is no second definition of "valid".
+#[derive(serde::Deserialize)]
+pub struct ValidateThemeRequest {
+    pub slug: String,
+    /// The pasted JSON, as text.
+    pub json: String,
+}
+
+pub async fn validate_theme(
+    State(state): State<AppState>,
+    Json(req): Json<ValidateThemeRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = &state; // validation is pure; state is here only for the extractor
+    let slug = req.slug.trim().to_ascii_lowercase();
+    if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') || slug.len() > 32 {
+        return Err(ApiError::from((
+            StatusCode::BAD_REQUEST,
+            "Theme slugs must be 1-32 characters of a-z, 0-9 or '-'.".to_string(),
+        )));
+    }
+    if crate::ui_infra::BUILTIN_THEMES.iter().any(|(s, _, _)| *s == slug) {
+        return Err(ApiError::from((
+            StatusCode::BAD_REQUEST,
+            format!("'{slug}' is a built-in theme name; pick a different slug."),
+        )));
+    }
+    match crate::ui_infra::Theme::from_json(&slug, &req.json) {
+        Ok(theme) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "theme": serde_json::from_str::<serde_json::Value>(&theme.to_json()).unwrap_or_else(|_| serde_json::json!({})),
+            "css": theme.css_variables().into_iter().collect::<std::collections::BTreeMap<String, String>>(),
+        }))),
+        Err(err) => Err(ApiError::from((StatusCode::BAD_REQUEST, err))),
+    }
+}
+
 pub async fn get_config(State(state): State<AppState>) -> Json<HarnessConfig> {
     let mut conf = state.config.read().await.clone();
     conf.memory.max_context_tokens = effective_max_context_tokens(
@@ -2715,7 +2838,10 @@ pub async fn update_config(
     // Normalised rather than trusted: an unknown theme name would otherwise be
     // persisted and then answered as a theme the frontend silently maps back to
     // dark, so an operator's typo would look like a UI bug instead of a bad value.
-    new_conf.theme = crate::config::normalize_theme(&new_conf.theme);
+    // The custom map is read from the INCOMING config, not the stored one, so a
+    // request that adds a theme and selects it in the same POST is legal - that
+    // is exactly what "paste a JSON, then apply it" does.
+    new_conf.theme = crate::config::normalize_theme(&new_conf.theme, &new_conf.custom_themes);
     new_conf.memory.max_tool_retries = new_conf.memory.max_tool_retries.min(10);
     // The rest of the numeric surface, round-17 critic P2: `max_iterations: 0`
     // is the shipped default and means "no step ceiling", but nothing stopped a

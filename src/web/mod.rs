@@ -166,6 +166,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/cost", get(handlers::get_cost))
         .route("/api/sessions/:id/cost", get(handlers::get_session_cost))
         .route("/api/config", get(handlers::get_config).post(handlers::update_config))
+        .route("/api/themes", get(handlers::list_themes))
+        .route("/api/themes/validate", post(handlers::validate_theme))
         .route("/api/db/optimize", post(handlers::db_optimize))
         .route("/api/update/check", get(handlers::check_update))
         .route("/api/update/status", get(handlers::update_status_handler))

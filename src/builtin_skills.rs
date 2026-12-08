@@ -272,6 +272,36 @@ Modify live Harness runtime config (providers, tools, permissions) persistently 
         privileged: true,
     },
     BuiltinSkill {
+        name: "theme-authoring",
+        description: "Create or adjust Harness themes: palettes, gradients and custom themes saved via the API.",
+        triggers: &[
+            "theme", "theme json", "color scheme", "palette", "catppuccin", "gruvbox",
+            "nord", "dark mode", "light mode", "accent color", "recolor",
+            "restyle", "visual identity", "custom theme",
+        ],
+        content: r##"# Theme Authoring
+Build a Harness theme an operator actually wants to look at all day, then save it through the API. A theme is one JSON object with 25 colors, optional gradients, and a slug; the server stores it in the config and every surface (web and native window) paints from it.
+
+## Workflow
+1. **Look first.** `GET /api/config` shows the active theme and the operator's `custom_themes`; `GET /api/themes` lists the built-ins with resolved CSS variables. Never invent a palette blind  -  start from the closest built-in (`GET /api/themes` returns it) and edit deltas.
+2. **Draft the JSON.** Required keys (hex strings, `#rrggbb`; borders accept `rgba(r, g, b, a)` with a 0-1 alpha): `bg_base, bg_sidebar, bg_nav, bg_card, bg_card_hover, bg_input, bg_elevated, bg_inspector`, `border_subtle`, `border_card`, `border_focus`, `border_hover`, `text_primary, text_secondary, text_muted, text_dim, text_dark`, `accent_blue, accent_cyan, accent_purple, accent_green, accent_amber, accent_red`, plus optional `label`. Optional gradients per background as `"bg_base_gradient": {"from": "#...", "to": "#...", "angle_deg": 180}` (180 = top-to-bottom). `text_dark` is the ink drawn ON accent fills.
+3. **Hold the floors.** Body text vs its background ≥ 4.5:1; secondary text ≥ 4.5:1; dim text ≥ 3:1; every accent vs `bg_base` ≥ 3:1; `text_dark` on every accent ≥ 4.5:1 (dark inks on light accents, light inks on dark accents). If a pair fails, darken or lighten the offender  -  never ship a palette you have not checked.
+4. **Validate, don't trust.** `POST /api/themes/validate` with `{"slug": "my-theme", "json": "<stringified theme>"}` answers `{"ok": true, ...}` or an error naming the exact field (`"accent_blue": ...`). Fix and re-validate until clean. Slugs are `a-z0-9-`, 1-32 chars, never a built-in name (`dark`, `light`, `sepia`, `indigo`, `solar`, `forest`, `contrast`).
+5. **Save.** Read `GET /api/config`, add your theme under `custom_themes` (keyed by slug), set `"theme": "<slug>"`, and `POST /api/config` with the whole object plus the token redaction rules (send `__harness_redacted__` for untouched secrets). If the server answers 409, the config moved under you  -  re-fetch, re-apply, POST again.
+6. **Verify.** `GET /api/config` must show your slug in `theme` and in `custom_themes`, and the UI (or a screenshot) must show it applied. Report what changed and how you checked it  -  "looks good" is not verification.
+
+## Rules
+- Change accents in families of meaning: red = destructive, amber = warning, green = success, blue = primary action. An all-one-hue accent set confuses the permission UI.
+- Do not paste a wallpaper-palette hex set wholesale: re-derive `text_*` against the actual `bg_card`/`bg_input`, since cards are lighter/darker than the base canvas.
+- Gradients belong on `bg_base` (the window) and large surfaces only; a gradient on `bg_input` or `bg_card` makes inputs unreadable.
+- Keep `border_*` alpha low (0.05-0.25). Borders are scaffolding, not decoration. `border_focus` can be stronger  -  it is the only focus signal keyboard users get.
+- A custom theme cannot delete or shadow a built-in; if the operator wants the built-in back, set `"theme": "dark"`.
+
+## Tools
+`bash` (`GET`/`POST /api/config`, `GET`/`POST /api/themes*`), `read_file`, `edit_file`."##,
+        privileged: false,
+    },
+    BuiltinSkill {
         name: "visual-delivery",
         description: "Deliver generated images inline via send_image and cite exact GitHub permalinks via github_link.",
         triggers: &[
@@ -531,6 +561,7 @@ mod tests {
             "benchmark-loop",
             "permissions-audit",
             "web-ui-perf",
+            "theme-authoring",
         ] {
             assert!(names.contains(&required), "missing built-in skill {required}");
         }

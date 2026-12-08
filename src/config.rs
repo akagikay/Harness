@@ -263,11 +263,28 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
-pub fn normalize_theme(val: &str) -> String {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "light" | "day" => "light".to_string(),
-        _ => default_theme(),
+/// Normalise a theme name against the themes that exist.
+///
+/// The builtin half answers `dark` for anything unknown, as it always has. The
+/// custom half is new: an operator-authored theme is a real theme, and a slug
+/// that is not in the map is the only kind of unknown left. Both halves are
+/// needed because a config that says `theme: "sepia"` used to be silently
+/// re-themed to dark, which is exactly the operator's-typo-looks-like-a-UI-bug
+/// failure the comment above the call site describes.
+pub fn normalize_theme(val: &str, custom_themes: &HashMap<String, crate::ui_infra::Theme>) -> String {
+    let lowered = val.trim().to_ascii_lowercase();
+    // A builtin answers its CANONICAL slug, so `day` is stored as `light` and a
+    // config never carries two names for one palette.
+    let builtin = crate::ui_infra::Theme::by_name(&lowered).slug().to_string();
+    if builtin != "dark" || lowered == "dark" {
+        return builtin;
     }
+    // An unknown builtin AND a known custom slug. Unknown-and-uncustom answers
+    // dark, so a typo still resolves to what every install is showing.
+    if custom_themes.contains_key(&lowered) {
+        return lowered;
+    }
+    default_theme()
 }
 
 pub fn normalize_send_mode(val: &str) -> String {
@@ -1334,6 +1351,12 @@ pub struct HarnessConfig {
     /// and never had.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Operator-authored themes, keyed by slug. Each is a full `Theme`, so a
+    /// custom theme carries gradients exactly as a builtin does - the picker
+    /// and both surfaces resolve through this one map rather than through a
+    /// second code path that only supports flat colours.
+    #[serde(default)]
+    pub custom_themes: HashMap<String, crate::ui_infra::Theme>,
     #[serde(default)]
     pub voice_activity_detection: bool,
     pub tinyfish_api_key: String,
@@ -1599,6 +1622,7 @@ impl Default for HarnessConfig {
             display_verbosity: default_display_verbosity(),
             send_mode: default_send_mode(),
         theme: default_theme(),
+            custom_themes: HashMap::new(),
             voice_activity_detection: false,
             tinyfish_api_key: std::env::var("TINYFISH_API_KEY")
                 .unwrap_or_else(|_| default_tinyfish_key.to_string()),

@@ -21,7 +21,7 @@ use winit::keyboard::NamedKey;
 use crate::engine::events::HarnessEvent;
 use crate::tray::{Painter, Rect, StyledTextDraw, TrayCommand};
 use crate::ui_infra::{
-    parse_markdown_blocks, FontKind, InspectorTab, LayoutSpec, MarkdownBlock, OverlayKind,
+    parse_markdown_blocks, FontKind, InspectorTab, LayoutSpec, MarkdownBlock, OverlayKind, Theme,
     ThemeTokens, PROVIDER_CATALOG, STARTER_PROMPTS,
 };
 
@@ -34,6 +34,37 @@ pub const WORKSPACE_HEIGHT: f32 = 800.0;
 // native window follows the same `theme` key the web console does. The dark
 // palette is the initial value and the answer to an unknown key.
 const L: LayoutSpec = LayoutSpec::WEB_PARITY;
+
+/// Band-fill a rectangle with a top-to-bottom gradient.
+///
+/// The Painter is an immediate-mode CPU rasteriser with flat fills; rather
+/// than special-case gradients inside it, the workspace paints N horizontal
+/// bands. Only the biggest surfaces bother (canvas, sidebar), and only when
+/// the theme actually asked for a gradient.
+fn paint_vertical_gradient(painter: &mut Painter, rect: crate::tray::Rect, gradient: &crate::ui_infra::ThemeGradient) {
+    const BANDS: usize = 48;
+    let lerp = |a: u8, b: u8, t: f32| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+    };
+    let band_h = rect.h / BANDS as f32;
+    for band in 0..BANDS {
+        let t = band as f32 / (BANDS - 1) as f32;
+        let color = [
+            lerp(gradient.from[0], gradient.to[0], t),
+            lerp(gradient.from[1], gradient.to[1], t),
+            lerp(gradient.from[2], gradient.to[2], t),
+        ];
+        painter.fill_rect_pub(
+            crate::tray::Rect {
+                x: rect.x,
+                y: rect.y + band as f32 * band_h,
+                w: rect.w,
+                h: band_h + 1.0,
+            },
+            color,
+        );
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerbosityMode {
@@ -371,7 +402,13 @@ pub enum WorkspaceUpdate {
         verbosity: String,
         permission_mode: String,
     send_mode: String,
-    theme: String,
+        /// The theme NAME, for the settings surface to show.
+        theme: String,
+        /// The theme RESOLVED, builtin or custom, with its gradients. The name
+        /// alone is not enough any more: a pasted theme has no name the builtin
+        /// catalog knows, and resolving it on the window would mean the window
+        /// reading the config twice with two different rules.
+        theme_palette: Theme,
         sandbox_root: String,
         providers: Vec<ConnectedProviderInfo>,
     },
@@ -1168,9 +1205,28 @@ async fn fetch_config_and_goal(
             // here: an unknown theme name must resolve to dark, the same answer
             // `ThemeTokens::by_name` gives, so both surfaces agree on what a
             // bad value means.
+            let custom_themes_seen: std::collections::HashMap<String, Theme> = cfg
+                .get("custom_themes")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| {
+                            serde_json::from_value::<Theme>(v.clone()).ok().map(|t| (k.clone(), t))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let theme = crate::config::normalize_theme(
                 cfg.get("theme").and_then(|v| v.as_str()).unwrap_or("dark"),
+                // A custom theme lives in the same config JSON the native worker
+                // already reads; without this half a pasted theme would resolve
+                // to dark on the window while the web console showed it.
+                &custom_themes_seen,
             );
+            let theme_palette = custom_themes_seen
+                .get(&theme)
+                .cloned()
+                .unwrap_or_else(|| Theme::by_name(&theme));
             let sandbox_root = cfg
                 .get("sandbox_root")
                 .and_then(|v| v.as_str())
@@ -1202,6 +1258,7 @@ async fn fetch_config_and_goal(
                 permission_mode,
             send_mode,
                 theme,
+                theme_palette,
                 sandbox_root,
                 providers,
             });
@@ -1441,7 +1498,10 @@ pub struct WorkspaceApp {
     /// The live palette. `ThemeTokens` is a struct of named colours, so a second
     /// theme is a second constant rather than a second codebase - and this
     /// field is what makes it the operator's choice rather than the build's.
-    pub theme: ThemeTokens,
+    pub theme: Theme,
+    /// The slug of `theme`, kept beside it so the settings surface can show
+    /// which palette is live without reverse-engineering the palette.
+    pub theme_name: String,
     pub sandbox_label: String,
     pub ctx_tokens: usize,
     pub max_ctx_tokens: usize,
@@ -1552,7 +1612,8 @@ impl WorkspaceApp {
             pending_delete_session: None,
             rename_draft: String::new(),
             rename_caret: 0,
-        theme: ThemeTokens::DARK,
+        theme: Theme::builtin("dark", "Midnight", ThemeTokens::DARK),
+            theme_name: "dark".to_string(),
             sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
             max_ctx_tokens: 128_000,
@@ -1668,6 +1729,7 @@ impl WorkspaceApp {
                     permission_mode,
             send_mode,
                     theme,
+                    theme_palette,
                     sandbox_root,
                     providers,
                 } => {
@@ -1688,8 +1750,11 @@ impl WorkspaceApp {
                             self.send_mode = send_mode;
                         }
                         if !theme.is_empty() {
-                            // `by_name` is the one place a name becomes a palette.
-                            self.theme = ThemeTokens::by_name(&theme);
+                            // The palette arrives resolved, gradients included,
+                            // so the window shows a pasted theme rather than
+                            // silently falling back to dark on it.
+                            self.theme = theme_palette.clone();
+                            self.theme_name = theme;
                         }
                     if !sandbox_root.is_empty() {
                         self.sandbox_label = std::path::Path::new(&sandbox_root)
@@ -3275,7 +3340,13 @@ WsHit::RenameSave => {
         let h = (painter.height() as f32 / painter.scale()).max(200.0);
         self.size = (w, h);
         self.hits.clear();
-        painter.clear_rgb(self.theme.bg_base);
+        if let Some(gradient) = self.theme.gradients.get("bg_base") {
+            // Band it over the whole window: this is the largest surface, and
+            // it is where a gradient actually reads as depth.
+            paint_vertical_gradient(painter, crate::tray::Rect { x: 0.0, y: 0.0, w, h }, gradient);
+        } else {
+            painter.clear_rgb(self.theme.bg_base);
+        }
 
         let mut texts: Vec<StyledTextDraw> = Vec::with_capacity(96);
         let hovered = self.hover.clone();
@@ -3393,7 +3464,11 @@ WsHit::RenameSave => {
             w: L.sidebar_w,
             h,
         };
-        painter.fill_rect_pub(sb_rect, self.theme.bg_sidebar);
+        if let Some(gradient) = self.theme.gradients.get("bg_sidebar") {
+            paint_vertical_gradient(painter, sb_rect, gradient);
+        } else {
+            painter.fill_rect_pub(sb_rect, self.theme.bg_sidebar);
+        }
         painter.fill_rect_pub(
             Rect {
                 x: L.sidebar_w - 1.0,
@@ -5152,7 +5227,11 @@ WsHit::RenameSave => {
         area: Rect,
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) {
-        painter.fill_rect_pub(area, self.theme.bg_inspector);
+        if let Some(gradient) = self.theme.gradients.get("bg_inspector") {
+            paint_vertical_gradient(painter, area, gradient);
+        } else {
+            painter.fill_rect_pub(area, self.theme.bg_inspector);
+        }
         painter.fill_rect_pub(Rect { x: area.x, y: area.y, w: 1.0, h: area.h }, [0x1d, 0x20, 0x2a]);
 
         // Header Tabs: Swarm | Files | Tools + Close
@@ -7751,7 +7830,7 @@ mod tests {
     #[test]
     fn the_native_window_paints_the_theme_the_config_names() {
         let mut app = sample_app();
-        app.theme = ThemeTokens::LIGHT;
+        app.theme = Theme::builtin("light", "Daylight", ThemeTokens::LIGHT);
         let mut painter = Painter::new(1280, 800, 1.0);
         app.paint(&mut painter);
 
@@ -7787,7 +7866,7 @@ mod tests {
     #[test]
     fn a_theme_name_from_the_config_becomes_the_paint_palette() {
         let mut app = sample_app();
-        app.theme = ThemeTokens::by_name("light");
+        app.theme = Theme::by_name("light");
         let mut painter = Painter::new(900, 600, 1.0);
         app.paint(&mut painter);
         assert!(painter.count_rgb(ThemeTokens::LIGHT.bg_base) > 0);
@@ -7795,10 +7874,52 @@ mod tests {
 
         // And an unknown name answers dark, exactly as `by_name` promises.
         let mut app = sample_app();
-        app.theme = ThemeTokens::by_name("neon");
+        app.theme = Theme::by_name("neon");
         let mut painter = Painter::new(900, 600, 1.0);
         app.paint(&mut painter);
         assert!(painter.count_rgb(ThemeTokens::DARK.bg_base) > 0);
+    }
+
+    /// A theme that carries a `bg_base` gradient paints bands, not the flat
+    /// base colour: the top rows read as the start colour and the bottom rows
+    /// as the end colour. Anything else would mean the gradient is silently
+    /// dropped -- the flat colour would look identical to a theme that never
+    /// asked for a gradient.
+    #[test]
+    fn a_gradient_theme_paints_a_gradient_not_a_flat_base() {
+        let mut app = sample_app();
+        let mut theme = Theme::builtin("tester", "Tester", ThemeTokens::DARK);
+        theme.gradients.insert(
+            "bg_base".to_string(),
+            crate::ui_infra::ThemeGradient {
+                from: [0x00, 0x00, 0x00],
+                to: [0xff, 0x00, 0x00],
+                angle_deg: 180,
+            },
+        );
+        app.theme = theme;
+
+        let mut painter = Painter::new(320, 480, 1.0);
+        app.paint(&mut painter);
+
+        let px = painter.pixels();
+        let width = 320usize;
+        // Sample right of the sidebar (264px), which paints flat, so the
+        // gradient columns are what we measure.
+        let row_mean_red = |y: usize| -> u8 {
+            let mut sum = 0u32;
+            for x in 270..width {
+                sum += px[(y * width + x) * 4] as u32;
+            }
+            (sum / (width - 270) as u32) as u8
+        };
+        let top = row_mean_red(4);
+        let bottom = row_mean_red(480 - 5);
+        assert!(
+            (bottom as i32 - top as i32) > 80,
+            "the bottom of the canvas must be much redder than the top: top={top} bottom={bottom}"
+        );
+        assert_eq!(painter.count_rgb([0x09, 0x0a, 0x0e]), 0, "the flat base must be gone");
     }
     /// A click on the fork glyph must fork THAT row's conversation.
     ///
