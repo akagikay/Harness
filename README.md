@@ -15,6 +15,7 @@ Three release executables are built from this crate:
 ## Features
 
 - **Multi-Provider Model Management**: Simultaneous credentials across OpenAI-compatible, NVIDIA NIM, OpenRouter, DeepSeek, Anthropic, and Ollama providers with provider-grouped search, context-window filtering, modality badges, and cascading thinking-effort selection.
+- **Themes**: Seven built-in palettes (Midnight, Amber Sepia, Midnight Indigo, Quiet Forest, Solarized Daylight, High Contrast, Daylight), a full editor for every colour the UI paints (backgrounds, borders with alpha, text, accents, per-surface gradient backgrounds), and theme JSON import/export (`Settings > Appearance`). Custom themes persist in the config and apply to the web console, the native window, and the pre-paint frame. A `theme-authoring` skill lets the agent build one for you.
 - **Orchestrator & Multi-Profile Subagents**: Dedicated Orchestrator mode with customizable subagent profiles (e.g. Research, Coding, Reviewer) and per-profile model, thinking level, and execution-server routing (`local`, `auto`, or specific server node).
 - **Projects & Knowledge-Only Conversations**: Nested project workspaces (with per-project default settings and an in-browser directory browser) separated from standalone knowledge-work conversations (where file/shell execution tools are disabled).
 - **Client / Server Split**: Start a conversation on one execution server and spawn subagents across remote execution servers with SSE streaming, live steer/cancel, and permission forwarding.

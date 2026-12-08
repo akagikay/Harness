@@ -6,7 +6,14 @@ Last updated: 2026-11-28 (round 5 findings applied + round 4 consolidated)
 
 ---
 
-## Current state
+## Current state (2026-12-08)
+
+- **Version**: `1.6.0` in source (this file's older entries describe earlier rounds; the running log starts at "Round 1" below and has not been fully backfilled).
+- **Tests**: 585 lib + 182 integration + 12 MCP, all green.
+- **Recent waves**: fork/rename/delete sidebar actions (waves 55-57) and the themes overhaul (wave 58) - five new built-in palettes, a per-part theme editor with gradients and JSON import/export, an agent-facing `theme-authoring` skill, and an `/api/themes` catalog endpoint shared by web and native. Details in git history (`git log --oneline`), not backfilled here.
+- **Release**: v1.6.0 ships waves 55-58.
+
+## State as of the last full pass (historical, 2026-11-28)
 
 - **Version**: `1.1.5` (v1.1.5 in progress: the six open items + 2 field-reported bugs)
 - **Tests**: 226 unit + 78 integration, all green
