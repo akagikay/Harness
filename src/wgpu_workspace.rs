@@ -1620,6 +1620,13 @@ impl WorkspaceApp {
         }
         if bytes >= KIB {
             let k = (bytes as f64 / KIB as f64 * 10.0).round() / 10.0;
+            // The carry, caught by an 18-input audit and reproduced here:
+            // bytes in [1_048_525, 1_048_575] round k to exactly 1024.0, which
+            // printed "1024 KiB" instead of "1 MiB". A unit that reads 1024 of
+            // itself is a unit that lies about its own tier.
+            if k >= KIB as f64 {
+                return format!("{} MiB", 1);
+            }
             return if k.fract() == 0.0 { format!("{} KiB", k as u64) } else { format!("{k:.1} KiB") };
         }
         format!("{bytes} B")
@@ -6533,7 +6540,13 @@ WsHit::RenameSave => {
                             None,
                         );
                         if *toks > 0 {
-                            let fill = (bar_w * frac).max(3.0);
+                            // 3px floor AND a hard ceiling: an 18-input audit found that a malformed
+                            // server response (a missing estimated_tokens) makes the
+                            // scale 0, and `120 * toks` then produced a bar wider
+                            // than the modal. The web guards total > 0 for the same
+                            // reason; both surfaces now fail closed to a full bar
+                            // rather than a runaway one.
+                            let fill = (bar_w * frac).clamp(3.0, bar_w);
                             painter.fill_round_rect_rgba_pub(
                                 Rect { x: bar_x, y: row.y + 6.0, w: fill, h: 12.0 },
                                 6.0,
@@ -8574,6 +8587,15 @@ mod tests {
         assert_eq!(WorkspaceApp::format_bytes(98_304), "96 KiB");
         assert_eq!(WorkspaceApp::format_bytes(1_048_576), "1 MiB");
         assert_eq!(WorkspaceApp::format_bytes(5_242_880), "5 MiB");
+        // The carry: 1 MiB minus one byte rounded up to 1024.0 KiB, which used
+        // to print "1024 KiB". An 18-input audit ran these exact boundaries.
+        assert_eq!(WorkspaceApp::format_bytes(1024 * 1024 - 1), "1 MiB");
+        assert_eq!(WorkspaceApp::format_bytes(1_048_525), "1 MiB");
+        assert_eq!(WorkspaceApp::format_bytes(1_048_576), "1 MiB");
+        assert_eq!(WorkspaceApp::format_bytes(999_999), "976.6 KiB");
+        // The k branch truncates where the M branch rounds, so 1_048_000 stays
+        // "1023.4 KiB" rather than becoming 1 MiB early.
+        assert_eq!(WorkspaceApp::format_bytes(1_048_000), "1023.4 KiB");
     }
 
     /// A click on a model picker row must select THE ROW THAT WAS CLICKED, even after
