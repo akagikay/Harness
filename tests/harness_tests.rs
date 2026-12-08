@@ -3348,8 +3348,7 @@ fn test_google_search_model_prompt_wraps_system_prompt_as_user_instruction() {
 #[test]
 fn test_google_search_model_captcha_detection_and_capabilities() {
     use deepseek_harness_rs::models::capabilities::{
-        effective_max_context_tokens, infer_model_context_window, infer_model_reasoning_spec,
-        ReasoningSupport,
+        infer_model_reasoning_spec, ReasoningSupport,
     };
     use deepseek_harness_rs::models::google_search_client::detect_google_captcha_or_block;
 
@@ -9376,7 +9375,9 @@ async fn test_password_reset_revokes_live_sessions() {
     let mut state = AppState::new(HarnessConfig::default());
     let db = deepseek_harness_rs::db::HarnessDb::open_in_memory().unwrap();
     let hash = deepseek_harness_rs::accounts::hash_password("bootstrap-pass-1").unwrap();
-    let admin = db
+    // Created for its side effect only: the row must exist so the reset below has
+// an admin account to revoke, and this test never reads the handle back.
+let _admin = db
         .create_account("admin", &hash, deepseek_harness_rs::accounts::AccountRole::Admin)
         .unwrap();
     // The victim signs in and gets a working session.
@@ -15987,7 +15988,9 @@ async fn test_the_goal_route_is_gated_at_manage_settings_on_a_write() {
     )
     .await;
     assert_eq!(status, 403, "a viewer must not redirect the agent: {refused:?}");
-    let (status, got) = get_json(&base, "/api/goal", Some(&viewer_token)).await;
+    // The write was refused above, so this read's status is not the assertion -
+    // the stored body is. `_status` keeps the refusal above honest on its own.
+    let (_status, got) = get_json(&base, "/api/goal", Some(&viewer_token)).await;
     assert_eq!(got["goal"], "the admin's objective", "the refused write stored nothing");
 
     let _ = post_json(
