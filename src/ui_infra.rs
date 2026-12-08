@@ -1102,6 +1102,10 @@ pub enum OverlayKind {
     /// Confirming a deletion. Deletion is unrecoverable in this codebase, so
     /// every exit that is not the confirm button must cancel.
     ConfirmDeleteSession,
+    /// Choosing a theme. The web console has a full per-part editor; the native
+    /// window lists the shipped palettes and applies one, which is the part of
+    /// the choice that changes how the window looks.
+    ThemePicker,
 }
 
 /// Typography role used by cross-surface renderers.

@@ -133,6 +133,9 @@ pub enum WsHit {
     RenameSave,
     /// Dismiss the rename dialog without saving.
     RenameCancel,
+    /// Apply the theme at this index of the shipped catalog.
+    /// (src/ui_infra.rs `BUILTIN_THEMES`).
+    PickTheme(usize),
     // Rename and delete deliberately NOT declared here yet. A hit variant with
     // no handler is a control that looks clickable and does nothing, which is the
     // bug class this session keeps finding; they land with their own waves.
@@ -1502,6 +1505,9 @@ pub struct WorkspaceApp {
     /// The slug of `theme`, kept beside it so the settings surface can show
     /// which palette is live without reverse-engineering the palette.
     pub theme_name: String,
+    /// The highlighted row of the theme picker, for the keyboard half of a
+    /// control that is also clickable (the model picker's pattern).
+    pub theme_picker_idx: usize,
     /// The tool the model is currently writing, while a tool call streams in
     /// but cannot run yet. Web parity for the progress row; drawn as a status
     /// line beside the composer and cleared when the call is complete.
@@ -1617,6 +1623,7 @@ impl WorkspaceApp {
             rename_draft: String::new(),
             rename_caret: 0,
         theme: Theme::builtin("dark", "Midnight", ThemeTokens::DARK),
+            theme_picker_idx: 0,
             writing_tool: None,
             theme_name: "dark".to_string(),
             sandbox_label: "Workspace".to_string(),
@@ -2624,6 +2631,31 @@ impl WorkspaceApp {
                     // otherwise swallow them: an overlay's keys must be matched before
                     // the generic text-insertion arm, or the picker is dead on the
                     // keyboard while looking wired up.
+                    // The theme picker's keys: arrows move the highlight, Enter applies.
+                    // Inside the OVERLAY block, ahead of its catch-all `return`,
+                    // for the same reason the model picker's are: a key that
+                    // falls through reaches the composer behind the modal.
+                    Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::ThemePicker => {
+                    let n = crate::ui_infra::BUILTIN_THEMES.len();
+                    if n > 0 {
+                    self.theme_picker_idx = self.theme_picker_idx.saturating_sub(1);
+                    self.dirty = true;
+                    }
+                    return;
+                    }
+                    Some(NamedKey::ArrowDown) if self.overlay == OverlayKind::ThemePicker => {
+                    let n = crate::ui_infra::BUILTIN_THEMES.len();
+                    if n > 0 {
+                    self.theme_picker_idx = (self.theme_picker_idx + 1).min(n - 1);
+                    self.dirty = true;
+                    }
+                    return;
+                    }
+                    Some(NamedKey::Enter) if self.overlay == OverlayKind::ThemePicker => {
+                    let idx = self.theme_picker_idx;
+                    self.apply_theme_at(idx);
+                    return;
+                    }
                     Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::ModelPicker => {
                     let n = self.flat_models().len();
                     if n > 0 {
@@ -3110,6 +3142,7 @@ impl WorkspaceApp {
                 }
             }
             WsHit::SetVerbosity(mode) => self.set_verbosity(mode, true),
+            WsHit::PickTheme(idx) => self.apply_theme_at(idx),
             WsHit::CycleVerbosity => {
                 let next = self.verbosity.next();
                 self.set_verbosity(next, true);
@@ -3350,6 +3383,32 @@ WsHit::RenameSave => {
         }
         self.dirty = true;
         true
+    }
+
+    /// Apply the shipped theme at this index of the catalog, locally and persisted.
+    ///
+    /// The local write means the window repaints this frame rather than waiting
+    /// for the config round trip; the `SaveConfigField` is what makes it stick
+    /// for the next launch - and, because the server resolves the slug it is
+    /// also the path that honours a CUSTOM theme the operator pasted into the
+    /// config: a custom slug is not in this list, and resolving belongs to the
+    /// server (see `normalize_theme`).
+    pub fn apply_theme_at(&mut self, idx: usize) {
+        let Some((slug, label, tokens)) = crate::ui_infra::BUILTIN_THEMES
+            .get(idx)
+            .map(|(slug, label, tokens)| (*slug, *label, *tokens))
+        else {
+            return;
+        };
+        self.theme = Theme::builtin(slug, label, tokens);
+        self.theme_name = slug.to_string();
+        self.overlay = OverlayKind::None;
+        self.focus = WsFocus::Composer;
+        self.dirty = true;
+        self.send_cmd(WorkspaceCmd::SaveConfigField {
+            key: "theme",
+            value: serde_json::json!(slug),
+        });
     }
 
     /// Paint the Web-parity WGPU workspace frame into `painter` cleanly.
@@ -5675,6 +5734,72 @@ WsHit::RenameSave => {
                 });
                 self.hits.push((cmp_r, WsHit::CompactContext));
 
+                // Appearance: the theme picker. Its own overlay, like Providers,
+                // because a palette list with swatches does not fit the space
+                // left in this card after verbosity and the two action rows.
+                let app_r = Rect { x: mr.x + 18.0, y: mr.y + 130.0, w: mw - 36.0, h: 32.0 };
+                painter.fill_round_rect_rgba_pub(
+                    app_r,
+                    8.0,
+                    ThemeTokens::rgba(
+                        if is_hovered(&WsHit::OpenOverlay(OverlayKind::ThemePicker)) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                        255,
+                    ),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(app_r, 8.0, self.theme.border_card, None);
+                // A live swatch of what is chosen right now, so the row is not
+                // just a door: it shows the palette this window is wearing.
+                let sw = 14.0;
+                for (i, chip) in [
+                    self.theme.bg_base,
+                    self.theme.bg_card,
+                    self.theme.accent_amber,
+                    self.theme.accent_blue,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    painter.fill_rect_pub(
+                        Rect { x: app_r.x + 10.0 + i as f32 * (sw + 4.0), y: app_r.y + (app_r.h - sw) * 0.5, w: sw, h: sw },
+                        chip,
+                    );
+                }
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: app_r.x + 74.0, y: app_r.y + 6.0, w: app_r.w - 90.0, h: 20.0 },
+                    text: "Appearance  ·  Theme".into(),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                                let active_label = crate::ui_infra::BUILTIN_THEMES
+                    .iter()
+                    .find(|(slug, _, _)| *slug == self.theme_name)
+                    .map(|(_, label, _)| *label)
+                    .unwrap_or("Custom theme");
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: app_r.x + 74.0, y: app_r.y + 20.0, w: app_r.w - 90.0, h: 12.0 },
+                    text: format!("using {active_label}"),
+                    rgb: self.theme.text_dim,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 10.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((app_r, WsHit::OpenOverlay(OverlayKind::ThemePicker)));
+
                 let total_shapes = self.last_shape_hits + self.last_shape_misses;
                 let shape_pct = if total_shapes > 0 {
                     (self.last_shape_hits as f64 / total_shapes as f64) * 100.0
@@ -5705,6 +5830,131 @@ WsHit::RenameSave => {
                     });
                     iy += 26.0;
                 }
+            }
+            OverlayKind::ThemePicker => {
+                // The shipped palettes. The web console adds a per-part editor
+                // and JSON import for CUSTOM themes; this window lists the ones
+                // that ship, applies on click, and persists through the config -
+                // which is also where a custom theme the operator pasted on the
+                // web would be honoured, because the picker writes the slug and
+                // the server resolves the palette.
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + 12.0, w: mw - 60.0, h: 22.0 },
+                    text: "Appearance".into(),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 18.0, y: mr.y + 44.0, w: mw - 64.0, h: 18.0 },
+                    text: "Pick a palette. It applies to this window and is saved to the config.".into(),
+                    rgb: self.theme.text_muted,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                let row_h = 40.0;
+                let list_top = mr.y + 70.0;
+                let list_bottom = mr.y + mh - 14.0;
+                let max_rows = ((list_bottom - list_top) / row_h).floor().max(1.0) as usize;
+                let n = crate::ui_infra::BUILTIN_THEMES.len().min(max_rows);
+                for i in 0..n {
+                    let (slug, label, tokens) = crate::ui_infra::BUILTIN_THEMES[i];
+                    let row = Rect { x: mr.x + 14.0, y: list_top + i as f32 * row_h, w: mw - 28.0, h: row_h - 4.0 };
+                    let active = self.theme_name == slug;
+                    let highlighted = self.theme_picker_idx == i;
+                    let hovered = is_hovered(&WsHit::PickTheme(i));
+                    if active || highlighted || hovered {
+                        painter.fill_round_rect_rgba_pub(
+                            row,
+                            8.0,
+                            ThemeTokens::rgba(
+                                if active { self.theme.bg_elevated } else { self.theme.bg_card_hover },
+                                255,
+                            ),
+                            None,
+                        );
+                    }
+                    if active {
+                        painter.stroke_round_rect_rgba_pub(row, 8.0, self.theme.border_focus, None);
+                    }
+                    // Swatch chips: two surfaces and three inks read the palette
+                    // without needing a preview renderer.
+                    let chip = 13.0;
+                    for (j, color) in [
+                        tokens.bg_base,
+                        tokens.bg_card,
+                        tokens.accent_amber,
+                        tokens.accent_blue,
+                        tokens.text_primary,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        painter.fill_rect_pub(
+                            Rect { x: row.x + 10.0 + j as f32 * (chip + 3.0), y: row.y + (row.h - chip) * 0.5, w: chip, h: chip },
+                            color,
+                        );
+                    }
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: row.x + 96.0, y: row.y + 5.0, w: row.w - 130.0, h: 14.0 },
+                        text: label.into(),
+                        rgb: if active { self.theme.text_primary } else { self.theme.text_secondary },
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 12.0,
+                        bold: active,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: row.x + 96.0, y: row.y + 18.0, w: row.w - 130.0, h: 13.0 },
+                        text: if active { "active  ·  click to re-apply".into() } else { "click to apply".into() },
+                        rgb: if active { self.theme.accent_green } else { self.theme.text_dim },
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 10.5,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    self.hits.push((row, WsHit::PickTheme(i)));
+                }
+                // Keyboard hint: the arrows and Enter are the same control.
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 16.0, y: mr.y + mh - 16.0, w: mw - 60.0, h: 14.0 },
+                    text: "↑ ↓ to choose · Enter to apply · Esc to close".into(),
+                    rgb: self.theme.text_dim,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 10.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
             }
             OverlayKind::Providers => {
                 // Image-2 flat searchable Providers list with Custom OpenAI Compatible on top
@@ -6682,7 +6932,64 @@ pub fn run_wgpu_harness(dir: &std::path::Path) -> i32 {
         return 1;
     }
 
-    println!("[wgpu-harness] wrote {}, {}, {}, {}", p0.display(), p1.display(), p2.display(), p3.display());
+    // 5. Settings, so the Appearance row is visible next to verbosity and the
+    //    action buttons.
+    app.overlay = OverlayKind::Settings;
+    app.paint(&mut painter);
+    let p4 = dir.join("05-settings.png");
+    if let Err(e) = crate::tray_harness::write_png(&p4, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p4.display());
+        return 1;
+    }
+
+    // 6-8. The theme picker, and what a click does to the frame.
+    app.overlay = OverlayKind::ThemePicker;
+    app.theme_picker_idx = 0;
+    app.paint(&mut painter);
+    let p5 = dir.join("06-theme-picker-dark.png");
+    if let Err(e) = crate::tray_harness::write_png(&p5, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p5.display());
+        return 1;
+    }
+
+    // Apply a theme the way a click does, then repaint without the overlay:
+    // that frame is the proof the picker path changes the palette (and, since
+    // the command queue is never drained here, it also proves the local write
+    // is what paints - the persistence arm is unit-tested).
+    let before_count = app.pending_cmds.len();
+    app.apply_theme_at(1);
+    let queued = app.pending_cmds.len() - before_count;
+    app.overlay = OverlayKind::None;
+    app.paint(&mut painter);
+    let p6 = dir.join("07-theme-applied-sepia.png");
+    if let Err(e) = crate::tray_harness::write_png(&p6, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p6.display());
+        return 1;
+    }
+    app.apply_theme_at(6);
+    app.overlay = OverlayKind::ThemePicker;
+    app.paint(&mut painter);
+    let p7 = dir.join("08-theme-picker-light.png");
+    if let Err(e) = crate::tray_harness::write_png(&p7, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p7.display());
+        return 1;
+    }
+
+    // And the same applied theme with the overlay CLOSED, which is the clean
+    // pixel proof: no scrim over the surface, the base colour is the theme's.
+    app.overlay = OverlayKind::None;
+    app.paint(&mut painter);
+    let p8 = dir.join("09-theme-applied-light.png");
+    if let Err(e) = crate::tray_harness::write_png(&p8, painter.width(), painter.height(), painter.pixels()) {
+        eprintln!("[wgpu-harness] failed writing {}: {e}", p8.display());
+        return 1;
+    }
+
+    println!(
+        "[wgpu-harness] wrote {}, {}, {}, {}, {}, {}, {}, {}, {}",
+        p0.display(), p1.display(), p2.display(), p3.display(), p4.display(), p5.display(), p6.display(), p7.display(), p8.display()
+    );
+    println!("[wgpu-harness] theme picker queued {queued} config write(s)");
     0
 }
 
@@ -7958,6 +8265,99 @@ mod tests {
             "the bottom of the canvas must be much redder than the top: top={top} bottom={bottom}"
         );
         assert_eq!(painter.count_rgb([0x09, 0x0a, 0x0e]), 0, "the flat base must be gone");
+    }
+
+    /// The theme picker: a click applies AND persists, and the keyboard is the
+    /// same control. This is the native half of Appearance parity.
+    #[test]
+    fn the_theme_picker_applies_and_persists_the_clicked_theme() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::ThemePicker;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+
+        // Every shipped theme is a clickable row, and the rows for the ones
+        // beyond the first are distinct hit regions.
+        let rows: Vec<usize> = app
+            .hits
+            .iter()
+            .filter_map(|(_, h)| match h {
+                WsHit::PickTheme(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows.len(),
+            crate::ui_infra::BUILTIN_THEMES.len(),
+            "every shipped theme must have its own hit region"
+        );
+
+        // Click the second row (sepia).
+        let sepia_r = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::PickTheme(1)))
+            .map(|(r, _)| *r)
+            .expect("the second theme row");
+        assert!(app.handle_click(sepia_r.x + sepia_r.w * 0.5, sepia_r.y + sepia_r.h * 0.5));
+
+        assert_eq!(app.overlay, OverlayKind::None, "picking closes the picker");
+        assert_eq!(app.theme_name, "sepia");
+        // The palette is actually applied, not just named.
+        assert!(app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::SaveConfigField { key, value }
+                if *key == "theme" && value.as_str() == Some("sepia")
+        )), "the click must persist the theme slug through the config");
+
+        let mut painter = Painter::new(900, 700, 1.0);
+        app.paint(&mut painter);
+        assert!(
+            painter.count_rgb(crate::ui_infra::ThemeTokens::SEPIA.bg_base) > 0,
+            "the window must paint the picked theme's base colour"
+        );
+    }
+
+    /// The keyboard half: arrows move the highlight and Enter applies the
+    /// highlighted row, without touching the composer behind the overlay.
+    #[test]
+    fn the_theme_picker_takes_arrow_keys_and_enter() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::ThemePicker;
+        app.theme_picker_idx = 0;
+        app.composer = "typed behind the picker".into();
+
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.theme_picker_idx, 1, "ArrowDown moves the highlight");
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.theme_picker_idx, 2);
+        app.handle_key(None, Some(NamedKey::ArrowUp));
+        assert_eq!(app.theme_picker_idx, 1);
+        app.handle_key(None, Some(NamedKey::Enter));
+
+        assert_eq!(app.overlay, OverlayKind::None, "Enter applies and closes");
+        assert_eq!(app.theme_name, "sepia");
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::SaveConfigField { key, value }
+                    if *key == "theme" && value.as_str() == Some("sepia")
+            )),
+            "Enter must persist the highlighted theme"
+        );
+        assert_eq!(app.composer, "typed behind the picker", "the keys must not reach the composer");
+    }
+
+    /// Settings must expose the door: a picker with no way in is a feature
+    /// nobody can reach.
+    #[test]
+    fn settings_opens_the_theme_picker() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Settings;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        assert!(
+            app.hits.iter().any(|(_, h)| matches!(h, WsHit::OpenOverlay(OverlayKind::ThemePicker))),
+            "the Settings card must have a way into the theme picker"
+        );
     }
     /// A click on the fork glyph must fork THAT row's conversation.
     ///
