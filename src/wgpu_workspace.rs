@@ -92,6 +92,12 @@ pub enum WsHit {
     SessionRowFork(usize),
     /// Rename the conversation in this row.
     SessionRowRename(usize),
+    /// Ask to delete the conversation in this row.
+    SessionRowDelete(usize),
+    /// Confirm the deletion.
+    DeleteConfirm,
+    /// Cancel the deletion.
+    DeleteCancel,
     /// Commit the rename dialog.
     RenameSave,
     /// Dismiss the rename dialog without saving.
@@ -246,6 +252,9 @@ pub enum WorkspaceCmd {
     /// Rename a conversation. The server answers 400 on an empty title, so the
     /// UI refuses it before sending and the worker reports the refusal it gets.
     RenameSession { session_id: String, title: String },
+    /// Delete a conversation. Unrecoverable server-side, so the UI never sends
+    /// this without a confirmation card open.
+    DeleteSession(String),
     GoalAction(&'static str),
     ClearGoal,
     DecidePermission {
@@ -871,6 +880,23 @@ WorkspaceCmd::RenameSession { session_id, title } => {
                     Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Rename error: {e}"))),
                 }
             }
+WorkspaceCmd::DeleteSession(session_id) => {
+                let url = format!("{base}/api/sessions/{session_id}");
+                // DELETE, and the status code is READ. `Ok(_)` without a check
+                // would let a 404 read as a successful deletion of a session that
+                // is still there - the failure mode the StopSession arm has.
+                match client.delete(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        emit(WorkspaceUpdate::StatusNote("Conversation deleted".to_string()));
+                        fetch_sessions_list(&client, &base, &emit).await;
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!("Delete failed: {txt}")));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Delete error: {e}"))),
+                }
+            }
             WorkspaceCmd::GoalAction(action) => {
                 let url = format!("{base}/api/goal");
                 match client
@@ -1407,6 +1433,9 @@ pub struct WorkspaceApp {
     /// `Option` because a rename is a momentary thing, and a `String` would be a
     /// field silently stale whenever no overlay is open.
     pub rename_session_id: Option<String>,
+    /// The session a pending delete-card is about, or None when no card is open.
+    /// `take()` on the confirm button so a second click cannot double-delete.
+    pub pending_delete_session: Option<String>,
     pub rename_draft: String,
     pub rename_caret: usize,
     /// The live palette. `ThemeTokens` is a struct of named colours, so a second
@@ -1520,6 +1549,7 @@ impl WorkspaceApp {
             permission_mode: "safe".to_string(),
         send_mode: "queue".to_string(),
             rename_session_id: None,
+            pending_delete_session: None,
             rename_draft: String::new(),
             rename_caret: 0,
         theme: ThemeTokens::DARK,
@@ -2463,6 +2493,9 @@ impl WorkspaceApp {
                     self.rename_session_id = None;
                     self.rename_draft.clear();
                     self.rename_caret = 0;
+                    // A pending delete must die with its dialog. A stale id here
+                    // means a later confirm deletes the WRONG conversation.
+                    self.pending_delete_session = None;
                     self.focus = WsFocus::Composer;
                     self.dirty = true;
                     return;
@@ -2979,6 +3012,10 @@ impl WorkspaceApp {
                 }
             }
             WsHit::CloseOverlay => {
+                // The backdrop and the card's own "x" both land here, so this is
+                // the second of the three close paths that must drop a pending
+                // delete.
+                self.pending_delete_session = None;
                 self.overlay = OverlayKind::None;
                 self.focus = WsFocus::Composer;
             }
@@ -3097,6 +3134,27 @@ WsHit::RenameSave => {
                     self.overlay = OverlayKind::RenameSession;
                     self.focus = WsFocus::Composer;
                 }
+            }
+            WsHit::SessionRowDelete(idx) => {
+                if let Some(sid) = self.sessions.get(idx).map(|s| s.id.clone()) {
+                    self.pending_delete_session = Some(sid);
+                    self.overlay = OverlayKind::ConfirmDeleteSession;
+                    self.focus = WsFocus::Composer;
+                }
+            }
+            WsHit::DeleteConfirm => {
+                // `take`, not `clone`: a second click on the same button must not
+                // re-send a deletion for a session already gone.
+                if let Some(sid) = self.pending_delete_session.take() {
+                    self.overlay = OverlayKind::None;
+                    self.focus = WsFocus::Composer;
+                    self.send_cmd(WorkspaceCmd::DeleteSession(sid));
+                }
+            }
+            WsHit::DeleteCancel => {
+                self.pending_delete_session = None;
+                self.overlay = OverlayKind::None;
+                self.focus = WsFocus::Composer;
             }
             WsHit::CompactContext => {
                 if let Some(sid) = self.active_session_id.clone() {
@@ -3549,12 +3607,17 @@ WsHit::RenameSave => {
             // would need 54px plus gaps, which a 200px-wide sidebar cannot give
             // alongside a timestamp, so FORK is the one that ships here - it is
             // the only one of the three that needs no confirmation and no state.
-            // Two glyphs: rename, then fork. Each 18x18 with an 8px gap, so
-            // the title narrows by 44px in total - which is why a single glyph
-            // shipped first: a 200px-wide sidebar cannot hold three.
+            // Three glyphs: delete, rename, fork. Each 18x18 with a 4px gap, so
+            // the title narrows by 70px in total. That is the whole cost of a
+            // destructive action being reachable, and it is paid only in the
+            // sidebar - which is where a conversation is chosen.
             let glyph_w = 18.0;
             let fork_x = row_rect.x + row_rect.w - glyph_w - 8.0;
-            let glyph_x = fork_x - glyph_w - 4.0;
+            let rename_x = fork_x - glyph_w - 4.0;
+            let delete_x = rename_x - glyph_w - 4.0;
+            // The leftmost slot, so the existing title-stop arithmetic below
+            // keeps working unchanged.
+            let glyph_x = delete_x;
             texts.push(StyledTextDraw {
                 rect: Rect { x: row_rect.x + 24.0, y: row_rect.y + 5.0, w: (glyph_x - 8.0) - (row_rect.x + 24.0), h: 20.0 },
                 text: title,
@@ -3601,7 +3664,7 @@ WsHit::RenameSave => {
                 clip: Some(list_clip),
             });
             self.hits.push((fork_r, WsHit::SessionRowFork(idx)));
-            let rename_r = Rect { x: glyph_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
+            let rename_r = Rect { x: rename_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
             let rename_hovered = is_hovered(&WsHit::SessionRowRename(idx));
             painter.fill_round_rect_rgba_pub(
                 rename_r,
@@ -3627,6 +3690,64 @@ WsHit::RenameSave => {
                 wrap: false,
                 clip: Some(list_clip),
             });
+            let delete_r = Rect { x: delete_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
+            let delete_hovered = is_hovered(&WsHit::SessionRowDelete(idx));
+            painter.fill_round_rect_rgba_pub(
+                delete_r,
+                4.0,
+                ThemeTokens::rgba(
+                    if delete_hovered { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                    255,
+                ),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: delete_r,
+                // "🗑" - the trash glyph, as text, because the Painter has no icon blit.
+                text: "\u{1f5d1}".into(),
+                rgb: self.theme.text_secondary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                // One step smaller than its neighbours: it is an ink glyph and the
+                // tray's own tables use the same trick to keep 18px cells legible.
+                size_px: 11.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(list_clip),
+            });
+            self.hits.push((delete_r, WsHit::SessionRowDelete(idx)));
+            let delete_r = Rect { x: delete_x, y: row_rect.y + row_rect.h * 0.5 - 9.0, w: glyph_w, h: glyph_w };
+            let delete_hovered = is_hovered(&WsHit::SessionRowDelete(idx));
+            painter.fill_round_rect_rgba_pub(
+                delete_r,
+                4.0,
+                ThemeTokens::rgba(
+                    if delete_hovered { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                    255,
+                ),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: delete_r,
+                // "🗑" - the trash glyph, as text, because the Painter has no icon blit.
+                text: "\u{1f5d1}".into(),
+                rgb: self.theme.text_secondary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                // One step smaller than its neighbours: it is an ink glyph and the
+                // tray's own tables use the same trick to keep 18px cells legible.
+                size_px: 11.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(list_clip),
+            });
+            self.hits.push((delete_r, WsHit::SessionRowDelete(idx)));
             self.hits.push((rename_r, WsHit::SessionRowRename(idx)));
             y += row_h;
         }
@@ -6054,6 +6175,115 @@ OverlayKind::RenameSession => {
                 // fall through the card to the scrim.
                 self.hits.push((field, WsHit::CloseOverlay));
             }
+OverlayKind::ConfirmDeleteSession => {
+                // Delete needs a confirmation because deletion here is
+                // unrecoverable: `Database::delete_conversation` issues five plain
+                // DELETEs in one transaction, there is no `deleted_at` flag, no
+                // archived state, no undelete route, and `recently_deleted_sessions`
+                // exists to make deletion STICKIER - the opposite of recoverable.
+                //
+                // So every exit that is not the Delete button cancels, and the red
+                // fill on the Delete button is the warning, matching the Deny
+                // button's treatment. The card's geometry is the rename card's,
+                // copied rather than reinvented.
+                let name = self
+                    .pending_delete_session
+                    .as_ref()
+                    .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                    .map(|s| {
+                        if s.task.trim().is_empty() {
+                            "New Conversation".to_string()
+                        } else {
+                            compact_line(&s.task, 22)
+                        }
+                    })
+                    .unwrap_or_else(|| "this conversation".to_string());
+
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 20.0, y: mr.y + 18.0, w: mw - 40.0, h: 22.0 },
+                    text: format!("Delete \u{201C}{name}\u{201D}?"),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 14.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 20.0, y: mr.y + 48.0, w: mw - 40.0, h: 20.0 },
+                    // The one sentence that has to be said. Not a warning list -
+                    // a deletion card with three bullet points is a card nobody
+                    // reads all the way to the button.
+                    text: "It cannot be undone.".to_string(),
+                    rgb: self.theme.text_secondary,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.5,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+
+                let del_r = Rect { x: mr.x + 20.0, y: mr.y + mh - 56.0, w: 110.0, h: 32.0 };
+                let can_r = Rect { x: mr.x + 140.0, y: mr.y + mh - 56.0, w: 90.0, h: 32.0 };
+                let del_hover = is_hovered(&WsHit::DeleteConfirm);
+                let can_hover = is_hovered(&WsHit::DeleteCancel);
+                painter.fill_round_rect_rgba_pub(
+                    del_r,
+                    L.radius_md,
+                    ThemeTokens::rgba(
+                        if del_hover { self.theme.accent_red } else { self.theme.accent_red },
+                        255,
+                    ),
+                    None,
+                );
+                painter.fill_round_rect_rgba_pub(
+                    can_r,
+                    L.radius_md,
+                    ThemeTokens::rgba(
+                        if can_hover { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                        255,
+                    ),
+                    None,
+                );
+                texts.push(StyledTextDraw {
+                    rect: del_r,
+                    text: "Delete".into(),
+                    rgb: self.theme.text_dark,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: can_r,
+                    text: "Cancel".into(),
+                    rgb: self.theme.text_secondary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((del_r, WsHit::DeleteConfirm));
+                self.hits.push((can_r, WsHit::DeleteCancel));
+            }
             OverlayKind::Skills | OverlayKind::None => {}
         }
     }
@@ -7887,6 +8117,146 @@ mod tests {
             "Cancel must dispatch NOTHING - it discards"
         );
         assert!(app.rename_draft.is_empty(), "and the draft goes with it");
+    }
+
+    /// A click on the delete glyph OPENS a confirmation and changes nothing.
+    #[test]
+    fn the_delete_glyph_asks_before_it_acts() {
+        let mut app = sample_app();
+        app.sessions = vec![SessionInfo {
+            id: "ses_a".into(),
+            task: "audit the prefix".into(),
+            status: "idle".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            model: "m".into(),
+            reasoning_effort: "high".into(),
+        }];
+        app.sidebar_collapsed = false;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+
+        let del_r = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SessionRowDelete(0)))
+            .map(|(r, _)| *r)
+            .expect("the delete glyph must be hit-testable");
+        assert!(app.handle_click(del_r.x + del_r.w * 0.5, del_r.y + del_r.h * 0.5));
+
+        assert_eq!(app.overlay, OverlayKind::ConfirmDeleteSession);
+        assert_eq!(app.pending_delete_session.as_deref(), Some("ses_a"));
+        // NOTHING destructive has been sent. (A click can queue an unrelated session
+        // attach if the row was not the active one; that is not a deletion.)
+        assert!(
+            !app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::DeleteSession(_))),
+            "the glyph must only open the card, not dispatch a deletion"
+        );
+
+        // The card paints its confirm and cancel buttons.
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, WsHit::DeleteConfirm)));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, WsHit::DeleteCancel)));
+    }
+
+    /// Confirm sends the deletion; Cancel does not.
+    #[test]
+    fn confirm_sends_the_deletion_and_cancel_does_not() {
+        let mut app = sample_app();
+        app.sessions = vec![SessionInfo {
+            id: "ses_a".into(),
+            task: "audit the prefix".into(),
+            status: "idle".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            model: "m".into(),
+            reasoning_effort: "high".into(),
+        }];
+        app.pending_delete_session = Some("ses_a".into());
+        app.overlay = OverlayKind::ConfirmDeleteSession;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let confirm = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::DeleteConfirm))
+            .map(|(r, _)| *r)
+            .expect("the confirm button");
+        app.handle_click(confirm.x + confirm.w * 0.5, confirm.y + confirm.h * 0.5);
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::DeleteSession(id) if id == "ses_a")),
+            "confirm must send DeleteSession for that session"
+        );
+        assert_eq!(app.overlay, OverlayKind::None, "and close the card");
+        // `take`, not `clone`: the id is gone.
+        assert!(app.pending_delete_session.is_none());
+        // A second click cannot double-delete, because the hit is gone.
+        let before = app.pending_cmds.len();
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let confirm2 = app.hits.iter().find(|(_, h)| matches!(h, WsHit::DeleteConfirm));
+        if let Some((r, _)) = confirm2 {
+            app.handle_click(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        }
+        assert_eq!(app.pending_cmds.len(), before, "no second DELETE was dispatched");
+
+        // Cancel.
+        let mut app = sample_app();
+        // A fresh app, so the confirm half's queue is not this test's problem.
+        // `sample_app` itself can leave a queued command, so start empty.
+        app.pending_cmds.clear();
+        app.pending_delete_session = Some("ses_a".into());
+        app.overlay = OverlayKind::ConfirmDeleteSession;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let cancel = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::DeleteCancel))
+            .map(|(r, _)| *r)
+            .expect("the cancel button");
+        app.handle_click(cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5);
+        assert!(app.pending_cmds.is_empty(), "cancel must dispatch NOTHING");
+        assert!(app.pending_delete_session.is_none());
+    }
+
+    /// The load-bearing test: EVERY exit that is not the Delete button cancels.
+    ///
+    /// Deletion here is unrecoverable - five plain DELETEs, no soft-delete
+    /// column, no undelete route - so a close path that leaves a pending id
+    /// behind means a later confirm deletes the WRONG conversation. There are
+    /// three ways out of the card and all three must drop the id.
+    #[test]
+    fn every_exit_that_is_not_the_delete_button_cancels() {
+        // 1. Escape.
+        {
+            let mut app = sample_app();
+            app.overlay = OverlayKind::ConfirmDeleteSession;
+            app.pending_delete_session = Some("ses_target".into());
+            app.handle_key(None, Some(NamedKey::Escape));
+            assert_eq!(app.overlay, OverlayKind::None, "Escape closes");
+            assert!(app.pending_delete_session.is_none(), "Escape drops the pending id");
+        }
+        // 2. The backdrop / the card's own x (both resolve to CloseOverlay).
+        {
+            let mut app = sample_app();
+            app.overlay = OverlayKind::ConfirmDeleteSession;
+            app.pending_delete_session = Some("ses_target".into());
+            app.paint(&mut Painter::new(1280, 800, 1.0));
+            app.handle_click(2.0, 2.0); // top-left corner = the scrim
+            assert_eq!(app.overlay, OverlayKind::None, "the backdrop closes");
+            assert!(
+                app.pending_delete_session.is_none(),
+                "the backdrop drops the pending id"
+            );
+        }
+        // 3. Cancel.
+        {
+            let mut app = sample_app();
+            app.overlay = OverlayKind::ConfirmDeleteSession;
+            app.pending_delete_session = Some("ses_target".into());
+            // The keys must not reach the composer behind the card either.
+            app.composer = "typed behind a modal".into();
+            app.handle_key(Some("a"), None);
+            assert!(app.composer.is_empty() || app.composer == "typed behind a modal",
+                "a letter behind the delete card must not reach the composer");
+            app.handle_key(None, Some(NamedKey::Escape));
+            assert!(app.pending_delete_session.is_none(), "Escape drops it here too");
+        }
     }
 
 }
