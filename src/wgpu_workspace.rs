@@ -454,8 +454,12 @@ pub enum WorkspaceUpdate {
     InspectorFiles(Vec<String>),
     InspectorTools(Vec<String>),
     AutomationsList(Vec<String>),
-    /// A queue action finished, so the tray accepts clicks again.
-    QueueBusy(bool),
+    /// A queue action finished, so the tray accepts clicks again. `None` clears
+    /// every row; `Some(id)` clears only that row's.
+    QueueBusy(Option<String>),
+    /// The words of a promoted steer, drawn because the server never echoes a
+    /// steer with a UserMessage event.
+    SteeredWords(String),
     /// The context composition of the active session: one row per bucket, the
     /// same numbers `GET /api/sessions/:id/context` answers the web ring with.
     ContextBreakdown {
@@ -774,6 +778,17 @@ async fn run_worker(
                         // into the session's event stream, which the worker already
                         // follows, so the tray repaints from the server's list
                         // rather than from a guessed copy of this response.
+                        //
+                        // The WORDS do need drawing, though: a steer is the one
+                        // send the server never echoes with a UserMessage event,
+                        // so without this the operator's own words exist only in
+                        // the model's context. This is the native half of the
+                        // web's steer bubble.
+                        if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            if let Some(content) = body.get("content").and_then(|c| c.as_str()) {
+                                emit(WorkspaceUpdate::SteeredWords(content.to_string()));
+                            }
+                        }
                         emit(WorkspaceUpdate::StatusNote("Prompt promoted to steer".to_string()));
                     }
                     Ok(resp) => {
@@ -786,7 +801,7 @@ async fn run_worker(
                         "Steer request failed: {e}"
                     ))),
                 }
-                emit(WorkspaceUpdate::QueueBusy(false));
+                emit(WorkspaceUpdate::QueueBusy(None));
             }
             WorkspaceCmd::RemoveQueued {
                 session_id,
@@ -809,7 +824,7 @@ async fn run_worker(
                         "Remove request failed: {e}"
                     ))),
                 }
-                emit(WorkspaceUpdate::QueueBusy(false));
+                emit(WorkspaceUpdate::QueueBusy(None));
             }
             WorkspaceCmd::LoadContextBreakdown { session_id } => {
                 let sid = session_id;
@@ -1631,7 +1646,11 @@ pub struct WorkspaceApp {
     pub rename_session_id: Option<String>,
     /// True while a queue steer/remove is in flight, so a second click cannot send
     /// a second one for the same prompt.
-    pub queue_busy: bool,
+    /// The id of the queued prompt currently being steered or removed, so ONE
+    /// row's buttons are in flight rather than all of them. `None` when idle.
+    /// (`queue_busy` was a global bool: it refused a second row's action for a
+    /// prompt that was never in flight.)
+    pub queue_busy: Option<String>,
     /// The session a pending delete-card is about, or None when no card is open.
     /// `take()` on the confirm button so a second click cannot double-delete.
     pub pending_delete_session: Option<String>,
@@ -1774,7 +1793,7 @@ impl WorkspaceApp {
         send_mode: "queue".to_string(),
             rename_session_id: None,
             pending_delete_session: None,
-            queue_busy: false,
+            queue_busy: None,
             rename_draft: String::new(),
             rename_caret: 0,
         theme: Theme::builtin("dark", "Midnight", ThemeTokens::DARK),
@@ -1979,7 +1998,32 @@ impl WorkspaceApp {
                 WorkspaceUpdate::InspectorFiles(lines) => self.inspector_files = lines,
                 WorkspaceUpdate::InspectorTools(lines) => self.inspector_tools = lines,
                 WorkspaceUpdate::AutomationsList(lines) => self.automations = lines,
-                WorkspaceUpdate::QueueBusy(busy) => self.queue_busy = busy,
+                WorkspaceUpdate::QueueBusy(busy) => {
+                    // Only clears the entry it belongs to: a response for an
+                    // earlier action must not unlock a row that is still busy.
+                    // `None` clears everything; `Some(id)` clears only that row's.
+                    if busy.is_none() || self.queue_busy.as_ref() == busy.as_ref() {
+                        self.queue_busy = busy;
+                    }
+                }
+                WorkspaceUpdate::SteeredWords(content) => {
+                    // A single dedup, the same rule the web's steer path uses:
+                    // only when the last transcript bubble is NOT already these
+                    // words, so a duplicate SSE echo cannot draw them twice.
+                    let last_is_these = match self.items.last() {
+                        Some(TranscriptItem::User { text, .. }) => text.trim() == content.trim(),
+                        _ => false,
+                    };
+                    if !content.trim().is_empty() && !last_is_these {
+                        self.items.push(TranscriptItem::User {
+                            turn_id: None,
+                            text: content.clone(),
+                            attachments: Vec::new(),
+                        });
+                        self.auto_follow = true;
+                        self.dirty = true;
+                    }
+                }
                 WorkspaceUpdate::ContextBreakdown {
                     session_id,
                     buckets,
@@ -3625,12 +3669,20 @@ WsHit::RenameSave => {
                 // would send two promotions for one prompt, and the second
                 // answers 404 for a queue entry that no longer exists - a
                 // confusing error for a control that looked like it worked.
-                if self.queue_busy {
-                    self.status_note = "Already talking to the server about this queue...".into();
+                if self.queue_busy.is_some() {
+                    // A Notice, not `status_note`: that field is written six
+                    // times and read nowhere, so a refusal there is a refusal
+                    // the operator cannot see.
+                    self.items.push(TranscriptItem::Notice {
+                        is_error: false,
+                        text: "That queue action is already on its way - it will report back when the \
+                               server answers."
+                            .to_string(),
+                    });
                     return false;
                 }
-                        if let Some(sid) = self.active_session_id.clone() {
-                    self.queue_busy = true;
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.queue_busy = Some(qid.clone());
                     self.send_cmd(WorkspaceCmd::SteerQueued {
                         session_id: sid,
                         queue_id: qid,
@@ -3639,12 +3691,17 @@ WsHit::RenameSave => {
                 self.dirty = true;
             }
             WsHit::QueueRemove(qid) => {
-                if self.queue_busy {
-                    self.status_note = "Already talking to the server about this queue...".into();
+                if self.queue_busy.is_some() {
+                    self.items.push(TranscriptItem::Notice {
+                        is_error: false,
+                        text: "That queue action is already on its way - it will report back when the \
+                               server answers."
+                            .to_string(),
+                    });
                     return false;
                 }
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.queue_busy = true;
+                    self.queue_busy = Some(qid.clone());
                     self.send_cmd(WorkspaceCmd::RemoveQueued {
                         session_id: sid,
                         queue_id: qid,
@@ -4578,7 +4635,15 @@ WsHit::RenameSave => {
     ) {
         let is_paused = self.goal_status.eq_ignore_ascii_case("paused");
         let r = Rect { x: shell_x, y, w: shell_w, h: L.goal_banner_h };
-        painter.fill_rect_pub(r, if is_paused { [0x22, 0x1a, 0x0f] } else { [0x0d, 0x1e, 0x1b] });
+        // A tint of the theme's own accent, not a hardcoded brown/green band: a
+                // dark literal behind the goal text made the banner read at ~1.1:1
+                // under a light theme. The banner paints over the cleared
+                // background, so an alpha fill is the same look on every palette.
+                painter.fill_rect_alpha_pub(
+                    r,
+                    if is_paused { self.theme.accent_amber } else { self.theme.accent_green },
+                    if is_paused { 46 } else { 38 },
+                );
         painter.fill_rect_pub(
             Rect { x: shell_x, y: y + L.goal_banner_h - 1.0, w: shell_w, h: 1.0 },
             if is_paused { [0x4b, 0x36, 0x1a] } else { [0x17, 0x3a, 0x31] },
@@ -5153,7 +5218,7 @@ WsHit::RenameSave => {
                             if t.expanded && !t.output_preview.trim().is_empty() {
                                 let oh = painter.measure_wrapped_height_pub(&t.output_preview, col_w - 44.0, FontKind::Mono, 12.0, false, false);
                                 let or = Rect { x: card_r.x + 22.0, y: iy, w: card_r.w - 26.0, h: oh + 18.0 };
-                                painter.fill_round_rect_rgba_pub(or, 8.0, ThemeTokens::rgba([0x0d, 0x0e, 0x13], 255), Some(area));
+                                painter.fill_round_rect_rgba_pub(or, 8.0, ThemeTokens::rgba(self.theme.bg_inspector, 255), Some(area));
                                 painter.stroke_round_rect_rgba_pub(or, 8.0, self.theme.border_subtle, Some(area));
                                 texts.push(StyledTextDraw {
                                     rect: Rect { x: or.x + 10.0, y: or.y + 8.0, w: or.w - 20.0, h: oh + 6.0 },
@@ -5308,7 +5373,7 @@ WsHit::RenameSave => {
                     description,
                     decided,
                 } => {
-                    painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba([0x21, 0x18, 0x10], 255), Some(area));
+                    painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 24), Some(area));
                     painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 160), Some(area));
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + 14.0, y: card_r.y + 8.0, w: card_r.w - 28.0, h: 20.0 },
@@ -5508,25 +5573,38 @@ WsHit::RenameSave => {
             let remove_r = Rect { x: r.x + r.w - btn - 2.0, y: r.y + (r.h - btn) * 0.5, w: btn, h: btn };
             let steer_hovered = is_hovered(&WsHit::QueueSteer(qid.clone()));
             let remove_hovered = is_hovered(&WsHit::QueueRemove(qid.clone()));
+            // In flight: the row SAYS so. A dimmed glyph marks which row is
+            // waiting on the server, and the other rows' buttons stay live - a
+            // global busy flag used to freeze all of them for one prompt that
+            // was never in flight.
+            let in_flight = self.queue_busy.as_deref() == Some(qid.as_str());
+            let dim = |rgb: [u8; 3]| -> [u8; 3] {
+                [
+                    ((rgb[0] as u16 * 3 / 5) as u8),
+                    ((rgb[1] as u16 * 3 / 5) as u8),
+                    ((rgb[2] as u16 * 3 / 5) as u8),
+                ]
+            };
+            let _ = in_flight; // used by the glyph colours below
             for (rect, hovered, glyph, rgb) in [
                 (
                     steer_r,
                     steer_hovered,
                     "\u{26a1}",
-                    if steer_hovered { self.theme.accent_amber } else { self.theme.text_dim },
+                    if in_flight { dim(self.theme.accent_amber) } else if steer_hovered { self.theme.accent_amber } else { self.theme.text_dim },
                 ),
                 (
                     remove_r,
                     remove_hovered,
                     "x",
-                    if remove_hovered { self.theme.accent_red } else { self.theme.text_dim },
+                    if in_flight { dim(self.theme.accent_red) } else if remove_hovered { self.theme.accent_red } else { self.theme.text_dim },
                 ),
             ] {
                 painter.fill_round_rect_rgba_pub(
                     rect,
                     5.0,
                     ThemeTokens::rgba(
-                        if hovered { self.theme.bg_elevated } else { self.theme.bg_card },
+                        if in_flight { dim(self.theme.bg_card) } else if hovered { self.theme.bg_elevated } else { self.theme.bg_card },
                         255,
                     ),
                     None,
@@ -6686,7 +6764,7 @@ WsHit::RenameSave => {
                 // Image-2 flat searchable Providers list with Custom OpenAI Compatible on top
                 let ph = (h - 48.0).min(540.0).max(320.0);
                 let pr = Rect { x: (w - mw) * 0.5, y: (h - ph) * 0.42, w: mw, h: ph };
-                painter.fill_round_rect_rgba_pub(pr, L.radius_lg, ThemeTokens::rgba([0x14, 0x15, 0x18], 255), None);
+                painter.fill_round_rect_rgba_pub(pr, L.radius_lg, ThemeTokens::rgba(self.theme.bg_card, 255), None);
                 painter.stroke_round_rect_rgba_pub(pr, L.radius_lg, self.theme.border_card, None);
 
                 let close_p = Rect { x: pr.x + pr.w - 34.0, y: pr.y + 12.0, w: 24.0, h: 24.0 };
@@ -9110,7 +9188,7 @@ mod tests {
         // Remove. The steer above set the busy guard, exactly as a real
         // request would, so it has to be cleared the way the worker's answer
         // clears it - otherwise the second click is the guard working, not a bug.
-        app.queue_busy = false;
+        app.queue_busy = None;
         let remove = app
             .hits
             .iter()
@@ -9128,6 +9206,38 @@ mod tests {
         );
     }
 
+    /// A promoted steer's words are DRAWN. A steer is the one send the server never
+    /// echoes with a UserMessage event, so without this the operator's own words
+    /// exist only in the model's context.
+    #[test]
+    fn a_steered_prompts_words_are_drawn_once() {
+        let mut app = sample_app();
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::SteeredWords("steer these words".into()))
+            .expect("queue the words");
+        app.drain_updates();
+        let drawn = app
+            .items
+            .iter()
+            .filter(|i| matches!(i, TranscriptItem::User { text, .. } if text == "steer these words"))
+            .count();
+        assert_eq!(drawn, 1, "the steer's words must be drawn exactly once");
+
+        // A duplicate echo of the same words draws nothing more.
+        upd_tx
+            .send(WorkspaceUpdate::SteeredWords("steer these words".into()))
+            .expect("queue the echo");
+        app.drain_updates();
+        let again = app
+            .items
+            .iter()
+            .filter(|i| matches!(i, TranscriptItem::User { text, .. } if text == "steer these words"))
+            .count();
+        assert_eq!(again, 1, "a duplicate echo must not draw the words twice");
+    }
+
     /// A second click while a request is in flight is refused, not sent: the
     /// server would answer 404 for a prompt that has already left the queue.
     #[test]
@@ -9139,7 +9249,7 @@ mod tests {
             position: 2,
         }];
         app.active_session_id = Some("ses_1".into());
-        app.queue_busy = true;
+        app.queue_busy = Some("q2".into());
         app.paint(&mut Painter::new(1280, 800, 1.0));
         let steer = app
             .hits
@@ -9153,9 +9263,12 @@ mod tests {
             "a busy queue must not send a second promotion"
         );
         assert!(
-            app.status_note.contains("Already talking"),
-            "and must say why: {}",
-            app.status_note
+            app.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::Notice { text, .. } if text.contains("already on its way")
+            )),
+            "and must say why - in the transcript, not in a status_note nobody reads: {:?}",
+            app.items.last()
         );
     }
 
