@@ -167,8 +167,8 @@ impl ThemeTokens {
         accent_cyan: [0x56, 0xb8, 0xc2],
         accent_purple: [0xa7, 0x8b, 0xfa],
         accent_green: [0x8a, 0xa5, 0x4f],
-        accent_amber: [0xe0, 0xa3, 0x3e],
-        accent_red: [0xd4, 0x67, 0x4a],
+        accent_amber: [0xf0, 0xc5, 0x3f],
+        accent_red: [0xe0, 0x60, 0x50],
     };
 
     /// A deep cool navy dark theme with one warm amber accent, for focus work
@@ -185,7 +185,7 @@ impl ThemeTokens {
         bg_elevated: [0x18, 0x26, 0x48],
         bg_inspector: [0x0d, 0x15, 0x33],
 
-        border_subtle: [0xdb, 0xe4, 0xff, 23],
+        border_subtle: [0xdb, 0xe4, 0xff, 32],
         border_card: [0xdb, 0xe4, 0xff, 36],
         border_focus: [0x6e, 0xa8, 0xfe, 128],
         border_hover: [0xdb, 0xe4, 0xff, 61],
@@ -197,9 +197,9 @@ impl ThemeTokens {
         text_dark: [0x07, 0x11, 0x28],
 
         accent_blue: [0x6e, 0xa8, 0xfe],
-        accent_cyan: [0x3f, 0xc9, 0xd9],
+        accent_cyan: [0x22, 0xcf, 0xbe],
         accent_purple: [0xa7, 0x8b, 0xfa],
-        accent_green: [0x3f, 0xd3, 0x9b],
+        accent_green: [0x2b, 0xc9, 0x5f],
         accent_amber: [0xf0, 0xb4, 0x29],
         // Rose rather than alarm red: a cool palette keeps its warm accents
         // counted, and the third warm one gets a hue of its own.
@@ -221,7 +221,7 @@ impl ThemeTokens {
         bg_elevated: [0xf8, 0xf0, 0xd8],
         bg_inspector: [0xf2, 0xea, 0xd3],
 
-        border_subtle: [0x2b, 0x35, 0x3c, 26],
+        border_subtle: [0x2b, 0x35, 0x3c, 34],
         border_card: [0x2b, 0x35, 0x3c, 41],
         border_focus: [0x1c, 0x6d, 0xc0, 140],
         border_hover: [0x2b, 0x35, 0x3c, 61],
@@ -232,12 +232,12 @@ impl ThemeTokens {
         text_dim: [0x5f, 0x70, 0x75],
         text_dark: [0xff, 0xff, 0xff],
 
-        accent_blue: [0x1c, 0x6d, 0xc0],
+        accent_blue: [0x1a, 0x6e, 0xc6],
         accent_cyan: [0x12, 0x73, 0x6e],
-        accent_purple: [0x5b, 0x5c, 0xb8],
+        accent_purple: [0x57, 0x47, 0xc4],
         accent_green: [0x5f, 0x7a, 0x1a],
-        accent_amber: [0xa8, 0x56, 0x04],
-        accent_red: [0xb2, 0x2b, 0x27],
+        accent_amber: [0x96, 0x52, 0x0a],
+        accent_red: [0xa6, 0x22, 0x20],
     };
 
     /// A calm natural dark theme built from desaturated moss, sage and clay
@@ -254,7 +254,7 @@ impl ThemeTokens {
         bg_elevated: [0x1a, 0x27, 0x1d],
         bg_inspector: [0x12, 0x1b, 0x14],
 
-        border_subtle: [0xd6, 0xe8, 0xd6, 20],
+        border_subtle: [0xd6, 0xe8, 0xd6, 30],
         border_card: [0xd6, 0xe8, 0xd6, 33],
         border_focus: [0x84, 0xa8, 0x60, 128],
         border_hover: [0xd6, 0xe8, 0xd6, 56],
@@ -269,8 +269,8 @@ impl ThemeTokens {
         accent_cyan: [0x5a, 0xa9, 0xa2],
         accent_purple: [0xa5, 0x8f, 0xc0],
         accent_green: [0x84, 0xa8, 0x60],
-        accent_amber: [0xc9, 0xa4, 0x5c],
-        accent_red: [0xc9, 0x73, 0x5f],
+        accent_amber: [0xd8, 0xab, 0x42],
+        accent_red: [0xd0, 0x76, 0x60],
     };
 
     /// A maximum-contrast theme for glare, low vision and bright rooms:
@@ -1534,6 +1534,97 @@ mod tests {
                     contrast(tokens.text_dark, accent) >= 4.5,
                     "{slug}: text_dark is under 4.5:1 on an accent fill"
                 );
+            }
+        }
+    }
+
+    /// Hue separation and border visibility, the two properties an independent
+    /// audit found drifting in the five new themes.
+    ///
+    /// Contrast alone cannot catch either: two accents can both clear 4.5:1 and
+    /// still be nearly the same colour (SEPIA's amber and red were 24.8 degrees
+    /// apart, which reads as one hue in a status dot), and a border can be
+    /// "subtle" past the point of being invisible when it is composited over
+    /// its own surface. Both floors here are measured from the token values.
+    #[test]
+    fn builtin_themes_keep_accents_apart_and_borders_visible() {
+        // HSL hue in degrees, from an sRGB triple.
+        let hue_deg = |c: Rgb| -> f32 {
+            let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let d = max - min;
+            if d <= 0.0 {
+                return 0.0;
+            }
+            let h = if max == r {
+                ((g - b) / d) % 6.0
+            } else if max == g {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            };
+            (h * 60.0).rem_euclid(360.0)
+        };
+        let gap = |a: Rgb, b: Rgb| -> f32 {
+            let (x, y) = (hue_deg(a), hue_deg(b));
+            let d = (x - y).abs();
+            d.min(360.0 - d)
+        };
+        let composite = |fg: Rgba, bg: Rgb| -> Rgb {
+            let a = fg[3] as f32 / 255.0;
+            [
+                (fg[0] as f32 * a + bg[0] as f32 * (1.0 - a)).round() as u8,
+                (fg[1] as f32 * a + bg[1] as f32 * (1.0 - a)).round() as u8,
+                (fg[2] as f32 * a + bg[2] as f32 * (1.0 - a)).round() as u8,
+            ]
+        };
+
+        let accents = |t: &ThemeTokens| -> [Rgb; 6] {
+            [
+                t.accent_blue,
+                t.accent_cyan,
+                t.accent_purple,
+                t.accent_green,
+                t.accent_amber,
+                t.accent_red,
+            ]
+        };
+
+        for (slug, _label, tokens) in BUILTIN_THEMES {
+            let six = accents(&tokens);
+            for i in 0..six.len() {
+                for j in (i + 1)..six.len() {
+                    let g = gap(six[i], six[j]);
+                    // 25 degrees is the floor every shipped theme keeps; the
+                    // five new ones sit at 30+ (measured in an independent
+                    // audit), and DARK/LIGHT were already there.
+                    assert!(
+                        g >= 25.0,
+                        "{slug}: accents {i} and {j} are {g:.1} degrees apart - one hue past the floor"
+                    );
+                }
+            }
+            for (field, bg) in [
+                ("bg_base", tokens.bg_base),
+                ("bg_card", tokens.bg_card),
+                ("bg_elevated", tokens.bg_elevated),
+            ] {
+                for (bname, border) in [
+                    ("border_subtle", tokens.border_subtle),
+                    ("border_card", tokens.border_card),
+                ] {
+                    let painted = composite(border, bg);
+                    let r = contrast(painted, bg);
+                    // 1.10 is the "a border exists here" floor: SOLAR and
+                    // FOREST's subtle borders were 1.19-1.20 before their
+                    // alphas were lifted; invisible borders are a theme bug
+                    // nobody sees until they cannot find the edge of a panel.
+                    assert!(
+                        r >= 1.10,
+                        "{slug}: {bname} over {field} composites to {r:.3}:1 - the border is invisible"
+                    );
+                }
             }
         }
     }
