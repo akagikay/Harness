@@ -2082,7 +2082,25 @@ impl WorkspaceApp {
                         self.apply_event(event, false);
                     }
                 }
-                WorkspaceUpdate::StatusNote(note) => self.status_note = note,
+                WorkspaceUpdate::StatusNote(note) => {
+                    self.status_note = note.clone();
+                    // A Notice, not the status_note alone.
+                    //
+                    // This arm used to write ONLY `status_note`, and that field
+                    // has no reader anywhere in this crate - five writers, zero
+                    // readers. So every failure was visible (ErrorNote pushes a
+                    // Notice next door) and every SUCCESS was silent: "Renamed",
+                    // "Conversation deleted", "Context compacted", "Permission
+                    // approved" all evaporated. The window reported only what
+                    // went wrong, which is the same lie in the opposite
+                    // direction. A confirmation of an action the operator just
+                    // took belongs in the transcript, exactly where the failure
+                    // goes.
+                    self.items.push(TranscriptItem::Notice {
+                        is_error: false,
+                        text: note,
+                    });
+                }
                 WorkspaceUpdate::ErrorNote(err) => {
                     self.status_note = err.clone();
                     self.items.push(TranscriptItem::Notice {
@@ -2423,6 +2441,17 @@ impl WorkspaceApp {
                 self.session_running = false;
                 // A finished turn means no tool call is being written.
                 self.writing_tool = None;
+                // The turn's own summary, DRAWN. This used to be the second
+                // write-only line in the crate: `status_note` has no reader, so
+                // a completed turn ended with no footer at all - the operator
+                // got no step count and no duration from the surface that ran
+                // them. Pushed like its siblings (unconditionally, because a
+                // replayed history rebuilds the transcript rather than
+                // appending to it), so a reload shows the same ledger.
+                self.items.push(TranscriptItem::Notice {
+                    is_error: false,
+                    text: format!("Done · {total_steps} steps · {duration_secs:.1}s"),
+                });
                 self.status_note = format!("Done · {total_steps} steps · {duration_secs:.1}s");
                 if !is_replay {
                     self.send_cmd(WorkspaceCmd::RefreshSessions);
@@ -3677,9 +3706,11 @@ WsHit::RenameSave => {
                 // answers 404 for a queue entry that no longer exists - a
                 // confusing error for a control that looked like it worked.
                 if self.queue_busy.is_some() {
-                    // A Notice, not `status_note`: that field is written six
-                    // times and read nowhere, so a refusal there is a refusal
-                    // the operator cannot see.
+                    // A Notice, not `status_note`: that field has no reader in
+                    // this crate, so a refusal there is a refusal the operator
+                    // cannot see. (`status_note` is written by nine StatusNote
+                    // emissions plus the turn summary, and read nowhere - the
+                    // field is kept only so the value is not lost.)
                     self.items.push(TranscriptItem::Notice {
                         is_error: false,
                         text: "That queue action is already on its way - it will report back when the \
@@ -3814,10 +3845,13 @@ WsHit::RenameSave => {
     /// Stage a dropped file and SAY SO in the transcript, either way.
     ///
     /// Both outcomes are Notices because `status_note` has no reader in this
-    /// crate - it is written seven times and painted zero - so a refusal routed
-    /// there is a refusal the operator cannot see, and an acceptance routed
-    /// there is a chip that appears with no explanation. The transcript is
-    /// where both belong.
+    /// crate, so a refusal routed there is a refusal the operator cannot see,
+    /// and an acceptance routed there is a chip that appears with no
+    /// explanation. The transcript is where both belong.
+    ///
+    /// (As of this wave, `StatusNote` and the turn summary ALSO push Notices, so
+    /// the dead field is now a shadow copy rather than the only record. The
+    /// field itself stays: something may still want the last message.)
     pub fn stage_file_and_report(&mut self, path: &std::path::Path) {
         let label = path
             .file_name()
@@ -9258,6 +9292,83 @@ mod tests {
             .filter(|i| matches!(i, TranscriptItem::User { text, .. } if text == "steer these words"))
             .count();
         assert_eq!(again, 1, "a duplicate echo must not draw the words twice");
+    }
+
+    /// A SUCCESS is visible, not just a failure.
+    ///
+    /// `ErrorNote` pushed a transcript Notice; `StatusNote` wrote only
+    /// `status_note`, which has no reader in this crate. So the window reported
+    /// every failure and swallowed every confirmation: "Renamed",
+    /// "Conversation deleted", "Context compacted", "Permission approved" and
+    /// "Activated …" all evaporated. The operator saw a control do nothing,
+    /// then learned it had worked from the sidebar. Both arms go to the same
+    /// place now, so this is the assertion the asymmetry did not have.
+    #[test]
+    fn a_successful_action_says_so_in_the_transcript() {
+        let mut app = sample_app();
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::StatusNote("Renamed".into()))
+            .expect("queue the confirmation");
+        app.drain_updates();
+        assert!(
+            app.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::Notice { is_error: false, text } if text == "Renamed"
+            )),
+            "a success must be drawn, not only written to a field nobody reads: {:?}",
+            app.items.last()
+        );
+    }
+
+    /// A finished turn ends with its own footer: the steps it took and how long
+    /// it took. That summary used to be the second write-only line in the crate
+    /// (`status_note`), so a completed turn ended with no footer at all.
+    #[test]
+    fn a_completed_turn_reports_its_steps_and_duration() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::SessionCompleted {
+                session_id: "ses_1".into(),
+                final_answer: "done".into(),
+                total_steps: 7,
+                duration_secs: 41.7,
+            },
+            false,
+        );
+        assert!(
+            app.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::Notice { is_error: false, text }
+                    if text.contains("7 steps") && text.contains("41.7s")
+            )),
+            "the turn's own summary must be drawn: {:?}",
+            app.items.last()
+        );
+
+        // A replay rebuilds the transcript rather than appending to it, so the
+        // footer is drawn again exactly once for the same event - never twice
+        // for one turn.
+        let mut replayed = sample_app();
+        replayed.apply_event(
+            HarnessEvent::SessionCompleted {
+                session_id: "ses_1".into(),
+                final_answer: "done".into(),
+                total_steps: 7,
+                duration_secs: 41.7,
+            },
+            true,
+        );
+        let footers = replayed
+            .items
+            .iter()
+            .filter(|i| matches!(
+                i,
+                TranscriptItem::Notice { is_error: false, text } if text.contains("7 steps")
+            ))
+            .count();
+        assert_eq!(footers, 1, "one turn, one footer, replayed or live");
     }
 
     /// A second click while a request is in flight is refused, not sent: the
