@@ -1578,24 +1578,11 @@ impl AgentLoopRunner {
                             None => false,
                         };
                         if already_allowed {
-                            // Say it once per session/tool, not once per call: a
-                            // chatty tool would otherwise spam the stream with
-                            // identical notices.
-                            if let Some(ref st) = self.state {
-                                let first = !st
-                                    .is_tool_allow_noted(&self.session_id, tool_name)
-                                    .await;
-                                if first {
-                                    st.note_tool_allowed(&self.session_id, tool_name).await;
-                                    let _ = event_tx
-                                        .send(HarnessEvent::Warning {
-                                            message: format!(
-                                                "Tool '{tool_name}' is approved for the rest of this session (always allow)."
-                                            ),
-                                        })
-                                        .await;
-                                }
-                            }
+                            // Deliberately silent. The grant is already visible where it was
+                            // made - the prompt's own "Approve & always allow" and the mode
+                            // pill - and a notice per tool is chatter with no action attached.
+                            // (This emitted a Warning that both the web transcript and the
+                            // native one rendered as a Notice card.)
                         } else if let Some(ref st) = self.state {
                             let perm_seq = PERM_SEQ.fetch_add(1, Ordering::Relaxed);
                             let perm_id = format!(

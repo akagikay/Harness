@@ -8582,21 +8582,6 @@ function clearProgressIndicator() {
     if (row) row.remove();
 }
 
-/// Name the tool the model is currently writing, from its own partial output.
-///
-/// The engine emits ToolCallStarted only once a call is COMPLETE, which left the
-/// writing window silent: the user saw nothing between "the answer started" and
-/// a finished card. The streamed text carries the tool name first (the tag and
-/// the name lead the JSON), so the name is known before the call is.
-function toolCallNameBeingWritten(raw) {
-    if (!raw) return null;
-    const writing = raw.indexOf('<harness_tool_call>');
-    if (writing < 0) return null;
-    const tail = raw.slice(writing);
-    const m = tail.match(/"name"\s*:\s*"([a-zA-Z_][\w]*)"/);
-    return m ? m[1] : null;
-}
-
 function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
     if (turnId) {
         const existing = streamContainer.querySelector(`.user-msg-bubble[data-turn-id="${turnId}"]`);
@@ -9235,6 +9220,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // attaches to the bubble for ITS OWN turn, and is dropped when the
             // user has moved on to a different one.
             appendMessageDelta(data.delta || '', isReplay);
+            if (!isReplay) clearProgressIndicator(); // the streaming answer IS the progress
             break;
 
         case 'PermissionRequested':
@@ -9265,6 +9251,9 @@ function handleHarnessEvent(event, isReplay = false) {
                 if (_stepsTool && _tcCard.parentNode !== _stepsTool) _stepsTool.appendChild(_tcCard);
                 refreshActivityGroupSummary(_agTool);
             }
+            // Name the call that is now running: "Writing src/foo.rs…" is what the
+            // operator asked for, and ToolCallWriting only ever knew the tool name.
+            if (!isReplay) showProgressIndicator(formatToolFocusVerb(data.tool, data.args || {}));
             break;
 
         case 'ToolCallFinished':
@@ -9272,6 +9261,9 @@ function handleHarnessEvent(event, isReplay = false) {
             if (!isReplay && isInvisibleSwarmTool(data.tool)) {
                 scheduleSwarmStateSync();
             }
+            // The tool is done but the model has not produced its next output yet,
+            // so the row must say something true rather than keep lying.
+            if (!isReplay) showProgressIndicator('Working…');
             break;
 
         case 'SubagentSpawned':
@@ -9718,14 +9710,6 @@ function appendMessageDelta(delta, isReplay = false) {
     const raw = (content.getAttribute('data-raw') || '') + delta;
     content.setAttribute('data-raw', raw);
     content.innerHTML = renderMarkdown(raw);
-    // The model is mid-tool-call: the name is already in the streamed text, so
-    // the progress row names it ("Writing edit_file") instead of sitting blank
-    // until the finished card arrives. No name yet (the tag has not streamed)
-    // means the row keeps its prefill state.
-    const writingTool = isReplay ? null : toolCallNameBeingWritten(raw);
-    if (writingTool) {
-        showProgressIndicator(`Writing <b>${escapeHtml(writingTool)}</b>`);
-    }
     // A `/rsi` wave ends with an `rsi-report` block, and the transcript is the
     // only place it can come from, so the panel is fed from here - live and on
     // replay alike. A message with no block is a no-op, which is what keeps the

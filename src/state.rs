@@ -877,8 +877,6 @@ pub struct AppState {
     pub pending_permission_meta: Arc<RwLock<HashMap<String, (String, String, Option<String>)>>>,
     /// Tools a user approved for the rest of a session ("always allow").
     pub session_tool_allowlist: Arc<RwLock<HashMap<String, HashSet<String>>>>,
-    /// Allowlist entries already announced to the user (one notice, not many).
-    pub session_tool_allow_noted: Arc<RwLock<HashMap<String, HashSet<String>>>>,
     /// Folders a session was granted access to through an approved
     /// request_path_access call. Session-scoped, never persisted to config.
     pub session_path_grants: Arc<RwLock<HashMap<String, Vec<std::path::PathBuf>>>>,
@@ -915,7 +913,6 @@ impl AppState {
             pending_permissions: Arc::new(RwLock::new(HashMap::new())),
             pending_permission_meta: Arc::new(RwLock::new(HashMap::new())),
             session_tool_allowlist: Arc::new(RwLock::new(HashMap::new())),
-            session_tool_allow_noted: Arc::new(RwLock::new(HashMap::new())),
             session_path_grants: Arc::new(RwLock::new(HashMap::new())),
             remote_perm_routes: Arc::new(RwLock::new(HashMap::new())),
             server_runs: Arc::new(RwLock::new(HashMap::new())),
@@ -1084,7 +1081,6 @@ if !saved_conf.onboarded {
             pending_permissions: Arc::new(RwLock::new(HashMap::new())),
             pending_permission_meta: Arc::new(RwLock::new(HashMap::new())),
             session_tool_allowlist: Arc::new(RwLock::new(HashMap::new())),
-            session_tool_allow_noted: Arc::new(RwLock::new(HashMap::new())),
             session_path_grants: Arc::new(RwLock::new(HashMap::new())),
             remote_perm_routes: Arc::new(RwLock::new(HashMap::new())),
             server_runs: Arc::new(RwLock::new(HashMap::new())),
@@ -2134,24 +2130,6 @@ if !saved_conf.onboarded {
             .unwrap_or(false)
     }
 
-    /// True the first time a given allowlist entry is reported, so the UI says
-    /// "approved for this session" once instead of on every tool call.
-    pub async fn is_tool_allow_noted(&self, session_id: &str, tool: &str) -> bool {
-        let lock = self.session_tool_allow_noted.read().await;
-        lock.get(session_id)
-            .map(|tools| tools.contains(tool))
-            .unwrap_or(false)
-    }
-
-    pub async fn note_tool_allowed(&self, session_id: &str, tool: &str) {
-        self.session_tool_allow_noted
-            .write()
-            .await
-            .entry(session_id.to_string())
-            .or_default()
-            .insert(tool.to_string());
-    }
-
     /// Grant a session access to one extra folder, for the life of the session.
     ///
     /// Deliberately NOT written to `config.extra_access_roots`: that list is
@@ -2188,7 +2166,7 @@ if !saved_conf.onboarded {
     /// Drop every per-session map entry for `session_id`.
     ///
     /// Called on delete AND on LRU eviction: without the eviction call, the
-    /// allowlist/grant/notice maps grow one entry per session forever and the
+    /// allowlist and grant maps grow one entry per session forever and the
     /// 100-session memory cap buys nothing.
     pub async fn forget_session_scoped_state(&self, session_id: &str) {
         self.clear_tool_allowlist(session_id).await;
@@ -2203,7 +2181,6 @@ if !saved_conf.onboarded {
     /// Forget every "always allow" decision for a session (e.g. on delete).
     pub async fn clear_tool_allowlist(&self, session_id: &str) {
         self.session_tool_allowlist.write().await.remove(session_id);
-        self.session_tool_allow_noted.write().await.remove(session_id);
     }
 
     /// Drop `tool_name` from EVERY session's allowlist.
@@ -2215,16 +2192,11 @@ if !saved_conf.onboarded {
     /// merits.
     pub async fn forget_tool_allowance_everywhere(&self, tool_name: &str) {
         let mut allow = self.session_tool_allowlist.write().await;
-        let mut noted = self.session_tool_allow_noted.write().await;
         for tools in allow.values_mut() {
-            tools.remove(tool_name);
-        }
-        for tools in noted.values_mut() {
             tools.remove(tool_name);
         }
         // Do not leave empty per-session entries behind.
         allow.retain(|_, v| !v.is_empty());
-        noted.retain(|_, v| !v.is_empty());
     }
 
     /// Replace a session's `cancel_notify` with a fresh `Notify` when resuming an idle/stopped session.
