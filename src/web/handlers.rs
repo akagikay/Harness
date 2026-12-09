@@ -2834,6 +2834,7 @@ pub async fn update_config(
 ) -> Result<Json<HarnessConfig>, ApiError> {
     new_conf.display_verbosity =
         crate::config::normalize_display_verbosity(&new_conf.display_verbosity);
+    new_conf.ui_motion = crate::config::normalize_ui_motion(&new_conf.ui_motion);
     new_conf.send_mode = crate::config::normalize_send_mode(&new_conf.send_mode);
     // Normalised rather than trusted: an unknown theme name would otherwise be
     // persisted and then answered as a theme the frontend silently maps back to

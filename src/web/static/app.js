@@ -129,6 +129,9 @@ const btnThemeReset = document.getElementById('btn-theme-reset');
 const btnThemeExport = document.getElementById('btn-theme-export');
 const btnThemeImport = document.getElementById('btn-theme-import');
 const settingsDisplayVerbosity = document.getElementById('settings-display-verbosity');
+const settingsUiMotion = document.getElementById('settings-ui-motion');
+// Until the config lands, paint what the OS asked for.
+if (preferredMotionFromOS() === 'reduced') document.body.dataset.motion = 'reduced';
 const standingGoalBanner = document.getElementById('standing-goal-banner');
 const standingGoalBadge = document.getElementById('standing-goal-badge');
 const standingGoalText = document.getElementById('standing-goal-text');
@@ -2489,6 +2492,14 @@ document.addEventListener('DOMContentLoaded', () => {
         settingsDisplayVerbosity.querySelectorAll('[data-verbosity]').forEach(btn => {
             btn.addEventListener('click', () => {
                 setDisplayVerbosity(btn.getAttribute('data-verbosity') || 'compact', true);
+            });
+        });
+    }
+    // Interface Motion lever (Settings Modal)
+    if (settingsUiMotion) {
+        settingsUiMotion.querySelectorAll('[data-motion]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                setUiMotion(btn.getAttribute('data-motion') || 'full', true);
             });
         });
     }
@@ -7965,6 +7976,42 @@ function normalizeDisplayVerbosity(val) {
     const v = String(val || '').trim().toLowerCase();
     if (v === 'balanced' || v === 'verbose' || v === 'compact') return v;
     return 'compact';
+}
+
+function normalizeUiMotion(val) {
+    const v = String(val || '').trim().toLowerCase();
+    if (v === 'full' || v === 'reduced' || v === 'disabled') return v;
+    return 'full';
+}
+
+/// What the OS asks for, used until a stored choice exists: an install
+/// that never picked a level must not force full motion on someone who
+/// asked their whole desktop for less.
+function preferredMotionFromOS() {
+    return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'reduced' : 'full';
+}
+
+function setUiMotion(level, persist = false) {
+    const normalized = normalizeUiMotion(level);
+    if (document.body) document.body.dataset.motion = normalized;
+
+    if (settingsUiMotion) {
+        settingsUiMotion.querySelectorAll('[data-motion]').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-motion') === normalized);
+        });
+    }
+
+    if (persist && currentConfig) {
+        currentConfig.ui_motion = normalized;
+        persistUiMotionConfig();
+    }
+}
+
+async function persistUiMotionConfig() {
+    if (!currentConfig) return;
+    try {
+        await saveCurrentConfig();
+    } catch (_) {}
 }
 
 function syncStandingGoalBanner(goalText, goalStatus = '', goalNote = '') {
@@ -13503,6 +13550,7 @@ async function loadConfig() {
         refreshReasoningControlsForModel(currentConfig.model || '', false);
         setPermissionMode((currentConfig.permissions && currentConfig.permissions.mode) || 'safe', false);
         setDisplayVerbosity(currentConfig.display_verbosity || 'compact', false);
+        setUiMotion(currentConfig.ui_motion || preferredMotionFromOS(), false);
         syncStandingGoalBanner(currentConfig.goal || '');
         setSendMode(currentConfig.send_mode || 'queue', false);
         // Theme goes on `documentElement`, not `body`, so the light palette

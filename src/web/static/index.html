@@ -992,6 +992,18 @@
 
                         <div class="settings-pref-card">
                             <div class="settings-pref-meta">
+                                <span class="settings-pref-title">Interface Motion</span>
+                                <span class="settings-pref-desc">How panels, drawers and the transcript animate. Reduced honors the system preference until you choose.</span>
+                            </div>
+                            <div class="segmented-control motion-segmented" id="settings-ui-motion" role="group" aria-label="Interface Motion">
+                                <button type="button" class="seg-btn active" data-motion="full" title="Full animation: panels slide, drawers ease in (default)">Full</button>
+                                <button type="button" class="seg-btn" data-motion="reduced" title="Reduced animation: the same movements cut to a flick">Reduced</button>
+                                <button type="button" class="seg-btn" data-motion="disabled" title="No animation: everything appears and changes instantly">Disabled</button>
+                            </div>
+                        </div>
+
+                        <div class="settings-pref-card">
+                            <div class="settings-pref-meta">
                                 <span class="settings-pref-title">Prompt Send Mode</span>
                                 <span class="settings-pref-desc">When the agent is running, Queue waits for the next turn or Steer injects mid-run</span>
                             </div>

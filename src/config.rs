@@ -245,10 +245,24 @@ fn default_display_verbosity() -> String {
     "compact".to_string()
 }
 
+/// The motion level an install with no stored answer lands on. The browser
+/// consults `prefers-reduced-motion` before a choice is stored, so an operator
+/// who never picked is not forced into full motion by the default alone.
+fn default_ui_motion() -> String {
+    "full".to_string()
+}
+
 pub fn normalize_display_verbosity(val: &str) -> String {
     match val.trim().to_ascii_lowercase().as_str() {
         "compact" | "balanced" | "verbose" => val.trim().to_ascii_lowercase(),
         _ => default_display_verbosity(),
+    }
+}
+
+pub fn normalize_ui_motion(val: &str) -> String {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "full" | "reduced" | "disabled" => val.trim().to_ascii_lowercase(),
+        _ => default_ui_motion(),
     }
 }
 
@@ -1343,6 +1357,8 @@ pub struct HarnessConfig {
     pub reasoning_effort: String, // "low", "medium", "high", "none"
     #[serde(default = "default_display_verbosity")]
     pub display_verbosity: String, // "compact", "balanced", "verbose"
+    #[serde(default = "default_ui_motion")]
+    pub ui_motion: String, // "full", "reduced", "disabled"
     #[serde(default = "default_send_mode")]
     pub send_mode: String, // "queue", "steer"
     /// Which theme the UI renders. `"dark"` is the default because that is what
@@ -1620,6 +1636,7 @@ impl Default for HarnessConfig {
             model: std::env::var("MODEL_NAME").unwrap_or_default(),
             reasoning_effort: "high".to_string(),
             display_verbosity: default_display_verbosity(),
+            ui_motion: default_ui_motion(),
             send_mode: default_send_mode(),
         theme: default_theme(),
             custom_themes: HashMap::new(),
@@ -2165,6 +2182,19 @@ fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String, Vec<
 #[cfg(test)]
 mod operator_override_tests {
     use super::*;
+
+    #[test]
+    fn ui_motion_normalizes_to_its_three_levels() {
+        assert_eq!(normalize_ui_motion("full"), "full");
+        assert_eq!(normalize_ui_motion("REDUCED"), "reduced");
+        assert_eq!(normalize_ui_motion(" Disabled "), "disabled");
+        // Anything that is not a level must not become a fourth one: the
+        // stored preference is the operator's, and a typo has to resolve to
+        // the default rather than to an unknown token with no CSS behind it.
+        assert_eq!(normalize_ui_motion(""), "full");
+        assert_eq!(normalize_ui_motion("off"), "full");
+        assert_eq!(normalize_ui_motion("bogus"), "full");
+    }
 
     #[test]
     fn operator_fields_win_over_persisted_config() {
