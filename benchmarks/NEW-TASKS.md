@@ -79,6 +79,58 @@ benchmarks/tasks-longhorizon.json` -> 39 checks). It has no branch for the
 `skill` and `cyber` families, so it reports 0 checks for those two - which is why
 `validate_graders.mjs` exists.
 
+## The `tasks-build.json` suite: two defects that manufactured FAILs
+
+The first A/B run of the sixteen build tasks scored 8 PASS / 4 FAIL over the
+twelve that fit the two-hour wall clock, and four tasks were never measured.
+Two of the four failures were the harness's, not the model's, and both are now
+fixed (see the commit `fix(bench): two manifest defects that manufactured
+FAILs`). They are recorded here because both were cheap to find and expensive
+to notice, and both would have been re-found on the next run.
+
+**1. `build-regex-engine` was never gradeable - twice over.**
+
+- Its grade kind is `conformance_run`, which requires `grade.expect`. It had
+  none, so `grade_tasks.py:272` returned "conformance_run needs grade.expect (a
+  sentinel list)" and the task scored FAIL before the model's artefact was ever
+  run.
+- Its fixture could not be read. `cases.txt` separated pattern from text with
+  `|`, and the patterns under test contain `|` as alternation. Tested
+  mechanically against every possible reading: the first-pipe reading yields 4
+  of 21 lines whose pattern is not a legal regex at all (`(a` with text
+  `b)+|abab`); only "the text never contains a pipe" yields legal regexes for
+  all 21.
+- The prompt said "the 20 cases"; there are 21.
+
+Now: TAB-separated with four columns - pattern, text, the expected fullmatch
+bool, and the expected span. The expected columns are the ORACLE, and they were
+derived rather than guessed: for each case every `(start, end)` span is
+enumerated in leftmost-then-longest order and the first one Python's `re`
+fullmatches wins, which is POSIX leftmost-longest by definition. That matters,
+because exactly one case disagrees with leftmost-first - `(a|ab)+` on `abab`,
+which is `(0, 4)` and not `(0, 1)`, since `ab` then `ab` covers the whole text.
+That case is pinned in `grade.expect`.
+
+**2. `build-cli-tool` named an interpreter this host does not have.**
+
+`grade.cmd` was `["sh", "cli_test.sh"]`, and the run died with `[WinError 2]
+The system cannot find the file specified` - a FAIL the harness manufactured
+before the artefact was judged. There is no `sh` on Windows. The task's own
+prompt already guarantees `python`, so the driver is now `cli_test.py`,
+standard library only. Nothing about the difficulty changed: 15 sequences,
+`TODO_FILE` per sequence, exact stdout, exit codes 0/2/3 checked, no traceback.
+
+**3. A category to watch for, not a specific task.**
+
+`conformance_run` cannot tell a suite that ran from a suite that only prints the
+sentinels - its own docstring admits this ("a suite that passes because it
+asserts nothing is caught by the sentinel requirement (it must actually print,
+and exit 0)"). Pinning a second string (`ran 15 sequences`) narrows the gap but
+does not close it: a suite can always print the string. Any task whose
+`expect` is a string the artefact itself writes is weaker than it looks, and a
+grade that compares against an ORACLE the harness owns (as `build-regex-engine`
+now does) is the only kind that cannot be satisfied by echoing.
+
 ## One race worth knowing about
 
 Another writer in this repo also produces `benchmarks/tasks-skill.json` and
