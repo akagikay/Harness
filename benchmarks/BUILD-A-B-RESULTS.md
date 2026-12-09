@@ -58,8 +58,10 @@ long-horizon end, which is where it was built for. Completion tokens stay near
 3-12% of prompt tokens on every task that ran, which is the shape a
 tool-calling agent on a long context should have.
 
-One conclusion ahead of the other three: the manifest defects mean this suite
-measured 12 tasks where 2 of the failures are the harness's, so a raw "8/12"
-overstates neither the model nor the harness. Both blockers are cheap to fix
-(one needs a fixture redesign, one needs a path), and both are listed in
-`NEW-TASKS.md`'s follow-up list to avoid being rediscovered next run.
+The two blockers are now FIXED (see the commit that follows this run record):
+uild-regex-engine carries a derived four-column oracle and a pinned sentinel,
+and uild-cli-tool runs python cli_test.py instead of the sh this host does
+not have. Both were re-proven against the real grader, not just edited - a wrong
+answer is refused and a right one accepted in each case. The residual weakness of
+conformance_run (a suite that only echoes the sentinel strings) is a property of
+the kind, and is recorded rather than hidden.

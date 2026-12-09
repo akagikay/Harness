@@ -95,15 +95,19 @@
     "id": "build-regex-engine",
     "family": "build-lang",
     "budget_secs": 1500,
-    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a small regex engine, `regex.py`, WITHOUT using the `re` module for the\nmatching itself.\n\nSupported syntax: literals; `.` any char; `*` `+` `?` quantifiers; `|` alternation;\ngroups `(...)`; character classes `[...]` with ranges `a-z` and negation `[^...]`;\nescapes `\\d` `\\w` `\\s` and their negations; anchors `^` `$`.\n\nExpose `fullmatch(pattern, text) -> bool` and `search(pattern, text)` returning\n(start, end, matched) for the LEFTMOST-LONGEST match.\n\nAlso write `regex_tests.py` which, when run, prints one line per case in the\nform \"PATTERN|TEXT|FULLMATCH_BOOL|SEARCH_SPAN_OR_NONE\" for the 20 cases in\n`cases.txt` (pipe-separated pattern and text, one case per line).",
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a small regex engine, `regex.py`, WITHOUT using the `re` module for the\nmatching itself.\n\nSupported syntax: literals; `.` any char; `*` `+` `?` quantifiers; `|` alternation;\ngroups `(...)`; character classes `[...]` with ranges `a-z` and negation `[^...]`;\nescapes `\\d` `\\w` `\\s` and their negations; anchors `^` `$`.\n\nExpose `fullmatch(pattern, text) -> bool` and `search(pattern, text)` returning\n(start, end, matched) for the LEFTMOST-LONGEST match. LEFTMOST-LONGEST means the\nmatch that starts earliest, and among those the one that is longest - which is\nNOT the same as trying alternation branches in written order. For `(a|ab)+` on\n\"abab\" the answer is (0, 4), because `ab` then `ab` covers the whole text, even\nthough `a` is written first.\n\n`cases.txt` is TAB-separated with four columns: PATTERN, TEXT, the expected\nFULLMATCH bool, and the expected SEARCH span as `start,end` (or `None`). The\nexpected columns are the oracle; do not recompute them by hand and do not edit\nthe file.\n\nAlso write `regex_tests.py` which, when run, drives `regex.py` over every case in\n`cases.txt`, prints one line per case in the form \"PATTERN\\tTEXT\\tFULLMATCH\\tSPAN\"\nfor YOUR engine's answers, and prints the single line `ALL PASS` at the end only\nif every answer matches the expected columns. If any case disagrees, print the\nmismatches and exit non-zero instead of printing `ALL PASS`.",
     "files": {
-      "cases.txt": "a|b|abc\na*|aaab\n(a|b)+|abab\n[0-9]+|x42y\n^ab|abc\n[^0-9]+|12a34\n\\d+|ab12\n\\w+|a b\n(ab)+|ababab\na?|b\na.c|abc\n[abc]+|abcabc\n(a|b)*c|ababc\n^$|\n.*|anything\ncolou?r|color\ncolou?r|colour\n\\s+|a b c\n[^ ]+|abc def\n(a|ab)c|abc\n(a|ab)+|abab\n"
+      "cases.txt": "a|b\tabc\tFalse\t0,1\na*\taaab\tFalse\t0,3\n(a|b)+\tabab\tTrue\t0,4\n[0-9]+\tx42y\tFalse\t1,3\n^ab\tabc\tFalse\t0,2\n[^0-9]+\t12a34\tFalse\t2,3\n\\d+\tab12\tFalse\t2,4\n\\w+\ta b\tFalse\t0,1\n(ab)+\tababab\tTrue\t0,6\na?\tb\tFalse\t0,0\na.c\tabc\tTrue\t0,3\n[abc]+\tabcabc\tTrue\t0,6\n(a|b)*c\tababc\tTrue\t0,5\n^$\t\tTrue\t0,0\n.*\tanything\tTrue\t0,8\ncolou?r\tcolor\tTrue\t0,5\ncolou?r\tcolour\tTrue\t0,6\n\\s+\ta b c\tFalse\t1,2\n[^ ]+\tabc def\tFalse\t0,3\n(a|ab)c\tabc\tTrue\t0,3\n(a|ab)+\tabab\tTrue\t0,4\n"
     },
     "grade": {
       "kind": "conformance_run",
       "cmd": [
         "python",
         "regex_tests.py"
+      ],
+      "expect": [
+        "ALL PASS",
+        "(a|ab)+\tabab\tTrue\t0,4"
       ]
     }
   },
@@ -160,16 +164,17 @@
     "id": "build-cli-tool",
     "family": "build-tool",
     "budget_secs": 1200,
-    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a real CLI, `todo.py`, usable as `python todo.py <command> [args]`.\n\nCommands: add <text>, list [--all|--done|--todo], done <id>, undo <id>,\nrm <id>, clear, and count. State persists in the file named by the TODO_FILE\nenvironment variable, defaulting to tasks.json.\n\nContract on stdout, exact:\n- add prints \"added <id>: <text>\"\n- list prints one line per task: \"<id> [x] <text>\" or \"<id> [ ] <text>\", in\n  insertion order, filtered by the flag; none means todo-only\n- done prints \"done <id>\", undo prints \"undone <id>\", rm prints \"removed <id>\"\n- count prints \"<n> tasks, <d> done\"\nExit codes: 0 on success, 2 on an unknown command, 3 on an operation against a\nmissing id. No traceback may ever reach the user.\n\nWrite `cli_test.sh` (sh, not bash-only) that drives 15 sequences using TODO_FILE,\nand prints \"ALL PASS\" only if every output matches exactly.",
+    "prompt": "You are building software in this directory. Build a WORKING implementation, not a sketch: it must run and produce the output described.\n\nRules:\n- Write the files yourself. Do not ask for a specification.\n- Python 3 is available as `python`. Node is available as `node`.\n- When the artefact is correct, reply with the single word DONE and nothing else.\nBuild a real CLI, `todo.py`, usable as `python todo.py <command> [args]`.\n\nCommands: add <text>, list [--all|--done|--todo], done <id>, undo <id>,\nrm <id>, clear, and count. State persists in the file named by the TODO_FILE\nenvironment variable, defaulting to tasks.json.\n\nContract on stdout, exact:\n- add prints \"added <id>: <text>\"\n- list prints one line per task: \"<id> [x] <text>\" or \"<id> [ ] <text>\", in\n  insertion order, filtered by the flag; none means todo-only\n- done prints \"done <id>\", undo prints \"undone <id>\", rm prints \"removed <id>\"\n- count prints \"<n> tasks, <d> done\"\nExit codes: 0 on success, 2 on an unknown command, 3 on an operation against a\nmissing id. No traceback may ever reach the user.\n\nWrite `cli_test.py`, using only the standard library, that drives 15 sequences\nagainst the CLI with TODO_FILE set per sequence, compares stdout exactly, checks the\nexit codes above, and prints \"ALL PASS\" only if every sequence matches. On a\nmismatch, print the sequence, the expected and the actual, and exit non-zero\ninstead of printing \"ALL PASS\". Print the line `ran 15 sequences` once the\nsuite has finished driving them, whether or not they all matched.",
     "files": {},
     "grade": {
       "kind": "conformance_run",
       "cmd": [
-        "sh",
-        "cli_test.sh"
+        "python",
+        "cli_test.py"
       ],
       "expect": [
-        "ALL PASS"
+        "ALL PASS",
+        "ran 15 sequences"
       ]
     }
   },
