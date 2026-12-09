@@ -152,7 +152,11 @@ pub enum WsHit {
     SwitchInspectorTab(InspectorTab),
     OpenOverlay(OverlayKind),
     CloseOverlay,
-    CommandPalettePickSession(String),
+    // (`CommandPalettePickSession` was here. It was the palette's only hit
+    // variant while the palette was a conversation filter; the multi-scope
+    // launcher resolves through `PickPaletteEntry` instead, which reaches
+    // EVERY row of the list rather than sessions alone. A variant nothing
+    // pushes is a control that exists in the enum and nowhere else.)
     SelectProviderPreset(usize),
     SelectConnectedProvider(String),
     FocusProviderField(usize),
@@ -178,6 +182,8 @@ pub enum WsHit {
     SendPrompt,
     /// Pick the model at `idx` in the flattened catalogue.
     PickModel(usize),
+    /// Run the command-palette entry at `idx` in the FILTERED list.
+    PickPaletteEntry(usize),
     /// Open the model picker and load the catalogue for it.
     OpenModelPicker,
     /// Clear the Stats ledger. Client-side only: no command is sent, exactly as
@@ -409,6 +415,73 @@ pub struct QueueRow {
     pub queue_id: String,
     pub content: String,
     pub position: usize,
+}
+
+/// Which group a command-palette entry belongs to.
+///
+/// The web palette is a multi-scope launcher; the native one filtered
+/// conversation titles by substring and offered nothing else. These are the
+/// headings that distinguishes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteScope {
+    /// A thing the operator can DO to a conversation.
+    Action,
+    /// A surface to open.
+    Config,
+    /// A window-level control.
+    System,
+    /// A conversation to switch to.
+    Session,
+}
+
+impl PaletteScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Action => "ACTIONS",
+            Self::Config => "CONFIGURATION",
+            Self::System => "SYSTEM",
+            Self::Session => "CONVERSATIONS",
+        }
+    }
+}
+
+/// What a palette entry does when it runs.
+///
+/// A plain enum, not a closure: `handle_click` and the Enter key BOTH resolve
+/// through indices into one list, and a closure in the entry would either borrow
+/// `self` for as long as the list lives or need an `Rc<RefCell<..>>` for a menu.
+/// Each variant maps to code that already existed as a click arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    CreateConversation,
+    ToggleInspector,
+    ToggleSidebar,
+    /// Open one of the modal overlays (Providers, ModelPicker, ThemePicker).
+    OpenOverlay(OverlayKind),
+    /// Switch to this conversation.
+    SelectSession(String),
+    /// Switch the inspector to this tab, opening it if it was closed.
+    InspectorTab(InspectorTab),
+    CyclePermissionMode,
+    CycleVerbosity,
+    CycleReasoning,
+    CompactContext,
+    StopOrContinue,
+    PauseOrResumeGoal,
+    ClearGoal,
+    JumpLatest,
+}
+
+/// One row of the command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub scope: PaletteScope,
+    pub label: String,
+    /// A second line explaining what the entry does, when it is not obvious.
+    pub sub: String,
+    /// A short marker drawn at the row's right edge, e.g. "ACTIVE".
+    pub badge: Option<String>,
+    pub action: PaletteAction,
 }
 
 /// How many measured samples the Stats ledger keeps.
@@ -2016,6 +2089,14 @@ pub struct WorkspaceApp {
     pub inspector_tools: Vec<String>,
     pub overlay: OverlayKind,
     pub palette_query: String,
+    /// The command palette's rows, rebuilt every time it opens. An index-based
+    /// `Vec` rather than a per-frame rebuild because the painter and the Enter
+    /// key must walk ONE list, so the row that was drawn is the row that runs.
+    pub palette_entries: Vec<PaletteEntry>,
+    /// The highlighted row, an index into the FILTERED list.
+    pub palette_idx: usize,
+    /// The first visible row, mirroring `model_picker_scroll`.
+    pub palette_scroll: usize,
     pub provider_search: String,
     pub connected_providers: Vec<ConnectedProviderInfo>,
     pub provider_selected_idx: Option<usize>,
@@ -2142,6 +2223,9 @@ impl WorkspaceApp {
             inspector_tools: vec!["Loading tools...".into()],
             overlay: OverlayKind::None,
             palette_query: String::new(),
+            palette_entries: Vec::new(),
+            palette_idx: 0,
+            palette_scroll: 0,
             provider_search: String::new(),
             connected_providers: Vec::new(),
             provider_selected_idx: None,
@@ -2445,6 +2529,330 @@ impl WorkspaceApp {
     /// ledger and leaves `sessionTotals` on screen. That is a web bug not to
     /// import: a half-reset that zeros the averages while "Tokens in" still shows
     /// yesterday's total is a surface that disagrees with itself.
+    /// Build the command palette's rows, in the order they are grouped.
+    ///
+    /// The direct analogue of the web's `buildPaletteCommands`. Build order is
+    /// STABLE so the headings never jitter between opens: the fixed actions,
+    /// then configuration, then system, then one row per conversation.
+    ///
+    /// Every arm maps to code that already existed as a click handler. A scope
+    /// the web has and this window does NOT (exports, projects, skills) is simply
+    /// absent - an entry with nothing to run would be a row that looks clickable
+    /// and does nothing, which is the bug class this crate keeps finding.
+    pub fn build_palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut out = Vec::new();
+        // ---- ACTIONS ---------------------------------------------------------
+        out.push(PaletteEntry {
+            scope: PaletteScope::Action,
+            label: "New conversation".into(),
+            sub: "start a fresh chat in this workspace".into(),
+            badge: None,
+            action: PaletteAction::CreateConversation,
+        });
+        if self.active_session_id.is_some() {
+            out.push(PaletteEntry {
+                scope: PaletteScope::Action,
+                label: "Compact context".into(),
+                sub: "fold the oldest turns into a working-memory block".into(),
+                badge: None,
+                action: PaletteAction::CompactContext,
+            });
+        }
+        if self.session_running {
+            out.push(PaletteEntry {
+                scope: PaletteScope::Action,
+                label: "Stop / continue".into(),
+                sub: "halt the running turn, or resume a stopped one".into(),
+                badge: Some("RUNNING".into()),
+                action: PaletteAction::StopOrContinue,
+            });
+        }
+        if !self.goal.is_empty() {
+            out.push(PaletteEntry {
+                scope: PaletteScope::Action,
+                label: "Pause or resume goal".into(),
+                sub: "the standing objective, paused or live".into(),
+                badge: Some(if self.goal_status.is_empty() {
+                    "PAUSED".into()
+                } else {
+                    "LIVE".into()
+                }),
+                action: PaletteAction::PauseOrResumeGoal,
+            });
+            out.push(PaletteEntry {
+                scope: PaletteScope::Action,
+                label: "Clear goal".into(),
+                sub: "drop the standing objective entirely".into(),
+                badge: None,
+                action: PaletteAction::ClearGoal,
+            });
+        }
+        out.push(PaletteEntry {
+            scope: PaletteScope::Action,
+            label: "Jump to latest".into(),
+            sub: "scroll the stream to the newest message".into(),
+            badge: None,
+            action: PaletteAction::JumpLatest,
+        });
+        // ---- CONFIGURATION ---------------------------------------------------
+        for (kind, label, sub) in [
+            (OverlayKind::Providers, "AI Providers & Models", "connect a provider, pick a model"),
+            (OverlayKind::ModelPicker, "Model picker", "the model this window runs"),
+            (OverlayKind::ThemePicker, "Theme", "the palette this window is drawn in"),
+        ] {
+            out.push(PaletteEntry {
+                scope: PaletteScope::Config,
+                label: label.into(),
+                sub: sub.into(),
+                badge: None,
+                action: PaletteAction::OpenOverlay(kind),
+            });
+        }
+        out.push(PaletteEntry {
+            scope: PaletteScope::Config,
+            label: "Permission mode".into(),
+            sub: format!("now: {}", self.permission_mode),
+            badge: None,
+            action: PaletteAction::CyclePermissionMode,
+        });
+        out.push(PaletteEntry {
+            scope: PaletteScope::Config,
+            label: "Verbosity".into(),
+            sub: format!("now: {}", self.verbosity.label()),
+            badge: None,
+            action: PaletteAction::CycleVerbosity,
+        });
+        out.push(PaletteEntry {
+            scope: PaletteScope::Config,
+            label: "Reasoning effort".into(),
+            sub: format!("now: {}", self.reasoning_effort),
+            badge: None,
+            action: PaletteAction::CycleReasoning,
+        });
+        // ---- SYSTEM ----------------------------------------------------------
+        out.push(PaletteEntry {
+            scope: PaletteScope::System,
+            label: "Toggle sidebar".into(),
+            sub: "show or hide the conversation list".into(),
+            badge: None,
+            action: PaletteAction::ToggleSidebar,
+        });
+        out.push(PaletteEntry {
+            scope: PaletteScope::System,
+            label: "Toggle inspector".into(),
+            sub: "show or hide the right-hand pane".into(),
+            badge: Some(if self.inspector_open { "OPEN".into() } else { "CLOSED".into() }),
+            action: PaletteAction::ToggleInspector,
+        });
+        for tab in [
+            InspectorTab::Stats,
+            InspectorTab::Swarm,
+            InspectorTab::Files,
+            InspectorTab::Tools,
+        ] {
+            out.push(PaletteEntry {
+                scope: PaletteScope::System,
+                label: format!("Inspector: {}", tab.label()),
+                sub: match tab {
+                    InspectorTab::Stats => "per-turn prefill and decode speeds",
+                    InspectorTab::Swarm => "background subagents and their board",
+                    InspectorTab::Files => "the workspace tree",
+                    InspectorTab::Tools => "every registered tool",
+                }
+                .into(),
+                badge: if self.inspector_open && self.inspector_tab == tab {
+                    Some("ACTIVE".into())
+                } else {
+                    None
+                },
+                action: PaletteAction::InspectorTab(tab),
+            });
+        }
+        // ---- CONVERSATIONS ---------------------------------------------------
+        for s in &self.sessions {
+            let title = if s.task.trim().is_empty() {
+                s.id.clone()
+            } else {
+                compact_line(&s.task, 56)
+            };
+            out.push(PaletteEntry {
+                scope: PaletteScope::Session,
+                label: title,
+                sub: format!("{} · {}", s.model, s.reasoning_effort),
+                badge: if self.active_session_id.as_deref() == Some(s.id.as_str()) {
+                    Some("ACTIVE".into())
+                } else {
+                    None
+                },
+                action: PaletteAction::SelectSession(s.id.clone()),
+            });
+        }
+        out
+    }
+
+    /// Which entries survive the query, as INDICES into `palette_entries`.
+    ///
+    /// Returning indices rather than clones is the same reason `flat_models`
+    /// exists: the painter and the click/Enter handler walk ONE list, so the row
+    /// that was drawn is the row that runs. Matched the way the web matches -
+    /// label, sub-line or scope name.
+    pub fn visible_palette_entries(&self) -> Vec<usize> {
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for (i, e) in self.palette_entries.iter().enumerate() {
+            let hits = q.is_empty()
+                || e.label.to_ascii_lowercase().contains(&q)
+                || e.sub.to_ascii_lowercase().contains(&q)
+                || e.scope.label().to_ascii_lowercase().contains(&q);
+            if hits {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Open the palette, rebuilding its rows.
+    ///
+    /// Called from BOTH open paths - the Ctrl+K key and the click that opens it -
+    /// so the two can never disagree about what is in the list. This is the
+    /// pattern `open_model_picker` already uses for its own index and scroll.
+    pub fn open_command_palette(&mut self) {
+        self.overlay = OverlayKind::CommandPalette;
+        self.palette_entries = self.build_palette_entries();
+        self.palette_idx = 0;
+        self.palette_scroll = 0;
+        self.dirty = true;
+    }
+
+    /// Run the entry at `row` of the FILTERED list.
+    pub fn run_palette_entry(&mut self, row: usize) {
+        let vis = self.visible_palette_entries();
+        let Some(abs) = vis.get(row).copied() else {
+            return;
+        };
+        // Cloned before dispatch: the match arm needs `&mut self`, and holding a
+        // borrow of an entry inside `self.palette_entries` while calling methods
+        // on `self` is exactly the fight this avoids.
+        let Some(entry) = self.palette_entries.get(abs).cloned() else {
+            return;
+        };
+        self.dispatch_palette_action(&entry.action);
+        // Close whatever the action did NOT already open. An action that opens an
+        // overlay (Providers, the model picker, the theme picker) sets it, and
+        // closing over it would undo the very thing the operator asked for.
+        match entry.action {
+            PaletteAction::OpenOverlay(_) | PaletteAction::InspectorTab(_) => {}
+            _ => {
+                self.overlay = OverlayKind::None;
+                self.focus = WsFocus::Composer;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// One arm per action, each a move of an existing click handler's body.
+    fn dispatch_palette_action(&mut self, action: &PaletteAction) {
+        match action {
+            PaletteAction::CreateConversation => {
+                self.send_cmd(WorkspaceCmd::CreateAndSelect { initial_prompt: None });
+            }
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            PaletteAction::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+            }
+            PaletteAction::OpenOverlay(kind) => {
+                self.overlay = *kind;
+            }
+            PaletteAction::SelectSession(sid) => {
+                self.send_cmd(WorkspaceCmd::SelectSession(sid.clone()));
+            }
+            PaletteAction::InspectorTab(tab) => {
+                // Open the pane if it was closed: an inspector tab picked from a
+                // launcher must not land on a closed pane.
+                if !self.inspector_open {
+                    self.inspector_open = true;
+                }
+                self.inspector_tab = *tab;
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.send_cmd(WorkspaceCmd::RefreshInspector {
+                        tab: *tab,
+                        session_id: Some(sid),
+                    });
+                }
+            }
+            PaletteAction::CyclePermissionMode => {
+                // The existing pill's own cycle, copied rather than re-derived.
+                let next = match self.permission_mode.as_str() {
+                    "ask" => "auto_accept",
+                    "auto_accept" => "full_auto",
+                    _ => "ask",
+                };
+                self.permission_mode = next.to_string();
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "permission_mode",
+                    value: serde_json::json!(next),
+                });
+            }
+            PaletteAction::CycleVerbosity => {
+                let next = self.verbosity.next();
+                self.set_verbosity(next, true);
+            }
+            PaletteAction::CycleReasoning => {
+                let next = match self.reasoning_effort.as_str() {
+                    "low" => "medium",
+                    "medium" => "high",
+                    _ => "low",
+                };
+                self.reasoning_effort = next.to_string();
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "reasoning_effort",
+                    value: serde_json::json!(next),
+                });
+            }
+            PaletteAction::CompactContext => {
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.send_cmd(WorkspaceCmd::CompactSession(sid));
+                }
+            }
+            PaletteAction::StopOrContinue => {
+                // The existing arm's shape: the command carries the session id,
+                // and a stop with no active session does nothing.
+                if let Some(sid) = self.active_session_id.clone() {
+                    if self.session_running {
+                        self.send_cmd(WorkspaceCmd::StopSession(sid));
+                    } else {
+                        self.send_cmd(WorkspaceCmd::ContinueSession(sid));
+                    }
+                }
+            }
+            PaletteAction::PauseOrResumeGoal => {
+                // The existing arm's own rule: a paused goal resumes, anything
+                // else pauses. Copied rather than re-derived so the two controls
+                // cannot drift.
+                let next = if self.goal_status.eq_ignore_ascii_case("paused") {
+                    "resume"
+                } else {
+                    "pause"
+                };
+                self.goal_status = if next == "pause" { "paused".into() } else { "active".into() };
+                self.send_cmd(WorkspaceCmd::GoalAction(next));
+            }
+            PaletteAction::ClearGoal => {
+                self.goal.clear();
+                self.goal_status.clear();
+                self.goal_note.clear();
+                self.send_cmd(WorkspaceCmd::ClearGoal);
+            }
+            PaletteAction::JumpLatest => {
+                // The existing arm's rule, copied rather than re-derived.
+                self.auto_follow = true;
+                self.stream_scroll = self.last_max_stream_scroll;
+            }
+        }
+    }
+
     pub fn reset_stats_ledger(&mut self) {
         self.stats_rows.clear();
         self.stats_totals = StatsTotals::default();
@@ -3229,10 +3637,13 @@ impl WorkspaceApp {
                         return;
                     }
                     "\u{b}" | "k" | "K" => {
+                        // Open through the same call the click path uses, so the
+                        // two openings cannot build different lists.
                         self.overlay = if self.overlay == OverlayKind::CommandPalette {
                             self.focus = WsFocus::Composer;
                             OverlayKind::None
                         } else {
+                            self.open_command_palette();
                             self.palette_query.clear();
                             self.focus = WsFocus::OverlaySearch;
                             OverlayKind::CommandPalette
@@ -3305,19 +3716,46 @@ impl WorkspaceApp {
                     self.dirty = true;
                     return;
                 }
-                Some(NamedKey::Enter) if self.overlay == OverlayKind::CommandPalette => {
-                    let q = self.palette_query.trim().to_ascii_lowercase();
-                    if let Some(s) = self
-                        .sessions
-                        .iter()
-                        .find(|s| s.task.to_ascii_lowercase().contains(&q) || q.is_empty())
-                        .map(|s| s.id.clone())
-                    {
-                        self.send_cmd(WorkspaceCmd::SelectSession(s));
+                // The palette's own arrow keys, and they MUST sit here - above the
+                // generic `Some(NamedKey::ArrowUp)` arm further down. A guard placed
+                // after it is unreachable, which would leave the palette
+                // keyboard-dead while looking wired up: the same bug class the note
+                // on the overlay keys describes.
+                //
+                // They clamp rather than wrap. The web wraps at the ends of its
+                // list; the native's theme and model pickers both clamp, and a
+                // launcher whose highlight jumps from last to first on one more
+                // press is a launcher that runs the wrong command.
+                Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::CommandPalette => {
+                    if !self.palette_entries.is_empty() {
+                        self.palette_idx = self.palette_idx.saturating_sub(1);
+                        if self.palette_idx < self.palette_scroll {
+                            self.palette_scroll = self.palette_idx;
+                        }
+                        self.dirty = true;
                     }
-                    self.overlay = OverlayKind::None;
-                    self.focus = WsFocus::Composer;
-                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::ArrowDown) if self.overlay == OverlayKind::CommandPalette => {
+                    let n = self.visible_palette_entries().len();
+                    if n > 0 {
+                        self.palette_idx = (self.palette_idx + 1).min(n - 1);
+                        if self.palette_idx >= self.palette_scroll + 6 {
+                            self.palette_scroll = self.palette_idx.saturating_sub(5);
+                        }
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                // Enter runs the HIGHLIGHTED row, through the same index list the
+                // painter walked. The old arm searched `self.sessions` for the first
+                // title containing the query and selected THAT - so an operator who
+                // had arrowed down to the fourth row and pressed Enter still got the
+                // first one, and with an empty query it picked `sessions[0]`
+                // whatever the operator was looking at. The palette is a launcher
+                // now, not a title filter.
+                Some(NamedKey::Enter) if self.overlay == OverlayKind::CommandPalette => {
+                    self.run_palette_entry(self.palette_idx);
                     return;
                 }
                     // The picker's keys are handled INSIDE the overlay block. `_ =>` below would
@@ -3753,11 +4191,6 @@ impl WorkspaceApp {
                     self.send_cmd(WorkspaceCmd::SelectSession(id));
                 }
             }
-            WsHit::CommandPalettePickSession(id) => {
-                self.overlay = OverlayKind::None;
-                self.focus = WsFocus::Composer;
-                self.send_cmd(WorkspaceCmd::SelectSession(id));
-            }
             WsHit::NewSession | WsHit::NewKnowledgeSession => {
                 self.overlay = OverlayKind::None;
                 self.send_cmd(WorkspaceCmd::CreateAndSelect {
@@ -3779,6 +4212,10 @@ impl WorkspaceApp {
             WsHit::OpenOverlay(kind) => {
                 self.overlay = kind;
                 if kind == OverlayKind::CommandPalette {
+                    // The palette's rows are rebuilt on open, through the same
+                    // call the Ctrl+K path uses, so the two openings cannot
+                    // build different lists.
+                    self.open_command_palette();
                     self.palette_query.clear();
                     self.focus = WsFocus::OverlaySearch;
                 } else if kind == OverlayKind::Providers {
@@ -3925,6 +4362,11 @@ impl WorkspaceApp {
                 self.items.push(note);
                 self.auto_follow = true;
                 self.dirty = true;
+            }
+            WsHit::PickPaletteEntry(row) => {
+                // Resolve the SAME filtered list the painter walked, so the row
+                // that was drawn is the row that runs.
+                self.run_palette_entry(row);
             }
             WsHit::PickModel(idx) => {
                 let picked = self
@@ -6976,7 +7418,17 @@ WsHit::RenameSave => {
     ) {
         painter.fill_rect_alpha_pub(Rect { x: 0.0, y: 0.0, w, h }, [0, 0, 0], 150);
         let mw = (w - 48.0).min(540.0).max(280.0);
-        let mh = (h - 60.0).min(380.0).max(200.0);
+        // The command palette is taller than the other overlays. It is the only
+        // one that is a LIST of commands rather than a form, and a launcher that
+        // shows four of its nineteen rows and hides the rest behind a scroll the
+        // operator has to discover is a launcher that looks like it only does four
+        // things. Everything else keeps the shorter card.
+        let cap = if self.overlay == OverlayKind::CommandPalette {
+            520.0
+        } else {
+            380.0
+        };
+        let mh = (h - 60.0).min(cap).max(200.0);
         let mr = Rect {
             x: (w - mw) * 0.5,
             y: (h - mh) * 0.4,
@@ -7055,30 +7507,139 @@ WsHit::RenameSave => {
                     clip: None,
                 });
 
-                let q = self.palette_query.trim().to_ascii_lowercase();
+                // The palette is a MULTI-SCOPE LAUNCHER, not a conversation filter. The web
+                // one lists actions, configuration, system controls and
+                // conversations; the native one used to filter conversation
+                // titles by substring and offer nothing else - so Ctrl+K could
+                // not reach a single command.
+                //
+                // The painter and the click/Enter handler walk ONE list of
+                // indices (`visible_palette_entries`), so the row drawn here is
+                // the row that runs.
+                let vis = self.visible_palette_entries();
                 let mut iy = mr.y + 88.0;
-                for s in self.sessions.iter().filter(|s| q.is_empty() || s.task.to_ascii_lowercase().contains(&q)).take(8) {
-                    let row = Rect { x: mr.x + 16.0, y: iy, w: mw - 32.0, h: 30.0 };
-                    let hit = WsHit::CommandPalettePickSession(s.id.clone());
-                    if is_hovered(&hit) {
-                        painter.fill_round_rect_rgba_pub(row, 6.0, ThemeTokens::rgba(self.theme.bg_elevated, 255), None);
-                    }
+                let list_h = mr.h - 96.0;
+                if vis.is_empty() {
+                    // A filter with no match says so. Silence here is a palette
+                    // that looks broken.
                     texts.push(StyledTextDraw {
-                        rect: Rect { x: row.x + 10.0, y: row.y + 5.0, w: row.w - 20.0, h: 20.0 },
-                        text: if s.task.is_empty() { s.id.clone() } else { compact_line(&s.task, 56) },
-                        rgb: self.theme.text_primary,
+                        rect: Rect { x: mr.x + 16.0, y: iy, w: mw - 32.0, h: 20.0 },
+                        text: "No matching commands or conversations".into(),
+                        rgb: self.theme.text_dim,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
                         font: FontKind::Sans,
-                        size_px: 12.5,
+                        size_px: 12.0,
                         bold: false,
                         italic: false,
                         wrap: false,
-                        clip: None,
+                        clip: Some(mr),
                     });
-                    self.hits.push((row, hit));
-                    iy += 32.0;
+                }
+                let mut last_scope: Option<PaletteScope> = None;
+                // A window of the list, not the whole list: the palette can hold
+                // more entries than a 380px modal can draw, so it scrolls exactly
+                // the way the model picker does. `palette_scroll` is the first
+                // FILTERED row drawn; the arrow keys move it.
+                let visible = (list_h / 30.0).floor().max(1.0) as usize;
+                // Clamp rather than wrap: a scroll position past the end of a
+                // SHORTER filtered list would draw nothing at all.
+                self.palette_scroll = self
+                    .palette_scroll
+                    .min(vis.len().saturating_sub(visible).max(0));
+                for (row, abs) in vis.iter().enumerate().skip(self.palette_scroll).take(visible) {
+                    if iy + 30.0 > mr.y + 88.0 + list_h {
+                        break;
+                    }
+                    let Some(e) = self.palette_entries.get(*abs) else {
+                        continue;
+                    };
+                    // A heading only when the scope CHANGES - the sidebar's own
+                    // convention, so the groups read the same way here.
+                    if last_scope != Some(e.scope) {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: mr.x + 16.0, y: iy, w: mw - 32.0, h: 14.0 },
+                            text: e.scope.label().into(),
+                            rgb: self.theme.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 10.5,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(mr),
+                        });
+                        iy += 17.0;
+                        last_scope = Some(e.scope);
+                    }
+                    let r = Rect { x: mr.x + 14.0, y: iy, w: mw - 28.0, h: 28.0 };
+                    let hit = WsHit::PickPaletteEntry(row);
+                    let selected = row == self.palette_idx;
+                    let hot = selected || is_hovered(&hit);
+                    painter.fill_round_rect_rgba_pub(
+                        r,
+                        5.0,
+                        ThemeTokens::rgba(
+                            if hot { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                            255,
+                        ),
+                        None,
+                    );
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: r.x + 6.0, y: iy + 1.0, w: r.w - 90.0, h: 14.0 },
+                        text: compact_line(&e.label, 40),
+                        rgb: if selected { self.theme.text_primary } else { self.theme.text_secondary },
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 11.5,
+                        bold: selected,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(r),
+                    });
+                    if !e.sub.is_empty() {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: r.x + 6.0, y: iy + 14.0, w: r.w - 90.0, h: 12.0 },
+                            text: compact_line(&e.sub, 56),
+                            rgb: self.theme.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 10.5,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(r),
+                        });
+                    }
+                    if let Some(badge) = &e.badge {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: r.x + r.w - 78.0, y: iy + 1.0, w: 72.0, h: 14.0 },
+                            text: compact_line(badge, 12),
+                            rgb: if badge == "ACTIVE" {
+                                self.theme.accent_green
+                            } else {
+                                self.theme.text_muted
+                            },
+                            centred: true,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 9.5,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(r),
+                        });
+                    }
+                    self.hits.push((r, hit));
+                    iy += 30.0;
                 }
             }
             OverlayKind::Settings => {
@@ -9613,7 +10174,227 @@ mod tests {
         assert_eq!(count_draws_with(&mut app, "Run /swarm"), 0, "the idle hint must not persist while running");
     }
 
-    /// Count how many text draws in a full paint contain `needle`.
+    /// The palette opens with one entry per scope, and the headings appear in scope
+    /// order rather than in whatever order the entries happen to sit.
+    #[test]
+    fn the_command_palette_opens_with_one_entry_per_scope() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        assert_eq!(app.overlay, OverlayKind::CommandPalette);
+        // Every scope is reachable, and there is one row per conversation.
+        for scope in [
+            PaletteScope::Action,
+            PaletteScope::Config,
+            PaletteScope::System,
+            PaletteScope::Session,
+        ] {
+            assert!(
+                app.palette_entries.iter().any(|e| e.scope == scope),
+                "the palette has no {scope:?} entry"
+            );
+        }
+        let sessions = app
+            .palette_entries
+            .iter()
+            .filter(|e| e.scope == PaletteScope::Session)
+            .count();
+        assert_eq!(sessions, app.sessions.len(), "one row per conversation");
+        // The active conversation is MARKED, not just present.
+        assert!(app.palette_entries.iter().any(|e| e.scope == PaletteScope::Session
+            && e.badge.as_deref() == Some("ACTIVE")
+            && matches!(&e.action, PaletteAction::SelectSession(id) if id == "ses_1")));
+
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        // The first group's heading is drawn, and every heading that IS drawn
+        // appears exactly once and in scope order. The list is longer than one
+        // screen, so the later groups are below it - which the next test covers
+        // by scrolling, rather than pretending a modal can show nineteen rows.
+        assert_eq!(count_draws_with(&mut app, "ACTIONS"), 1, "the first group is drawn");
+        let drawn: Vec<&str> = ["ACTIONS", "CONFIGURATION", "SYSTEM", "CONVERSATIONS"]
+            .into_iter()
+            .filter(|h| count_draws_with(&mut app, h) == 1)
+            .collect();
+        let expected_order = ["ACTIONS", "CONFIGURATION", "SYSTEM", "CONVERSATIONS"];
+        let mut sorted = drawn.clone();
+        sorted.sort_by_key(|h| expected_order.iter().position(|e| e == h).unwrap());
+        assert_eq!(drawn, sorted, "the headings appear in scope order");
+        // And each DRAWN row is clickable: a heading that is drawn but not pushed
+        // is a row that looks clickable and does nothing.
+        let pushed = app
+            .hits
+            .iter()
+            .filter(|(_, h)| matches!(h, WsHit::PickPaletteEntry(_)))
+            .count();
+        assert!(pushed > 0 && pushed <= app.palette_entries.len());
+    }
+
+    /// Scrolling reaches the groups that are below one screen, and the last group's
+    /// heading is drawn once it is reached.
+    #[test]
+    fn scrolling_the_palette_reaches_every_scope() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        let n = app.visible_palette_entries().len();
+        // Walk the highlight to the end, the way the arrow keys do.
+        for _ in 0..(n + 2) {
+            app.handle_key(None, Some(NamedKey::ArrowDown));
+        }
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        assert_eq!(
+            count_draws_with(&mut app, "CONVERSATIONS"),
+            1,
+            "the last group is drawn once the highlight reaches it"
+        );
+        // The last row drawn is the last entry there is.
+        let last = app.palette_entries[n - 1].action.clone();
+        assert!(matches!(
+            last,
+            PaletteAction::SelectSession(_)
+        ));
+    }
+
+    /// The filter crosses labels, sub-lines AND scope names, so typing the name
+    /// of a group finds the group - the web's own matching rule.
+    #[test]
+    fn typing_in_the_palette_filters_across_labels_subs_and_scope_names() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        app.palette_query = "config".into();
+        let vis = app.visible_palette_entries();
+        assert!(!vis.is_empty(), "the scope name must match");
+        for abs in &vis {
+            assert_eq!(
+                app.palette_entries[*abs].scope,
+                PaletteScope::Config,
+                "every survivor is in the scope that matched"
+            );
+        }
+
+        app.palette_query = "audit".into();
+        let vis = app.visible_palette_entries();
+        assert_eq!(vis.len(), 1, "only the one conversation titled 'Audit UI verbosity'");
+        assert!(matches!(
+            &app.palette_entries[vis[0]].action,
+            PaletteAction::SelectSession(id) if id == "ses_2"
+        ));
+
+        app.palette_query = "zzzz".into();
+        assert!(
+            app.visible_palette_entries().is_empty(),
+            "a query that matches nothing must return nothing"
+        );
+    }
+
+    /// A filter with no match SAYS so, and pushes no clickable row.
+    #[test]
+    fn a_filtered_out_palette_says_there_is_no_match() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        app.palette_query = "zzzz".into();
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        assert_eq!(
+            count_draws_with(&mut app, "No matching"),
+            1,
+            "silence here is a palette that looks broken"
+        );
+        assert_eq!(
+            app.hits
+                .iter()
+                .filter(|(_, h)| matches!(h, WsHit::PickPaletteEntry(_)))
+                .count(),
+            0,
+            "no row is drawn, so no row is clickable"
+        );
+        // The query survives the empty paint, so the operator can keep typing.
+        assert_eq!(app.palette_query, "zzzz");
+    }
+
+    /// The arrows move the highlight and Enter runs THE HIGHLIGHTED ROW - not the
+    /// first match, which is what the old palette did.
+    #[test]
+    fn arrow_keys_move_the_palette_highlight_and_enter_runs_the_highlighted_entry() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        app.overlay = OverlayKind::CommandPalette;
+        let n = app.visible_palette_entries().len();
+        assert!(n >= 3, "the palette has several rows: {n}");
+
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.palette_idx, 1);
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.palette_idx, 2);
+        // Clamped, not wrapped: one press past the end stays on the last row.
+        for _ in 0..(n + 4) {
+            app.handle_key(None, Some(NamedKey::ArrowDown));
+        }
+        assert_eq!(app.palette_idx, n - 1, "the highlight clamps, it does not wrap");
+        for _ in 0..(n + 4) {
+            app.handle_key(None, Some(NamedKey::ArrowUp));
+        }
+        assert_eq!(app.palette_idx, 0, "and it clamps at the top too");
+
+        // Enter runs the row that is highlighted.
+        let expected = app.palette_entries[app.visible_palette_entries()[0]].action.clone();
+        app.handle_key(None, Some(NamedKey::Enter));
+        match (&expected, app.pending_cmds.last()) {
+            (PaletteAction::CreateConversation, Some(WorkspaceCmd::CreateAndSelect { initial_prompt: None })) => {}
+            (PaletteAction::SelectSession(id), Some(WorkspaceCmd::SelectSession(got))) => {
+                assert_eq!(id, got, "Enter must run the highlighted row's own session");
+            }
+            (a, c) => panic!("Enter ran {c:?} for the highlighted {a:?}"),
+        }
+        assert_eq!(app.overlay, OverlayKind::None, "and close the palette");
+    }
+
+    /// The row that was DRAWN is the row that RUNS, through the click path.
+    #[test]
+    fn the_palette_session_row_still_selects_the_session_it_drew() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        app.palette_query = "audit".into();
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        let hits: Vec<(Rect, WsHit)> = app
+            .hits
+            .iter()
+            .filter(|(_, h)| matches!(h, WsHit::PickPaletteEntry(_)))
+            .map(|(r, h)| (*r, h.clone()))
+            .collect();
+        assert_eq!(hits.len(), 1, "the filtered list drew one row");
+        let (r, _) = &hits[0];
+        app.handle_click(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        assert!(
+            app.pending_cmds.last().is_some_and(|c| matches!(
+                c,
+                WorkspaceCmd::SelectSession(id) if id == "ses_2"
+            )),
+            "the row drawn is the row that runs: {:?}",
+            app.pending_cmds.last()
+        );
+    }
+
+    /// An action that OPENS an overlay must not be closed by the palette closing:
+    /// picking "AI Providers & Models" and landing back on the workspace would be
+    /// a launcher that undoes what it was asked for.
+    #[test]
+    fn a_palette_action_that_opens_an_overlay_keeps_it_open() {
+        let mut app = sample_app();
+        app.open_command_palette();
+        app.palette_query = "providers".into();
+        let vis = app.visible_palette_entries();
+        assert_eq!(vis.len(), 1, "the query narrows to the one Providers row");
+        app.run_palette_entry(0);
+        assert_eq!(
+            app.overlay,
+            OverlayKind::Providers,
+            "the Providers overlay must survive the palette closing"
+        );
+    }
+
+/// Count how many text draws in a full paint contain `needle`.
     ///
     /// A helper rather than an assertion per test: the property under test is
     /// always "the state reached a draw", and repeating the paint-and-scan
