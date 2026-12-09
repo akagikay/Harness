@@ -1073,6 +1073,10 @@ pub enum InspectorTab {
     Swarm,
     Files,
     Tools,
+    /// Per-turn prefill / decode ledger. The web has had this surface for
+    /// several waves; the native stored the same numbers for its top-nav pill
+    /// and never put them anywhere an operator could read them per turn.
+    Stats,
 }
 
 impl InspectorTab {
@@ -1081,6 +1085,7 @@ impl InspectorTab {
             Self::Swarm => "Swarm",
             Self::Files => "Files",
             Self::Tools => "Tools",
+            Self::Stats => "Stats",
         }
     }
 }

@@ -180,6 +180,10 @@ pub enum WsHit {
     PickModel(usize),
     /// Open the model picker and load the catalogue for it.
     OpenModelPicker,
+    /// Clear the Stats ledger. Client-side only: no command is sent, exactly as
+    /// the web's Reset is client-side - but this one clears the session totals
+    /// too, where the web's leaves them on screen.
+    StatsReset,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -398,6 +402,145 @@ pub struct QueueRow {
     pub queue_id: String,
     pub content: String,
     pub position: usize,
+}
+
+/// How many measured samples the Stats ledger keeps.
+///
+/// A cap, because the server's history can carry ~1000 of them and a ledger that
+/// grows without bound is a ledger that eventually costs more to paint than the
+/// frame it is drawn in. The oldest are dropped; the totals are folded BEFORE the
+/// drop so session totals stay exact.
+pub const STATS_ROW_CAP: usize = 256;
+
+/// One measured model round-trip in the Stats ledger.
+///
+/// Mirrors the web's per-turn stats row. What it deliberately does NOT claim is a
+/// true time-to-first-token: nothing on the wire marks first-token time, so both
+/// surfaces measure `prompt tokens between two samples ÷ wall-clock gap`, which is
+/// an average over the whole interval (model call, tool run, queueing) - which is
+/// why the web relabels its own cell "avg tok/s over N samples" once any data
+/// exists, and why this one does too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatsRow {
+    /// Cumulative prompt tokens at this sample (the engine's per-run counter).
+    pub prompt: usize,
+    /// Cumulative completion tokens at this sample.
+    pub completion: usize,
+    /// Tokens/s over the gap to the previous sample. `None` when there is no
+    /// measurable predecessor: the first live sample, a replayed one, or a run
+    /// restart. The web shows `'—'` for the same reason.
+    pub prefill: Option<u32>,
+    /// Tokens/s for completion over the same gap, or backfilled from the turn's
+    /// duration at close (see `decode_from_duration`).
+    pub decode: Option<u32>,
+    /// Whether `decode` was backfilled from `SessionCompleted`'s `duration_secs`
+    /// rather than measured between two samples.
+    pub decode_from_duration: bool,
+    /// Whether this row arrived through a `/history` replay. A replay delivers
+    /// every stored sample within milliseconds, so its gap is meaningless.
+    pub replay: bool,
+    /// `current_context_tokens` at this sample.
+    pub ctx: usize,
+    /// `total_steps`, filled in by `SessionCompleted`.
+    pub steps: Option<usize>,
+}
+
+/// Running totals for the whole session, mirroring the web's `sessionTotals`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatsTotals {
+    pub prompt: usize,
+    pub completion: usize,
+    pub cached: usize,
+    /// How many usage samples have been folded in.
+    pub model_calls: usize,
+    /// How many times the cumulative counter went DOWN - i.e. how many separate
+    /// engine runs this session saw.
+    pub runs: usize,
+}
+
+/// The previous sample, held only to measure the next gap.
+///
+/// Only the two counters the restart rule needs. `cached` is deliberately absent:
+/// it is monotonically max'd into the totals and never compared, so holding it
+/// here would be a field with no reader.
+struct UsageSample {
+    prompt: usize,
+    completion: usize,
+    at: std::time::Instant,
+}
+
+/// Fold one usage sample into the ledger.
+///
+/// A FREE function, so the rate arithmetic is testable with an exact `gap_secs`
+/// instead of a wall clock - the alternative is a test that passes because it was
+/// slow. Mirrors the web's `recordTurnStats`:
+///
+/// - **the restart rule.** A sample whose counters are LOWER than the previous
+///   one means a new engine run started, so the new sample counts WHOLE rather
+///   than as a delta. (Same rule, same reason, as the web.)
+/// - **the rates.** `Some` only when there is a positive gap, the run did not
+///   restart, and this is not a replay - otherwise `None`, which renders as `—`.
+/// - **the cap.** Oldest rows drop past `STATS_ROW_CAP`; totals are folded first,
+///   so they stay exact.
+fn fold_usage_sample(
+    totals: &mut StatsTotals,
+    last: Option<&UsageSample>,
+    rows: &mut Vec<StatsRow>,
+    prompt: usize,
+    completion: usize,
+    cached: usize,
+    ctx: usize,
+    gap_secs: f64,
+    replay: bool,
+) {
+    let same_run = match last {
+        Some(prev) => prompt >= prev.prompt && completion >= prev.completion,
+        None => false,
+    };
+    if !same_run {
+        totals.runs += 1;
+    }
+    let d_prompt = if same_run {
+        prompt - last.map(|p| p.prompt).unwrap_or(0)
+    } else {
+        prompt
+    };
+    let d_completion = if same_run {
+        completion - last.map(|p| p.completion).unwrap_or(0)
+    } else {
+        completion
+    };
+    totals.prompt += d_prompt;
+    totals.completion += d_completion;
+    totals.cached = cached.max(totals.cached);
+    totals.model_calls += 1;
+
+    // The rates are per-gap, so a zero gap is not "infinitely fast" - it is
+    // unmeasured. A replay's gap is always ~0 and must never divide.
+    let measurable = gap_secs > 0.0 && same_run && !replay;
+    let prefill = if measurable {
+        Some((d_prompt as f64 / gap_secs).round() as u32)
+    } else {
+        None
+    };
+    let decode = if measurable {
+        Some((d_completion as f64 / gap_secs).round() as u32)
+    } else {
+        None
+    };
+    rows.push(StatsRow {
+        prompt,
+        completion,
+        prefill,
+        decode,
+        decode_from_duration: false,
+        replay,
+        ctx,
+        steps: None,
+    });
+    if rows.len() > STATS_ROW_CAP {
+        rows.drain(0..rows.len() - STATS_ROW_CAP);
+    }
 }
 
 /// One attachment, as the native transcript holds it.
@@ -660,6 +803,13 @@ async fn run_worker(
                         }
                     }
                 }
+                // Stats is READ-ONLY and LOCAL: every number it shows arrives on
+                // the session's own event stream and is folded by `apply_event`,
+                // so there is nothing to fetch. This arm exists because
+                // `SwitchInspectorTab` still sends `RefreshInspector` - without
+                // it the worker would have no match for a command the window
+                // really sends.
+                InspectorTab::Stats => {}
             },
             WorkspaceCmd::LoadModelCatalog => {
                 // `/api/models/all` is grouped by PROVIDER, not flat, so the
@@ -1699,6 +1849,17 @@ pub struct WorkspaceApp {
     pub cached_tokens: usize,
     pub cache_hit_pct: f32,
     pub cost_usd: f64,
+    /// The Stats ledger: one row per measured usage sample, oldest first.
+    pub stats_rows: Vec<StatsRow>,
+    /// Session-wide totals folded from every sample, replay included.
+    pub stats_totals: StatsTotals,
+    /// The previous sample, held only to measure the next one's gap.
+    stats_last_sample: Option<UsageSample>,
+    /// Which row the Stats tab's window starts at (oldest visible).
+    pub stats_scroll: usize,
+    /// Whether the Stats tab is pinned to the newest row. Cleared by scrolling
+    /// up, set again on reaching the bottom.
+    pub stats_follow: bool,
     pub session_running: bool,
     pub session_failed: bool,
     pub composer: String,
@@ -1820,6 +1981,11 @@ impl WorkspaceApp {
             cached_tokens: 0,
             cache_hit_pct: 0.0,
             cost_usd: 0.0,
+            stats_rows: Vec::new(),
+            stats_totals: StatsTotals::default(),
+            stats_last_sample: None,
+            stats_scroll: 0,
+            stats_follow: true,
             session_running: false,
             session_failed: false,
             composer: String::new(),
@@ -2056,6 +2222,13 @@ impl WorkspaceApp {
                     self.items.clear();
                     self.seen_replay_perm_ids.clear();
                     self.active_turn_id = None;
+                    // The Stats ledger and the token scalars start empty for the
+                    // session being OPENED, not for the one being left. The
+                    // replayed history below re-sets everything in the same call,
+                    // so there is no visible flicker - and a session with no
+                    // usage events now honestly reads 0 instead of wearing the
+                    // previous session's numbers on the pill.
+                    self.reset_stats_ledger();
                     self.session_running = self
                         .sessions
                         .iter()
@@ -2112,6 +2285,36 @@ impl WorkspaceApp {
         }
         self.dirty = true;
         true
+    }
+
+    /// Clear the Stats ledger and the token scalars it is built from.
+    ///
+    /// Called when a session is opened AND when the operator presses the Stats
+    /// tab's Reset.
+    ///
+    /// The scalars matter as much as the ledger: until this wave a session switch
+    /// left the PREVIOUS session's `ctx_tokens` and `prompt_tokens` sitting on the
+    /// top-nav pill until - if - a replayed sample happened to overwrite them. A
+    /// session with no usage events then read as the last one's numbers, which is
+    /// the stale-pill bug the web fixed with its own `resetTurnStats`.
+    ///
+    /// Reset clears everything, where the web's Reset clears only the per-turn
+    /// ledger and leaves `sessionTotals` on screen. That is a web bug not to
+    /// import: a half-reset that zeros the averages while "Tokens in" still shows
+    /// yesterday's total is a surface that disagrees with itself.
+    pub fn reset_stats_ledger(&mut self) {
+        self.stats_rows.clear();
+        self.stats_totals = StatsTotals::default();
+        self.stats_last_sample = None;
+        self.stats_scroll = 0;
+        self.stats_follow = true;
+        self.ctx_tokens = 0;
+        self.prompt_tokens = 0;
+        self.cached_tokens = 0;
+        self.cache_hit_pct = 0.0;
+        self.cost_usd = 0.0;
+        // `max_ctx_tokens` deliberately survives: it is a config bound about the
+        // model, not a measurement about this session.
     }
 
     pub fn set_verbosity(&mut self, mode: VerbosityMode, persist: bool) {
@@ -2388,6 +2591,7 @@ impl WorkspaceApp {
                 current_context_tokens,
                 max_context_tokens,
                 prompt_tokens,
+                completion_tokens,
                 cached_tokens,
                 cache_hit_rate_pct,
                 estimated_cost_usd,
@@ -2399,6 +2603,37 @@ impl WorkspaceApp {
                 self.cached_tokens = cached_tokens;
                 self.cache_hit_pct = cache_hit_rate_pct;
                 self.cost_usd = estimated_cost_usd;
+                // The Stats ledger. `completion_tokens` used to be swallowed by
+                // the `..` above - the one number every decode rate needs, kept
+                // in the event and thrown away on arrival, which is why the web
+                // has a per-turn speeds surface and this window had a pill.
+                //
+                // The gap is CLIENT wall-clock between two samples. The wire
+                // carries no server timestamp, so both surfaces are stuck with
+                // the same limitation and the same formula - which is also why
+                // the two ledgers agree by construction rather than by luck.
+                let gap_secs = self
+                    .stats_last_sample
+                    .as_ref()
+                    .map(|prev| prev.at.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                fold_usage_sample(
+                    &mut self.stats_totals,
+                    self.stats_last_sample.as_ref(),
+                    &mut self.stats_rows,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    current_context_tokens,
+                    gap_secs,
+                    is_replay,
+                );
+                self.stats_last_sample = Some(UsageSample {
+                    prompt: prompt_tokens,
+                    completion: completion_tokens,
+                    at: std::time::Instant::now(),
+                });
+                self.dirty = true;
             }
             HarnessEvent::MemoryCompacted {
                 before_tokens,
@@ -2453,6 +2688,25 @@ impl WorkspaceApp {
                     text: format!("Done · {total_steps} steps · {duration_secs:.1}s"),
                 });
                 self.status_note = format!("Done · {total_steps} steps · {duration_secs:.1}s");
+                // Close the turn in the Stats ledger.
+                //
+                // A turn can end having produced only ONE live sample - the one
+                // that said "running" - and that sample has no gap to measure a
+                // decode rate against. So the last row is backfilled from the
+                // turn's own duration, which is the same pair the web uses
+                // (cumulative completion ÷ run duration, not per-call) so the two
+                // ledgers cannot disagree on the same session.
+                //
+                // It must not OVERWRITE a measured rate: a turn with several
+                // samples already knows its own decode speed, and the average
+                // over the whole run is a different number.
+                if let Some(row) = self.stats_rows.last_mut() {
+                    row.steps = Some(total_steps);
+                    if row.decode.is_none() && duration_secs > 0.0 {
+                        row.decode = Some((row.completion as f64 / duration_secs).round() as u32);
+                        row.decode_from_duration = true;
+                    }
+                }
                 if !is_replay {
                     self.send_cmd(WorkspaceCmd::RefreshSessions);
                     if self.inspector_open {
@@ -3283,7 +3537,25 @@ impl WorkspaceApp {
         };
         let in_sidebar = !self.sidebar_collapsed
             && self.pointer.is_some_and(|(x, _)| x < L.sidebar_w);
-        if in_sidebar {
+        // The Stats ledger scrolls, and ONLY the Stats ledger. The guard is the
+        // tab plus the pointer's position inside the drawer, so a wheel over the
+        // Files or Tools tab - or over the stream the drawer sits on - keeps the
+        // behaviour it had before this branch existed.
+        let in_stats = self.inspector_open
+            && self.inspector_tab == InspectorTab::Stats
+            && self.pointer.is_some_and(|(x, _)| x >= self.size.0 - L.inspector_w);
+        if in_stats {
+            let max_start = self.stats_rows.len().saturating_sub(1);
+            if px_step < 0 {
+                self.stats_follow = false;
+                self.stats_scroll = self.stats_scroll.saturating_sub(((-px_step) as usize / 20).max(1));
+            } else {
+                self.stats_scroll =
+                    (self.stats_scroll + (px_step as usize / 20).max(1)).min(max_start);
+                // Reaching the bottom pins back to the tail.
+                self.stats_follow = self.stats_scroll >= max_start;
+            }
+        } else if in_sidebar {
             if px_step < 0 {
                 self.sidebar_scroll = self.sidebar_scroll.saturating_sub((-px_step) as usize / 24);
             } else {
@@ -3467,6 +3739,14 @@ impl WorkspaceApp {
             }
             WsHit::OpenModelPicker => {
                 self.open_model_picker();
+            }
+            WsHit::StatsReset => {
+                // No command is sent. A Reset that clears the ledger and then
+                // waits for the server to confirm it would be a Reset that shows
+                // the old numbers for a round trip, and the server has nothing
+                // to confirm - the ledger never left this window.
+                self.reset_stats_ledger();
+                self.dirty = true;
             }
             WsHit::PickModel(idx) => {
                 let picked = self
@@ -6020,7 +6300,13 @@ WsHit::RenameSave => {
         }
         painter.fill_rect_pub(Rect { x: area.x, y: area.y, w: 1.0, h: area.h }, [0x1d, 0x20, 0x2a]);
 
-        // Header Tabs: Swarm | Files | Tools + Close
+        // Header Tabs: Swarm | Files | Tools | Stats + Close
+        //
+        // FOUR tabs at a narrower stride than the old three. The old stride
+        // (86 px, width 80) put a fourth tab's right edge at `area.x + 348`, past
+        // the 336-px drawer and ON TOP of the close button - a fourth tab that
+        // stole the close button's clicks. 70/64 puts the right edges at +74,
+        // +144, +214 and +284, leaving the close button alone at +304..+328.
         let hdr_h = 40.0;
         painter.fill_rect_pub(
             Rect { x: area.x + 1.0, y: area.y + hdr_h, w: area.w - 1.0, h: 1.0 },
@@ -6043,11 +6329,16 @@ WsHit::RenameSave => {
         });
         self.hits.push((close_r, WsHit::ToggleInspector));
 
-        for (i, tab) in [InspectorTab::Swarm, InspectorTab::Files, InspectorTab::Tools]
-            .into_iter()
-            .enumerate()
+        for (i, tab) in [
+            InspectorTab::Swarm,
+            InspectorTab::Files,
+            InspectorTab::Tools,
+            InspectorTab::Stats,
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let tr = Rect { x: area.x + 10.0 + i as f32 * 86.0, y: area.y + 7.0, w: 80.0, h: 26.0 };
+            let tr = Rect { x: area.x + 10.0 + i as f32 * 70.0, y: area.y + 7.0, w: 64.0, h: 26.0 };
             let active = self.inspector_tab == tab;
             let hit = WsHit::SwitchInspectorTab(tab);
             if active || is_hovered(&hit) {
@@ -6152,16 +6443,23 @@ WsHit::RenameSave => {
             rows.extend(self.inspector_swarm.iter().cloned());
             rows
         };
-        let lines: &Vec<String> = match self.inspector_tab {
-            InspectorTab::Swarm => &swarm_rows,
-            InspectorTab::Files => &self.inspector_files,
-            InspectorTab::Tools => &self.inspector_tools,
-        };
         let body_clip = Rect {
             x: area.x + 8.0,
             y: area.y + hdr_h + 8.0,
             w: area.w - 16.0,
             h: (area.h - hdr_h - 16.0).max(20.0),
+        };
+        // Stats is not a list of lines: it is a grid of totals over a scrolling
+        // ledger of per-sample rows, so it paints its own layout and returns.
+        if self.inspector_tab == InspectorTab::Stats {
+            self.paint_stats_body(painter, texts, body_clip, is_hovered);
+            return;
+        }
+        let lines: &Vec<String> = match self.inspector_tab {
+            InspectorTab::Swarm => &swarm_rows,
+            InspectorTab::Files => &self.inspector_files,
+            InspectorTab::Tools => &self.inspector_tools,
+            InspectorTab::Stats => unreachable!("handled above"),
         };
         let mut ly = body_clip.y;
         for line in lines {
@@ -6183,6 +6481,272 @@ WsHit::RenameSave => {
                 clip: Some(body_clip),
             });
             ly += 20.0;
+        }
+    }
+
+    /// A token count the way the web's `formatTokenCount` reads it: 1 meganumeral
+    /// above a million, one decimal of k above a thousand, and a plain number
+    /// below that. Distinct from `format_ctx_short` on purpose - that one
+    /// truncates 1..999 to "0k", which is fine for a pill showing 28.4k and
+    /// wrong for a ledger row whose whole value IS the small number.
+    fn format_token_count(n: usize) -> String {
+        if n >= 1_000_000 {
+            format!("{:.1}m", n as f64 / 1_000_000.0)
+        } else if n >= 1_000 {
+            format!("{:.1}k", n as f64 / 1_000.0)
+        } else {
+            format!("{n}")
+        }
+    }
+
+    /// The Stats tab: session totals, then the per-sample ledger.
+    ///
+    /// LOCAL and READ-ONLY. Every number here arrives on the session's own event
+    /// stream and is folded by `apply_event` - there is no fetch, so this tab can
+    /// never show a loading state that is really a missing one.
+    ///
+    /// What it does not claim: a true time-to-first-token. The wire marks no such
+    /// moment, so both this and the web measure `prompt tokens between two
+    /// samples ÷ wall-clock gap`, which is an average over the whole interval
+    /// (model call, tool run, queueing). The labels say so.
+    fn paint_stats_body(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        body: Rect,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        let bx = body.x;
+        let by = body.y;
+        let bw = body.w;
+        let mut push = |rect: Rect, text: String, rgb: [u8; 3], size: f32, bold: bool, font: FontKind| {
+            texts.push(StyledTextDraw {
+                rect,
+                text,
+                rgb,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font,
+                size_px: size,
+                bold,
+                italic: false,
+                wrap: false,
+                clip: Some(body),
+            });
+        };
+
+        // ---- header + Reset -------------------------------------------------
+        push(
+            Rect { x: bx + 4.0, y: by + 2.0, w: bw - 56.0, h: 18.0 },
+            "Conversation Stats".into(),
+            self.theme.text_primary,
+            11.5,
+            true,
+            FontKind::Sans,
+        );
+        let reset_r = Rect { x: bx + bw - 48.0, y: by + 2.0, w: 44.0, h: 18.0 };
+        let reset_hit = WsHit::StatsReset;
+        if is_hovered(&reset_hit) {
+            painter.fill_round_rect_rgba_pub(
+                reset_r,
+                5.0,
+                ThemeTokens::rgba(self.theme.bg_elevated, 255),
+                None,
+            );
+        } else {
+            painter.fill_round_rect_rgba_pub(
+                reset_r,
+                5.0,
+                ThemeTokens::rgba(self.theme.bg_card, 255),
+                None,
+            );
+        }
+        painter.stroke_round_rect_rgba_pub(reset_r, 5.0, self.theme.border_subtle, None);
+        push(
+            reset_r,
+            "Reset".into(),
+            self.theme.text_secondary,
+            10.0,
+            false,
+            FontKind::Sans,
+        );
+        self.hits.push((reset_r, reset_hit));
+        push(
+            Rect { x: bx + 4.0, y: by + 22.0, w: bw - 8.0, h: 16.0 },
+            "Measured over this session".into(),
+            self.theme.text_muted,
+            9.5,
+            false,
+            FontKind::Sans,
+        );
+
+        // ---- the totals grid -------------------------------------------------
+        // Averages are over the rows that actually measured a rate; a session
+        // whose every sample was a replay reads '—', never a bogus zero.
+        let measured = |pick: &dyn Fn(&StatsRow) -> Option<u32>| -> Option<f64> {
+            let vals: Vec<u32> = self
+                .stats_rows
+                .iter()
+                .filter(|r| !r.replay)
+                .filter_map(pick)
+                .filter(|v| *v > 0)
+                .collect();
+            if vals.is_empty() {
+                None
+            } else {
+                Some(vals.iter().map(|v| f64::from(*v)).sum::<f64>() / vals.len() as f64)
+            }
+        };
+        let avg_prefill = measured(&|r: &StatsRow| r.prefill);
+        let avg_decode = measured(&|r: &StatsRow| r.decode);
+        let dash = "—".to_string();
+
+        let cells: [(String, String, String); 6] = [
+            (
+                "Tokens in".into(),
+                Self::format_token_count(self.stats_totals.prompt),
+                format!("{} model calls", self.stats_totals.model_calls),
+            ),
+            (
+                "Tokens out".into(),
+                Self::format_token_count(self.stats_totals.completion),
+                format!("{} run(s)", self.stats_totals.runs),
+            ),
+            (
+                "Cached".into(),
+                Self::format_token_count(self.stats_totals.cached),
+                format!("{:.1}% hit", self.cache_hit_pct),
+            ),
+            (
+                "Avg prefill".into(),
+                avg_prefill.map(|v| format!("{v:.0} tok/s")).unwrap_or_else(|| dash.clone()),
+                "avg over measured gaps".into(),
+            ),
+            (
+                "Avg decode".into(),
+                avg_decode.map(|v| format!("{v:.0} tok/s")).unwrap_or_else(|| dash.clone()),
+                "avg over measured gaps".into(),
+            ),
+            (
+                "Cost".into(),
+                format!("${:.4}", self.cost_usd),
+                format!("${:.2}/Mtok est", 0.0),
+            ),
+        ];
+        for (i, (label, value, sub)) in cells.iter().enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let cell = Rect {
+                x: bx + 4.0 + col * 158.0,
+                y: by + 40.0 + row * 34.0,
+                w: 154.0,
+                h: 32.0,
+            };
+            push(
+                Rect { x: cell.x, y: cell.y, w: cell.w, h: 11.0 },
+                label.clone(),
+                self.theme.text_dim,
+                9.0,
+                false,
+                FontKind::Sans,
+            );
+            push(
+                Rect { x: cell.x, y: cell.y + 11.0, w: cell.w, h: 14.0 },
+                value.clone(),
+                self.theme.text_primary,
+                13.0,
+                true,
+                FontKind::Mono,
+            );
+            push(
+                Rect { x: cell.x, y: cell.y + 24.0, w: cell.w, h: 9.0 },
+                sub.clone(),
+                self.theme.text_muted,
+                9.0,
+                false,
+                FontKind::Mono,
+            );
+        }
+
+        // ---- the ledger ------------------------------------------------------
+        push(
+            Rect { x: bx + 4.0, y: by + 150.0, w: bw - 96.0, h: 18.0 },
+            "Per turn".into(),
+            self.theme.text_primary,
+            11.5,
+            true,
+            FontKind::Sans,
+        );
+        let n = self.stats_rows.len();
+        push(
+            Rect { x: bx + bw - 92.0, y: by + 152.0, w: 88.0, h: 16.0 },
+            format!("{n} sample{}", if n == 1 { "" } else { "s" }),
+            self.theme.text_muted,
+            9.5,
+            false,
+            FontKind::Sans,
+        );
+
+        let row_start = by + 170.0;
+        let visible = ((body.y + body.h) - row_start) / 20.0;
+        let visible = visible.floor().max(0.0) as usize;
+        if n == 0 {
+            // An empty tab says WHY it is empty, the same convention the swarm
+            // and files tabs keep.
+            push(
+                Rect { x: bx + 4.0, y: row_start, w: bw - 8.0, h: 18.0 },
+                "No turns measured yet. Speeds appear here as turns complete.".into(),
+                self.theme.text_muted,
+                11.5,
+                false,
+                FontKind::Sans,
+            );
+            return;
+        }
+        // Follow-the-tail, clamped when the operator has scrolled up.
+        let max_start = n.saturating_sub(visible);
+        if self.stats_follow {
+            self.stats_scroll = max_start;
+        } else {
+            self.stats_scroll = self.stats_scroll.min(max_start);
+        }
+        // Newest first, the way the web's ledger reads.
+        let newest_first: Vec<&StatsRow> = self.stats_rows.iter().rev().collect();
+        let mut drawn = 0usize;
+        for (i, row) in newest_first.iter().enumerate().skip(self.stats_scroll) {
+            if drawn >= visible {
+                break;
+            }
+            let prefill = row
+                .prefill
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into());
+            let decode = row
+                .decode
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into());
+            let tag = if row.replay { "~" } else { "#" };
+            let line = format!(
+                "{tag}{} pf {prefill} · dc {decode} · in {} · out {}",
+                i + 1,
+                Self::format_token_count(row.prompt),
+                Self::format_token_count(row.completion),
+            );
+            push(
+                Rect {
+                    x: bx + 4.0,
+                    y: row_start + drawn as f32 * 20.0,
+                    w: bw - 8.0,
+                    h: 18.0,
+                },
+                compact_line(&line, 44),
+                self.theme.text_secondary,
+                11.5,
+                false,
+                FontKind::Mono,
+            );
+            drawn += 1;
         }
     }
 
@@ -8846,6 +9410,421 @@ mod tests {
             .iter()
             .filter(|t| t.contains(needle))
             .count()
+    }
+
+    // ------------------------------------------------------------ the Stats ledger
+    //
+    // The web has shown per-turn prefill/decode speeds for several waves. The
+    // native stored the same numbers for its top-nav pill and never put them
+    // anywhere an operator could read them per turn - and the one number every
+    // decode rate needs, `completion_tokens`, was swallowed by the `..` in the
+    // `TokenUsageUpdate` arm on arrival. These tests pin the fold, the backfill
+    // and the surface.
+
+    /// The fold: totals, the restart rule, and the rates - with an EXACT gap, so
+    /// the arithmetic is pinned rather than measured.
+    #[test]
+    fn usage_samples_fold_totals_and_rates_like_the_web_ledger() {
+        /// Fold one sample, with `last` MOVED out and put back: a closure holding
+        /// `&mut rows` would keep its borrow alive past the reads below.
+        fn one(
+            totals: &mut StatsTotals,
+            last: &mut Option<UsageSample>,
+            rows: &mut Vec<StatsRow>,
+            prompt: usize,
+            completion: usize,
+            gap: f64,
+            replay: bool,
+        ) {
+            let prev = last.take();
+            fold_usage_sample(
+                totals,
+                prev.as_ref(),
+                rows,
+                prompt,
+                completion,
+                0,
+                0,
+                gap,
+                replay,
+            );
+            *last = Some(UsageSample {
+                prompt,
+                completion,
+                at: std::time::Instant::now(),
+            });
+        }
+
+        let mut totals = StatsTotals::default();
+        let mut rows: Vec<StatsRow> = Vec::new();
+        let mut last: Option<UsageSample> = None;
+
+        // 1. The baseline: nothing to measure against, so no rates at all.
+        one(&mut totals, &mut last, &mut rows, 100, 50, 0.0, false);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].prefill.is_none() && rows[0].decode.is_none());
+        // 2. A 2.5s gap on the same run: 150 prompt and 130 completion tokens
+        //    over 2.5 seconds is 60 and 52 tok/s.
+        one(&mut totals, &mut last, &mut rows, 250, 180, 2.5, false);
+        assert_eq!(rows[1].prefill, Some(60));
+        assert_eq!(rows[1].decode, Some(52));
+        // 3. The counter went DOWN: a new run, so this sample counts whole.
+        one(&mut totals, &mut last, &mut rows, 50, 20, 0.5, false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(totals.prompt, 100 + 150 + 50);
+        assert_eq!(totals.completion, 50 + 130 + 20);
+        assert_eq!(totals.model_calls, 3);
+        assert_eq!(totals.runs, 2, "the second run is a restart");
+        // ...and it measures no rate, because its gap is not comparable.
+        assert!(rows[2].prefill.is_none() && rows[2].decode.is_none());
+    }
+
+    /// A turn with only ONE live sample still gets a decode rate - backfilled
+    /// from the turn's own duration, which is the same pair the web uses.
+    #[test]
+    fn session_completed_backfills_decode_from_the_turn_duration() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::TokenUsageUpdate {
+                current_context_tokens: 1_000,
+                max_context_tokens: 128_000,
+                prompt_tokens: 1_000,
+                completion_tokens: 500,
+                total_tokens: 1_500,
+                cached_tokens: 0,
+                cache_hit_rate_pct: 0.0,
+                estimated_cost_usd: 0.0,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::SessionCompleted {
+                session_id: "ses_1".into(),
+                final_answer: "done".into(),
+                total_steps: 3,
+                duration_secs: 10.0,
+            },
+            false,
+        );
+        let row = app.stats_rows.last().expect("one sample");
+        assert_eq!(row.decode, Some(50), "500 completion tokens over 10 seconds");
+        assert!(row.decode_from_duration, "it must say where the rate came from");
+        assert_eq!(row.steps, Some(3));
+
+        // A MEASURED rate is not overwritten by the backfill: a turn with several
+        // samples already knows its own decode speed, and the average over the
+        // whole run is a different number.
+        let mut two = sample_app();
+        for (ctx, prompt, completion) in [(1_000usize, 1_000usize, 500usize), (2_000, 2_000, 900)] {
+            two.apply_event(
+                HarnessEvent::TokenUsageUpdate {
+                    current_context_tokens: ctx,
+                    max_context_tokens: 128_000,
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: prompt + completion,
+                    cached_tokens: 0,
+                    cache_hit_rate_pct: 0.0,
+                    estimated_cost_usd: 0.0,
+                },
+                false,
+            );
+        }
+        let measured = two.stats_rows.last().and_then(|r| r.decode);
+        two.apply_event(
+            HarnessEvent::SessionCompleted {
+                session_id: "ses_1".into(),
+                final_answer: "done".into(),
+                total_steps: 4,
+                duration_secs: 8.0,
+            },
+            false,
+        );
+        // Whatever the wall clock gave, the backfill must not have replaced it:
+        // if it was measured it is still measured, and if it was not it now says
+        // so.
+        let row = two.stats_rows.last().expect("samples");
+        match measured {
+            Some(v) => {
+                assert_eq!(row.decode, Some(v), "a measured rate survives the close");
+                assert!(
+                    !row.decode_from_duration,
+                    "a measured rate is not relabelled as a backfill"
+                );
+            }
+            None => {
+                assert!(row.decode_from_duration, "no measurement means a backfill");
+            }
+        }
+    }
+
+    /// A replay delivers every stored sample within milliseconds, so its gap is
+    /// meaningless and must never be divided by.
+    #[test]
+    fn replayed_usage_rows_measure_no_speed() {
+        let mut app = sample_app();
+        // Two samples on the SAME run, so the second is a 400-token delta. A
+        // replay really does that: it replays the whole stored sequence, and the
+        // counters climb as they did live.
+        for (prompt, completion) in [(500usize, 250usize), (900, 600)] {
+            app.apply_event(
+                HarnessEvent::TokenUsageUpdate {
+                    current_context_tokens: prompt,
+                    max_context_tokens: 128_000,
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: prompt + completion,
+                    cached_tokens: 0,
+                    cache_hit_rate_pct: 0.0,
+                    estimated_cost_usd: 0.0,
+                },
+                true,
+            );
+        }
+        assert_eq!(app.stats_rows.len(), 2);
+        for row in &app.stats_rows {
+            assert!(row.prefill.is_none() && row.decode.is_none());
+            assert!(row.replay, "the row must say it was replayed");
+        }
+        // The totals still fold: a replayed session's token counts are real.
+        assert_eq!(app.stats_totals.model_calls, 2);
+        assert_eq!(app.stats_totals.prompt, 900);
+        assert_eq!(app.stats_totals.completion, 600);
+        assert_eq!(app.stats_totals.runs, 1, "one run, replayed");
+    }
+
+    /// Opening a session resets the ledger AND the token scalars - the stale-pill
+    /// fix. A session with no usage events must read 0, not the previous one's
+    /// numbers.
+    #[test]
+    fn opening_a_session_resets_the_stats_ledger() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::TokenUsageUpdate {
+                current_context_tokens: 24_000,
+                max_context_tokens: 128_000,
+                prompt_tokens: 999,
+                completion_tokens: 400,
+                total_tokens: 1_399,
+                cached_tokens: 12,
+                cache_hit_rate_pct: 40.0,
+                estimated_cost_usd: 0.5,
+            },
+            false,
+        );
+        assert!(!app.stats_rows.is_empty());
+        app.ctx_tokens = 24_000;
+        app.prompt_tokens = 999;
+
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::SessionOpened {
+                session_id: "ses_other".into(),
+                history: Vec::new(),
+            })
+            .expect("queue the open");
+        app.drain_updates();
+
+        assert!(app.stats_rows.is_empty(), "the old session's rows must go");
+        assert_eq!(app.stats_totals, StatsTotals::default());
+        assert!(app.stats_last_sample.is_none());
+        assert_eq!(app.ctx_tokens, 0, "the pill must not wear the last session");
+        assert_eq!(app.prompt_tokens, 0);
+        // `max_ctx_tokens` survives: it is a config bound, not a measurement.
+        assert!(app.max_ctx_tokens > 0);
+    }
+
+    /// The ledger's own arithmetic keeps the row cap bounded, and the totals stay
+    /// exact past it.
+    #[test]
+    fn the_ledger_caps_its_rows_and_keeps_its_totals_exact() {
+        let mut totals = StatsTotals::default();
+        let mut rows: Vec<StatsRow> = Vec::new();
+        let mut last: Option<UsageSample> = None;
+        // Each sample restarts the run (counters go DOWN), so it counts whole.
+        for i in 0..(STATS_ROW_CAP + 40) {
+            fold_usage_sample(
+                &mut totals,
+                last.as_ref(),
+                &mut rows,
+                i,
+                i / 2,
+                0,
+                0,
+                0.0,
+                false,
+            );
+            last = Some(UsageSample {
+                prompt: i,
+                completion: i / 2,
+                at: std::time::Instant::now(),
+            });
+        }
+        assert_eq!(rows.len(), STATS_ROW_CAP, "the oldest rows drop, not pile up");
+        assert_eq!(
+            totals.model_calls,
+            STATS_ROW_CAP + 40,
+            "but every sample still folds into the totals"
+        );
+        // The newest row is the last one folded.
+        assert_eq!(rows.last().unwrap().prompt, STATS_ROW_CAP + 39);
+    }
+
+    /// The empty Stats tab says what will fill it, the convention every other tab
+    /// keeps.
+    #[test]
+    fn an_empty_stats_tab_says_what_will_fill_it() {
+        let mut app = sample_app();
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Stats;
+        assert_eq!(
+            count_draws_with(&mut app, "No turns measured yet"),
+            1,
+            "an empty tab must say why it is empty"
+        );
+        // It must do so only once: two empty states is two bugs.
+        assert_eq!(count_draws_with(&mut app, "Conversation Stats"), 1);
+    }
+
+    /// The populated tab draws the totals grid, the per-turn header, and the rows.
+    #[test]
+    fn the_stats_tab_paints_the_totals_and_the_latest_rows() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::TokenUsageUpdate {
+                current_context_tokens: 1_000,
+                max_context_tokens: 128_000,
+                prompt_tokens: 1_000,
+                completion_tokens: 500,
+                total_tokens: 1_500,
+                cached_tokens: 0,
+                cache_hit_rate_pct: 0.0,
+                estimated_cost_usd: 0.25,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::SessionCompleted {
+                session_id: "ses_1".into(),
+                final_answer: "done".into(),
+                total_steps: 3,
+                duration_secs: 10.0,
+            },
+            false,
+        );
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Stats;
+        for needle in [
+            "Conversation Stats",
+            "Measured over this session",
+            "Tokens in",
+            "Tokens out",
+            "Avg prefill",
+            "Avg decode",
+            "Per turn",
+            "1 sample",
+        ] {
+            assert_eq!(
+                count_draws_with(&mut app, needle),
+                1,
+                "the Stats tab must draw {needle:?} exactly once"
+            );
+        }
+        // And a ledger row, with the newest first and the row's own number.
+        let row = count_draws_with(&mut app, "pf ");
+        assert!(row >= 1, "the ledger must draw at least one row: {row}");
+    }
+
+    /// Reset clears everything - both the rows and the totals - which is the one
+    /// place the native deliberately does NOT mirror the web: the web's Reset
+    /// leaves `sessionTotals` on screen, so its averages read `—` while its
+    /// "Tokens in" still shows yesterday's total.
+    #[test]
+    fn the_stats_reset_click_clears_everything() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::TokenUsageUpdate {
+                current_context_tokens: 1_000,
+                max_context_tokens: 128_000,
+                prompt_tokens: 1_000,
+                completion_tokens: 500,
+                total_tokens: 1_500,
+                cached_tokens: 0,
+                cache_hit_rate_pct: 0.0,
+                estimated_cost_usd: 0.25,
+            },
+            false,
+        );
+        app.stats_scroll = 4;
+        app.stats_follow = false;
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Stats;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        let reset = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::StatsReset))
+            .map(|(r, _)| *r)
+            .expect("the Stats tab pushes a Reset hit");
+        app.handle_click(reset.x + reset.w * 0.5, reset.y + reset.h * 0.5);
+        assert!(app.stats_rows.is_empty());
+        assert_eq!(app.stats_totals, StatsTotals::default());
+        assert_eq!(app.stats_scroll, 0);
+        assert!(app.stats_follow, "reset re-arms follow-the-tail");
+        assert_eq!(app.ctx_tokens, 0, "the pill goes with the ledger");
+        // And the window then shows the empty state, so a Reset that silently did
+        // nothing is not possible.
+        assert_eq!(count_draws_with(&mut app, "No turns measured yet"), 1);
+    }
+
+    /// The rail has to FIT. A fourth tab at the old 86-px stride ends at
+    /// `area.x + 348`, past the 336-px drawer and on top of the close button -
+    /// stealing its clicks. This is the geometry check.
+    #[test]
+    fn the_stats_tab_rail_fits_the_drawer_and_misses_the_close_button() {
+        let mut app = sample_app();
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Stats;
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        let tabs: Vec<Rect> = app
+            .hits
+            .iter()
+            .filter_map(|(r, h)| match h {
+                WsHit::SwitchInspectorTab(_) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tabs.len(), 4, "four tabs, all of them clickable");
+        // The drawer's right edge, derived rather than assumed: the close button
+        // is drawn at `area.x + area.w - 32` and is 24 wide, so its right edge is
+        // 8px inside the drawer. Deriving it from the paint keeps this test
+        // honest if the drawer ever moves.
+        let close = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::ToggleInspector))
+            .map(|(r, _)| *r)
+            .expect("a close button");
+        let drawer_right = close.x + close.w + 8.0;
+        for t in &tabs {
+            assert!(
+                t.x + t.w <= drawer_right,
+                "a tab escapes the drawer: {:?} past {}",
+                t,
+                drawer_right
+            );
+        }
+        for t in &tabs {
+            let overlaps = t.x < close.x + close.w
+                && t.x + t.w > close.x
+                && t.y < close.y + close.h
+                && t.y + t.h > close.y;
+            assert!(!overlaps, "a tab sits on top of the close button: {t:?}");
+        }
     }
 
     /// A click on the dimmed backdrop must reach the scrim, not the control behind
