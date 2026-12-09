@@ -1661,6 +1661,142 @@ mod tests {
         );
     }
 
+    /// The console FOLLOWS the palette.
+    ///
+    /// The whole point of this wave: until now every colour in the console was a
+    /// module-level literal, so the operator's theme choice reached
+    /// `WorkspaceApp` and stopped. Changing the theme repainted the workspace
+    /// and left the console exactly as dark as it always was.
+    ///
+    /// This is the assertion that it no longer does. The same frame is painted
+    /// twice - once on the dark palette and once on the light one - and both the
+    /// canvas and the ink must move with it. A painter that ignored `set_theme`
+    /// would produce identical pixels both times, which is exactly the bug.
+    #[test]
+    fn the_console_paints_in_the_theme_it_is_given() {
+        let frame = {
+            let app = TrayApp::new_for_harness("http://127.0.0.1:9");
+            ui_frame(&app, 780.0, 480.0)
+        };
+        let dark = crate::ui_infra::Theme::builtin(
+            "dark",
+            "Midnight",
+            crate::ui_infra::ThemeTokens::DARK,
+        );
+        let light = crate::ui_infra::Theme::builtin(
+            "light",
+            "Daylight",
+            crate::ui_infra::ThemeTokens::LIGHT,
+        );
+        let mut a = Painter::new(780, 480, 1.0);
+        a.set_theme(dark.clone());
+        a.paint(&frame);
+        let mut b = Painter::new(780, 480, 1.0);
+        b.set_theme(light.clone());
+        b.paint(&frame);
+
+        // The canvas is the theme's own card, in both directions: dark on dark,
+        // and white on light. A painter that hardcoded a dark canvas would fail
+        // the second half, which is the case that makes a light theme unusable.
+        assert_eq!(
+            a.count_rgb(crate::ui_infra::ThemeTokens::DARK.bg_card) > 0,
+            true,
+            "a dark theme paints its own card"
+        );
+        assert!(
+            b.count_rgb(crate::ui_infra::ThemeTokens::LIGHT.bg_card)
+                > 780 * 480 / 2,
+            "a light theme's canvas is mostly its own white card, not a dark one"
+        );
+
+        // And the two frames are NOT the same pixels - otherwise the theme is
+        // being ignored and this test proves nothing.
+        assert_ne!(
+            a.pixels(),
+            b.pixels(),
+            "a dark and a light palette must not paint the same frame"
+        );
+
+        // The default is dark, so an unpainted painter still starts there.
+        let fresh = Painter::new(8, 4, 1.0);
+        assert_eq!(fresh.theme().slug, "dark", "the default palette is dark");
+        // And `set_theme` really did take: reading it back is the same value.
+        assert_eq!(b.theme().slug, "light");
+        assert_eq!(
+            b.theme().tokens.bg_card,
+            crate::ui_infra::ThemeTokens::LIGHT.bg_card
+        );
+    }
+
+    /// A font colour that would be invisible on the palette is not the palette's
+    /// fault - it is the choice of token. The console's own log ink is the case:
+    /// `accent_green` for a success and `accent_red` for a refusal, on both the
+    /// dark and the light reading of the same theme family.
+    /// The console is READABLE on every palette it can be given.
+    ///
+    /// The console's colours were private literals until this wave, so nobody
+    /// ever had to answer the question "is this readable on the light theme?" -
+    /// there was no light theme to be on. Now there is, and the answer has to be
+    /// checked rather than assumed, because the failure it guards against is
+    /// invisible in a unit test that only looks at one palette: body ink sitting
+    /// on the console's own canvas, on all seven.
+    ///
+    /// The threshold is WCAG AA for body text, 4.5:1.
+    #[test]
+    fn the_console_ink_is_readable_on_every_builtin_palette() {
+        /// sRGB relative luminance, per WCAG 2.x.
+        fn lum(rgb: [u8; 3]) -> f64 {
+            let f = |c: u8| {
+                let s = f64::from(c) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2])
+        }
+        fn ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+            let (hi, lo) = if lum(a) > lum(b) { (lum(a), lum(b)) } else { (lum(b), lum(a)) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        for (slug, label, tokens) in crate::ui_infra::BUILTIN_THEMES {
+            let canvas = tokens.bg_card;
+            let checked = [
+                ("body ink", tokens.text_primary),
+                ("field labels", tokens.accent_green),
+                ("field values", tokens.text_secondary),
+                ("inactive tabs", tokens.text_muted),
+                ("log success ink", tokens.accent_green),
+                ("log failure ink", tokens.accent_red),
+            ];
+            for (what, ink) in checked {
+                let r = ratio(canvas, ink);
+                assert!(
+                    r >= 4.5,
+                    "theme {slug} ({label}): the console's {what} is only {r:.2}:1 \
+                     on its own canvas - a light theme would make it unreadable"
+                );
+            }
+            // And the SELECTED row: the accent fill with the palette's own
+            // inverted ink on it, which is the pairing `text_dark` exists for.
+            let row = ratio(tokens.accent_blue, tokens.text_dark);
+            assert!(
+                row >= 4.5,
+                "theme {slug} ({label}): the selected row's label is only \
+                 {row:.2}:1 on its own fill"
+            );
+        }
+
+        // And the dark default's canvas is what the capture consts promise, so a
+        // capture that measures `CARD_RGBA` still measures the compositor.
+        assert_eq!(
+            crate::tray::CARD_RGBA,
+            crate::ui_infra::ThemeTokens::DARK.bg_card
+        );
+    }
+
     #[test]
     fn the_painter_fills_a_hand_computed_rectangle_and_its_bbox_agrees() {
         // 400x400: the tab bar is 30 tall, the log starts at 260, so the action

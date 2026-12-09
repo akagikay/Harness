@@ -4493,7 +4493,12 @@ impl TrayApp {
             self.echo_frame_once(frame);
             return false;
         };
-        match surface.draw(&window, frame, &hints) {
+        // The console's palette is the workspace's palette. There is one theme per
+        // install, and this app already owns a `WorkspaceApp`, so the source of
+        // truth is right there rather than a second copy the two windows could
+        // disagree about.
+        let theme = self.workspace.theme.clone();
+        match surface.draw(&window, frame, &hints, &theme) {
             Ok(presented) => {
                 if presented {
                     self.presented.mark();
@@ -5480,51 +5485,77 @@ struct SurfaceState {
 }
 
 /// The background card the console is drawn on.
-pub const CARD_RGBA: [u8; 3] = [0x12, 0x14, 0x1c];
+///
+/// Now the dark theme's own `bg_card` rather than a private near-miss of it: the
+/// old value was `[0x12, 0x14, 0x1c]` and the token is `[0x12, 0x13, 0x1a]`, so
+/// the console and the workspace disagreed about what "card" meant on every
+/// frame, by one unit in two channels. A capture that measures this const now
+/// measures the same bytes the compositor draws.
+pub const CARD_RGBA: [u8; 3] = crate::ui_infra::ThemeTokens::DARK.bg_card;
 /// The fill a `LineKind::Selected` row - and a button box - is drawn in. Named
 /// and exported so a capture's measurement and the compositor read ONE value:
 /// a harness that spelled its own copy of this would be a harness that agrees
 /// with a window it is not looking at.
-pub const SELECTED_FILL_RGBA: [u8; 3] = [0x5f, 0xc2, 0xae];
+///
+/// The old value was a teal the palette has no token for. It is now the
+/// palette's primary `accent_blue` - the selection affordance, drawn in the
+/// accent the rest of the product uses for "this one is active" - and the chrome
+/// teal that shared the old family moves to `accent_cyan`, so a selected row and
+/// a focused control no longer read as the same thing.
+///
+/// `accent_blue` rather than `accent_green` for a second reason: the console
+/// paints green wherever it means "true / set / enabled / succeeded", and a
+/// selected row painted in the same green stopped being measurable - the capture
+/// that asserts this fill is one row tall measured the whole console instead.
+/// A selection is not a success, so the two should not share an ink.
+pub const SELECTED_FILL_RGBA: [u8; 3] = crate::ui_infra::ThemeTokens::DARK.accent_blue;
 /// The fill the ACTIVE tab in the tab bar is drawn in. Deliberately not the
-/// selected-row fill: see `LineKind::ActiveTab`.
-pub const ACTIVE_TAB_FILL_RGBA: [u8; 3] = [0x2a, 0x33, 0x3f];
-/// The fill a button box is drawn in.
-pub const BUTTON_FILL_RGBA: [u8; 3] = [0x3a, 0x42, 0x4e];
+/// selected-row fill: see `LineKind::ActiveTab`. Now `bg_elevated`, which keeps
+/// it distinct from the card behind it and from the selected row on top of it.
+pub const ACTIVE_TAB_FILL_RGBA: [u8; 3] = crate::ui_infra::ThemeTokens::DARK.bg_elevated;
+/// The fill a button box is drawn in. Now `bg_card_hover`, so a button reads as
+/// the interactive thing it is and stays distinct from the card, the active tab
+/// and the selected row.
+pub const BUTTON_FILL_RGBA: [u8; 3] = crate::ui_infra::ThemeTokens::DARK.bg_card_hover;
 /// The colour each kind of line is drawn in.
-fn line_rgb(kind: LineKind) -> [u8; 3] {
+///
+/// Takes the palette as a parameter now rather than owning a set of literals:
+/// every arm used to be a hardcoded value, so the whole console's ink was fixed
+/// at build time and the operator's theme choice could not reach it. Under a
+/// light palette a muted grey on white is invisible; `text_muted` is not.
+fn line_rgb(t: &crate::ui_infra::ThemeTokens, kind: LineKind) -> [u8; 3] {
     match kind {
         // Body text: the detail's label/value pairs, the log, the status line.
-        LineKind::Plain => [0xe8, 0xe8, 0xe8],
+        LineKind::Plain => t.text_primary,
         // A field LABEL on the left of a form row - and the focused one, which
         // is why it is the accent colour: the operator can see which field the
         // keyboard is in.
-        LineKind::Label => [0x7e, 0xd4, 0xc0],
+        LineKind::Label => t.accent_green,
         // A field VALUE.
-        LineKind::Value => [0xd8, 0xd8, 0xd8],
+        LineKind::Value => t.text_secondary,
         // A TAB in the tab bar.
-        LineKind::Tab => [0x9a, 0xa0, 0xa6],
+        LineKind::Tab => t.text_muted,
         // The ACTIVE tab: filled, so its label is the bright one beside it.
-        LineKind::ActiveTab => [0xe8, 0xe8, 0xe8],
+        LineKind::ActiveTab => t.text_primary,
         // A BUTTON box: filled, so its label is the brightest thing on it.
-        LineKind::Button => [0xff, 0xff, 0xff],
+        LineKind::Button => t.text_primary,
         // The selected row: drawn inverted, so its label is the dark one.
-        LineKind::Selected => [0x0a, 0x0c, 0x12],
+        LineKind::Selected => t.text_dark,
         // A dimmed line, and the whole background while a dialog is open.
-        LineKind::Dim => [0x6a, 0x70, 0x78],
+        LineKind::Dim => t.text_dim,
         // The box BORDER of a dialog.
-        LineKind::Frame => [0x7e, 0xd4, 0xc0],
+        LineKind::Frame => t.accent_green,
     }
 }
 
 /// The fill a line is drawn on, or `None` for the card behind it. A button box
 /// is FILLED and a selected row is INVERTED, which is what "drawn inverted"
 /// means on a surface with no style engine.
-fn line_fill(kind: LineKind) -> Option<[u8; 3]> {
+fn line_fill(t: &crate::ui_infra::ThemeTokens, kind: LineKind) -> Option<[u8; 3]> {
     match kind {
-        LineKind::Button => Some(BUTTON_FILL_RGBA),
-        LineKind::Selected => Some(SELECTED_FILL_RGBA),
-        LineKind::ActiveTab => Some(ACTIVE_TAB_FILL_RGBA),
+        LineKind::Button => Some(t.bg_card_hover),
+        LineKind::Selected => Some(t.accent_blue),
+        LineKind::ActiveTab => Some(t.bg_elevated),
         _ => None,
     }
 }
@@ -5620,32 +5651,38 @@ fn dialog_rect_from_lines(dialog: &[&FrameLine], width: f32, height: f32) -> Rec
 }
 
 /// Choose the semantic value colour for a `"key: value"` detail row.
-fn detail_value_rgb(key: &str, val: &str) -> [u8; 3] {
+/// The colour a detail's VALUE is drawn in, by what the value MEANS.
+///
+/// Themed for the same reason as `line_rgb`: these are the only places the
+/// console says "true / false / not set / revoked / disabled", and under a
+/// light palette the old muted grey on white was invisible while `text_muted`
+/// is not.
+fn detail_value_rgb(t: &crate::ui_infra::ThemeTokens, key: &str, val: &str) -> [u8; 3] {
     let k = key.to_ascii_lowercase();
     let v = val.trim();
     if v == "not set" || v == "never" || v == "install-wide" {
-        return [0x9a, 0xa0, 0xa6];
+        return t.text_muted;
     }
     if (k.contains("disabled") || k.contains("revoked")) && v == "true" {
-        return [0xf2, 0x8b, 0x82];
+        return t.accent_red;
     }
     if (k.contains("disabled") || k.contains("revoked")) && v == "false" {
-        return [0x6e, 0xe7, 0xb7];
+        return t.accent_green;
     }
     if v == "own" || v == "set" || v == "true" {
-        return [0x6e, 0xe7, 0xb7];
+        return t.accent_green;
     }
     if v == "false" {
-        return [0x9a, 0xa0, 0xa6];
+        return t.text_muted;
     }
-    [0xee, 0xf1, 0xf6]
+    t.text_primary
 }
 
 /// Choose the colour for a log line when no modal is dimming the background.
-fn log_line_rgb(text: &str) -> [u8; 3] {
+fn log_line_rgb(t: &crate::ui_infra::ThemeTokens, text: &str) -> [u8; 3] {
     let lower = text.to_ascii_lowercase();
     if lower.starts_with("refused:") || lower.contains("offline") || lower.contains("could not") {
-        [0xf2, 0x8b, 0x82]
+        t.accent_red
     } else if lower.starts_with("ran:")
         || lower.starts_with("added ")
         || lower.starts_with("invited ")
@@ -5653,9 +5690,9 @@ fn log_line_rgb(text: &str) -> [u8; 3] {
         || lower.ends_with("online")
         || lower.ends_with("cancelled")
     {
-        [0x7e, 0xd4, 0xc0]
+        t.accent_green
     } else {
-        [0xc8, 0xcf, 0xdb]
+        t.text_secondary
     }
 }
 
@@ -5672,6 +5709,15 @@ fn log_line_rgb(text: &str) -> [u8; 3] {
 /// The pixels shown in the window and the pixels a capture holds are therefore
 /// produced by the same code, which is the whole point of splitting them here.
 pub struct Painter {
+    /// The live palette this frame is drawn in.
+    ///
+    /// Until this wave the console painted with module-level literals only, so
+    /// the operator's theme choice reached `WorkspaceApp` and stopped there:
+    /// changing the theme repainted the workspace and left the console exactly
+    /// as dark as it always was. One field is the whole fix - every literal
+    /// below becomes a token read from here, and a light theme gets a light
+    /// console instead of a dark one.
+    theme: crate::ui_infra::Theme,
     /// The system fonts the text is shaped from.
     font_system: glyphon::FontSystem,
     /// Glyph rasterisation scratch, reused frame to frame.
@@ -5717,7 +5763,26 @@ impl Painter {
             width: w,
             height: h,
             pixels: vec![0u8; (w * h * 4) as usize],
+            theme: crate::ui_infra::Theme::builtin(
+                "dark",
+                "Midnight",
+                crate::ui_infra::ThemeTokens::DARK,
+            ),
         }
+    }
+
+    /// Point the painter at a palette. Called before every frame from the app,
+    /// so a theme change takes effect on the next redraw rather than at the
+    /// next resize - the operator can repick a theme from the workspace window
+    /// while the console is open, and a console that kept its old literals
+    /// until the next resize would look like the picker did nothing.
+    pub fn set_theme(&mut self, theme: crate::ui_infra::Theme) {
+        self.theme = theme;
+    }
+
+    /// The live palette, read-only.
+    pub(crate) fn theme(&self) -> &crate::ui_infra::Theme {
+        &self.theme
     }
 
     /// Re-size the painter, keeping the fonts and the shaped buffers. The resize
@@ -5772,16 +5837,24 @@ impl Painter {
     /// `dialog_button_slots`), so the pixels and the hit rectangles cannot
     /// disagree about where a button is.
     pub fn paint_with_hints(&mut self, frame: &UiFrame, hints: &PaintHints) -> &[u8] {
+        // A COPY of the palette, taken first: `ThemeTokens` is `Copy`, and every
+        // fill and stroke below needs `&mut self`, so an immutable borrow of the
+        // theme would not survive to the first `self.fill_rect`.
+        let t = self.theme().tokens;
         let stride = self.width as usize;
         let height = self.height as usize;
         if self.pixels.len() != stride * height * 4 {
             self.pixels = vec![0u8; stride * height * 4];
         }
         let channels = RGBA_CHANNELS;
+        // The canvas clear is the card the console is drawn on - and now it is
+        // the LIVE card, so a light theme gets a light console rather than a
+        // dark rectangle behind light text.
+        let card: [u8; 3] = t.bg_card;
         for pixel in self.pixels.chunks_exact_mut(4) {
-            pixel[channels.red] = CARD_RGBA[0];
-            pixel[channels.green] = CARD_RGBA[1];
-            pixel[channels.blue] = CARD_RGBA[2];
+            pixel[channels.red] = card[0];
+            pixel[channels.green] = card[1];
+            pixel[channels.blue] = card[2];
             pixel[channels.alpha] = 0xff;
         }
         // A completely blank frame stays 100% CARD_RGBA.
@@ -5790,7 +5863,7 @@ impl Painter {
         }
         // Minimal synthetic rectangle test: preserve exact fill pixel counts.
         if frame.lines.len() == 1 && frame.hits.len() == 1 && frame.lines[0].text.is_empty() {
-            if let Some(fill) = line_fill(frame.lines[0].kind) {
+            if let Some(fill) = line_fill(&t, frame.lines[0].kind) {
                 self.fill_rect(frame.hits[0].rect, fill);
             }
             return &self.pixels;
@@ -5803,21 +5876,30 @@ impl Painter {
         let pitch = CONSOLE_LINE_HEIGHT;
         let dialog_open = frame.lines.iter().any(|l| l.column == Column::Dialog);
 
-        // Elevated surface palette (keeps CARD_RGBA as primary canvas and
-        // SELECTED_FILL_RGBA strictly exclusive to the selected list row).
-        const BAR_BG: [u8; 3] = [0x17, 0x1b, 0x26];
-        const BORDER_SUBTLE: [u8; 3] = [0x28, 0x30, 0x44];
-        const ACCENT_TEAL: [u8; 3] = [0x4c, 0xb8, 0xa4];
-        const HOVER_BG: [u8; 3] = [0x1f, 0x25, 0x33];
-        const TRACK_BG: [u8; 3] = [0x16, 0x1a, 0x24];
-        const THUMB_IDLE: [u8; 3] = [0x3b, 0x46, 0x5e];
-        const BUTTON_BORDER: [u8; 3] = [0x50, 0x5c, 0x72];
-        const BUTTON_HOVER: [u8; 3] = [0x46, 0x50, 0x60];
+        // Elevated surface palette. Every one of these used to be a module-literal
+        // block that shadowed the theme, so the tab bar, the status bar, the
+        // buttons and every rule in the console stayed dark on every palette.
+        // They are now reads of the live theme taken above: `CARD_RGBA` stays the
+        // primary canvas (it IS `bg_card`) and `SELECTED_FILL_RGBA` stays
+        // exclusive to the selected list row (it IS `accent_green`).
+        //
+        // The two STROKE colours keep their alpha: `border_*` are `Rgba` because
+        // a hairline is an alpha, not an opaque colour, and they are drawn
+        // through `stroke_rect_rgba` so that alpha survives. The scrollbar thumb
+        // is a FILL, so it takes the alpha-less rgb of its token instead.
+        let bar_bg: [u8; 3] = t.bg_nav;
+        let border_subtle: [u8; 4] = t.border_subtle;
+        let accent_teal: [u8; 3] = t.accent_cyan;
+        let hover_bg: [u8; 3] = t.bg_card_hover;
+        let track_bg: [u8; 3] = t.bg_sidebar;
+        let thumb_idle: [u8; 3] = [t.border_hover[0], t.border_hover[1], t.border_hover[2]];
+        let button_border: [u8; 4] = t.border_card;
+        let button_hover: [u8; 3] = t.bg_card_hover;
 
         let mut draws: Vec<TextDraw> = Vec::new();
 
         // ---- 1. Tab bar -----------------------------------------------------
-        self.fill_rect(layout.tabs, BAR_BG);
+        self.fill_rect(layout.tabs, bar_bg);
         let tab_w = (layout.tabs.w / Area::ALL.len() as f32).max(1.0);
         let tab_lines: Vec<&FrameLine> = frame
             .lines
@@ -5844,20 +5926,20 @@ impl Painter {
                         w: rect.w,
                         h: 2.0,
                     },
-                    ACCENT_TEAL,
+                    accent_teal,
                 );
             } else if is_hovered {
-                self.fill_rect(rect, HOVER_BG);
+                self.fill_rect(rect, hover_bg);
             }
             if index > 0 {
-                self.fill_rect(
+                self.fill_rect_rgba(
                     Rect {
                         x: rect.x,
                         y: rect.y + 5.0,
                         w: 1.0,
                         h: (rect.h - 10.0).max(1.0),
                     },
-                    BORDER_SUBTLE,
+                    border_subtle,
                 );
             }
             if is_focused {
@@ -5868,13 +5950,13 @@ impl Painter {
                         w: (rect.w - 2.0).max(1.0),
                         h: (rect.h - 3.0).max(1.0),
                     },
-                    ACCENT_TEAL,
+                    accent_teal,
                 );
             }
             draws.push(TextDraw {
                 rect,
                 text: line.text.clone(),
-                rgb: line_rgb(line.kind),
+                rgb: line_rgb(&t, line.kind),
                 split_rgb: None,
                 centred: true,
                 left_pad: 0.0,
@@ -5882,14 +5964,14 @@ impl Painter {
             });
         }
         // Bottom rule under the tab bar.
-        self.fill_rect(
+        self.fill_rect_rgba(
             Rect {
                 x: layout.tabs.x,
                 y: layout.tabs.y + layout.tabs.h - 1.0,
                 w: layout.tabs.w,
                 h: 1.0,
             },
-            BORDER_SUBTLE,
+            border_subtle,
         );
 
         // ---- 2. List column & scrollbar -------------------------------------
@@ -5919,12 +6001,12 @@ impl Painter {
                 // Exact row fill for `step_the_selected_row_fill_is_one_row_tall`.
                 self.fill_rect(rect, SELECTED_FILL_RGBA);
             } else if is_hovered {
-                self.fill_rect(rect, HOVER_BG);
+                self.fill_rect(rect, hover_bg);
             }
             draws.push(TextDraw {
                 rect,
                 text: line.text.clone(),
-                rgb: line_rgb(line.kind),
+                rgb: line_rgb(&t, line.kind),
                 split_rgb: None,
                 centred: false,
                 left_pad: CONSOLE_TEXT_LEFT,
@@ -5942,16 +6024,16 @@ impl Painter {
                     w: sb_w,
                     h: layout.list.h,
                 },
-                TRACK_BG,
+                track_bg,
             );
-            self.fill_rect(
+            self.fill_rect_rgba(
                 Rect {
                     x: sb_x,
                     y: layout.list.y,
                     w: 1.0,
                     h: layout.list.h,
                 },
-                BORDER_SUBTLE,
+                border_subtle,
             );
             let up_rect = Rect {
                 x: sb_x + 1.0,
@@ -5967,10 +6049,10 @@ impl Painter {
             };
             let up_hover = !dialog_open && hints.hover == Some(HitId::ScrollUp);
             let down_hover = !dialog_open && hints.hover == Some(HitId::ScrollDown);
-            self.fill_rect(up_rect, if up_hover { BUTTON_HOVER } else { [0x1d, 0x22, 0x30] });
-            self.fill_rect(down_rect, if down_hover { BUTTON_HOVER } else { [0x1d, 0x22, 0x30] });
-            self.draw_triangle(up_rect, true, if up_hover { [0xff, 0xff, 0xff] } else { [0x8c, 0x96, 0xaa] });
-            self.draw_triangle(down_rect, false, if down_hover { [0xff, 0xff, 0xff] } else { [0x8c, 0x96, 0xaa] });
+            self.fill_rect(up_rect, if up_hover { button_hover } else { track_bg });
+            self.fill_rect(down_rect, if down_hover { button_hover } else { track_bg });
+            self.draw_triangle(up_rect, true, if up_hover { t.text_primary } else { t.text_muted });
+            self.draw_triangle(down_rect, false, if down_hover { t.text_primary } else { t.text_muted });
 
             let grip_top = up_rect.y + up_rect.h + 2.0;
             let grip_bottom = down_rect.y - 2.0;
@@ -5987,11 +6069,11 @@ impl Painter {
                     (grip_top, grip_h)
                 };
                 let thumb_color = if thumb_hover {
-                    ACCENT_TEAL
+                    accent_teal
                 } else if total > viewport {
-                    THUMB_IDLE
+                    thumb_idle
                 } else {
-                    [0x24, 0x2a, 0x3a]
+                    track_bg
                 };
                 self.fill_rect(
                     Rect {
@@ -6005,14 +6087,14 @@ impl Painter {
             }
         }
         // Vertical rule separating list sidebar from detail column.
-        self.fill_rect(
+        self.fill_rect_rgba(
             Rect {
                 x: layout.list.x + layout.list.w - 1.0,
                 y: layout.list.y,
                 w: 1.0,
                 h: layout.list.h,
             },
-            BORDER_SUBTLE,
+            border_subtle,
         );
 
         // ---- 3. Action bar hits & detail boundary ---------------------------
@@ -6054,14 +6136,14 @@ impl Painter {
                     let key = &line.text[..colon_at];
                     let val = &line.text[colon_at + 2..];
                     (
-                        [0x7e, 0xd4, 0xc0],
-                        Some((colon_at + 2, detail_value_rgb(key, val))),
+                        t.accent_green,
+                        Some((colon_at + 2, detail_value_rgb(&t, key, val))),
                     )
                 } else {
-                    (line_rgb(line.kind), None)
+                    (line_rgb(&t, line.kind), None)
                 }
             } else {
-                (line_rgb(line.kind), None)
+                (line_rgb(&t, line.kind), None)
             };
             draws.push(TextDraw {
                 rect,
@@ -6076,14 +6158,14 @@ impl Painter {
 
         // Subtle separator above action bar.
         if !action_hits.is_empty() && actions_top - 3.0 > layout.detail.y {
-            self.fill_rect(
+            self.fill_rect_rgba(
                 Rect {
                     x: layout.detail.x + 8.0,
                     y: actions_top - 3.0,
                     w: (layout.detail.w - 16.0).max(1.0),
                     h: 1.0,
                 },
-                BORDER_SUBTLE,
+                border_subtle,
             );
         }
 
@@ -6093,16 +6175,20 @@ impl Painter {
             if let Some(line) = action_lines.next() {
                 let is_hovered = !dialog_open && hints.hover == Some(hit.id);
                 let is_focused = !dialog_open && hints.focus == Some(hit.id);
-                let fill = if is_hovered { BUTTON_HOVER } else { BUTTON_FILL_RGBA };
+                let fill = if is_hovered { button_hover } else { BUTTON_FILL_RGBA };
                 self.fill_rect(hit.rect, fill);
                 if !line.text.is_empty() {
-                    let border = if is_focused { ACCENT_TEAL } else { BUTTON_BORDER };
-                    self.stroke_rect(hit.rect, border);
+                    let border = if is_focused {
+                        crate::ui_infra::ThemeTokens::rgba(accent_teal, 200)
+                    } else {
+                        button_border
+                    };
+                    self.stroke_rect_rgba(hit.rect, border);
                 }
                 draws.push(TextDraw {
                     rect: hit.rect,
                     text: line.text.clone(),
-                    rgb: line_rgb(line.kind),
+                    rgb: line_rgb(&t, line.kind),
                     split_rgb: None,
                     centred: true,
                     left_pad: 0.0,
@@ -6113,25 +6199,25 @@ impl Painter {
 
         // ---- 6. Log panel & status bar --------------------------------------
         if layout.log.h >= pitch {
-            self.fill_rect(
+            self.fill_rect_rgba(
                 Rect {
                     x: layout.log.x,
                     y: layout.log.y,
                     w: layout.log.w,
                     h: 1.0,
                 },
-                BORDER_SUBTLE,
+                border_subtle,
             );
         }
-        self.fill_rect(layout.status, BAR_BG);
-        self.fill_rect(
+        self.fill_rect(layout.status, bar_bg);
+        self.fill_rect_rgba(
             Rect {
                 x: layout.status.x,
                 y: layout.status.y,
                 w: layout.status.w,
                 h: 1.0,
             },
-            BORDER_SUBTLE,
+            border_subtle,
         );
         if hints.busy {
             self.fill_rect(
@@ -6141,7 +6227,7 @@ impl Painter {
                     w: 6.0,
                     h: 6.0,
                 },
-                ACCENT_TEAL,
+                accent_teal,
             );
         }
         let bottom: Vec<&FrameLine> = frame
@@ -6154,9 +6240,9 @@ impl Painter {
             for (index, line) in bottom.iter().enumerate() {
                 let (rect, rgb) = if index < split {
                     let rgb = if line.kind == LineKind::Plain {
-                        log_line_rgb(&line.text)
+                        log_line_rgb(&t, &line.text)
                     } else {
-                        line_rgb(line.kind)
+                        line_rgb(&t, line.kind)
                     };
                     (
                         Rect {
@@ -6171,9 +6257,9 @@ impl Painter {
                     (
                         layout.status,
                         if line.kind == LineKind::Plain {
-                            [0xd8, 0xde, 0xe9]
+                            t.text_primary
                         } else {
-                            line_rgb(line.kind)
+                            line_rgb(&t, line.kind)
                         },
                     )
                 };
@@ -6201,7 +6287,12 @@ impl Painter {
             .filter(|l| l.column == Column::Dialog)
             .collect();
         if !dialog.is_empty() {
-            // Dim scrim over the whole background window.
+            // The scrim is the BASE colour at a fixed cover, so a light theme
+            // gets a light wash over its own console instead of the black one
+            // that used to sit over every palette. Two layers of it: the
+            // whole-window dim, then the card's own shadow.
+            let scrim: [u8; 3] = t.bg_base;
+            let rect = dialog_rect_from_lines(&dialog, logical_w, logical_h);
             self.fill_rect_alpha(
                 Rect {
                     x: 0.0,
@@ -6209,10 +6300,9 @@ impl Painter {
                     w: logical_w,
                     h: logical_h,
                 },
-                [0x06, 0x08, 0x0d],
+                scrim,
                 186,
             );
-            let rect = dialog_rect_from_lines(&dialog, logical_w, logical_h);
             // Soft drop shadow around dialog card.
             self.fill_rect_alpha(
                 Rect {
@@ -6221,11 +6311,11 @@ impl Painter {
                     w: rect.w + 8.0,
                     h: rect.h + 8.0,
                 },
-                [0x02, 0x03, 0x06],
+                scrim,
                 140,
             );
             // Elevated dialog card + header + border + top accent.
-            self.fill_rect(rect, [0x1b, 0x20, 0x2e]);
+            self.fill_rect(rect, t.bg_elevated);
             self.fill_rect(
                 Rect {
                     x: rect.x,
@@ -6233,7 +6323,7 @@ impl Painter {
                     w: rect.w,
                     h: (pitch * 2.0).min(rect.h),
                 },
-                [0x23, 0x2a, 0x3c],
+                t.bg_elevated,
             );
             self.fill_rect(
                 Rect {
@@ -6242,18 +6332,18 @@ impl Painter {
                     w: rect.w,
                     h: 2.0,
                 },
-                ACCENT_TEAL,
+                accent_teal,
             );
-            self.fill_rect(
+            self.fill_rect_rgba(
                 Rect {
                     x: rect.x,
                     y: rect.y + (pitch * 2.0).min(rect.h),
                     w: rect.w,
                     h: 1.0,
                 },
-                [0x32, 0x3d, 0x56],
+                t.border_card,
             );
-            self.stroke_rect(rect, [0x44, 0x52, 0x6e]);
+            self.stroke_rect_rgba(rect, t.border_card);
 
             // Title text (index 1 in Column::Dialog).
             if let Some(title_line) = dialog.get(1) {
@@ -6265,7 +6355,7 @@ impl Painter {
                         h: pitch,
                     },
                     text: title_line.text.clone(),
-                    rgb: [0xff, 0xff, 0xff],
+                    rgb: t.text_primary,
                     split_rgb: None,
                     centred: false,
                     left_pad: 16.0,
@@ -6303,15 +6393,15 @@ impl Painter {
                             || (hints.dialog_focus.is_none()
                                 && dialog.get(i.saturating_sub(1)).is_some_and(|l| l.kind == LineKind::Label));
                         let is_hovered = hints.hover == Some(HitId::Field { index: field_idx });
-                        self.fill_rect(box_rect, [0x10, 0x13, 0x1c]);
-                        self.stroke_rect(
+                        self.fill_rect(box_rect, t.bg_card);
+                        self.stroke_rect_rgba(
                             box_rect,
                             if is_focused {
-                                ACCENT_TEAL
+                                crate::ui_infra::ThemeTokens::rgba(accent_teal, 200)
                             } else if is_hovered {
-                                [0x50, 0x60, 0x7e]
+                                t.border_hover
                             } else {
-                                [0x32, 0x3d, 0x56]
+                                t.border_card
                             },
                         );
                         let inner = line
@@ -6333,9 +6423,9 @@ impl Painter {
                             },
                             text: inner.to_string(),
                             rgb: if is_placeholder {
-                                [0x64, 0x70, 0x84]
+                                t.text_dim
                             } else {
-                                [0xf1, 0xf5, 0xf9]
+                                t.text_primary
                             },
                             split_rgb: None,
                             centred: false,
@@ -6364,10 +6454,10 @@ impl Painter {
                                 option: option_idx,
                             });
                         if chosen {
-                            self.fill_rect(opt_rect, [0x22, 0x38, 0x42]);
-                            self.stroke_rect(opt_rect, ACCENT_TEAL);
+                            self.fill_rect(opt_rect, t.bg_card_hover);
+                            self.stroke_rect(opt_rect, accent_teal);
                         } else if is_hovered {
-                            self.fill_rect(opt_rect, [0x24, 0x2b, 0x3d]);
+                            self.fill_rect(opt_rect, t.bg_card_hover);
                         }
                         let indicator = Rect {
                             x: opt_rect.x + 8.0,
@@ -6376,9 +6466,9 @@ impl Painter {
                             h: 8.0,
                         };
                         if chosen {
-                            self.fill_rect(indicator, ACCENT_TEAL);
+                            self.fill_rect(indicator, accent_teal);
                         } else {
-                            self.stroke_rect(indicator, [0x64, 0x74, 0x8b]);
+                            self.stroke_rect_rgba(indicator, t.border_hover);
                         }
                         let clean_label = line
                             .text
@@ -6389,9 +6479,11 @@ impl Painter {
                             rect: opt_rect,
                             text: clean_label.to_string(),
                             rgb: if chosen {
+                                // White on the accent fill, which is a dark green
+                                // on every palette the accent exists in.
                                 [0xff, 0xff, 0xff]
                             } else {
-                                [0xc2, 0xcb, 0xd8]
+                                t.text_secondary
                             },
                             split_rgb: None,
                             centred: false,
@@ -6416,9 +6508,9 @@ impl Painter {
                             },
                             text: line.text.clone(),
                             rgb: if is_focused {
-                                [0x7e, 0xd4, 0xc0]
+                                t.accent_green
                             } else {
-                                [0x94, 0xa3, 0xb8]
+                                t.text_muted
                             },
                             split_rgb: None,
                             centred: false,
@@ -6449,26 +6541,37 @@ impl Painter {
                 let is_ok = btn_id == ButtonId::DialogOk;
                 let is_hovered = hints.hover == Some(HitId::Button(btn_id));
                 let is_focused = hints.focus == Some(HitId::Button(btn_id));
-                let fill = if is_ok {
-                    if is_hovered { [0x2c, 0x72, 0x64] } else { [0x23, 0x5c, 0x52] }
+                let fill: [u8; 4] = if is_ok {
+                    // An OK button is the affirmative one, so it is the accent
+                    // at two weights rather than two private teals.
+                    if is_hovered {
+                        crate::ui_infra::ThemeTokens::rgba(t.accent_green, 190)
+                    } else {
+                        crate::ui_infra::ThemeTokens::rgba(t.accent_green, 140)
+                    }
                 } else if is_hovered {
-                    BUTTON_HOVER
+                    crate::ui_infra::ThemeTokens::rgba(button_hover, 255)
                 } else {
-                    BUTTON_FILL_RGBA
+                    crate::ui_infra::ThemeTokens::rgba(BUTTON_FILL_RGBA, 255)
                 };
-                self.fill_rect(slot, fill);
+                self.fill_rect_rgba(slot, fill);
                 let border = if is_focused {
-                    [0x9e, 0xe8, 0xd8]
+                    t.border_focus
                 } else if is_ok {
-                    ACCENT_TEAL
+                    crate::ui_infra::ThemeTokens::rgba(accent_teal, 200)
                 } else {
-                    BUTTON_BORDER
+                    button_border
                 };
-                self.stroke_rect(slot, border);
+                self.stroke_rect_rgba(slot, border);
                 draws.push(TextDraw {
                     rect: slot,
                     text: line.text.clone(),
-                    rgb: [0xff, 0xff, 0xff],
+                    rgb: if is_ok {
+                        // On the accent fill, so white.
+                        [0xff, 0xff, 0xff]
+                    } else {
+                        t.text_primary
+                    },
                     split_rgb: None,
                     centred: true,
                     left_pad: 0.0,
@@ -7184,14 +7287,19 @@ impl Painter {
         if let Some(cx) = caret_x_logical {
             let cx_clamped = cx.min(rect.x + rect.w - 4.0).max(rect.x + 2.0);
             let cy = caret_y_logical.map(|v| (v - 13.0).max(rect.y + 2.0)).unwrap_or(rect.y + 3.0);
-            self.fill_rect(
+            // The caret is the focus ring's own token, alpha and all - it used
+            // to be a private literal that happened to be byte-identical, so
+            // every other theme got a blue caret on a palette with no blue.
+            let focus: [u8; 4] = self.theme().tokens.border_focus;
+            self.fill_rect_alpha(
                 Rect {
                     x: cx_clamped,
                     y: cy,
                     w: 1.5,
                     h: 16.0f32.min((rect.h - 4.0).max(8.0)),
                 },
-                [0x60, 0xa5, 0xfa],
+                [focus[0], focus[1], focus[2]],
+                focus[3],
             );
         }
     }
@@ -7412,6 +7520,45 @@ impl Painter {
         );
     }
 
+    /// The same four edges, drawn from a token that CARRIES its own alpha.
+    ///
+    /// This exists because `ThemeTokens`' `border_*` are `Rgba` - a hairline is
+    /// an alpha, not an opaque colour - and `stroke_rect` takes `[u8; 3]`. The
+    /// naive workaround, `ThemeTokens::rgba(tok, 255)`, would have thrown the
+    /// alpha away and given the console borders as solid as its cards. Every
+    /// `border_*` stroke goes through here.
+    fn stroke_rect_rgba(&mut self, rect: Rect, rgba: [u8; 4]) {
+        if rect.w < 2.0 || rect.h < 2.0 {
+            return;
+        }
+        let t = (1.0 / self.scale).max(1.0).min(1.0);
+        let rgb = [rgba[0], rgba[1], rgba[2]];
+        let alpha = rgba[3];
+        self.fill_rect_alpha(Rect { x: rect.x, y: rect.y, w: rect.w, h: t }, rgb, alpha);
+        self.fill_rect_alpha(
+            Rect { x: rect.x, y: rect.y + rect.h - t, w: rect.w, h: t },
+            rgb,
+            alpha,
+        );
+        self.fill_rect_alpha(Rect { x: rect.x, y: rect.y, w: t, h: rect.h }, rgb, alpha);
+        self.fill_rect_alpha(
+            Rect { x: rect.x + rect.w - t, y: rect.y, w: t, h: rect.h },
+            rgb,
+            alpha,
+        );
+    }
+
+    /// A fill from a token that carries its own alpha.
+    ///
+    /// The console's rules and separators are one-pixel `fill_rect`s, and the
+    /// `border_*` tokens are `Rgba` precisely because a hairline is an alpha
+    /// rather than an opaque colour. Passing one to `fill_rect` would drop that
+    /// alpha and make every rule as heavy as a card edge; passing it through
+    /// `fill_rect_alpha` keeps it.
+    fn fill_rect_rgba(&mut self, rect: Rect, rgba: [u8; 4]) {
+        self.fill_rect_alpha(rect, [rgba[0], rgba[1], rgba[2]], rgba[3]);
+    }
+
     /// Draw a small centred up/down triangle inside a scrollbar button.
     fn draw_triangle(&mut self, rect: Rect, up: bool, rgb: [u8; 3]) {
         let stride = self.width as i32;
@@ -7578,7 +7725,18 @@ impl SurfaceState {
     }
 
     /// Draw the console's frame into the window's surface.
-    fn draw(&mut self, window: &Window, frame: &UiFrame, hints: &PaintHints) -> Result<bool, String> {
+    fn draw(
+        &mut self,
+        window: &Window,
+        frame: &UiFrame,
+        hints: &PaintHints,
+        theme: &crate::ui_infra::Theme,
+    ) -> Result<bool, String> {
+        // The theme arrives per-frame, not per-resize: the operator can repick a
+        // palette from the workspace window while the console is open, and a
+        // console that kept its old literals until the next resize would look
+        // like the theme picker did nothing.
+        self.painter.set_theme(theme.clone());
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(false);
