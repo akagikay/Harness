@@ -184,6 +184,13 @@ pub enum WsHit {
     /// the web's Reset is client-side - but this one clears the session totals
     /// too, where the web's leaves them on screen.
     StatsReset,
+    /// Copy this conversation to the OS clipboard as Markdown.
+    ///
+    /// The native half of the web's export buttons. There is no file-save dialog
+    /// in this window and adding a crate to get one is a large price for a small
+    /// button, so the clipboard is the delivery - and it collapses the web's two
+    /// export buttons into one that works everywhere.
+    CopyTranscript,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -456,6 +463,142 @@ pub struct StatsTotals {
     /// How many times the cumulative counter went DOWN - i.e. how many separate
     /// engine runs this session saw.
     pub runs: usize,
+}
+
+/// Render a transcript as Markdown.
+///
+/// The native half of the web's "Export as Markdown" - except it goes to the
+/// CLIPBOARD rather than to a file, because the native has no file-save dialog
+/// and adding a dependency to get one would be a large price for a small button.
+/// What it hands you is plain text that any editor will render.
+///
+/// LOSSLESS IT IS NOT, and it says so rather than pretending: the transcript is
+/// a display model, not an event log. `MessageDelta`s were coalesced into one
+/// `Assistant` bubble (delta boundaries gone), tool calls keep a preview rather
+/// than their full output, and `self.items` is capped at 400 with the oldest
+/// drained - so a long session silently loses its head. A faithful export needs
+/// the raw event history retained, which this window does not do yet.
+///
+/// A free function over the items, so it is testable without a window.
+fn render_transcript_markdown(items: &[TranscriptItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        match item {
+            TranscriptItem::User { text, attachments, .. } => {
+                out.push_str("## You\n\n");
+                if !text.trim().is_empty() {
+                    out.push_str(text.trim());
+                    out.push_str("\n\n");
+                }
+                if !attachments.is_empty() {
+                    let names: Vec<String> =
+                        attachments.iter().map(|a| format!("`{}`", a.name)).collect();
+                    out.push_str(&format!("Attached: {}\n\n", names.join(", ")));
+                }
+            }
+            TranscriptItem::Assistant { text, .. } => {
+                out.push_str("## Assistant\n\n");
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            }
+            TranscriptItem::ActivityGroup { reasoning, tools, .. } => {
+                let mut parts: Vec<String> = Vec::new();
+                if !reasoning.trim().is_empty() {
+                    parts.push(format!("_Reasoning:_ {}", reasoning.trim().replace('\n', " ")));
+                }
+                for t in tools {
+                    let mark = match t.success {
+                        Some(true) => "ok",
+                        Some(false) => "failed",
+                        None => "running",
+                    };
+                    let ms = if t.duration_ms > 0 {
+                        format!(" ({}ms)", t.duration_ms)
+                    } else {
+                        String::new()
+                    };
+                    parts.push(format!("- `{}` — {}{}", t.tool, mark, ms));
+                }
+                if !parts.is_empty() {
+                    out.push_str("### Activity\n\n");
+                    out.push_str(&parts.join("\n"));
+                    out.push_str("\n\n");
+                }
+            }
+            TranscriptItem::SystemBanner { label, args, .. } => {
+                out.push_str(&format!("**{label}** `{args}`\n\n"));
+            }
+            TranscriptItem::Permission { tool, description, decided, .. } => {
+                let verdict = match decided {
+                    Some(true) => "approved",
+                    Some(false) => "denied",
+                    None => "pending",
+                };
+                out.push_str(&format!("> Permission `{tool}` — {verdict}: {description}\n\n"));
+            }
+            TranscriptItem::Notice { is_error, text } => {
+                let tag = if *is_error { "Error" } else { "Note" };
+                out.push_str(&format!("*{tag}: {text}*\n\n"));
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        return String::new();
+    }
+    out.trim_end().to_string()
+}
+
+/// Put `text` on the OS clipboard.
+///
+/// Through PowerShell `Set-Clipboard`, fed on STDIN rather than through argv.
+/// argv is the trap: the tray's own `copy_via_clip` shells out to
+/// `echo {text} | clip`, which is fine for a 24-digit owner code and unusable for
+/// a transcript - a newline ends the `echo`, a backtick starts a PowerShell
+/// substitution, and `|` would end the pipeline. Stdin has no such alphabet.
+///
+/// No clipboard crate: this is one dependency avoided, and the call is made from
+/// a place that already shells out for a paste.
+fn copy_to_clip(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                // The InputEncoding line is not decoration: `[Console]::In` decodes
+                // with the console's OWN code page by default, which on a
+                // non-English Windows install is an OEM code page and not UTF-8 -
+                // so a transcript's em dash would come out as two replacement
+                // characters and nobody would notice until they pasted it. Pinned
+                // explicitly so the bytes this function writes are the bytes the
+                // clipboard holds, on every locale.
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("powershell is not available: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("could not write to the clipboard pipe: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("the clipboard call did not finish: {e}"))?;
+        if !status.success() {
+            return Err("the clipboard command failed".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("no clipboard on this platform".into())
+    }
 }
 
 /// The previous sample, held only to measure the next gap.
@@ -3748,6 +3891,41 @@ impl WorkspaceApp {
                 self.reset_stats_ledger();
                 self.dirty = true;
             }
+            WsHit::CopyTranscript => {
+                // The copy itself is synchronous and local. It can block on the
+                // OS for a frame or two on a long transcript, which is a better
+                // trade than a button that reports success before the clipboard
+                // has anything in it.
+                let rendered = render_transcript_markdown(&self.items);
+                let note = if rendered.trim().is_empty() {
+                    TranscriptItem::Notice {
+                        is_error: true,
+                        text: "Nothing to copy yet - this conversation has no transcript."
+                            .to_string(),
+                    }
+                } else {
+                    match copy_to_clip(&rendered) {
+                        Ok(()) => {
+                            let words = rendered.split_whitespace().count();
+                            let chars = rendered.chars().count();
+                            TranscriptItem::Notice {
+                                is_error: false,
+                                text: format!(
+                                    "Copied this conversation to the clipboard as Markdown \
+                                     ({words} words, {chars} characters)."
+                                ),
+                            }
+                        }
+                        Err(e) => TranscriptItem::Notice {
+                            is_error: true,
+                            text: format!("Could not reach the clipboard: {e}"),
+                        },
+                    }
+                };
+                self.items.push(note);
+                self.auto_follow = true;
+                self.dirty = true;
+            }
             WsHit::PickModel(idx) => {
                 let picked = self
                     .model_catalog
@@ -4798,6 +4976,44 @@ WsHit::RenameSave => {
         painter.draw_icon_gear_pub(gear_btn, self.theme.text_secondary);
         self.hits.push((gear_btn, WsHit::OpenOverlay(OverlayKind::Settings)));
         rx = gear_btn.x - 8.0;
+
+        // 1c-bis. Copy-the-conversation button, beside the gear.
+        //
+        // The label is the WORD, not an icon: `Painter` offers four vector icons
+        // (pane, gear, and two more) and none of them reads as "copy", and a
+        // hand-drawn glyph that half-looks-like-something is worse than a word.
+        let copy_btn = Rect { x: rx - 46.0, y: 10.0, w: 46.0, h: 28.0 };
+        painter.fill_round_rect_rgba_pub(
+            copy_btn,
+            7.0,
+            if is_hovered(&WsHit::CopyTranscript) {
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
+            } else {
+                ThemeTokens::rgba(self.theme.bg_card, 255)
+            },
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(copy_btn, 7.0, self.theme.border_subtle, None);
+        texts.push(StyledTextDraw {
+            rect: copy_btn,
+            text: "Copy".into(),
+            rgb: if is_hovered(&WsHit::CopyTranscript) {
+                self.theme.text_primary
+            } else {
+                self.theme.text_secondary
+            },
+            centred: true,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 11.0,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        self.hits.push((copy_btn, WsHit::CopyTranscript));
+        rx = copy_btn.x - 8.0;
 
         // 1c. Active task pill when session is running (matches Web `.top-running-pill`)
         if self.session_running {
@@ -9777,6 +9993,174 @@ mod tests {
         // And the window then shows the empty state, so a Reset that silently did
         // nothing is not possible.
         assert_eq!(count_draws_with(&mut app, "No turns measured yet"), 1);
+    }
+
+    /// The markdown a Copy produces: every transcript variant becomes something a
+    /// Markdown editor renders, and the lossy parts are not disguised.
+    #[test]
+    fn the_markdown_rendering_covers_every_transcript_kind() {
+        let items = vec![
+            TranscriptItem::User {
+                turn_id: Some(1),
+                text: "build a thing".into(),
+                attachments: vec![AttachmentChip {
+                    name: "spec.txt".into(),
+                    kind: "file".into(),
+                    mime_type: "text/plain".into(),
+                    size_bytes: 12,
+                }],
+            },
+            TranscriptItem::Assistant {
+                turn_id: Some(1),
+                text: "Here it is:\n\n```rust\nfn main() {}\n```".into(),
+            },
+            TranscriptItem::ActivityGroup {
+                turn_id: Some(1),
+                reasoning: "checking the parser".into(),
+                tools: vec![ActivityTool {
+                    call_id: "t1".into(),
+                    tool: "read_file".into(),
+                    arg_summary: "src/lib.rs".into(),
+                    success: Some(true),
+                    output_preview: "ok".into(),
+                    duration_ms: 24,
+                    expanded: false,
+                }],
+                running: false,
+                expanded: false,
+                user_toggled: false,
+            },
+            TranscriptItem::Permission {
+                perm_id: "p1".into(),
+                tool: "bash".into(),
+                description: "run cargo test".into(),
+                decided: Some(true),
+            },
+            TranscriptItem::Notice {
+                is_error: false,
+                text: "Context compacted".into(),
+            },
+            TranscriptItem::Notice {
+                is_error: true,
+                text: "the build failed".into(),
+            },
+        ];
+        let md = render_transcript_markdown(&items);
+        for needle in [
+            "## You",
+            "build a thing",
+            "Attached: `spec.txt`",
+            "## Assistant",
+            "```rust",
+            "### Activity",
+            "_Reasoning:_ checking the parser",
+            "- `read_file` — ok (24ms)",
+            "> Permission `bash` — approved: run cargo test",
+            "*Note: Context compacted*",
+            "*Error: the build failed*",
+        ] {
+            assert!(md.contains(needle), "the markdown is missing {needle:?}:\n{md}");
+        }
+        // A decision that is still pending says so, and a failed tool says that.
+        let pending = vec![TranscriptItem::Permission {
+            perm_id: "p2".into(),
+            tool: "bash".into(),
+            description: "rm -rf".into(),
+            decided: None,
+        }];
+        assert!(render_transcript_markdown(&pending).contains("pending"));
+    }
+
+    /// An empty transcript renders empty rather than a header with nothing under
+    /// it - and the Copy button then says so instead of putting "" on the
+    /// clipboard and reporting success.
+    #[test]
+    fn an_empty_transcript_renders_nothing_and_the_copy_says_why() {
+        assert_eq!(render_transcript_markdown(&[]), "");
+        assert_eq!(
+            render_transcript_markdown(&[TranscriptItem::Notice {
+                is_error: false,
+                text: "   ".into(),
+            }]),
+            "*Note:    *",
+            "a whitespace-only notice still renders - it is a real item"
+        );
+
+        let mut app = sample_app();
+        // `sample_app()` seeds a transcript, so empty it to get the empty case.
+        app.items.clear();
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        let copy = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::CopyTranscript))
+            .map(|(r, _)| *r)
+            .expect("the top nav pushes a Copy button");
+        app.handle_click(copy.x + copy.w * 0.5, copy.y + copy.h * 0.5);
+        assert!(
+            app.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::Notice { is_error: true, text } if text.contains("Nothing to copy")
+            )),
+            "copying an empty transcript must say so, not claim success: {:?}",
+            app.items.last()
+        );
+        assert_eq!(
+            count_draws_with(&mut app, "Copy"),
+            1,
+            "the Copy button is drawn exactly once"
+        );
+    }
+
+    /// The Copy button reports what it DID, in the transcript, with a count that
+    /// is not invented.
+    #[test]
+    fn copying_a_real_transcript_reports_the_size() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::UserMessage {
+                turn_id: 1,
+                content: "a prompt with several words in it".into(),
+                attachments: vec![],
+                timestamp: String::new(),
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::MessageDelta {
+                delta: "and a several-word answer".into(),
+            },
+            false,
+        );
+        // Drive it through the real hit, so the notice is the one the handler
+        // pushes rather than a copy of it.
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        let copy = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::CopyTranscript))
+            .map(|(r, _)| *r)
+            .expect("a Copy button");
+        app.handle_click(copy.x + copy.w * 0.5, copy.y + copy.h * 0.5);
+        let note = app.items.last().expect("a notice was pushed");
+        let TranscriptItem::Notice { is_error, text } = note else {
+            panic!("the last item must be the copy's own report");
+        };
+        // Either outcome is fine on a machine without a clipboard; what is NOT
+        // fine is a report that does not name what happened.
+        if *is_error {
+            assert!(
+                text.contains("clipboard"),
+                "a failure must name the thing that failed: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("Markdown") && text.contains("words"),
+                "a success must say what was copied and how much: {text}"
+            );
+        }
     }
 
     /// The rail has to FIT. A fourth tab at the old 86-px stride ends at
