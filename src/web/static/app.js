@@ -6984,6 +6984,11 @@ async function stopActiveSession() {
         console.error('Failed to stop session', e);
     }
     if (ok) {
+        // Stop is the operator's terminal event: the server suppresses the
+        // stopped turn's Error, so nothing else will ever clear these. The
+        // row and the group must stop claiming work the moment Stop lands.
+        clearProgressIndicator();
+        sealActivityGroup(false);
         setSessionRunning(false);
         fetchSessionSwarmState(targetId);
         return;

@@ -5309,8 +5309,15 @@ select.form-input {
         max-width: 94vw;
     }
     /* Collapsed in the overlay tier means "parked off-screen", NOT width 0:
-       the base rule's `width: 0` would collapse it sideways mid-slide. */
+       the base rule's `width: 0` would collapse it sideways mid-slide. A parked
+       pane must also be OUT OF FLOW: neither it nor the base rule declares a
+       `position`, so without it the pane stays a `flex-shrink: 0` in-flow item
+       and an invisible one still eats the chat's width. */
     .inspector-pane.collapsed {
+        position: absolute;
+        right: 0;
+        top: 0;
+        height: 100%;
         width: min(400px, 96vw);
         transform: translateX(100%);
         opacity: 0;
