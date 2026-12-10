@@ -118,7 +118,7 @@ impl ThemeTokens {
 
         border_subtle: [0x0f, 0x12, 0x18, 13], // rgba(15,18,24,0.05)
         border_card: [0x0f, 0x12, 0x18, 22],   // rgba(15,18,24,0.09)
-        border_focus: [0x37, 0x99, 0xeb, 128], // rgba(55,153,235,0.5)
+        border_focus: [0x25, 0x63, 0xeb, 128], // rgba(37,99,235,0.5) - the light accent, as the dark ring is its own
         border_hover: [0x0f, 0x12, 0x18, 44],  // rgba(15,18,24,0.17)
 
         text_primary: [0x0f, 0x12, 0x18],   // --text-primary: #0f1218
@@ -1314,6 +1314,55 @@ mod tests {
                 "Web style.css drifted from ThemeTokens::DARK for `{needle}`"
             );
         }
+        assert_border_matches(&css, ":root {", &t);
+    }
+
+    /// The border fields carry alpha, so they cannot be pinned with the hex
+    /// assertions above: `rgba_css` rounds to three decimals (17/255 emits
+    /// "0.067" where the hand-written palette says 0.065), and a string compare
+    /// would fail on a rounding difference rather than on a real drift. Channels
+    /// must match exactly; alpha within one 1/255 step.
+    fn assert_border_matches(css: &str, block: &str, t: &crate::ui_infra::ThemeTokens) {
+        let block_css = css
+            .split_once(block)
+            .map(|(_, rest)| &rest[..rest.find('}').unwrap_or(rest.len())])
+            .unwrap_or_else(|| panic!("style.css has no {block}"));
+        for (var, rgba) in [
+            ("--border-subtle", t.border_subtle),
+            ("--border-card", t.border_card),
+            ("--border-focus", t.border_focus),
+            ("--border-hover", t.border_hover),
+        ] {
+            let needle = format!("{var}: rgba({}, {}, {}, ", rgba[0], rgba[1], rgba[2]);
+            assert!(
+                block_css.contains(&needle),
+                "style.css {block} drifted from ThemeTokens for {var}: \
+                 expected a channel triple of ({}, {}, {})",
+                rgba[0], rgba[1], rgba[2]
+            );
+            // And the alpha, parsed back out and compared numerically.
+            let start = block_css.find(&needle).expect("the needle matched") + needle.len();
+            let rest = &block_css[start..];
+            let alpha: f32 = rest
+                .split(|c| c == ')' || c == ';')
+                .next()
+                .expect("an alpha token")
+                .trim()
+                .parse()
+                .expect("a numeric alpha");
+            // Compared against the true ratio rather than `rgba_css`'s
+            // three-decimal string, because the sheet writes alpha by hand at
+            // two decimals: rounding first turns the light `--border-card` step
+            // (22/255 emits "0.086" where the sheet says 0.09, a 0.0037 gap)
+            // into 0.004, which sits exactly on the tolerance and fails on the
+            // f32 epsilon alone. One 1/255 step is what the comment above
+            // promises, and 0.0037 fits inside it.
+            let want = rgba[3] as f32 / 255.0;
+            assert!(
+                (alpha - want).abs() <= 1.0 / 255.0,
+                "style.css {block} {var} alpha {alpha} disagrees with ThemeTokens' {want}"
+            );
+        }
     }
 
     /// The light theme has the same parity guarantee.
@@ -1379,6 +1428,7 @@ mod tests {
                 "light value {needle} leaked into the default palette"
             );
         }
+        assert_border_matches(&css, ":root[data-theme=\"light\"] {", &t);
 
         // The dark `--text-dark` (ink on an accent fill) stays in the default
         // block, and the light one overrides it - they must differ, or the

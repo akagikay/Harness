@@ -4272,6 +4272,22 @@ async function saveCustomTheme() {
         setThemeEditorStatus(`Could not validate the theme: ${e.message}`, true);
         return;
     }
+    // A slug that already exists is about to be overwritten, and the operator
+    // may have spent a week tuning it - so ask first, exactly as the delete
+    // path below does.
+    const existingCustom = { ...(currentConfig.custom_themes || {}) };
+    if (existingCustom[slug]) {
+        const ok = await openUiDialog({
+            title: 'Overwrite theme',
+            message: `"${slug}" already exists. Overwrite it with these settings? This cannot be undone.`,
+            confirmText: 'Overwrite',
+            danger: true,
+        });
+        if (!ok) {
+            setThemeEditorStatus('Kept the existing theme.', false);
+            return;
+        }
+    }
     currentConfig.custom_themes = { ...(currentConfig.custom_themes || {}), [slug]: theme };
     currentConfig.theme = slug;
     const res = await saveCurrentConfig();
