@@ -34,6 +34,10 @@ let selectedSlashCommand = null;
 let stagedAttachments = [];
 let lastCurrentContextTokens = 0;
 
+// The engine's `PERMISSION_TIMEOUT_SECS` (src/engine/loop_runner.rs). One
+// number, three labels; a hardcoded 120 here is how they drift apart.
+const PERMISSION_TIMEOUT_SECS = 120;
+
 // Remote and cached models state
 let allRemoteModels = [];
 // Windows the app GUESSED (the reasoning endpoint, the local table). Kept apart
@@ -4044,7 +4048,7 @@ function resetThemeDraft() {
 
 function persistActiveTheme(slug) {
     currentConfig.theme = slug;
-    saveCurrentConfig().catch(() => {});
+    saveCurrentConfig().catch(() => showToast('Could not save the theme choice - it will revert on reload.', 'error', 7000));
 }
 
 function setTheme(theme, persist = false) {
@@ -7143,7 +7147,7 @@ function parseSlashSubmission(rawTask) {
     if (match) {
         const cmd = match[1].toLowerCase();
         const rest = (match[2] || '').trim();
-        const known = cmd === 'clear' || getSlashOptions().some(o => o.name.slice(1).toLowerCase() === cmd);
+        const known = getSlashOptions().some(o => o.name.slice(1).toLowerCase() === cmd);
         if (known) {
             return {
                 slashCommand: cmd,
@@ -7381,11 +7385,6 @@ async function submitPromptText(rawTask, clearInput = false) {
         // Reached by callers other than the Send button (a restored prompt
         // that turned out to be empty, for one); the no-op must still say so.
         showToast('Nothing to send yet - there is no message or attachment to submit.', 'warning');
-        return;
-    }
-
-    if (slashCommand === 'clear' && !content && attachmentsToSend.length === 0) {
-        startNewConversation();
         return;
     }
 
@@ -7815,7 +7814,7 @@ function buildPaletteCommands() {
         commands.push({
             category: 'Sessions',
             title: s.task,
-            sub: `Created ${formatTimeAgo(s.created_at)} · ${s.total_steps} steps`,
+            sub: `Created ${formatTimeAgo(s.created_at)}`,
             icon: '💬',
             action: () => loadHistoricalSession(s.id, s.task)
         });
@@ -8328,8 +8327,9 @@ function selectAutocompleteItem(item) {
         // There is deliberately no special case for a local-only command here:
         // the server is the authority on what a slash command does, so every
         // choice is dispatched as one. (`/clear` used to be handled purely in
-        // the client; the server no longer accepts it, so it is gone from the
-        // options list and the branch with it.)
+        // the client; parseSlashSubmission and submitPromptText both carried a
+        // branch that wiped the view, and the server refuses the name, so a
+        // typed `/clear` now falls through to an "unknown command" answer.)
         setComposerSlashCommand(item.name.slice(1), item);
         autoResizeTextarea();
         taskInput.focus();
@@ -10824,7 +10824,7 @@ function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, r
             const label = approved
                 ? (alwaysAllow ? 'Approved - always allowed' : 'Approved')
                 : (reason === 'timeout'
-                    ? 'Not answered - timed out after 120s'
+                    ? `Not answered - timed out after ${PERMISSION_TIMEOUT_SECS}s`
                     : (reason === 'stopped' ? 'Cancelled - the turn was stopped' : 'Denied'));
             actions.innerHTML = `
                 <span style="font-size: 0.8rem; font-weight: 600; color: ${approved ? 'var(--accent-green)' : 'var(--accent-red)'};">

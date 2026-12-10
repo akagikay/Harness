@@ -437,6 +437,10 @@ pub fn build_slash_command_directive(
                 args_suffix
             ),
         ),
+        // Dead through every API path: `canonical_slash_command` rewrites the
+        // name to "compact" before this match, and that arm carries the same
+        // meaning. The builder is public, though, and a direct caller passing
+        // the raw alias still lands here - so it stays until the caller goes.
         "condense" => (
             "condense".to_string(),
             "Condense Session into Skill".to_string(),
@@ -459,16 +463,6 @@ pub fn build_slash_command_directive(
                 cmd, args_suffix
             ),
         ),
-        "search" => (
-            "search".to_string(),
-            "Grounded Search".to_string(),
-            format!(
-                "[SYSTEM COMMAND DIRECTIVE /search] Prioritize grounded search and codebase investigation \
-                 (`mcp_google_ai_search_search`, `web_search`, `grep_search`, `read_file`) to gather \
-                 verified facts and citations before answering.{}",
-                args_suffix
-            ),
-        ),
         "review" => (
             "review".to_string(),
             "Code Review".to_string(),
@@ -476,25 +470,6 @@ pub fn build_slash_command_directive(
                 "[SYSTEM COMMAND DIRECTIVE /review] Conduct a senior-level code review checking \
                  correctness, edge cases, security, concurrency, error handling, and test coverage. \
                  Report concrete findings with file paths and line numbers.{}",
-                args_suffix
-            ),
-        ),
-        "test" => (
-            "test".to_string(),
-            "Test & Verify".to_string(),
-            format!(
-                "[SYSTEM COMMAND DIRECTIVE /test] Run the relevant unit/integration tests and verification \
-                 checks, diagnose any failures, and report exact observed pass/fail results.{}",
-                args_suffix
-            ),
-        ),
-        "browser" => (
-            "browser".to_string(),
-            "Browser UI Audit".to_string(),
-            format!(
-                "[SYSTEM COMMAND DIRECTIVE /browser] Run headless browser inspection and UI verification \
-                 using `browser_ui` (`debug_audit`, `snapshot`, `screenshot`, `storage`, `interact` with \
-                 `steps`) to verify layout, console errors, network requests, and interactive behavior.{}",
                 args_suffix
             ),
         ),

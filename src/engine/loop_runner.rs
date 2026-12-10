@@ -44,6 +44,11 @@ const TRANSIENT_BACKOFF_CAP_MS: u64 = 20_000;
 /// those end on their own schedule rather than immediately.
 const RATE_LIMIT_BACKOFF_BASE_MS: u64 = 4_000;
 
+/// The permission wait. Three surfaces must agree on this number: the
+/// engine's timeout here, the web's "timed out after Ns" label, and the
+/// native card's label. Change one and the other two start lying.
+pub const PERMISSION_TIMEOUT_SECS: u64 = 120;
+
 /// Append the turn's own task to the message list, unless it is already there.
 ///
 /// `begin_turn_with_command_and_attachments` now pushes the user's prompt into
@@ -1621,8 +1626,9 @@ impl AgentLoopRunner {
                                 args: parsed_args.clone(),
                             }).await;
 
-                            // Wait for user decision with 120s timeout, but let Stop
-                            // interrupt immediately instead of appearing dead.
+                            // Wait for a user decision with the shared timeout,
+                            // but let Stop interrupt immediately instead of
+                            // appearing dead.
                             let decision = tokio::select! {
                                 _ = self.cancel_notify.notified() => {
                                     st.cancel_permission_waiter(&perm_id).await;
@@ -1640,7 +1646,7 @@ impl AgentLoopRunner {
                                     }).await;
                                     return Err("Stopped while awaiting approval.".to_string());
                                 }
-                                d = tokio::time::timeout(Duration::from_secs(120), perm_rx) => d,
+                                d = tokio::time::timeout(Duration::from_secs(PERMISSION_TIMEOUT_SECS), perm_rx) => d,
                             };
                             let approved = match &decision {
                                 Ok(Ok(a)) => a.approved,

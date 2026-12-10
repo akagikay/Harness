@@ -260,6 +260,11 @@ pub enum TranscriptItem {
         tool: String,
         description: String,
         decided: Option<bool>,
+        /// "approve & always allow" is a different promise than a one-shot
+        /// approval, and a replay must keep the difference (engine/events.rs:31).
+        always_allow: bool,
+        /// "timeout" or "stopped": neither is a denial (engine/events.rs:37).
+        reason: Option<String>,
     },
     Notice {
         is_error: bool,
@@ -538,6 +543,24 @@ pub struct StatsTotals {
     pub runs: usize,
 }
 
+/// What the operator did, in their words. A timeout and a stop are not
+/// denials, and an always-allow is not a plain approval.
+///
+/// The timeout wording is tied to `PERMISSION_TIMEOUT_SECS`
+/// (src/engine/loop_runner.rs), which the web label also names; the native text
+/// has no seconds on it, so changing the number there needs no edit here.
+fn permission_verdict(decided: Option<bool>, always_allow: bool, reason: Option<&str>) -> &'static str {
+    match decided {
+        None => "Pending",
+        Some(true) => if always_allow { "Approved - always allowed" } else { "Approved" },
+        Some(false) => match reason {
+            Some("timeout") => "Not answered - timed out",
+            Some("stopped") => "Stopped",
+            _ => "Denied",
+        },
+    }
+}
+
 /// Render a transcript as Markdown.
 ///
 /// The native half of the web's "Export as Markdown" - except it goes to the
@@ -601,12 +624,10 @@ fn render_transcript_markdown(items: &[TranscriptItem]) -> String {
             TranscriptItem::SystemBanner { label, args, .. } => {
                 out.push_str(&format!("**{label}** `{args}`\n\n"));
             }
-            TranscriptItem::Permission { tool, description, decided, .. } => {
-                let verdict = match decided {
-                    Some(true) => "approved",
-                    Some(false) => "denied",
-                    None => "pending",
-                };
+            TranscriptItem::Permission { tool, description, decided, always_allow, reason, .. } => {
+                // Same words as the card, sentence-cased for the export line.
+                let verdict = permission_verdict(*decided, *always_allow, reason.as_deref());
+                let verdict = verdict[..1].to_lowercase() + &verdict[1..];
                 out.push_str(&format!("> Permission `{tool}` — {verdict}: {description}\n\n"));
             }
             TranscriptItem::Notice { is_error, text } => {
@@ -3118,21 +3139,31 @@ impl WorkspaceApp {
                         tool,
                         description,
                         decided: None,
+                        always_allow: false,
+                        reason: None,
                     });
                 }
             }
             HarnessEvent::PermissionDecided {
-                perm_id, approved, ..
+                perm_id,
+                approved,
+                always_allow,
+                reason,
+                ..
             } => {
                 for item in self.items.iter_mut().rev() {
                     if let TranscriptItem::Permission {
                         perm_id: id,
                         decided,
+                        always_allow: always,
+                        reason: why,
                         ..
                     } = item
                     {
                         if id == &perm_id {
                             *decided = Some(approved);
+                            *always = always_allow;
+                            *why = reason.clone();
                             break;
                         }
                     }
@@ -6351,6 +6382,9 @@ WsHit::RenameSave => {
                     tool,
                     description,
                     decided,
+                    always_allow,
+                    reason,
+                    ..
                 } => {
                     painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 24), Some(area));
                     painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 160), Some(area));
@@ -6387,7 +6421,7 @@ WsHit::RenameSave => {
                     if let Some(ans) = decided {
                         texts.push(StyledTextDraw {
                             rect: Rect { x: card_r.x + 14.0, y: by, w: 200.0, h: 22.0 },
-                            text: if *ans { "Approved".into() } else { "Denied".into() },
+                            text: permission_verdict(*decided, *always_allow, reason.as_deref()).into(),
                             rgb: if *ans { self.theme.accent_green } else { self.theme.accent_red },
                             centred: false,
                             left_pad: 0.0,
@@ -10816,6 +10850,8 @@ mod tests {
                 tool: "bash".into(),
                 description: "run cargo test".into(),
                 decided: Some(true),
+                always_allow: false,
+                reason: None,
             },
             TranscriptItem::Notice {
                 is_error: false,
@@ -10848,8 +10884,23 @@ mod tests {
             tool: "bash".into(),
             description: "rm -rf".into(),
             decided: None,
+            always_allow: false,
+            reason: None,
         }];
         assert!(render_transcript_markdown(&pending).contains("pending"));
+    }
+
+    /// A timeout and a stop are not denials, and an always-allow is not a plain
+    /// approval - four outcomes, four labels, or the card lies about what the
+    /// operator did.
+    #[test]
+    fn permission_verdict_distinguishes_all_four_outcomes() {
+        assert_eq!(permission_verdict(Some(true), false, None), "Approved");
+        assert_eq!(permission_verdict(Some(true), true, None), "Approved - always allowed");
+        assert_eq!(permission_verdict(Some(false), false, Some("timeout")), "Not answered - timed out");
+        assert_eq!(permission_verdict(Some(false), false, Some("stopped")), "Stopped");
+        assert_eq!(permission_verdict(Some(false), false, None), "Denied");
+        assert_eq!(permission_verdict(None, false, None), "Pending");
     }
 
     /// An empty transcript renders empty rather than a header with nothing under
