@@ -2663,6 +2663,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.target.closest && e.target.closest('#btn-mobile-sidebar, #btn-sidebar-toggle, .top-nav-left')) return;
         closeSidebarDrawer();
     });
+    // The inspector's outside tap. Below 64em the pane covers the workspace, so
+    // tapping anywhere outside it must dismiss it - otherwise the only way out
+    // one-handed is the ✕ over a full-width panel. Above that tier it is an
+    // in-flow column, where a stray click must never close it.
+    document.addEventListener('click', (e) => {
+        if (!inspectorPane || inspectorPane.classList.contains('collapsed')) return;
+        if (inspectorPane.contains(e.target)) return;
+        if (!window.matchMedia('(max-width: 64em)').matches) return;
+        if (e.target.closest && e.target.closest('#btn-toggle-drawer, #btn-close-inspector, .inspector-toggle-btn')) return;
+        closeInspector();
+    });
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && sidebar.classList.contains('open')) closeSidebarDrawer();
     });
@@ -8081,7 +8092,7 @@ function setDisplayVerbosity(level, persist = false) {
         });
     }
 
-    applyDisplayVerbosityToStream(true);
+    applyDisplayVerbosityToStream(false); // a verbosity change must not discard the operator's own drawer state
 
     if (persist && currentConfig) {
         currentConfig.display_verbosity = normalized;

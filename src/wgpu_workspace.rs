@@ -8877,7 +8877,25 @@ OverlayKind::ConfirmDeleteSession => {
                 self.hits.push((del_r, WsHit::DeleteConfirm));
                 self.hits.push((can_r, WsHit::DeleteCancel));
             }
-            OverlayKind::Skills | OverlayKind::None => {}
+            OverlayKind::None => {}
+            OverlayKind::Skills => {
+                // No producer opens this yet. A blank scrim would read as a
+                // rendering bug, so say what happened instead.
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: mr.x + 18.0, y: mr.y + 46.0, w: mw - 36.0, h: mr.h - 76.0 },
+                    text: "Skills are edited in the web console for now.".into(),
+                    rgb: self.theme.text_secondary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 13.0,
+                    bold: false,
+                    italic: false,
+                    wrap: true,
+                    clip: None,
+                });
+            }
         }
     }
 }

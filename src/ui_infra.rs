@@ -1766,6 +1766,24 @@ mod tests {
         &rest[..end]
     }
 
+    /// The browser's welcome chips are static HTML, painted before any fetch,
+    /// and the native window paints the same four from `STARTER_PROMPTS`. Two
+    /// copies of one list drift the moment somebody edits one, so the texts are
+    /// pinned here.
+    #[test]
+    fn the_web_welcome_chips_match_starter_prompts() {
+        let html = include_str!("web/static/index.html");
+        for spec in STARTER_PROMPTS {
+            let needle = format!("data-prompt=\"{}\"", spec.prompt.replace('"', ""));
+            assert!(
+                html.contains(&needle),
+                "the web welcome canvas is missing the starter prompt for {:?} - \
+                 the browser and the native window would drift apart",
+                spec.tag
+            );
+        }
+    }
+
     #[test]
     fn light_theme_surfaces_use_surface_ink_not_white_fill_ink() {
         let css = include_str!("web/static/style.css");
