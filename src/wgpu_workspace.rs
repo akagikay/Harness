@@ -180,6 +180,8 @@ pub enum WsHit {
     /// explaining what a queued prompt does, rather than being a dead click.
     QueueTray,
     SendPrompt,
+    /// Put the slash command at `idx` of the FILTERED list into the composer.
+    SlashOption(usize),
     /// Pick the model at `idx` in the flattened catalogue.
     PickModel(usize),
     /// Run the command-palette entry at `idx` in the FILTERED list.
@@ -212,6 +214,20 @@ pub struct SessionInfo {
     pub model: String,
     #[serde(default)]
     pub reasoning_effort: String,
+}
+
+/// One advertised slash command, from `/api/ui/tokens`.
+///
+/// Owned fields because it arrives over the wire. `name` carries the slash
+/// (`/plan`), which is what both the filter and the accept hand back to the
+/// composer, so the picker and the typed path land on the same string. Only the
+/// three the row draws are carried: `icon` has no native surface, and holding a
+/// wire field with no reader is how a struct grows one it never uses.
+#[derive(Debug, Clone)]
+pub struct SlashOption {
+    pub name: String,
+    pub label: String,
+    pub desc: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -852,6 +868,10 @@ pub enum WorkspaceUpdate {
     },
     /// The model catalogue, grouped by provider.
     ModelCatalog(Vec<ModelGroup>),
+    /// The slash commands the manifest advertises. The same list the browser's
+    /// picker is fed from, so the two surfaces cannot drift apart on which
+    /// commands exist.
+    SlashOptions(Vec<SlashOption>),
     /// The model the SERVER accepted, after a switch.
     ModelApplied(String),
     SessionOpened {
@@ -955,6 +975,7 @@ async fn run_worker(
         match cmd {
             WorkspaceCmd::LoadInitial => {
                 fetch_config_and_goal(&client, &base, &emit).await;
+                fetch_slash_options(&client, &base, &emit).await;
                 if let Some(first_id) = fetch_sessions_list(&client, &base, &emit).await {
                     attach_session(
                         &client,
@@ -1328,6 +1349,21 @@ async fn run_worker(
                 });
                 if !attachments.is_empty() {
                     body["attachments"] = serde_json::to_value(&attachments).unwrap_or(serde_json::json!([]));
+                }
+                // The slash fields. The native POST carried `content` and `mode`
+                // only, so a `/plan` the operator typed - or picked from the new
+                // picker - arrived as plain TEXT and was answered as an unknown
+                // command. `SendMessageRequest` already accepts both (it is how
+                // the browser posts the same prompt), so this is wire shape, not
+                // a server change.
+                //
+                // `content` stays as typed: the server's explicit path validates
+                // the command against the same builtin and skill lists the typed
+                // path uses and falls back to an ordinary message for a name it
+                // does not know, which is where `/usr/local/bin` belongs.
+                if let Some((cmd, args)) = split_slash_prompt(&content) {
+                    body["slash_command"] = serde_json::json!(cmd);
+                    body["slash_args"] = serde_json::json!(args);
                 }
                 match client
                     .post(&url)
@@ -1849,6 +1885,59 @@ async fn fetch_sessions_list(
     None
 }
 
+/// Read the advertised slash commands out of the manifest.
+///
+/// A failed fetch stays SILENT, exactly like `fetch_sessions_list`'s error path
+/// is the only one that speaks: with no list the picker simply never appears
+/// and typing still works. An operator who already knows the command name must
+/// not be told the feature is broken because a manifest read failed.
+async fn fetch_slash_options(
+    client: &reqwest::Client,
+    base: &str,
+    emit: &impl Fn(WorkspaceUpdate),
+) {
+    if let Ok(resp) = client.get(format!("{base}/api/ui/tokens")).send().await {
+        if let Ok(val) = resp.json::<serde_json::Value>().await {
+            let opts = val
+                .get("slash_options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|o| {
+                            Some(SlashOption {
+                                name: o.get("name")?.as_str()?.to_string(),
+                                label: o.get("label")?.as_str()?.to_string(),
+                                desc: o.get("desc")?.as_str()?.to_string(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            emit(WorkspaceUpdate::SlashOptions(opts));
+        }
+    }
+}
+
+/// The slash fields a prompt's send path posts: the command WITHOUT the slash,
+/// and the rest of the line.
+///
+/// `None` for anything that is not a command - a bare `/`, or a path like
+/// `/usr/local/bin`. The first token must be command-shaped for the server's own
+/// reason: that is the rule `resolve_slash_input` applies before it treats
+/// `/word` as a directive, and a slash_command the server has to reject is a
+/// field better left off the wire.
+fn split_slash_prompt(content: &str) -> Option<(String, String)> {
+    let rest = content.trim().strip_prefix('/')?;
+    let (name, args) = match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    Some((name.to_string(), args.to_string()))
+}
+
 async fn attach_session(
     client: &reqwest::Client,
     base: &str,
@@ -2118,6 +2207,13 @@ pub struct WorkspaceApp {
     pub palette_idx: usize,
     /// The first visible row, mirroring `model_picker_scroll`.
     pub palette_scroll: usize,
+    /// The advertised commands, from the manifest. Empty until it arrives - and
+    /// empty forever if the read failed, which is the case where the picker must
+    /// stay out of the way rather than claim there are no commands.
+    pub slash_options: Vec<SlashOption>,
+    /// The highlighted row while the slash picker is open, an index into the
+    /// FILTERED list so the row that was drawn is the row that runs.
+    pub slash_idx: usize,
     pub provider_search: String,
     pub connected_providers: Vec<ConnectedProviderInfo>,
     pub provider_selected_idx: Option<usize>,
@@ -2247,6 +2343,8 @@ impl WorkspaceApp {
             palette_entries: Vec::new(),
             palette_idx: 0,
             palette_scroll: 0,
+            slash_options: Vec::new(),
+            slash_idx: 0,
             provider_search: String::new(),
             connected_providers: Vec::new(),
             provider_selected_idx: None,
@@ -2331,6 +2429,10 @@ impl WorkspaceApp {
                         }
                     }
                     self.status_note = format!("Local Server · {} chats", self.sessions.len());
+                }
+                WorkspaceUpdate::SlashOptions(opts) => {
+                    self.slash_options = opts;
+                    self.dirty = true;
                 }
                 WorkspaceUpdate::ConfigSnapshot {
                     goal,
@@ -2730,6 +2832,71 @@ impl WorkspaceApp {
             }
         }
         out
+    }
+
+    /// The commands matching what has been typed so far, as indices into
+    /// `slash_options`.
+    ///
+    /// `/` alone lists every advertised command; `/pl` narrows to `/plan`. An
+    /// empty result closes the picker, which is how a name the manifest does not
+    /// carry falls back to being plain text the operator can still send.
+    pub fn filtered_slash_options(&self) -> Vec<usize> {
+        let typed = self.composer.trim_start();
+        let Some(rest) = typed.strip_prefix('/') else {
+            return Vec::new();
+        };
+        let q = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        self.slash_options
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.name
+                    .trim_start_matches('/')
+                    .to_ascii_lowercase()
+                    .starts_with(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// True while the picker should be on screen and answering keys.
+    pub fn slash_picker_open(&self) -> bool {
+        !self.filtered_slash_options().is_empty()
+    }
+
+    /// The highlighted row, clamped to the list that is actually on screen.
+    ///
+    /// The filter narrows under the highlight as the operator types - `slash_idx`
+    /// 5 of ten on a bare `/` is one row once `p` follows - and a stored index
+    /// that outruns its list is an Enter with nowhere to land. Clamping on READ
+    /// instead of on every mutation keeps ONE source of truth: `slash_idx` is
+    /// the operator's preference, `filtered_slash_options` is the list, and the
+    /// two are resolved wherever they are used.
+    pub fn focused_slash_idx(&self) -> usize {
+        self.slash_idx
+            .min(self.filtered_slash_options().len().saturating_sub(1))
+    }
+
+    /// True while the picker is on screen AND the keyboard belongs to it.
+    ///
+    /// The focus is half of it: the composer keeps its words after the operator
+    /// tabs out, so a `/plan` left behind must not steal the arrows from the
+    /// stream or the Enter from the sidebar. `slash_picker_open` is what the
+    /// PAINT reads - the rows stay lit either way, because a list that vanished
+    /// when focus moved is a list nobody can click back into.
+    pub fn slash_picker_active(&self) -> bool {
+        self.focus == WsFocus::Composer && self.slash_picker_open()
+    }
+
+    /// Put the highlighted command in the composer, followed by a space so the
+    /// operator types arguments next. Closes the picker.
+    pub fn accept_slash_option(&mut self, idx: usize) {
+        if let Some(o) = self.slash_options.get(idx) {
+            self.composer = format!("{} ", o.name);
+            self.caret = self.composer.chars().count();
+            self.slash_idx = 0;
+            self.dirty = true;
+        }
     }
 
     /// Open the palette, rebuilding its rows.
@@ -3995,6 +4162,52 @@ impl WorkspaceApp {
         }
 
         match key {
+            // The slash picker's keys, and they MUST sit above the generic
+            // composer arms: a guard placed after `Some(NamedKey::ArrowUp)` is
+            // unreachable, which is how the palette was keyboard-dead once
+            // already. The picker is not an overlay - it lives beside the
+            // composer it fills - so its keys belong to this match, ahead of the
+            // arms that move the caret and change focus. `slash_picker_active`
+            // adds the focus to the guard, so a `/plan` left in the composer
+            // cannot steal the stream's arrows while the operator scrolls.
+            //
+            // They clamp rather than wrap, for the palette's reason: a highlight
+            // that jumps from last to first on one more press is a picker that
+            // runs the wrong command.
+            Some(NamedKey::ArrowUp) if self.slash_picker_active() => {
+                self.slash_idx = self.slash_idx.saturating_sub(1);
+                self.dirty = true;
+                return;
+            }
+            Some(NamedKey::ArrowDown) if self.slash_picker_active() => {
+                let n = self.filtered_slash_options().len();
+                if self.slash_idx + 1 < n {
+                    self.slash_idx += 1;
+                }
+                self.dirty = true;
+                return;
+            }
+            // Enter and Tab accept the HIGHLIGHTED command, read through the clamped
+            // index: a list that narrowed under the highlight still has a first row
+            // to accept, so Enter can only ever do nothing when the picker is
+            // closed - and then this arm does not match and the send below runs.
+            // A picker that ate a send would be worse than no picker.
+            Some(NamedKey::Enter) | Some(NamedKey::Tab) if self.slash_picker_active() => {
+                let rows = self.filtered_slash_options();
+                if let Some(&idx) = rows.get(self.focused_slash_idx()) {
+                    self.accept_slash_option(idx);
+                    return;
+                }
+            }
+            Some(NamedKey::Escape) if self.slash_picker_active() => {
+                // Resets the highlight. There is no dismissed flag to set: what
+                // the picker shows is DERIVED from the live composer, so a
+                // dismissal flag would be a second source of truth for what is
+                // on screen. Typing keeps filtering, and the rows keep matching.
+                self.slash_idx = 0;
+                self.dirty = true;
+                return;
+            }
             Some(NamedKey::Tab) => {
                 self.focus = match (self.focus, shift) {
                     (WsFocus::Composer, false) => WsFocus::Sidebar,
@@ -4679,6 +4892,10 @@ WsHit::RenameSave => {
                 self.dirty = true;
             }
             WsHit::SendPrompt => self.submit_composer(),
+            // A row of the slash picker. It goes through the SAME accept the
+            // Enter key calls, so the mouse and the keyboard cannot end up with
+            // two different answers about what a row does.
+            WsHit::SlashOption(idx) => self.accept_slash_option(idx),
         }
         self.dirty = true;
         true
@@ -6975,6 +7192,61 @@ WsHit::RenameSave => {
                 clip: None,
             });
             self.hits.push((perm_r, WsHit::TogglePermMode));
+        }
+
+        // The slash-command picker, overlaid ABOVE the card the way the web's
+        // popover floats over its composer. It is an absolute rect rather than a
+        // restructure of the dock's height maths: the composer grows for the
+        // typed chip, and growing it again for a list that appears and vanishes
+        // as you type would move the input under the caret.
+        let rows = self.filtered_slash_options();
+        if !rows.is_empty() {
+            let visible = rows.len().min(6);
+            // Ten commands match a bare `/`, so the window has to follow the
+            // highlight: an ArrowDown past the sixth row must not leave the
+            // selected row off-screen with the operator still pressing keys.
+            let first = (self.focused_slash_idx() + 1).saturating_sub(visible).min(rows.len() - visible);
+            let row_h = 26.0;
+            let list_h = visible as f32 * row_h + 8.0;
+            let list = Rect { x: card.x, y: card.y - list_h - 8.0, w: card.w, h: list_h };
+            painter.fill_round_rect_rgba_pub(list, L.radius_lg, ThemeTokens::rgba(self.theme.bg_elevated, 250), None);
+            painter.stroke_round_rect_rgba_pub(list, L.radius_lg, self.theme.border_card, None);
+            for (row, opt_idx) in rows[first..first + visible].iter().enumerate() {
+                let o = &self.slash_options[*opt_idx];
+                let r = Rect { x: list.x + 6.0, y: list.y + 4.0 + row as f32 * row_h, w: list.w - 12.0, h: row_h - 2.0 };
+                if row + first == self.focused_slash_idx() || is_hovered(&WsHit::SlashOption(*opt_idx)) {
+                    painter.fill_round_rect_rgba_pub(r, L.radius_sm, ThemeTokens::rgba(self.theme.accent_blue, 40), None);
+                }
+                texts.push(StyledTextDraw {
+                    rect: r,
+                    text: o.name.clone(),
+                    rgb: self.theme.text_primary,
+                    centred: false,
+                    left_pad: 8.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(list),
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: r.x + 92.0, y: r.y, w: r.w - 100.0, h: r.h },
+                    text: o.desc.clone(),
+                    rgb: self.theme.text_muted,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(list),
+                });
+                self.hits.push((r, WsHit::SlashOption(*opt_idx)));
+            }
         }
     }
 
@@ -10399,6 +10671,99 @@ mod tests {
             (a, c) => panic!("Enter ran {c:?} for the highlighted {a:?}"),
         }
         assert_eq!(app.overlay, OverlayKind::None, "and close the palette");
+    }
+
+    /// The picker narrows on what is typed, and accepting a row puts the command
+    /// in the composer with a space left for its arguments.
+    #[test]
+    fn the_slash_picker_narrows_on_what_is_typed_and_accepts_a_command() {
+        let mut app = sample_app();
+        app.slash_options = vec![
+            SlashOption { name: "/plan".into(), label: "Plan".into(), desc: "".into() },
+            SlashOption { name: "/compact".into(), label: "Compact".into(), desc: "".into() },
+        ];
+        app.composer = "/pl".into();
+        assert_eq!(app.filtered_slash_options().len(), 1, "only /plan matches /pl");
+        assert!(app.slash_picker_open());
+        app.accept_slash_option(0);
+        assert_eq!(app.composer, "/plan ", "accepting leaves a space for arguments");
+
+        app.composer = "hello".into();
+        assert!(!app.slash_picker_open(), "a plain message must not open the picker");
+
+        // The arrows clamp at the ends, like the palette's.
+        app.composer = "/".into();
+        app.handle_key(None, Some(NamedKey::ArrowUp));
+        assert_eq!(app.slash_idx, 0, "already at the top");
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.slash_idx, 1);
+        for _ in 0..3 {
+            app.handle_key(None, Some(NamedKey::ArrowDown));
+        }
+        assert_eq!(app.slash_idx, 1, "the highlight clamps at the last row, it does not wrap");
+        app.handle_key(None, Some(NamedKey::ArrowUp));
+        assert_eq!(app.slash_idx, 0, "and clamps at the top");
+
+        // The list narrows under the highlight while the operator types, so the
+        // stored index can outrun it. An Enter that landed nowhere is a picker
+        // that looks wired up and does nothing.
+        app.slash_idx = 5;
+        app.composer = "/c".into();
+        assert_eq!(app.filtered_slash_options(), vec![1], "typing narrows the list to /compact");
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert_eq!(app.composer, "/compact ", "a narrowed list still accepts a row");
+
+        // And the focus is half of liveness: the composer keeps its words after
+        // the operator tabs away, so an unfocused picker must leave the stream's
+        // arrows alone.
+        app.slash_idx = 0;
+        app.focus = WsFocus::Stream;
+        app.composer = "/".into();
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.slash_idx, 0, "an unfocused picker must not steal the stream's arrow");
+        app.focus = WsFocus::Composer;
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.slash_idx, 1, "and a focused one moves the highlight");
+
+        // The list the manifest delivered has to reach the SCREEN as well as the
+        // state: rows drawn, rows hit-testable, and a click filling the composer.
+        app.slash_idx = 0;
+        app.composer = "/".into();
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        for name in ["/plan", "/compact"] {
+            assert!(
+                app.last_drawn_texts.iter().any(|t| t == name),
+                "{name} must be drawn by the picker"
+            );
+        }
+        let (r, _) = *app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SlashOption(0)))
+            .expect("a picker row must be hit-testable, not just drawn");
+        assert!(app.handle_click(r.x + r.w * 0.5, r.y + r.h * 0.5));
+        assert_eq!(app.composer, "/plan ", "a click and Enter must agree");
+    }
+
+    /// No manifest, no picker - and Enter must still send. The two failures this
+    /// guards against are a picker that invents commands it was never told about,
+    /// and a guard that eats a send it was never meant to consume.
+    #[test]
+    fn an_empty_option_list_means_no_picker_and_enter_still_sends() {
+        let mut app = sample_app();
+        app.active_session_id = Some("ses_1".into());
+        app.pending_cmds.clear();
+        app.composer = "/plan".into();
+        assert!(!app.slash_picker_open(), "without the manifest there is no picker");
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::SendPrompt { content, .. } if content == "/plan"
+            )),
+            "Enter with nothing highlighted must still send the prompt"
+        );
     }
 
     /// The row that was DRAWN is the row that RUNS, through the click path.
