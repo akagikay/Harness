@@ -12,6 +12,7 @@ use crate::engine::events::HarnessEvent;
 use crate::engine::swarm::SwarmBoard;
 use crate::plugins::custom_tool::CustomToolSpec;
 use crate::plugins::{is_builtin_tool_name, PluginRegistry};
+use crate::ui_infra::SlashOptionSpec;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -164,6 +165,25 @@ pub fn canonical_slash_command(cmd: &str) -> String {
         other => other.to_string(),
     }
 }
+
+/// What the browser advertises and what the native window MUST advertise.
+///
+/// One list, because the alternative is the four that exist today: the
+/// registry above, the alias table, the directive bodies, and a hand-kept
+/// array in app.js. A command added to the registry and not here is
+/// undiscoverable on native; one added here and not there 404s.
+pub const BUILTIN_SLASH_OPTIONS: &[SlashOptionSpec] = &[
+    SlashOptionSpec { name: "/goal",     label: "Standing Goal",                desc: "Set, inspect, or clear (/goal clear) persistent objective across turns", icon: "plan" },
+    SlashOptionSpec { name: "/rsi",      label: "Recursive Self-Improvement",   desc: "Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources", icon: "review" },
+    SlashOptionSpec { name: "/swarm",    label: "Multi-Agent Swarm",            desc: "Delegate multi-agent swarm workflow", icon: "swarm" },
+    SlashOptionSpec { name: "/plan",     label: "Architecture Plan",            desc: "Formulate step-by-step architecture plan", icon: "plan" },
+    SlashOptionSpec { name: "/compact",  label: "Compact Context",              desc: "Summarize and compact active context window", icon: "compact" },
+    SlashOptionSpec { name: "/condense", label: "Condense (alias of /compact)", desc: "Alias of /compact: same command, old name", icon: "compact" },
+    SlashOptionSpec { name: "/review",   label: "Code Review",                  desc: "Audit diff, edge cases & code quality", icon: "review" },
+    SlashOptionSpec { name: "/diagnose", label: "System Diagnose",              desc: "Inspect system logs, errors & runtime health", icon: "diagnose" },
+    SlashOptionSpec { name: "/debug",    label: "Debug (alias of /diagnose)",   desc: "Alias of /diagnose: same command, old name", icon: "debug" },
+    SlashOptionSpec { name: "/continue", label: "Continue Task",                desc: "Carry an interrupted task forward", icon: "plan" },
+];
 
 /// How many `/rsi` waves one turn may run before it must stop and report.
 ///
@@ -4121,6 +4141,39 @@ mod auto_skill_router_tests {
         assert!(is_known_builtin_slash_command("rsi"));
         assert!(is_known_builtin_slash_command("continue"));
         assert!(is_known_builtin_slash_command("diagnose"));
+    }
+
+    /// The four lists that must agree: the registry, the alias table, the
+    /// directive bodies, and what the clients advertise. This test pins the
+    /// registry against the advertised list; the directive bodies are covered by
+    /// their own per-command tests.
+    #[test]
+    fn every_advertised_slash_command_is_one_the_server_accepts() {
+        for opt in BUILTIN_SLASH_OPTIONS {
+            let bare = opt.name.trim_start_matches('/');
+            assert!(
+                is_known_builtin_slash_command(bare),
+                "`{}` is advertised but the server does not accept it - a phantom command",
+                opt.name
+            );
+        }
+        for kept in ["rsi", "compact", "review", "plan", "swarm", "diagnose", "continue", "goal"] {
+            assert!(
+                BUILTIN_SLASH_OPTIONS.iter().any(|o| o.name == format!("/{kept}")),
+                "`/{kept}` is accepted but never advertised - undiscoverable"
+            );
+        }
+        assert_eq!(BUILTIN_SLASH_OPTIONS.len(), 10, "eight builtins plus two aliases");
+    }
+
+    /// The manifest carries the engine's real wait, not a number somebody typed.
+    #[test]
+    fn the_manifest_carries_the_engines_permission_timeout() {
+        let cfg = crate::config::HarnessConfig::default();
+        assert_eq!(
+            crate::ui_infra::UiManifest::for_config(&cfg).permission_timeout_secs,
+            crate::engine::loop_runner::PERMISSION_TIMEOUT_SECS
+        );
     }
 
     /// `/rsi` is a built-in command, and its directive has to carry the loop

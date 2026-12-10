@@ -1912,8 +1912,9 @@ pub struct MetricsResponse {
     pub cost_over_budget: bool,
 }
 
-pub async fn get_ui_tokens() -> Json<crate::ui_infra::UiManifest> {
-    Json(crate::ui_infra::UiManifest::current())
+pub async fn get_ui_tokens(State(state): State<AppState>) -> Json<crate::ui_infra::UiManifest> {
+    let cfg = state.config.read().await.clone();
+    Json(crate::ui_infra::UiManifest::for_config(&cfg))
 }
 
 pub async fn get_metrics(State(state): State<AppState>) -> Json<MetricsResponse> {

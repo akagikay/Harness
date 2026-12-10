@@ -34,9 +34,24 @@ let selectedSlashCommand = null;
 let stagedAttachments = [];
 let lastCurrentContextTokens = 0;
 
-// The engine's `PERMISSION_TIMEOUT_SECS` (src/engine/loop_runner.rs). One
-// number, three labels; a hardcoded 120 here is how they drift apart.
+// FALLBACK only, used until `/api/ui/tokens` lands. The engine's real wait is
+// `PERMISSION_TIMEOUT_SECS` (src/engine/loop_runner.rs) and is fetched into
+// `permissionTimeoutSecs` at boot; one hardcoded 120 here is how the labels
+// and the engine drift apart.
 const PERMISSION_TIMEOUT_SECS = 120;
+
+// `/api/ui/tokens` carries the engine's own wait, so the label and the
+// engine cannot disagree. The constant above is only the pre-fetch
+// fallback; the fetched value replaces it.
+let permissionTimeoutSecs = PERMISSION_TIMEOUT_SECS;
+async function loadPermissionTimeoutFromManifest() {
+    try {
+        const m = await fetch('/api/ui/tokens').then(r => (r.ok ? r.json() : null));
+        const secs = Number(m && m.permission_timeout_secs);
+        if (Number.isFinite(secs) && secs > 0) permissionTimeoutSecs = secs;
+        window.__uiManifest = { slashOptions: (m && Array.isArray(m.slash_options)) ? m.slash_options.length : 0 };
+    } catch (_) { /* keep the fallback: a label is better than a blank */ }
+}
 
 // Remote and cached models state
 let allRemoteModels = [];
@@ -10851,7 +10866,7 @@ function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, r
             const label = approved
                 ? (alwaysAllow ? 'Approved - always allowed' : 'Approved')
                 : (reason === 'timeout'
-                    ? `Not answered - timed out after ${PERMISSION_TIMEOUT_SECS}s`
+                    ? `Not answered - timed out after ${permissionTimeoutSecs}s`
                     : (reason === 'stopped' ? 'Cancelled - the turn was stopped' : 'Denied'));
             actions.innerHTML = `
                 <span style="font-size: 0.8rem; font-weight: 600; color: ${approved ? 'var(--accent-green)' : 'var(--accent-red)'};">
@@ -13591,6 +13606,10 @@ async function loadConfig() {
         // only place that knows a slug's CSS vars, so re-fetch it here too -
         // `loadConfig` runs after a save, and a just-saved theme must apply.
         loadThemeCatalog().catch(() => {});
+        // The permission timeout label must say what the engine waits, not a
+        // number this file made up. Fire-and-forget: the fallback covers the
+        // first paint.
+        loadPermissionTimeoutFromManifest();
 
         allServers = Array.isArray(currentConfig.servers) ? currentConfig.servers : [];
         updateModelPillDisplay();

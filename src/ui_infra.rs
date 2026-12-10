@@ -862,6 +862,19 @@ pub struct StarterPromptSpec {
     pub prompt: &'static str,
 }
 
+/// One slash command, as both surfaces advertise it. The NATIVE window has no
+/// picker at all today, so until this list exists on the wire the operator has
+/// to already know a command exists to type it.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SlashOptionSpec {
+    /// With the leading slash: "/goal".
+    pub name: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+    /// The icon key the clients map to a glyph (reuse the web's existing keys).
+    pub icon: &'static str,
+}
+
 pub const STARTER_PROMPTS: [StarterPromptSpec; 4] = [
     StarterPromptSpec {
         tag: "SYS",
@@ -1267,15 +1280,33 @@ pub struct UiManifest {
     pub layout: LayoutSpec,
     pub starter_prompts: Vec<StarterPromptSpec>,
     pub provider_catalog: Vec<ProviderPresetSpec>,
+    /// The slash commands both surfaces advertise (src/state.rs's list).
+    pub slash_options: Vec<SlashOptionSpec>,
+    /// The engine's permission wait, so a label cannot say 120s while the
+    /// engine waits for something else.
+    pub permission_timeout_secs: u64,
 }
 
 impl UiManifest {
-    pub fn current() -> Self {
+    /// Resolve the manifest against the live config.
+    ///
+    /// The theme follows the SAME resolution `get_index` does
+    /// (normalize_theme -> custom_themes lookup -> builtin by name): a second
+    /// path is how the page paint and the manifest disagree.
+    pub fn for_config(cfg: &crate::config::HarnessConfig) -> Self {
+        let theme_name = crate::config::normalize_theme(&cfg.theme, &cfg.custom_themes);
+        let resolved = cfg
+            .custom_themes
+            .get(&theme_name)
+            .cloned()
+            .unwrap_or_else(|| Theme::by_name(&theme_name));
         Self {
-            theme: ThemeTokens::DARK,
+            theme: resolved.tokens,
             layout: LayoutSpec::WEB_PARITY,
             starter_prompts: STARTER_PROMPTS.to_vec(),
             provider_catalog: PROVIDER_CATALOG.to_vec(),
+            slash_options: crate::state::BUILTIN_SLASH_OPTIONS.to_vec(),
+            permission_timeout_secs: crate::engine::loop_runner::PERMISSION_TIMEOUT_SECS,
         }
     }
 }
