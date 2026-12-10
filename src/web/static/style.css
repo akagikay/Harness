@@ -319,6 +319,19 @@
     --shadow-soft: color-mix(in srgb, var(--text-primary) 14%, transparent);
 }
 
+/* Hover feedback, derived from the theme's own ink.
+
+   A wash of `--text-primary` is dark on a light theme and light on a dark
+   one, so one definition serves every theme - which is why it is NOT in the
+   two hand-tuned blocks: an unscoped `:root` rule already re-resolves per
+   theme. The rules below used to paint `rgba(255,255,255,...)` by hand, which
+   is invisible on any light theme, so a light-theme operator got no hover
+   response from ~48 controls at all. */
+:root {
+    --hover-surface: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    --hover-surface-strong: color-mix(in srgb, var(--text-primary) 12%, transparent);
+}
+
 * {
     box-sizing: border-box;
     margin: 0;
@@ -458,7 +471,7 @@ body.dark-theme {
 }
 
 .sidebar-icon-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -513,7 +526,7 @@ body.dark-theme {
 }
 
 .nav-item-link:hover {
-    background: rgba(255, 255, 255, 0.055);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -537,7 +550,7 @@ body.dark-theme {
 }
 
 .nav-item-link:hover .nav-badge {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--hover-surface-strong);
     color: var(--ink-white);
 }
 
@@ -650,7 +663,7 @@ body.dark-theme {
 
 .icon-subtle:hover {
     color: var(--ink-white);
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
 }
 
 .sidebar-footer {
@@ -765,7 +778,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 }
 
 .ctx-token-pill:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     border-color: var(--border-hover);
     color: var(--ink-white);
 }
@@ -846,7 +859,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 }
 
 .top-icon-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -1229,7 +1242,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 }
 
 .md-table tr:hover td {
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--hover-surface);
     color: var(--text-primary);
 }
 
@@ -1410,7 +1423,7 @@ a.md-url-link:hover {
 
 .code-btn-action:hover {
     color: var(--ink-white);
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
 }
 
 .code-block-body {
@@ -1708,7 +1721,7 @@ a.md-url-link:hover {
 
 .tool-output-summary:hover {
     color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
 }
 
 .tool-output-summary::-webkit-details-marker {
@@ -2273,7 +2286,7 @@ a.md-url-link:hover {
     min-width: 0;
 }
 .rsi-history-row:hover {
-    background: rgba(255, 255, 255, 0.045);
+    background: var(--hover-surface);
 }
 .rsi-history-wave {
     flex-shrink: 0;
@@ -2614,7 +2627,7 @@ a.md-url-link:hover {
 
 .action-icon-btn:hover {
     color: var(--ink-white);
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
 }
 
 /* Interactive Permission Approval Card */
@@ -2840,7 +2853,7 @@ a.md-url-link:hover {
 }
 
 .btn-mini-ghost:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--hover-surface-strong);
     color: var(--ink-white);
 }
 
@@ -3271,7 +3284,7 @@ a.md-url-link:hover {
 }
 
 .board-msg-item:hover {
-    background: rgba(255, 255, 255, 0.015);
+    background: var(--hover-surface);
 }
 
 .swarm-avatar {
@@ -3488,7 +3501,7 @@ a.md-url-link:hover {
 }
 
 .swarm-member-row:hover {
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
 }
 
 .swarm-member-row.retired {
@@ -3851,7 +3864,7 @@ a.md-url-link:hover {
 }
 
 .ws-tree-row:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -4057,7 +4070,7 @@ a.md-url-link:hover {
 }
 
 .tool-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -4101,7 +4114,7 @@ a.md-url-link:hover {
 }
 
 .model-picker-pill:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface);
     border-color: var(--border-hover);
     color: var(--ink-white);
 }
@@ -4242,7 +4255,7 @@ a.md-url-link:hover {
 }
 
 .model-head-icon-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -4415,7 +4428,7 @@ a.md-url-link:hover {
 }
 
 .model-footer-action:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -4845,7 +4858,7 @@ a.md-url-link:hover {
 
 .composer-slash-clear:hover {
     color: var(--ink-white);
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--hover-surface-strong);
 }
 
 .system-command-banner {
@@ -5075,7 +5088,7 @@ select.form-input option {
     transition: background var(--motion-med), color var(--motion-med);
 }
 .password-toggle-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 /* The two glyphs are both in the DOM and CSS picks one, so flipping the state
@@ -5986,7 +5999,7 @@ select.form-input {
 }
 
 .bc-active.renamable:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
 }
 
 .bc-rename-btn {
@@ -6006,7 +6019,7 @@ select.form-input {
 }
 
 .bc-rename-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     border-color: var(--border-subtle);
     color: var(--ink-white);
 }
@@ -6207,7 +6220,7 @@ select.form-input {
 }
 
 .msg-action-btn:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface);
     border-color: var(--border-hover);
     color: var(--ink-white);
 }
@@ -6277,7 +6290,7 @@ select.form-input {
 }
 
 .settings-nav-item:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -6588,7 +6601,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 }
 .ui-select-trigger:hover {
     border-color: var(--border-hover);
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
 }
 .ui-select.open .ui-select-trigger,
 .ui-select-trigger:focus-visible {
@@ -6649,7 +6662,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     transition: background var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 .ui-select-option:hover {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 .ui-select-option.active {
@@ -6734,7 +6747,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     transition: background var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 .ui-combobox-chevron:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 .ui-combobox-item-meta {
@@ -7131,7 +7144,7 @@ body.has-pending-permission .permission-card {
 }
 .update-drawer-close:hover {
     color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
 }
 .update-drawer-bar {
     position: relative;
@@ -7381,8 +7394,8 @@ body.has-pending-permission .permission-card {
 }
 
 .tool-output-copy-btn:hover {
-    background: rgba(255, 255, 255, 0.09);
-    border-color: rgba(255, 255, 255, 0.18);
+    background: var(--hover-surface);
+    border-color: var(--border-hover);
 }
 
 .tool-stream-sublabel {
@@ -7427,7 +7440,7 @@ body.has-pending-permission .permission-card {
 }
 
 .tool-code-row:hover {
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--hover-surface);
 }
 
 .tool-code-ln {
@@ -7475,7 +7488,7 @@ body.has-pending-permission .permission-card {
 }
 
 .tool-dir-row:hover {
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
 }
 
 .tool-dir-icon {
@@ -7532,7 +7545,7 @@ body.has-pending-permission .permission-card {
 }
 
 .tool-grep-row:hover {
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
 }
 
 .tool-grep-loc {
@@ -7587,8 +7600,8 @@ body[data-verbosity="compact"] .reasoning-accordion {
 }
 
 body[data-verbosity="compact"] .reasoning-accordion:hover {
-    background: rgba(255, 255, 255, 0.025);
-    border-color: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
+    border-color: var(--border-hover);
 }
 
 body[data-verbosity="compact"] .reasoning-accordion[open] {
@@ -7629,8 +7642,8 @@ body[data-verbosity="compact"] .tool-card {
 }
 
 body[data-verbosity="compact"] .tool-card:hover {
-    background: rgba(255, 255, 255, 0.032);
-    border-color: rgba(255, 255, 255, 0.075);
+    background: var(--hover-surface);
+    border-color: var(--border-hover);
 }
 
 body[data-verbosity="compact"] .tool-card.expanded {
@@ -7810,7 +7823,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 .composer-att-remove:hover {
     color: var(--ink-white);
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--hover-surface-strong);
 }
 
 .user-attachments-grid {
@@ -8347,7 +8360,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     transition: background var(--motion-med) ease, border-color var(--motion-med) ease;
 }
 .conv-row-item:hover {
-    background: rgba(255, 255, 255, 0.055);
+    background: var(--hover-surface);
 }
 .conv-row-item.active {
     background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
@@ -8398,7 +8411,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     line-height: 1.2;
 }
 .conv-action-btn:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--hover-surface-strong);
     color: var(--ink-white);
 }
 .conv-action-btn.danger:hover {
@@ -8583,7 +8596,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     transition: all var(--motion-fast) ease;
 }
 .server-picker-pill:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface);
     border-color: var(--border-hover);
     color: var(--ink-white);
 }
@@ -8662,7 +8675,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 
 .top-verb-btn:hover {
     color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
 }
 
 .top-verb-btn.active {
@@ -8732,7 +8745,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 
 .standing-goal-btn:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface);
     color: var(--text-primary);
 }
 
@@ -8986,7 +8999,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
     white-space: nowrap;
 }
 .btn-card-action:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface);
     color: var(--ink-white);
     border-color: var(--border-card);
 }
@@ -9053,8 +9066,8 @@ body[data-verbosity="compact"] .ag-activity-steps {
     white-space: nowrap;
 }
 .btn-action-pill:hover {
-    background: rgba(255, 255, 255, 0.13);
-    border-color: rgba(255, 255, 255, 0.16);
+    background: var(--hover-surface-strong);
+    border-color: var(--border-hover);
 }
 .btn-action-pill.primary {
     background: var(--accent-blue);
@@ -9093,7 +9106,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
 }
 .close-icon-small:hover {
     color: var(--ink-white);
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
 }
 
 /* An inline text action that opens something else: the same borderless blue as
