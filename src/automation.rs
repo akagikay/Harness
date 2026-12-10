@@ -435,7 +435,7 @@ impl AutomationEdit {
 /// rotating a file should not cost a model call, and before this existed the only
 /// way to do it was to ask the agent to run `bash` - a model round trip plus a
 /// permission prompt for something a shell did perfectly well without thinking.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutomationScript {
     /// The command itself. Trimmed on use; never shell-interpreted here.
     #[serde(default)]
@@ -445,7 +445,14 @@ pub struct AutomationScript {
     #[serde(default)]
     pub shell: AutomationShell,
     /// Seconds. Clamped to the bash tool's range so a script cannot stall a run.
-    #[serde(default)]
+    ///
+    /// Default 30 — the same number the browser's automation editor substitutes
+    /// (`app.js:14939`) and `tool_timeout_secs` ships. A bare `#[serde(default)]`
+    /// on a u64 is 0, and the executor clamps 0 to 1, so every script that did
+    /// not pin a timeout ran with a one-second fuse and "timed out" on any
+    /// loaded machine. An explicit 1 is still honoured; only the UNSET case
+    /// changes.
+    #[serde(default = "default_script_timeout_secs")]
     pub timeout_secs: u64,
     /// When it runs.
     #[serde(default)]
@@ -477,6 +484,21 @@ pub enum AutomationScriptWhen {
     Before,
     After,
     Both,
+}
+
+/// Default by hand rather than derived: the struct default and the serde
+/// default must be the same number, and `feed_output` already needed a helper
+/// here.
+impl Default for AutomationScript {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            shell: AutomationShell::default(),
+            timeout_secs: default_script_timeout_secs(),
+            when: AutomationScriptWhen::default(),
+            feed_output: default_true(),
+        }
+    }
 }
 
 impl AutomationScriptWhen {
@@ -612,6 +634,15 @@ pub struct Automation {
     /// [`AutomationRunStatus::last_status_str`].
     #[serde(default)]
     pub last_status: String,
+}
+
+/// The automation script timeout, in seconds.
+///
+/// The serde attribute on `timeout_secs` names this, and the hand-written
+/// `Default` arms it too. The executable is spawned with
+/// `timeout_secs.clamp(1, 600)`, so 0 silently becomes a one-second fuse.
+fn default_script_timeout_secs() -> u64 {
+    30
 }
 
 fn default_true() -> bool {
@@ -1114,6 +1145,25 @@ mod tests {
             a.script.is_none(),
             "an explicit `\"script\": null` must remove it: {:?}", a.script
         );
+    }
+
+    /// The stored shape decides this, not the struct literal: an automation saved
+    /// by an older build has no `timeout_secs` key, and `#[serde(default)]` on a
+    /// u64 would answer 0 — which the executor clamps to a one-second fuse.
+    #[test]
+    fn an_automation_script_with_no_timeout_gets_a_usable_one() {
+        let script: AutomationScript =
+            serde_json::from_str(r#"{"command":"Write-Output hi"}"#).expect("a minimal script parses");
+        assert_eq!(script.timeout_secs, 30, "an unset timeout must not be a 1s fuse");
+        assert_eq!(
+            AutomationScript::default().timeout_secs,
+            30,
+            "the struct default agrees with the serde default"
+        );
+        // And an explicit value is still honoured, including a deliberately tiny one.
+        let pinned: AutomationScript =
+            serde_json::from_str(r#"{"command":"x","timeout_secs":2}"#).expect("a pinned script parses");
+        assert_eq!(pinned.timeout_secs, 2, "an explicit timeout is the operator's");
     }
 
     #[test]
