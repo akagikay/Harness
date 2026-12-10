@@ -1800,4 +1800,88 @@ mod tests {
         // A segmented control needs a container rule, not just buttons.
         assert!(css.contains(".segmented-control {"), "the container shape must exist");
     }
+
+    /// Every colour a theme cannot move is a surface that will stay dark on a
+    /// light one. The `:root` blocks and the derived rule define the theme;
+    /// everything else must read a token or derive from one.
+    ///
+    /// The sweep is deliberately literal: a rule that paints its own hex is one
+    /// the operator's theme choice cannot reach, so a light theme leaves dark
+    /// panels and a custom theme leaves the dark palette behind. The two masks
+    /// are exempt because a fade has to be black on every theme, and a hex in a
+    /// comment is prose about a token rather than a declaration.
+    #[test]
+    fn no_colour_outside_the_theme_blocks_needs_a_theme_token() {
+        let css = include_str!("web/static/style.css");
+        let mut in_block = false;
+        let mut depth = 0i32;
+        let mut in_comment = false;
+        let mut strays = Vec::new();
+        for (n, raw) in css.lines().enumerate() {
+            // Track block comments so prose that names a hex is not counted -
+            // a multi-line comment's continuation lines do not start with `/*`.
+            if in_comment {
+                if raw.contains("*/") {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if raw.trim_start().starts_with("/*") {
+                if !raw.contains("*/") {
+                    in_comment = true;
+                }
+                continue;
+            }
+            if !in_block && raw.trim_start().starts_with(":root") {
+                in_block = true;
+                depth = 0;
+            }
+            if in_block {
+                for ch in raw.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if depth <= 0 {
+                    in_block = false;
+                }
+                continue;
+            }
+            // A `#` inside a url() is part of a payload, not a colour this file
+            // paints: the data URI percent-encodes it, so its content is opaque
+            // to a hex scan and must not read as one.
+            let mut scan = String::new();
+            let mut rest: &str = raw;
+            while let Some(i) = rest.find("url(") {
+                scan.push_str(&rest[..i]);
+                let after = &rest[i + 4..];
+                match after.find(')') {
+                    Some(j) => rest = &after[j + 1..],
+                    None => break,
+                }
+            }
+            scan.push_str(rest);
+            if scan.contains("mask-image") {
+                continue;
+            }
+            for tok in scan.split_whitespace() {
+                let t = tok.trim_end_matches(';').trim_end_matches(',');
+                let is_hex = t.starts_with('#')
+                    && t.len() >= 4
+                    && t.len() <= 9
+                    && t[1..].chars().all(|c| c.is_ascii_hexdigit());
+                if is_hex {
+                    strays.push(format!("{}: {}", n + 1, scan.trim()));
+                    break;
+                }
+            }
+        }
+        assert!(
+            strays.is_empty(),
+            "these rules colour themselves without a theme token: {:#?}",
+            strays
+        );
+    }
 }
