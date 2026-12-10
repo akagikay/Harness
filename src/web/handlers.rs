@@ -359,7 +359,13 @@ fn resolve_slash_input(
                 });
             if is_builtin || is_skill {
                 let args = (!rest.is_empty()).then(|| rest.to_string());
-                return (String::new(), Some(candidate.to_ascii_lowercase()), args);
+                // Canonical, like the explicit path: an alias must land on the SAME arm
+                // whether it came from the picker or from the keyboard.
+                return (
+                    String::new(),
+                    Some(crate::state::canonical_slash_command(candidate)),
+                    args,
+                );
             }
         }
     }
@@ -3869,6 +3875,45 @@ mod auto_title_tests {
         );
         // An ordinary message is not a directive: it passes through unchanged.
         assert_eq!(auto_title_seed_from_runner_task("Fix the login bug"), None);
+    }
+
+    /// An alias must land on the same arm from the keyboard as it does from the
+    /// picker. The typed path used to return the RAW name, so `/condense` typed
+    /// was a different command from the `/condense` the picker sends.
+    #[test]
+    fn a_typed_alias_resolves_to_the_same_command_as_the_picker() {
+        let conf = crate::config::HarnessConfig::default();
+        let sandbox = std::path::Path::new(".");
+        let (content, typed, typed_args) = resolve_slash_input(&conf, sandbox, "/condense now", None, None);
+        assert_eq!(typed.as_deref(), Some("compact"), "the typed path must canonicalise");
+        assert_eq!(content, "", "a recognised slash command sends no body text");
+        assert_eq!(typed_args.as_deref(), Some("now"), "the args survive the canonicalisation");
+        let (_, chip, _) = resolve_slash_input(&conf, sandbox, "body", Some("condense"), Some("now"));
+        assert_eq!(chip.as_deref(), Some("compact"), "the picker path must agree");
+    }
+
+    /// A workspace skill must win over a retired builtin name: the `search` arm
+    /// used to fire before the catch-all's skill lookup, so an operator's
+    /// `.harness/skills/search.md` could never reach the model through `/search`.
+    #[test]
+    fn a_workspace_skill_wins_over_a_retired_builtin_name() {
+        let dir = std::env::temp_dir().join(format!("harness-skill-shadow-{}", std::process::id()));
+        let skills = dir.join(".harness").join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(
+            skills.join("search.md"),
+            "---\nname: search\ndescription: my own search workflow\n---\nALWAYS grep before answering.\n",
+        )
+        .unwrap();
+        let mut conf = crate::config::HarnessConfig::default();
+        conf.skills_dirs = vec![skills.to_string_lossy().to_string()];
+        let (kind, _, directive) = crate::state::build_slash_command_directive(&conf, &dir, "search", "");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kind, "skill", "a same-named skill must win");
+        assert!(
+            directive.contains("ALWAYS grep before answering"),
+            "the SKILL's instructions must be injected, not a builtin body: {directive}"
+        );
     }
 
     #[test]
