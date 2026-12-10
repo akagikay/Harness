@@ -1023,13 +1023,17 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     margin-top: 6px;
 }
 
+/* The bubble sits on a SURFACE, so it takes surface ink. `--ink-white` is
+   documented as ink for marks ON an accent fill; the light theme redefines
+   it to #ffffff (style.css ~224), which made the operator's own words
+   white-on-white. */
 .user-msg-content {
     background: var(--bg-elevated-paint);
     border: 1px solid var(--border-card);
     border-radius: 14px 14px 4px 14px;
     padding: 10px 15px;
     font-size: 0.92rem;
-    color: var(--ink-white);
+    color: var(--text-primary);
     max-width: 82%;
     white-space: pre-wrap;
     line-height: 1.55;
@@ -2638,7 +2642,7 @@ a.md-url-link:hover {
     justify-content: space-between;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border-subtle);
-    background: #0f1017;
+    background: var(--bg-inspector);
     gap: 8px;
 }
 
@@ -3899,11 +3903,13 @@ a.md-url-link:hover {
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), 0 0 0 1px color-mix(in srgb, var(--accent-blue) 25%, transparent);
 }
 
+/* Typed ink sits on the card surface, so it takes surface ink for the same
+   reason the user bubble does. */
 .prompt-textarea {
     background: transparent;
     border: none;
     outline: none;
-    color: var(--ink-white);
+    color: var(--text-primary);
     font-family: inherit;
     font-size: 0.94rem;
     line-height: 1.5;
@@ -4907,14 +4913,14 @@ button:disabled {
     margin-top: 10px;
     padding: 10px 12px;
     border: 1px solid rgba(255, 176, 32, 0.45);
-    border-left: 3px solid #ffb020;
+    border-left: 3px solid var(--accent-amber);
     border-radius: 8px;
     background: rgba(255, 176, 32, 0.09);
-    color: #ffd79a;
+    color: color-mix(in srgb, var(--accent-amber) 55%, var(--text-primary));
     font-size: 0.75rem;
     line-height: 1.5;
 }
-.settings-warning-card strong { color: #ffb020; }
+.settings-warning-card strong { color: var(--accent-amber); }
 .settings-warning-card code {
     font-family: var(--font-mono);
     font-size: 0.95em;
@@ -4937,7 +4943,6 @@ button:disabled {
     font-family: inherit;
 }
 select.form-input {
-    color-scheme: dark;
     background-color: var(--bg-input-paint);
     color: var(--text-primary);
 }
@@ -5043,12 +5048,10 @@ select.form-input {
 
 /* Projects Tree & Inline Project Creator */
 .projects-tree-container { display: flex; flex-direction: column; gap: 4px; }
-.project-tree-item { display: flex; flex-direction: column; border-radius: 6px; overflow: hidden; }
 .project-folder-row { display: flex; align-items: center; padding: 6px 8px; border-radius: 6px; cursor: pointer; user-select: none; color: var(--text-secondary); font-size: 0.82rem; gap: 6px; }
 .project-folder-row:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-white); }
 .project-folder-row.active { color: var(--ink-white); font-weight: 600; }
 .project-tree-arrow { font-size: 0.7rem; color: var(--text-dim); transition: transform var(--motion-med); width: 12px; display: inline-block; }
-.project-tree-item.collapsed .project-tree-arrow { transform: rotate(-90deg); }
 .project-tree-icon { font-size: 0.88rem; }
 .project-tree-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-tree-badge { font-size: 0.65rem; color: var(--accent-green); background: color-mix(in srgb, var(--accent-green) 15%, transparent); border-radius: 4px; padding: 1px 5px; margin-right: 4px; font-weight: 600; }
@@ -5056,8 +5059,6 @@ select.form-input {
 .project-folder-row:hover .project-tree-actions { display: flex; }
 .btn-tree-action { background: transparent; border: none; color: var(--text-muted); font-size: 0.75rem; padding: 2px 4px; border-radius: 4px; cursor: pointer; }
 .btn-tree-action:hover { background: rgba(255, 255, 255, 0.15); color: var(--ink-white); }
-.project-sessions-sublist { display: flex; flex-direction: column; margin-left: 16px; padding-left: 8px; border-left: 1px solid var(--border-subtle); gap: 1px; }
-.project-tree-item.collapsed .project-sessions-sublist { display: none; }
 .session-tree-item { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; border-radius: 5px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer; }
 .session-tree-item:hover { background: rgba(255, 255, 255, 0.05); color: var(--text-primary); }
 .session-tree-item.active { background: color-mix(in srgb, var(--accent-blue) 14%, transparent); color: var(--accent-blue-300); font-weight: 500; }
@@ -6980,7 +6981,7 @@ body.has-pending-permission .permission-card {
     gap: 8px;
     padding: 12px 14px;
     border-radius: 12px;
-    background: var(--surface-14)65;
+    background: color-mix(in srgb, var(--surface-14) 65%, transparent);
     backdrop-filter: blur(14px);
     border: 1px solid var(--border-hover);
     color: var(--text-primary);
@@ -8841,14 +8842,17 @@ body[data-verbosity="compact"] .ag-activity-steps {
 }
 .standing-goal-badge.paused {
     background: color-mix(in srgb, var(--accent-amber) 18%, transparent);
-    color: var(--accent-amber, var(--accent-amber));
+    color: var(--accent-amber);
     border-color: color-mix(in srgb, var(--accent-amber) 35%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
-    *,
-    *::before,
-    *::after {
+    /* Only until an explicit choice exists: app.js writes
+       `body[data-motion]` at first paint, so once the operator has chosen,
+       the tokens own the answer and the OS default must not override it. */
+    body:not([data-motion]) *,
+    body:not([data-motion]) *::before,
+    body:not([data-motion]) *::after {
         animation-duration: 0.001ms !important;
         animation-iteration-count: 1 !important;
         transition-duration: 0.001ms !important;
@@ -8898,12 +8902,21 @@ body[data-verbosity="compact"] .ag-activity-steps {
     color: var(--accent-red-300);
 }
 
-/* A segmented control: a row of mutually exclusive options. The two shape
-   properties that were missing are the ones that make it read as ONE control -
-   a shared border and a shared radius - so the base rule carries them and the
-   active state changes only the fill. */
+/* A segmented control: a row of mutually exclusive options. The CONTAINER
+   carries the shape that makes the row read as ONE control - a shared border,
+   radius and wash - and `.seg-btn` carries only the per-option state on top
+   of it. */
+.segmented-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+}
 .seg-btn {
-    background: rgba(255, 255, 255, 0.04);
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     font-size: 0.76rem;
@@ -8915,12 +8928,12 @@ body[data-verbosity="compact"] .ag-activity-steps {
     white-space: nowrap;
 }
 .seg-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--ink-white);
+    background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+    color: var(--text-primary);
 }
 .seg-btn.active {
-    background: rgba(255, 255, 255, 0.12);
-    color: var(--ink-white);
+    background: color-mix(in srgb, var(--text-primary) 14%, transparent);
+    color: var(--text-primary);
     border-color: var(--border-card);
 }
 /* The Send-mode control already had colour-only overrides scoped to its own

@@ -1756,4 +1756,30 @@ mod tests {
         // Borders are never repainted by a gradient.
         assert!(vars["--border-subtle"].starts_with("rgba("));
     }
+
+    /// The rule block for one selector, sliced from the selector to the next
+    /// `}` - enough to assert what a single rule reads without a CSS parser.
+    fn rule_block<'a>(css: &'a str, selector: &str) -> &'a str {
+        let start = css.find(selector).expect("the selector exists");
+        let rest = &css[start..];
+        let end = rest.find('}').expect("the rule closes");
+        &rest[..end]
+    }
+
+    #[test]
+    fn light_theme_surfaces_use_surface_ink_not_white_fill_ink() {
+        let css = include_str!("web/static/style.css");
+        // The two highest-traffic surfaces: the operator's own words and what
+        // they are typing. Both sat on `--ink-white`, which the LIGHT block
+        // redefines to #ffffff, so both were white-on-white.
+        for selector in [".user-msg-content {", ".prompt-textarea {"] {
+            let rule = rule_block(css, selector);
+            assert!(!rule.contains("--ink-white"), "`{selector}` must take surface ink, not fill ink");
+            assert!(rule.contains("--text-primary"), "`{selector}` must read --text-primary");
+        }
+        // The malformed var() that the parser silently dropped.
+        assert!(!css.contains("var(--surface-14)65"), "A declaration with a stray suffix is invalid CSS and is dropped");
+        // A segmented control needs a container rule, not just buttons.
+        assert!(css.contains(".segmented-control {"), "the container shape must exist");
+    }
 }

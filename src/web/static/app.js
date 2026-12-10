@@ -9277,6 +9277,7 @@ function handleHarnessEvent(event, isReplay = false) {
 
         case 'PermissionRequested':
             renderPermissionPrompt(data.perm_id, data.tool, data.description, data.args);
+            if (!isReplay) showProgressIndicator('Waiting for your approval');
             break;
 
         case 'PermissionDecided':
@@ -9284,6 +9285,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // `false`, so a replayed "approve & always allow" read as a plain
             // "Approved" (round-10 UX P2-8).
             updatePermissionPromptDecision(data.perm_id, data.approved, !!data.always_allow, data.reason);
+            if (!isReplay) showProgressIndicator('Working…');
             break;
 
         case 'ToolCallWriting': {
@@ -10673,8 +10675,9 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
     `;
     streamContainer.appendChild(card);
     // Force it on screen regardless of the reader's scroll position.
+    const smoothOK = document.body.dataset.motion !== 'reduced' && document.body.dataset.motion !== 'disabled';
     try {
-        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        card.scrollIntoView({ behavior: smoothOK ? 'smooth' : 'auto', block: 'center' });
     } catch (_) {
         card.scrollIntoView();
     }
@@ -10752,7 +10755,8 @@ function syncPermissionBadge() {
             // alert role, so the badge can never jump to a dead prompt.
             const first = document.querySelector('.permission-card[data-pending="1"]');
             if (first) {
-                first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                const smoothOK = document.body.dataset.motion !== 'reduced' && document.body.dataset.motion !== 'disabled';
+                first.scrollIntoView({ behavior: smoothOK ? 'smooth' : 'auto', block: 'center' });
                 const approve = first.querySelector('.perm-btn.approve');
                 if (approve) approve.focus();
             }
