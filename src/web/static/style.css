@@ -243,6 +243,82 @@
     --surface-recessed: #eef1f6;
 }
 
+/* ==========================================================================
+   DERIVED INK - the extended token set, derived from the canonical ones
+
+   The two blocks above hand-tune the tints, the neutral inks, the fourteen
+   surface steps and the shadow for dark and for light. A theme that is
+   NEITHER - solar, sepia, indigo, forest, contrast, or any custom theme -
+   used to inherit the DARK hand-tuned values, so a light custom theme painted
+   white ink and dark-theme tints on its own cream base. One derivation fixes
+   every theme at once, including the ones an operator invents after this
+   ships, because a custom theme injects only the canonical 23 tokens and this
+   rule turns them into the rest.
+
+   The direction comes from `--text-primary`: mixing TOWARD the body ink
+   lightens an accent on a dark theme and darkens it on a light one, which is
+   what each block above does by hand. The percentages are the tiers: 22% is
+   the faintest tint of an accent, 72% is nearly the accent itself.
+
+   `:root:where(...)` keeps this at `:root`'s own specificity, and the two
+   `:not()` arms mean neither hand-tuned theme can ever be derived over - dark
+   and light keep the literals above, to the pixel.
+   ========================================================================== */
+:root:where([data-theme]:not([data-theme="dark"]):not([data-theme="light"])) {
+    /* Ink for a mark sitting on a subtle fill: the body ink, so a faint
+       accent wash is never white ink on a cream base. */
+    --ink-white: var(--text-primary);
+
+    /* One tint tier per accent. -200 faintest, -300 middle, -400 near the
+       accent, exactly where the two blocks above put them. */
+    --accent-blue-300: color-mix(in srgb, var(--accent-blue) 45%, var(--text-primary));
+    --accent-blue-400: color-mix(in srgb, var(--accent-blue) 72%, var(--text-primary));
+    --accent-cyan-300: color-mix(in srgb, var(--accent-cyan) 45%, var(--text-primary));
+    --accent-green-200: color-mix(in srgb, var(--accent-green) 22%, var(--text-primary));
+    --accent-green-300: color-mix(in srgb, var(--accent-green) 45%, var(--text-primary));
+    --accent-amber-200: color-mix(in srgb, var(--accent-amber) 22%, var(--text-primary));
+    --accent-amber-300: color-mix(in srgb, var(--accent-amber) 45%, var(--text-primary));
+    --accent-amber-400: color-mix(in srgb, var(--accent-amber) 72%, var(--text-primary));
+    --accent-red-300: color-mix(in srgb, var(--accent-red) 45%, var(--text-primary));
+    --accent-red-400: color-mix(in srgb, var(--accent-red) 72%, var(--text-primary));
+    --accent-purple-300: color-mix(in srgb, var(--accent-purple) 45%, var(--text-primary));
+
+    /* Neutral inks: the body ink walked back toward the base, so a stack of
+       secondary text still reads as a stack instead of as one grey. The
+       rungs stay INKS - the faintest keeps 70% of the ink rather than 16%,
+       because a rung that is mostly base is a rung you cannot read, and these
+       six are all `color:` values. The tray-harness test asserts 4.5:1 for
+       each rung on every builtin's base. */
+    --neutral-light: color-mix(in srgb, var(--text-primary) 96%, var(--bg-base));
+    --neutral-200: color-mix(in srgb, var(--text-primary) 90%, var(--bg-base));
+    --neutral-300: color-mix(in srgb, var(--text-primary) 85%, var(--bg-base));
+    --neutral-400: color-mix(in srgb, var(--text-primary) 80%, var(--bg-base));
+    --neutral-500: color-mix(in srgb, var(--text-primary) 75%, var(--bg-base));
+    --neutral-gray: color-mix(in srgb, var(--text-primary) 70%, var(--bg-base));
+
+    /* Fourteen steps from the card surface to the elevated one: 4% of the
+       card mixed into elevated, walked out to 96%, so a nested panel stack
+       still reads as a stack instead of as fourteen identical boxes. The last
+       step IS the elevated surface, so the ladder ends exactly on it. */
+    --surface-1: color-mix(in srgb, var(--bg-card) 4%, var(--bg-elevated));
+    --surface-2: color-mix(in srgb, var(--bg-card) 11%, var(--bg-elevated));
+    --surface-3: color-mix(in srgb, var(--bg-card) 19%, var(--bg-elevated));
+    --surface-4: color-mix(in srgb, var(--bg-card) 27%, var(--bg-elevated));
+    --surface-5: color-mix(in srgb, var(--bg-card) 35%, var(--bg-elevated));
+    --surface-6: color-mix(in srgb, var(--bg-card) 42%, var(--bg-elevated));
+    --surface-7: color-mix(in srgb, var(--bg-card) 50%, var(--bg-elevated));
+    --surface-8: color-mix(in srgb, var(--bg-card) 58%, var(--bg-elevated));
+    --surface-9: color-mix(in srgb, var(--bg-card) 65%, var(--bg-elevated));
+    --surface-10: color-mix(in srgb, var(--bg-card) 73%, var(--bg-elevated));
+    --surface-11: color-mix(in srgb, var(--bg-card) 81%, var(--bg-elevated));
+    --surface-12: color-mix(in srgb, var(--bg-card) 88%, var(--bg-elevated));
+    --surface-13: color-mix(in srgb, var(--bg-card) 96%, var(--bg-elevated));
+    --surface-14: var(--bg-elevated);
+    --surface-elevated: var(--bg-elevated);
+    --surface-recessed: var(--bg-card);
+    --shadow-soft: color-mix(in srgb, var(--text-primary) 14%, transparent);
+}
+
 * {
     box-sizing: border-box;
     margin: 0;

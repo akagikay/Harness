@@ -1789,6 +1789,132 @@ mod tests {
             );
         }
 
+        // ---- and the same floor for the EXTENDED ink set ----
+        // Every surface here paints from the canonical tokens plus the tint,
+        // neutral and surface steps, and `Theme::css_variables()` emits only
+        // the canonical 23 - so a theme's extended ink has to come from the
+        // stylesheet. It does: the DERIVED INK rule in style.css derives it.
+        // Dark and light hand-tune those names, so only the other five
+        // builtins and every custom theme actually read the derivation - and a
+        // custom theme is where an operator's own cream base meets it, so the
+        // numbers below are what decides whether that theme ships readable.
+        // The percentages are read out of the shipped CSS rather than restated
+        // here, so a percentage changed there is the one this checks.
+        fn derived_ink_pct(css: &str, token: &str) -> u8 {
+            let needle = format!("--{token}: color-mix(in srgb, ");
+            let start = css
+                .find(&needle)
+                .unwrap_or_else(|| panic!("`{token}` is not derived in style.css"));
+            let decl = &css[start..];
+            let decl = &decl[..decl.find(';').expect("the declaration ends")];
+            let pct = decl
+                .split_whitespace()
+                .find_map(|t| t.trim_end_matches([',', ')', ';']).strip_suffix('%'))
+                .expect("the mix percentage");
+            pct.parse().expect("a percentage is a number")
+        }
+
+        // Mix two sRGB colours the way `color-mix(in srgb, a P%, b)` does: a
+        // plain per-channel interpolation, which is all the CSS is doing.
+        fn mix(a: [u8; 3], b: [u8; 3], pct: u8) -> [u8; 3] {
+            let p = f64::from(pct) / 100.0;
+            let q = 1.0 - p;
+            [
+                (f64::from(a[0]) * p + f64::from(b[0]) * q).round() as u8,
+                (f64::from(a[1]) * p + f64::from(b[1]) * q).round() as u8,
+                (f64::from(a[2]) * p + f64::from(b[2]) * q).round() as u8,
+            ]
+        }
+
+        let css = include_str!("web/static/style.css");
+        for (slug, label, tokens) in crate::ui_infra::BUILTIN_THEMES {
+            // What a custom theme built on this palette would actually get.
+            let ink = tokens.text_primary;
+            let canvas = tokens.bg_base;
+            let derived: Vec<(&str, [u8; 3])> = vec![
+                // Ink on a subtle fill is the body ink itself.
+                ("ink-white", ink),
+                // The accent tints, each mixed toward the body ink.
+                (
+                    "accent-blue-300",
+                    mix(tokens.accent_blue, ink, derived_ink_pct(css, "accent-blue-300")),
+                ),
+                (
+                    "accent-blue-400",
+                    mix(tokens.accent_blue, ink, derived_ink_pct(css, "accent-blue-400")),
+                ),
+                (
+                    "accent-cyan-300",
+                    mix(tokens.accent_cyan, ink, derived_ink_pct(css, "accent-cyan-300")),
+                ),
+                (
+                    "accent-green-200",
+                    mix(tokens.accent_green, ink, derived_ink_pct(css, "accent-green-200")),
+                ),
+                (
+                    "accent-green-300",
+                    mix(tokens.accent_green, ink, derived_ink_pct(css, "accent-green-300")),
+                ),
+                (
+                    "accent-amber-200",
+                    mix(tokens.accent_amber, ink, derived_ink_pct(css, "accent-amber-200")),
+                ),
+                (
+                    "accent-amber-300",
+                    mix(tokens.accent_amber, ink, derived_ink_pct(css, "accent-amber-300")),
+                ),
+                (
+                    "accent-amber-400",
+                    mix(tokens.accent_amber, ink, derived_ink_pct(css, "accent-amber-400")),
+                ),
+                (
+                    "accent-red-300",
+                    mix(tokens.accent_red, ink, derived_ink_pct(css, "accent-red-300")),
+                ),
+                (
+                    "accent-red-400",
+                    mix(tokens.accent_red, ink, derived_ink_pct(css, "accent-red-400")),
+                ),
+                (
+                    "accent-purple-300",
+                    mix(tokens.accent_purple, ink, derived_ink_pct(css, "accent-purple-300")),
+                ),
+                // The neutral ladder, each rung walked back toward the base.
+                (
+                    "neutral-light",
+                    mix(ink, canvas, derived_ink_pct(css, "neutral-light")),
+                ),
+                (
+                    "neutral-200",
+                    mix(ink, canvas, derived_ink_pct(css, "neutral-200")),
+                ),
+                (
+                    "neutral-300",
+                    mix(ink, canvas, derived_ink_pct(css, "neutral-300")),
+                ),
+                (
+                    "neutral-400",
+                    mix(ink, canvas, derived_ink_pct(css, "neutral-400")),
+                ),
+                (
+                    "neutral-500",
+                    mix(ink, canvas, derived_ink_pct(css, "neutral-500")),
+                ),
+                (
+                    "neutral-gray",
+                    mix(ink, canvas, derived_ink_pct(css, "neutral-gray")),
+                ),
+            ];
+            for (what, ink_rgb) in derived {
+                let r = ratio(canvas, ink_rgb);
+                assert!(
+                    r >= 4.5,
+                    "theme {slug} ({label}): the derived `{what}` is only {r:.2}:1 on its \
+                     own base - a custom theme would ship unreadable text"
+                );
+            }
+        }
+
         // And the dark default's canvas is what the capture consts promise, so a
         // capture that measures `CARD_RGBA` still measures the compositor.
         assert_eq!(
