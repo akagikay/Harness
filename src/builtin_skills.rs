@@ -178,7 +178,7 @@ Coordinate multi-part tasks via specialized background subagents. Independent *v
 **MANDATORY ORCHESTRATOR + SWARM MODE.** Drive bounded high-leverage improvement waves against the live repository with parallel specialized subagents, the time-cost harness as each wave's benchmark, and strict verification.
 
 ## The Yardstick
-`rsi-tasks.jsonl` is the fixed yardstick: it does not change within a comparison, or the numbers mean nothing. `harness-cli eval manifest` records which harness version the numbers belong to - the manifest hash is the identity of the harness under test - so quote it beside every baseline. `harness-cli eval baseline --name rsi-wave-<n>` records a run as the baseline; `harness-cli eval run --tasks rsi-tasks.jsonl --baseline rsi-wave-<n>` measures a wave against it and prints the quality, time, tokens, cost and verdict lines; `harness-cli eval compare <before> <after>` reads any stored pair.
+`rsi-tasks.jsonl` is the fixed yardstick: it does not change within a comparison, or the numbers mean nothing. `harness-cli eval manifest` records which harness version the numbers belong to - the manifest hash is the identity of the harness under test - so quote it beside every baseline. `harness-cli eval baseline --name rsi-wave-<n>` records a run as the baseline; `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` measures a wave against it and prints the quality, time, tokens, cost and verdict lines (`--repeats 3` is required: below three repeats one flaky task can fail a wave, so `--baseline` is refused); `harness-cli eval compare <before> <after>` reads any stored pair.
 
 ## Wave Discipline (Bounded <= 10 waves)
 1. **Baseline before the wave.** Cite the current baseline. If none exists, create one first: record `harness-cli eval manifest`, run the yardstick once, then `harness-cli eval baseline --name rsi-wave-<n>`. The baseline file is the before number, never a memory of one.
@@ -186,8 +186,8 @@ Coordinate multi-part tasks via specialized background subagents. Independent *v
 3. **Parallel Swarm Survey.** Initialize `swarm_board{action:"set_title"|"create_job"}` and fan out `read_only:true` scouts (`invoke_subagent`) across disjoint subsystems to gather exact `file:line` defects and baseline metrics. Sleep zero-CPU via `swarm_board{action:"wait", wait_all:true}`.
 4. **Propose -> probe -> verify.** Assign disjoint file edits (or execute the tightest 2-3 root-cause fixes cleanly). Probe each proposal against the yardstick and verify it before keeping it. Instruct workers to report blockers/findings to `coordinator` or peers via `swarm_board{action:"send_message"}`. Keep context trim with `undo_read`.
 5. **Build-verify-critic-fix.** If the harness itself fails to run (compile error, eval command error), fixing the harness is the wave's first job - the RSI loop cannot measure anything with a broken yardstick. Then prove every fix live (server/UI/binary) AND run `cargo test` via `bash`. Remove temporary scratch files (`git status` clean outside intentional changes). Mark jobs `complete_job`.
-6. **Measure after.** The wave is not done until `harness-cli eval run --tasks rsi-tasks.jsonl --baseline rsi-wave-<n>` has run.
-7. **Gate the verdict.** A wave whose verdict is "quality down" is REVERTED, not kept. A wave that is "faster at equal quality" is adopted and the baseline advances (`harness-cli eval baseline --name rsi-wave-<n+1>`). "mixed" or "slower" is kept only if the quality delta pays for the time, and the report says why.
+6. **Measure after.** The wave is not done until `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` has run.
+7. **Gate the verdict.** A wave whose verdict is "quality down" is REVERTED, not kept. A wave that is "faster at equal quality" is adopted and the baseline advances (`harness-cli eval baseline --name rsi-wave-<n+1>` - an existing baseline is refused without `--force`, so never overwrite the evidence). "mixed" or "slower" is kept only if the quality delta pays for the time, and the report says why. A "refused" comparison (exit 2: too few repeats, a changed task set, or a missing baseline) measures NOTHING: fix the yardstick (re-record the baseline with `--force` only when the harness really changed) and rerun - never treat it as a pass.
 8. **Required Metric Block.** End EVERY wave with exact measured numbers (never fabricated), including the eval verdict line and its deltas:
 ```rsi-report
 {"wave":<n>,"lens":"<lens>","metric":{"name":"<measured>","before":<num|null>,"after":<num|null>,"unit":"<unit>"},"eval":{"baseline":"rsi-wave-<n>","verdict":"<line>","pass_delta":<n>,"seconds_delta":<n>,"tokens_delta":<n>,"cost_delta_usd":<n>},"fixes":<n>,"tests_green":<n>,"verified_live":true|false}
@@ -622,13 +622,16 @@ mod tests {
         for required in [
             "harness-cli eval manifest",
             "harness-cli eval baseline --name rsi-wave-<n>",
-            "harness-cli eval run --tasks rsi-tasks.jsonl --baseline rsi-wave-<n>",
+            "harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>",
             "harness-cli eval compare <before> <after>",
             "fixed yardstick",
             "does not change within a comparison",
             "broken yardstick",
             "\"quality down\" is REVERTED",
             "\"faster at equal quality\" is adopted",
+            "refused",
+            "never overwrite the evidence",
+            "never treat it as a pass",
             "\"eval\":{\"baseline\"",
             "\"verdict\"",
             "\"pass_delta\"",
