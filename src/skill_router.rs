@@ -1435,9 +1435,12 @@ mod tests {
             swarm.matched_terms
         );
         // A fragment reports the phrase too, at hint weight: nothing is hidden.
-        let delivery = by_name("show me the graph of last week's latency", "visual-delivery");
+        // (`show me` was this skill's example until it was rewritten to `show
+        // image`, which has two attestable words and so always grades Full - the
+        // hint-only half of this test now borrows `github permalink`.)
+        let delivery = by_name("send the github chart for last week's latency", "visual-delivery");
         assert!(
-            delivery.matched_terms.iter().any(|t| t == "show me"),
+            delivery.matched_terms.iter().any(|t| t == "github permalink"),
             "{:?}",
             delivery.matched_terms
         );
@@ -1634,5 +1637,159 @@ mod tests {
         );
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].name, "deploy-helper");
+    }
+
+    // ------------------------------------------------------------------------
+    // s3_* - the 2026-12-12 copy review of `builtin_skills.rs`: trigger wording
+    // that read as coverage while routing nothing, or routed the wrong skill.
+    // ------------------------------------------------------------------------
+
+    /// A trigger that can never attest still reads as coverage.
+    ///
+    /// Two ways to write one. A keyword shorter than [`MIN_KEYWORD_LEN`] is
+    /// refused outright by [`keyword_matches`] - `ui`, `ux`, `pr`, `fx` - and a
+    /// stem that IS a stopword is dropped when the message is analysed, so a
+    /// trigger built only of stopwords can never match: `news` stems to the
+    /// stopword `new`, and `how does` and `who may` are stopword pairs.
+    /// [`phrase_words`] applies both filters, so an empty result is a trigger
+    /// entry that attests nothing at all - copy that inflates the list.
+    #[test]
+    fn no_builtin_trigger_is_dead_copy() {
+        for s in crate::builtin_skills::BUILTIN_SKILLS {
+            for trig in s.triggers.iter() {
+                let words = phrase_words(trig);
+                assert!(
+                    !words.is_empty(),
+                    "{}: trigger {:?} has no attestable word - it can never route",
+                    s.name,
+                    trig
+                );
+            }
+        }
+    }
+
+    /// The two hint-only phrases the review flagged are now real triggers.
+    ///
+    /// `look up` and `show me` each kept ONE attestable word ("up" and "me" are
+    /// both under [`MIN_KEYWORD_LEN`]), and [`phrase_match`] grades a
+    /// one-attestable-word phrase Partial forever: a hint, never a trigger hit.
+    /// The router's own doc comment uses `show me` as the canonical example. Both
+    /// entries are rewritten so the router can actually grade them - `lookup` as
+    /// a single full-strength word, `show image` with two attestable words.
+    #[test]
+    fn s3_1_hint_only_trigger_phrases_now_attest() {
+        let builtin_triggers = |n: &str| -> Vec<String> {
+            let s = crate::builtin_skills::BUILTIN_SKILLS
+                .iter()
+                .find(|s| s.name == n)
+                .expect("skill present");
+            s.triggers.iter().map(|t| (*t).to_string()).collect()
+        };
+        let research = builtin_triggers("web-research");
+        assert!(
+            research.iter().any(|t| t == "lookup"),
+            "`look up` graded Partial forever; `lookup` matches exactly: {research:?}"
+        );
+        assert!(!research.iter().any(|t| t == "look up"), "{research:?}");
+        assert!(!research.iter().any(|t| t == "news"), "`news` stems to the stopword `new`");
+
+        let delivery = builtin_triggers("visual-delivery");
+        assert!(
+            delivery.iter().any(|t| t == "show image"),
+            "`show me` could never reach Full; `show image` carries two attestable words: {delivery:?}"
+        );
+        assert!(!delivery.iter().any(|t| t == "show me"), "{delivery:?}");
+
+        // The replacement is gradeable, not merely spelled differently.
+        let features = analyze_message("show image of the latency graph");
+        assert_eq!(
+            phrase_match("show image", &features.stems),
+            PhraseMatch::Full,
+            "{:?}",
+            features.stems
+        );
+    }
+
+    /// A rewritten trigger must keep the skill reachable from its own phrasing.
+    ///
+    /// `walkthrough` replaces `how does` (both words stopwords), `git branch`
+    /// replaces the bare `branch`, `show image` replaces `show me`. Tightening
+    /// the list is only safe while the ordinary way of asking still lands.
+    #[test]
+    fn s3_2_the_replacement_wording_still_routes() {
+        let skills = builtin_router();
+        assert!(
+            route_names("give me an architecture walkthrough of the router", &skills)
+                .contains(&"codebase-analysis".to_string()),
+            "`how does` was dead; `walkthrough` must still reach the skill"
+        );
+        assert!(
+            route_names("git branch cleanup before the release", &skills)
+                .contains(&"git-workflow".to_string()),
+            "the discriminating phrase must still route the git skill"
+        );
+        assert!(
+            route_names("show image of the latency chart", &skills)
+                .contains(&"visual-delivery".to_string()),
+            "`show image` must reach the delivery skill on its own"
+        );
+    }
+
+    /// `schedule` on doc-reconciliation stole ordinary scheduling requests.
+    ///
+    /// The word is ordinary prose ("schedule a nightly backup"), and the skill
+    /// that owns it - `automation-authoring` - is privileged, so it is never
+    /// auto-routed. That left a document-merging skill as the only claimant, and
+    /// the df bonus spent on one corpus-unique word cleared the gate. Dropping
+    /// the trigger is the fix; sharing it would not be.
+    #[test]
+    fn s3_3_an_ordinary_schedule_request_is_not_document_reconciliation() {
+        // Routed with the corpus the harness itself uses: privileged skills are
+        // filtered out before routing (state.rs filters `enabled && !privileged`),
+        // so `automation-authoring` - the rightful owner of `schedule` - was not
+        // in the running. That left `schedule` claimed by exactly one skill, and
+        // with df==1 the uniqueness bonus spent itself on one ordinary word:
+        // 1.2 + 0.28 = 1.48 -> confidence 0.36, which clears the 0.35 gate. (In
+        // the unfiltered corpus below, where both skills claim the word, the same
+        // message stays below the gate - which is why the filter is part of the
+        // test rather than incidental to it.)
+        let routable: Vec<RoutableSkill> = crate::builtin_skills::BUILTIN_SKILLS
+            .iter()
+            .filter(|s| !s.privileged)
+            .map(RoutableSkill::from_builtin)
+            .collect();
+        let routed = route_names("schedule a nightly build", &routable);
+        assert!(
+            !routed.iter().any(|n| n == "doc-reconciliation"),
+            "a scheduling request must not route to a document skill: {routed:?}"
+        );
+    }
+
+    /// Single ordinary words are not specialist triggers.
+    ///
+    /// `board`, `branch`, `figure`, `status`, `system` and `setup` were each
+    /// claimed by exactly one skill, which is all the df bonus needs to spend a
+    /// full-strength hit on an ordinary word and clear the gate. Each of them
+    /// belongs to everyday engineering prose, not to the skill that claimed it.
+    /// `visual` is the same shape one letter deeper: at 6 characters it is long
+    /// enough to prefix-match, so "visualize the data" attested a BROWSER skill
+    /// on a word `visual-delivery` owns outright.
+    #[test]
+    fn s3_4_ordinary_prose_words_do_not_route_a_specialist() {
+        for (msg, skill) in [
+            ("update the board component", "swarm-review"),
+            ("add a branch to the parser", "git-workflow"),
+            ("figure out the bug", "visual-delivery"),
+            ("visualize the data", "browser-ui-audit"),
+            ("check the build status", "workspace-audit"),
+            ("fix the system prompt", "workspace-audit"),
+            ("write a setup script", "workspace-audit"),
+        ] {
+            let routed = route_names(msg, &builtin_router());
+            assert!(
+                !routed.iter().any(|n| n == skill),
+                "'{msg}' must not route to {skill}: {routed:?}"
+            );
+        }
     }
 }
