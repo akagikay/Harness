@@ -1630,6 +1630,46 @@ mod tests {
                 );
             }
         }
+
+        // `--ink-white` is the strongest SURFACE ink, and it lives only in the
+        // stylesheet. In the light block it must resolve to the body ink, not
+        // to a literal white: white on white is how every heading, input and
+        // palette query became unreadable, and a contrast floor on the token
+        // itself is the only check that sees it.
+        let css = include_str!("web/static/style.css");
+        assert!(
+            css.contains("--ink-white: #ffffff;"),
+            "the dark surface ink is the strongest ink, #ffffff"
+        );
+        let light = css
+            .split_once(":root[data-theme=\"light\"] {")
+            .map(|(_, rest)| &rest[..rest.find('}').unwrap_or(rest.len())])
+            .expect("style.css declares :root[data-theme=\"light\"]");
+        let ink = light
+            .split("--ink-white:")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .map(str::trim)
+            .expect("the light block declares --ink-white");
+        let ink = match ink {
+            "var(--text-primary)" => ThemeTokens::LIGHT.text_primary,
+            hex => {
+                let hex = hex
+                    .strip_prefix('#')
+                    .unwrap_or_else(|| panic!("--ink-white is neither a token nor a hex: {hex}"));
+                let channel = |i: usize| {
+                    u8::from_str_radix(&hex[i..i + 2], 16).expect("a hex channel")
+                };
+                [channel(0), channel(2), channel(4)]
+            }
+        };
+        for (name, bg) in bg_pairs(&ThemeTokens::LIGHT) {
+            let r = contrast(ink, bg);
+            assert!(
+                r >= 4.5,
+                "light: --ink-white is {r:.2}:1 on {name} - surface ink must read on its surface"
+            );
+        }
     }
 
     /// Hue separation and border visibility, the two properties an independent

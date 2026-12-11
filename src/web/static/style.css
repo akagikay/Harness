@@ -24,6 +24,26 @@
     --border-focus: rgba(96, 165, 250, 0.45);
     --border-hover: rgba(255, 255, 255, 0.16);
 
+    /* Border strengths between the three named above, as steps of ONE ink.
+       The percentage is the dark theme's white-alpha value, so dark paints
+       exactly what it painted before. A light theme moves only --border-ink:
+       every step becomes the same strength of dark ink instead of a white
+       edge nobody can see on white. */
+    --border-ink: #ffffff;
+    --border-faint: color-mix(in srgb, var(--border-ink) 2.5%, transparent);
+    --border-ghost: color-mix(in srgb, var(--border-ink) 4%, transparent);
+    --border-hairline: color-mix(in srgb, var(--border-ink) 4.5%, transparent);
+    --border-soft: color-mix(in srgb, var(--border-ink) 5%, transparent);
+    --border-muted: color-mix(in srgb, var(--border-ink) 6%, transparent);
+    --border-line: color-mix(in srgb, var(--border-ink) 7%, transparent);
+    --border-strong: color-mix(in srgb, var(--border-ink) 8%, transparent);
+    --border-solid: color-mix(in srgb, var(--border-ink) 10%, transparent);
+    --border-bold: color-mix(in srgb, var(--border-ink) 11%, transparent);
+    --border-crisp: color-mix(in srgb, var(--border-ink) 12%, transparent);
+    --border-heavy: color-mix(in srgb, var(--border-ink) 14%, transparent);
+    --border-loud: color-mix(in srgb, var(--border-ink) 15%, transparent);
+    --border-ring: color-mix(in srgb, var(--border-ink) 24%, transparent);
+
     --text-primary: #eceef2;
     --text-secondary: #a1a6b4;
     /* WCAG AA against --bg-base (#090a0e): 4.5:1 minimum for body text.
@@ -78,12 +98,28 @@
        reads as dirt. */
     --shadow-soft: rgba(0, 0, 0, 0.35);
 
+    /* The backing behind a live iframe. The embedded document paints its own
+       colours and defaults to a white canvas, so this stays white in every
+       theme instead of following the surface ink. */
+    --iframe-backing: #ffffff;
+
     /* ---- SHADE INK: one name per tint the dark palette uses for text ----
        The dark values are the hexes they replace, so dark mode is unchanged;
        the light values are the readable equivalent on a white surface. These
        exist because a light theme is only applied where a rule reads a
        var(--*), and 451 declarations hardcoded a hex. */
+
+    /* The strongest SURFACE ink: text painted on a panel, never on a fill.
+       It follows the theme's text ink - #ffffff in dark, the body ink in
+       every other theme - so a light theme never paints white on white. */
     --ink-white: #ffffff;
+
+    /* Ink ON an accent or dark fill: primary buttons, stop circles, a checked
+       switch's thumb. One value for every theme, because the fills are
+       saturated in every theme and white is what survives on them. This is
+       NOT --ink-white: that one follows the surface ink, and using it on a
+       fill is what painted dark-on-dark buttons on a light theme. */
+    --ink-on-accent: #ffffff;
     --accent-blue-300: #93c5fd;
     --accent-blue-400: #60a5fa;
     --accent-cyan-300: #7dd3fc;
@@ -190,6 +226,9 @@
     --border-card: rgba(15, 18, 24, 0.09);
     --border-focus: rgba(37, 99, 235, 0.5);
     --border-hover: rgba(15, 18, 24, 0.17);
+    /* The border ladder is a mix of this ink: dark ink on white, not the
+       white-alpha steps that vanish here. */
+    --border-ink: #0f1218;
 
     --text-primary: #0f1218;
     --text-secondary: #4a5160;
@@ -221,7 +260,9 @@
     --surface-14: #d9e0e7;
     --shadow-soft: rgba(15, 18, 24, 0.12);
     /* ---- the same inks, on white ---- */
-    --ink-white: #ffffff;
+    /* Surface ink IS the body ink here. A literal #ffffff made every heading,
+       input and palette query white on the white it was painted on. */
+    --ink-white: var(--text-primary);
     --accent-blue-300: #1d4ed8;
     --accent-blue-400: #2563eb;
     --accent-cyan-300: #0e7490;
@@ -268,6 +309,10 @@
     /* Ink for a mark sitting on a subtle fill: the body ink, so a faint
        accent wash is never white ink on a cream base. */
     --ink-white: var(--text-primary);
+
+    /* The border ladder's ink: the body ink, so a custom light theme gets
+       dark edges instead of the inherited white-alpha steps. */
+    --border-ink: var(--text-primary);
 
     /* One tint tier per accent. -200 faintest, -300 middle, -400 near the
        accent, exactly where the two blocks above put them. */
@@ -1082,9 +1127,9 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 .starter-text {
     font-size: 0.82rem;
     font-weight: 500;
-    /* `--ink-white`, not `--ink-white`: this is text on a SURFACE, not on an
-       accent fill, so it must follow the theme's body ink. The chip's
-       background is now `--bg-card`, which is white in light mode - white text
+    /* `--text-primary`, not `--ink-white`: this is text on a SURFACE, not on
+       an accent fill, so it follows the theme's body ink. The chip's
+       background is `--bg-card`, which is white in light mode - white text
        on it was invisible. */
     color: var(--text-primary);
     line-height: 1.25;
@@ -1112,10 +1157,10 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     margin-top: 6px;
 }
 
-/* The bubble sits on a SURFACE, so it takes surface ink. `--ink-white` is
-   documented as ink for marks ON an accent fill; the light theme redefines
-   it to #ffffff (style.css ~224), which made the operator's own words
-   white-on-white. */
+/* The bubble sits on a SURFACE, so it takes the body ink directly. Pinned to
+   --text-primary rather than --ink-white: the light theme once redefined the
+   latter to a literal white and the operator's own words vanished into the
+   bubble. */
 .user-msg-content {
     background: var(--bg-elevated-paint);
     border: 1px solid var(--border-card);
@@ -1197,7 +1242,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 
 .assistant-msg-content code:not(pre code) {
     background: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    border: 1px solid var(--border-solid);
     border-radius: 4px;
     padding: 1px 5px;
     font-family: var(--font-mono);
@@ -1233,7 +1278,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 
 .md-table td {
     padding: 8px 12px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    border-bottom: 1px solid var(--border-ghost);
     color: var(--text-secondary);
 }
 
@@ -1619,7 +1664,7 @@ a.md-url-link:hover {
 .tool-card.expanded .tool-card-details {
     display: block;
     background: var(--bg-inspector);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     border-radius: 8px;
     margin: 4px 0 6px 2px;
     overflow: hidden;
@@ -3006,7 +3051,7 @@ a.md-url-link:hover {
     align-items: center;
     justify-content: space-between;
     padding: 9px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    border-bottom: 1px solid var(--border-soft);
     background: var(--bg-elevated);
     flex-shrink: 0;
 }
@@ -3025,7 +3070,7 @@ a.md-url-link:hover {
     padding: 3px 10px 3px 8px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     color: var(--neutral-light);
     font-size: 0.78rem;
     font-weight: 600;
@@ -3052,7 +3097,7 @@ a.md-url-link:hover {
 
 .swarm-icon-btn:hover,
 .swarm-icon-btn.active {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -3117,7 +3162,7 @@ a.md-url-link:hover {
     align-items: center;
     gap: 18px;
     padding: 0 16px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    border-bottom: 1px solid var(--border-muted);
     flex-shrink: 0;
 }
 
@@ -3168,7 +3213,7 @@ a.md-url-link:hover {
 
 .swarm-panel .inspector-tags-section {
     padding: 8px 16px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    border-bottom: 1px solid var(--border-soft);
     background: rgba(255, 255, 255, 0.015);
     flex-shrink: 0;
 }
@@ -3201,7 +3246,7 @@ a.md-url-link:hover {
     align-items: center;
     gap: 8px;
     background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border: 1px solid var(--border-line);
     border-radius: 8px;
     padding: 6px 10px;
 }
@@ -3237,7 +3282,7 @@ a.md-url-link:hover {
     height: 30px;
     padding: 0 9px;
     border-radius: 7px;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border: 1px solid var(--border-line);
     background: rgba(255, 255, 255, 0.03);
     color: var(--text-muted);
     font-size: 0.72rem;
@@ -3247,7 +3292,7 @@ a.md-url-link:hover {
 
 .swarm-filter-btn:hover,
 .swarm-filter-btn.active {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
@@ -3274,7 +3319,7 @@ a.md-url-link:hover {
     align-items: flex-start;
     gap: 10px;
     padding: 11px 4px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+    border-bottom: 1px solid var(--border-hairline);
     min-width: 0;
     transition: background var(--motion-fast);
 }
@@ -3295,7 +3340,7 @@ a.md-url-link:hover {
     display: flex;
     align-items: center;
     justify-content: center;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    border: 1px solid var(--border-solid);
     margin-top: 1px;
     overflow: hidden;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
@@ -3415,7 +3460,7 @@ a.md-url-link:hover {
 
 .swarm-composer {
     padding: 8px 16px 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    border-top: 1px solid var(--border-muted);
     background: var(--bg-card);
     flex-shrink: 0;
 }
@@ -3428,7 +3473,7 @@ a.md-url-link:hover {
 .swarm-target-input {
     width: 92px;
     background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     border-radius: 7px;
     padding: 6px 8px;
     color: var(--accent-purple-300);
@@ -3441,7 +3486,7 @@ a.md-url-link:hover {
     flex: 1;
     min-width: 0;
     background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     border-radius: 7px;
     padding: 6px 10px;
     color: var(--ink-white);
@@ -3456,7 +3501,7 @@ a.md-url-link:hover {
 
 .btn-swarm-send {
     background: color-mix(in srgb, var(--accent-blue) 85%, transparent);
-    color: var(--ink-white);
+    color: var(--ink-on-accent);
     border: none;
     border-radius: 7px;
     padding: 0 12px;
@@ -3581,7 +3626,7 @@ a.md-url-link:hover {
 }
 
 .swarm-retired-section {
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    border-top: 1px solid var(--border-muted);
     padding-top: 10px;
     margin-top: 2px;
 }
@@ -3689,7 +3734,7 @@ a.md-url-link:hover {
     border-radius: 8px;
     overflow: hidden;
     height: 220px;
-    background: var(--ink-white);
+    background: var(--iframe-backing);
 }
 
 .browser-iframe-wrap iframe {
@@ -4126,7 +4171,9 @@ a.md-url-link:hover {
     height: 30px;
     border-radius: 50%;
     background: var(--ink-white);
-    /* Ink ON a fill, not on a panel: --text-dark tracks the fill's own theme. */
+    /* An inverted control: surface ink as the fill, the fill ink as the label.
+       Both tokens are theme-aware, so the pair flips together - white button
+       in dark, dark button in light - and reads in all seven builtins. */
     color: var(--text-dark);
     border: none;
     display: flex;
@@ -4175,7 +4222,7 @@ a.md-url-link:hover {
     border-radius: 50%;
     background: var(--accent-red);
     border: none;
-    color: var(--ink-white);
+    color: var(--ink-on-accent);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -4216,7 +4263,7 @@ a.md-url-link:hover {
     flex-direction: column;
     gap: 4px;
     background: color-mix(in srgb, var(--surface-13) 98%, transparent);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid var(--border-bold);
     z-index: 1200;
 }
 
@@ -4278,12 +4325,12 @@ a.md-url-link:hover {
     align-items: center;
     gap: 7px;
     background: color-mix(in srgb, var(--surface-1) 85%, transparent);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     border-radius: 7px;
     padding: 5px 9px;
 }
 
-.search-input-wrap:focus-within { border-color: rgba(255, 255, 255, 0.24); }
+.search-input-wrap:focus-within { border-color: var(--border-ring); }
 .search-input-wrap .search-icon { color: var(--text-muted); flex-shrink: 0; }
 .search-input-wrap input {
     background: transparent;
@@ -4325,7 +4372,7 @@ a.md-url-link:hover {
 
 .model-entry-card:hover,
 .model-entry-card.submenu-open {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
 }
 
 .model-entry-card.active {
@@ -4366,7 +4413,7 @@ a.md-url-link:hover {
     font-weight: 500;
     padding: 1px 7px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-heavy);
     color: var(--text-secondary);
     background: rgba(255, 255, 255, 0.03);
     flex-shrink: 0;
@@ -4407,7 +4454,7 @@ a.md-url-link:hover {
 /* The picker's footer: one row into provider management. It used to also name the
    active provider and its context window, which the hover panel already says. */
 .model-picker-footer {
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid var(--border-strong);
     padding-top: 4px;
     margin-top: 2px;
 }
@@ -4446,7 +4493,7 @@ a.md-url-link:hover {
     padding: 6px;
     z-index: 1210;
     background: color-mix(in srgb, var(--surface-13) 98%, transparent);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid var(--border-bold);
 }
 
 .submenu-header {
@@ -4517,7 +4564,7 @@ a.md-url-link:hover {
     text-align: left;
     transition: background var(--motion-med);
 }
-.popover-item:hover, .popover-item.active { background: rgba(255, 255, 255, 0.08); }
+.popover-item:hover, .popover-item.active { background: var(--hover-surface); }
 .popover-item-title { font-size: 0.84rem; font-weight: 500; color: var(--ink-white); }
 .popover-item-sub { font-size: 0.72rem; color: var(--text-muted); }
 .popover-item-icon { font-size: 1rem; }
@@ -4624,7 +4671,7 @@ a.md-url-link:hover {
     align-items: center;
     justify-content: center;
 }
-.close-btn:hover { color: var(--ink-white); background: rgba(255, 255, 255, 0.08); }
+.close-btn:hover { color: var(--ink-white); background: var(--hover-surface); }
 
 .modal-body {
     padding: 18px 20px;
@@ -4646,7 +4693,8 @@ a.md-url-link:hover {
 
 .btn-primary {
     background: var(--ink-white);
-    /* Ink ON a fill, not on a panel: --text-dark tracks the fill's own theme. */
+    /* The same inverted pair as .btn-send-circle: surface ink fill, fill ink
+       label, both theme-aware so they flip together and never collapse. */
     color: var(--text-dark);
     border: none;
     border-radius: 8px;
@@ -4669,7 +4717,7 @@ a.md-url-link:hover {
     cursor: pointer;
     transition: all var(--motion-fast);
 }
-.btn-secondary:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-white); }
+.btn-secondary:hover { background: var(--hover-surface); color: var(--ink-white); }
 
 /* Skills Cards */
 .skills-list-container {
@@ -5153,7 +5201,7 @@ select.form-input {
 /* Projects Tree & Inline Project Creator */
 .projects-tree-container { display: flex; flex-direction: column; gap: 4px; }
 .project-folder-row { display: flex; align-items: center; padding: 6px 8px; border-radius: 6px; cursor: pointer; user-select: none; color: var(--text-secondary); font-size: 0.82rem; gap: 6px; }
-.project-folder-row:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-white); }
+.project-folder-row:hover { background: var(--hover-surface); color: var(--ink-white); }
 .project-folder-row.active { color: var(--ink-white); font-weight: 600; }
 .project-tree-arrow { font-size: 0.7rem; color: var(--text-dim); transition: transform var(--motion-med); width: 12px; display: inline-block; }
 .project-tree-icon { font-size: 0.88rem; }
@@ -5162,9 +5210,9 @@ select.form-input {
 .project-tree-actions { display: none; align-items: center; gap: 2px; }
 .project-folder-row:hover .project-tree-actions { display: flex; }
 .btn-tree-action { background: transparent; border: none; color: var(--text-muted); font-size: 0.75rem; padding: 2px 4px; border-radius: 4px; cursor: pointer; }
-.btn-tree-action:hover { background: rgba(255, 255, 255, 0.15); color: var(--ink-white); }
+.btn-tree-action:hover { background: var(--hover-surface-strong); color: var(--ink-white); }
 .session-tree-item { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; border-radius: 5px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer; }
-.session-tree-item:hover { background: rgba(255, 255, 255, 0.05); color: var(--text-primary); }
+.session-tree-item:hover { background: var(--hover-surface); color: var(--text-primary); }
 .session-tree-item.active { background: color-mix(in srgb, var(--accent-blue) 14%, transparent); color: var(--accent-blue-300); font-weight: 500; }
 .session-tree-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
 .session-sidebar-time { font-size: 0.68rem; color: var(--text-dim); margin-left: 6px; flex-shrink: 0; }
@@ -5187,22 +5235,22 @@ select.form-input {
 .inline-browser-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .inline-browser-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
 .btn-mini-action { background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 0.65rem; padding: 2px 5px; border-radius: 3px; cursor: pointer; }
-.btn-mini-action:hover { background: rgba(255, 255, 255, 0.16); color: var(--ink-white); }
+.btn-mini-action:hover { background: var(--hover-surface-strong); color: var(--ink-white); }
 .btn-mini-use { background: color-mix(in srgb, var(--accent-green) 16%, transparent); border-color: color-mix(in srgb, var(--accent-green) 35%, transparent); color: var(--accent-green-200); }
 .btn-mini-use:hover { background: color-mix(in srgb, var(--accent-green) 28%, transparent); color: var(--ink-white); }
 .inline-browser-tree { display: flex; flex-direction: column; gap: 1px; }
 .inline-browser-item { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 4px; cursor: pointer; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.inline-browser-item:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-white); }
+.inline-browser-item:hover { background: var(--hover-surface); color: var(--ink-white); }
 .inline-browser-item.selected { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); color: var(--accent-blue-300); font-weight: 600; }
 .inline-browser-item .inline-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .inline-item-open-btn { background: transparent; border: none; color: var(--text-dim); font-size: 0.75rem; padding: 0 4px; border-radius: 3px; cursor: pointer; flex-shrink: 0; opacity: 0.7; }
-.inline-browser-item:hover .inline-item-open-btn { opacity: 1; color: var(--accent-blue-300); background: rgba(255, 255, 255, 0.08); }
+.inline-browser-item:hover .inline-item-open-btn { opacity: 1; color: var(--accent-blue-300); background: var(--hover-surface); }
 .inline-icon-picker { display: flex; align-items: center; gap: 4px; }
 .inline-icon-choice { background: rgba(255, 255, 255, 0.05); border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; cursor: pointer; font-size: 0.85rem; }
 .inline-icon-choice.active { background: color-mix(in srgb, var(--accent-blue) 25%, transparent); border-color: var(--accent-blue); }
 .inline-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .btn-inline-cancel { background: transparent; border: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 0.74rem; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
-.btn-inline-submit { background: var(--accent-blue); border: none; color: var(--ink-white); font-size: 0.74rem; font-weight: 600; padding: 4px 10px; border-radius: 4px; cursor: pointer; }
+.btn-inline-submit { background: var(--accent-blue); border: none; color: var(--ink-on-accent); font-size: 0.74rem; font-weight: 600; padding: 4px 10px; border-radius: 4px; cursor: pointer; }
 
 .icon-picker-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 .icon-choice { background: var(--bg-elevated); border: 1px solid var(--border-card); border-radius: 6px; font-size: 1.05rem; padding: 6px 10px; cursor: pointer; }
@@ -5269,7 +5317,7 @@ select.form-input {
 .browser-section-label { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; color: var(--text-dim); padding: 4px 8px 2px 8px; }
 .browser-shortcuts-list { display: flex; flex-direction: column; gap: 2px; }
 .browser-shortcut-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 5px; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; }
-.browser-shortcut-item:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-white); }
+.browser-shortcut-item:hover { background: var(--hover-surface); color: var(--ink-white); }
 .browser-shortcut-item.active { background: color-mix(in srgb, var(--accent-blue) 16%, transparent); color: var(--accent-blue-300); font-weight: 600; }
 .browser-main-panel { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
 .browser-table-head { display: flex; align-items: center; padding: 6px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-inspector); font-size: 0.72rem; font-weight: 600; color: var(--text-dim); text-transform: uppercase; }
@@ -5279,7 +5327,7 @@ select.form-input {
 .browser-table-head .col-date { width: 120px; text-align: right; }
 .browser-entries-container { flex: 1; overflow-y: auto; }
 .browser-entry-row { display: flex; align-items: center; padding: 6px 16px; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; }
-.browser-entry-row:hover { background: rgba(255, 255, 255, 0.05); color: var(--ink-white); }
+.browser-entry-row:hover { background: var(--hover-surface); color: var(--ink-white); }
 .browser-entry-row.selected { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); color: var(--ink-white); }
 .browser-entry-row .col-name { flex: 1; display: flex; align-items: center; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .browser-entry-row .col-type { width: 70px; font-size: 0.72rem; color: var(--text-muted); }
@@ -5753,7 +5801,7 @@ select.form-input {
     cursor: pointer;
     user-select: none;
 }
-.tool-contract-header:hover { background: rgba(255, 255, 255, 0.02); }
+.tool-contract-header:hover { background: var(--hover-surface); }
 .tool-contract-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
 .tool-contract-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .tool-contract-name {
@@ -5831,7 +5879,7 @@ select.form-input {
     font-size: 0.72rem;
     cursor: pointer;
 }
-.tool-expand-btn:hover { background: rgba(255, 255, 255, 0.1); color: var(--ink-white); }
+.tool-expand-btn:hover { background: var(--hover-surface-strong); color: var(--ink-white); }
 
 .tool-contract-body {
     border-top: 1px solid var(--border-subtle);
@@ -5865,7 +5913,7 @@ select.form-input {
 }
 .contract-fields-table td {
     padding: 7px 9px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    border-bottom: 1px solid var(--border-ghost);
     vertical-align: top;
     color: var(--text-secondary);
 }
@@ -6795,7 +6843,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     height: 100%;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--border-crisp);
     position: relative;
     transition: background var(--motion-med) ease, border-color var(--motion-med) ease;
     pointer-events: none;
@@ -6824,7 +6872,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 }
 .ui-switch input:checked + .ui-switch-track .ui-switch-thumb {
     transform: translateX(14px);
-    background: var(--ink-white);
+    background: var(--ink-on-accent);
 }
 .ui-switch.compact input:checked + .ui-switch-track .ui-switch-thumb {
     transform: translateX(12px);
@@ -6858,7 +6906,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 }
 .reasoning-mode-badge.unsupported {
     background: rgba(255, 255, 255, 0.04);
-    border-color: rgba(255, 255, 255, 0.1);
+    border-color: var(--border-solid);
     color: var(--text-muted);
 }
 
@@ -6867,7 +6915,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     color: var(--accent-amber-300);
 }
 .reasoning-effort-pill.mode-unsupported {
-    border-color: rgba(255, 255, 255, 0.07);
+    border-color: var(--border-line);
     color: var(--text-muted);
     background: rgba(255, 255, 255, 0.02);
 }
@@ -7229,7 +7277,7 @@ body.has-pending-permission .permission-card {
     width: 34px;
     height: 34px;
     border-radius: 50%;
-    border: 3px solid rgba(255, 255, 255, 0.15);
+    border: 3px solid var(--border-loud);
     /* The restart card is a themed panel, so the spinner's live arc is the
        theme's cyan rather than a fixed sky. */
     border-top-color: var(--accent-cyan);
@@ -7315,7 +7363,7 @@ body.has-pending-permission .permission-card {
     font-size: 0.7rem;
     color: var(--text-dim);
     padding-left: 7px;
-    border-left: 1px solid rgba(255, 255, 255, 0.1);
+    border-left: 1px solid var(--border-solid);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -7389,7 +7437,7 @@ body.has-pending-permission .permission-card {
     letter-spacing: 0;
     padding: 2px 7px;
     border-radius: 5px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     background: rgba(255, 255, 255, 0.03);
 }
 
@@ -7407,7 +7455,7 @@ body.has-pending-permission .permission-card {
     padding: 4px 12px 2px;
     background: var(--surface-3);
     color: var(--text-dim);
-    border-top: 1px solid rgba(255, 255, 255, 0.04);
+    border-top: 1px solid var(--border-ghost);
 }
 
 .tool-stream-sublabel.stderr {
@@ -7450,7 +7498,7 @@ body.has-pending-permission .permission-card {
     color: var(--neutral-gray);
     user-select: none;
     flex-shrink: 0;
-    border-right: 1px solid rgba(255, 255, 255, 0.05);
+    border-right: 1px solid var(--border-soft);
 }
 
 .tool-code-text {
@@ -7466,7 +7514,7 @@ body.has-pending-permission .permission-card {
     padding: 6px 12px;
     font-size: 0.7rem;
     color: var(--text-dim);
-    border-top: 1px solid rgba(255, 255, 255, 0.04);
+    border-top: 1px solid var(--border-ghost);
 }
 
 /* list_dir Structured Rows */
@@ -7537,7 +7585,7 @@ body.has-pending-permission .permission-card {
     padding: 3px 12px;
     font-family: var(--font-mono);
     font-size: 0.73rem;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.025);
+    border-bottom: 1px solid var(--border-faint);
 }
 
 .tool-grep-row:last-child {
@@ -7751,7 +7799,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     padding: 4px 7px;
     border-radius: 9px;
     background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid var(--border-bold);
     max-width: 240px;
     min-width: 0;
 }
@@ -7766,7 +7814,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     border-radius: 5px;
     object-fit: cover;
     flex-shrink: 0;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    border: 1px solid var(--border-solid);
 }
 
 .composer-att-badge {
@@ -7839,7 +7887,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 4px;
     padding: 4px;
     border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--border-crisp);
     background: rgba(0, 0, 0, 0.25);
     cursor: pointer;
     max-width: 220px;
@@ -7864,7 +7912,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 4px;
     padding: 6px;
     border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--border-crisp);
     background: rgba(0, 0, 0, 0.28);
     max-width: 280px;
 }
@@ -7892,7 +7940,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 6px;
     padding: 4px 8px;
     border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--border-crisp);
     background: rgba(255, 255, 255, 0.05);
     font-size: 0.74rem;
     max-width: 240px;
@@ -7918,7 +7966,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     margin: 2px 0 4px 0;
     border-radius: 9px;
     background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
 }
 .caps-bar-header {
     display: flex;
@@ -7960,7 +8008,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 .cap-pill.unsupported {
     background: rgba(255, 255, 255, 0.03);
     color: var(--text-dim);
-    border-color: rgba(255, 255, 255, 0.06);
+    border-color: var(--border-muted);
     text-decoration: line-through;
     opacity: 0.75;
 }
@@ -8522,7 +8570,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--text-dim);
-    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    border-top: 1px solid var(--border-soft);
 }
 .model-provider-header:first-child {
     margin-top: 0;
@@ -8543,7 +8591,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 
 .model-orch-row {
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 1px solid var(--border-line);
     margin-bottom: 4px;
     padding-bottom: 8px;
 }
@@ -8855,7 +8903,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 4px;
     padding: 4px 0 6px 14px;
     border-top: none;
-    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    border-left: 1px solid var(--border-crisp);
     margin-left: 6px;
 }
 
@@ -8878,7 +8926,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
 /* Image-2 flat searchable Provider Picker list */
 .provider-picker-panel {
     background: var(--surface-14);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border-strong);
     border-radius: 12px;
     padding: 16px;
 }
@@ -8892,7 +8940,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
     align-items: center;
     gap: 8px;
     padding: 8px 10px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid var(--border-strong);
     color: var(--text-muted);
     margin-bottom: 8px;
 }
@@ -8935,7 +8983,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
 }
 .provider-pick-row:hover,
 .provider-pick-row.selected {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
 }
 .provider-pick-left {
     display: flex;
@@ -8950,7 +8998,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
     padding: 1px 6px;
 }
 .provider-editor-fields {
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid var(--border-strong);
     padding-top: 12px;
 }
 .standing-goal-badge.paused {
@@ -9072,7 +9120,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
 .btn-action-pill.primary {
     background: var(--accent-blue);
     border-color: transparent;
-    color: var(--ink-white);
+    color: var(--ink-on-accent);
     font-weight: 600;
 }
 .btn-action-pill.primary:hover {
