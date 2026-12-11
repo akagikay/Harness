@@ -17,6 +17,7 @@
 //! runs on. Instead it refuses, and tells you the one call that fixes it.
 
 use deepseek_harness_rs::api::HarnessClient;
+use deepseek_harness_rs::eval;
 use std::io::Write;
 
 const ENV_TOKEN: &str = "HARNESS_CLI_TOKEN";
@@ -103,6 +104,14 @@ async fn run() -> Result<(), String> {
         err_line("  models [--remote]                  available models");
         err_line("  model select <provider_id> <model>  select the active model");
         err_line("  cost                                the install's token ledger");
+        err_line("");
+        err_line("  eval manifest [--mock]             the active harness manifest (hashed, deterministic)");
+        err_line("  eval run --tasks F [--repeats N] [--out D] [--seed S] [--note T]");
+        err_line("           [--baseline NAME] [--mock] [--deadline-secs S] [--check-timeout-secs S]");
+        err_line("                                     run a JSONL task set and record time/tokens/cost");
+        err_line("  eval compare <before> <after>      pass-rate + time/cost deltas; exit 1 only when quality is worse");
+        err_line("  eval baseline --name NAME [--run F] record a run as a named baseline");
+        err_line("  (eval commands start their own ephemeral loopback server; no token is needed)");
         return Ok(());
     }
 
@@ -331,6 +340,89 @@ let _remote = parsed.remote;
             dump(&c.install_cost().await.map_err(|e| e.to_string())?);
         }
 
+        // ---- the eval loop ----
+        //
+        // Deliberately a subcommand of THIS binary rather than a new one: the
+        // eval is a tool an operator reaches for in the same breath as `start`
+        // and `cost`, and `harness` itself is the server binary whose argv is
+        // server flags. The logic lives in `eval::commands` / `eval::runner`;
+        // this arm only parses and maps exit codes.
+        //
+        // No token is required here because eval does not talk to a remote
+        // harness: it boots an ephemeral loopback server in-process (see
+        // `eval::server`), so the CLI's "never run unauthenticated" rule does
+        // not apply - there is no other machine to authenticate to.
+        "eval" => {
+            let eval_dir = std::path::PathBuf::from(
+                parsed.eval_dir.clone().unwrap_or_else(|| "eval".to_string()),
+            );
+            let code = match rest.first().map(|s| s.as_str()).unwrap_or("") {
+                "manifest" => {
+                    eval::commands::manifest_command(parsed.mock)?;
+                    0
+                }
+                "run" => {
+                    let tasks_path = parsed.tasks.clone().unwrap_or_else(|| {
+                        err_line("usage: harness-cli eval run --tasks <file> [--repeats N] [--out DIR] [--seed S] [--note T] [--baseline NAME] [--mock]");
+                        std::process::exit(2);
+                    });
+                    let outcome = eval::runner::run(eval::runner::RunOptions {
+                        tasks_path: std::path::PathBuf::from(tasks_path),
+                        repeats: parsed.repeats.unwrap_or(1),
+                        out_dir: parsed.out.clone().map(std::path::PathBuf::from),
+                        seed: parsed.seed.unwrap_or(42),
+                        note: parsed.note.clone(),
+                        baseline: parsed.baseline.clone(),
+                        deadline: std::time::Duration::from_secs(
+                            parsed.deadline.unwrap_or(900),
+                        ),
+                        check_timeout: std::time::Duration::from_secs(
+                            parsed.check_timeout.unwrap_or(120),
+                        ),
+                        mock: parsed.mock,
+                        eval_dir: eval_dir.clone(),
+                    })
+                    .await?;
+                    out(&format!("results: {}", outcome.results_path.display()));
+                    out(&format!("ledger:  {}", eval_dir.join("ledger.jsonl").display()));
+                    outcome.exit_code
+                }
+                "compare" => {
+                    let before = rest.get(1).cloned().unwrap_or_else(|| {
+                        err_line("usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>");
+                        std::process::exit(2);
+                    });
+                    let after = rest.get(2).cloned().unwrap_or_else(|| {
+                        err_line("usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>");
+                        std::process::exit(2);
+                    });
+                    eval::commands::compare_command(&before, &after, &eval_dir)?
+                }
+                "baseline" => {
+                    if !parsed.name_set {
+                        err_line("usage: harness-cli eval baseline --name <n> [--run <results.json>]");
+                        std::process::exit(2);
+                    }
+                    let dest = eval::commands::baseline_command(
+                        &parsed.name,
+                        parsed.run_source.as_deref(),
+                        &eval_dir,
+                    )?;
+                    out(&format!("baseline: {}", dest.display()));
+                    0
+                }
+                _ => {
+                    err_line("usage: harness-cli eval manifest | run --tasks FILE ... | compare <before> <after> | baseline --name <n>");
+                    std::process::exit(2);
+                }
+            };
+            if code != 0 {
+                // The exit code IS the gate: a wave can run compare in CI and
+                // fail on a run that is strictly worse in quality.
+                std::process::exit(code);
+            }
+        }
+
         other => {
             err_line(&format!("unknown command '{other}'"));
             err_line("run `harness-cli` with no arguments for the list");
@@ -381,6 +473,21 @@ struct Args {
     ttl: Option<i64>,
     mode: String,
     remote: bool,
+    // ---- eval flags ----
+    tasks: Option<String>,
+    out: Option<String>,
+    eval_dir: Option<String>,
+    repeats: Option<usize>,
+    seed: Option<u64>,
+    deadline: Option<u64>,
+    check_timeout: Option<u64>,
+    note: String,
+    baseline: Option<String>,
+    run_source: Option<String>,
+    mock: bool,
+    /// Whether `--name` was actually given: `eval baseline` must not record a
+    /// baseline called "harness-cli" just because that is the key default.
+    name_set: bool,
 }
 
 /// Parse the command line so that global flags work in EITHER position.
@@ -400,6 +507,18 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut ttl: Option<i64> = None;
     let mut mode = "queue".to_string();
     let mut remote = false;
+    let mut tasks: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut eval_dir: Option<String> = None;
+    let mut repeats: Option<usize> = None;
+    let mut seed: Option<u64> = None;
+    let mut deadline: Option<u64> = None;
+    let mut check_timeout: Option<u64> = None;
+    let mut note = String::new();
+    let mut baseline: Option<String> = None;
+    let mut run_source: Option<String> = None;
+    let mut mock = false;
+    let mut name_set = false;
     let mut command: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
@@ -408,7 +527,24 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     fn takes_value(flag: &str) -> bool {
         matches!(
             flag,
-            "--url" | "--token" | "--user" | "--password" | "--name" | "--capabilities" | "--ttl-secs" | "--mode"
+            "--url"
+                | "--token"
+                | "--user"
+                | "--password"
+                | "--name"
+                | "--capabilities"
+                | "--ttl-secs"
+                | "--mode"
+                | "--tasks"
+                | "--out"
+                | "--eval-dir"
+                | "--repeats"
+                | "--seed"
+                | "--deadline-secs"
+                | "--check-timeout-secs"
+                | "--note"
+                | "--baseline"
+                | "--run"
         )
     }
 
@@ -427,7 +563,10 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 "--token" => token = Some(v),
                 "--user" => user = Some(v),
                 "--password" => password = Some(v),
-                "--name" => name = v,
+                "--name" => {
+                    name = v;
+                    name_set = true;
+                }
                 "--capabilities" => {
                     caps = v
                         .split(',')
@@ -437,12 +576,27 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 }
                 "--ttl-secs" => ttl = v.parse().ok(),
                 "--mode" => mode = v,
+                "--tasks" => tasks = Some(v),
+                "--out" => out = Some(v),
+                "--eval-dir" => eval_dir = Some(v),
+                "--repeats" => repeats = v.parse().ok(),
+                "--seed" => seed = v.parse().ok(),
+                "--deadline-secs" => deadline = v.parse().ok(),
+                "--check-timeout-secs" => check_timeout = v.parse().ok(),
+                "--note" => note = v,
+                "--baseline" => baseline = Some(v),
+                "--run" => run_source = Some(v),
                 _ => unreachable!(),
             }
             continue;
         }
         if a == "--remote" {
             remote = true;
+            i += 1;
+            continue;
+        }
+        if a == "--mock" {
+            mock = true;
             i += 1;
             continue;
         }
@@ -469,6 +623,18 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         ttl,
         mode,
         remote,
+        tasks,
+        out,
+        eval_dir,
+        repeats,
+        seed,
+        deadline,
+        check_timeout,
+        note,
+        baseline,
+        run_source,
+        mock,
+        name_set,
     })
 }
 

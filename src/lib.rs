@@ -4,6 +4,7 @@ pub mod db;
 pub mod accounts;
 pub mod api;
 pub mod engine;
+pub mod eval;
 pub mod models;
 pub mod plugins;
 pub mod remote;

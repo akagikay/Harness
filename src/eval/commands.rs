@@ -1,0 +1,112 @@
+//! The non-run eval commands: manifest, compare, baseline.
+//!
+//! Each returns the process exit code the CLI should use (0 unless a quality
+//! regression is the point of the command), so the CLI layer stays a parser.
+
+use std::path::{Path, PathBuf};
+
+use super::compare;
+use super::manifest;
+use super::server;
+
+/// `eval manifest`: print the deterministic manifest of the harness this
+/// process would run.
+pub fn manifest_command(mock: bool) -> Result<(), String> {
+    let config = server::eval_config(mock);
+    let doc = manifest::build(&config);
+    let text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("cannot serialise the manifest: {e}"))?;
+    println!("{text}");
+    Ok(())
+}
+
+/// `eval compare <before> <after>`: print the deltas and the verdict, and
+/// return 1 only for a strict quality regression.
+pub fn compare_command(before: &str, after: &str, eval_dir: &Path) -> Result<i32, String> {
+    let before_path = super::resolve_run_path(before, eval_dir)?;
+    let after_path = super::resolve_run_path(after, eval_dir)?;
+    let before_run = compare::load_run(&before_path)?;
+    let after_run = compare::load_run(&after_path)?;
+    println!("harness eval compare");
+    println!("  before: {} ({})", before_run.run_id, before_run.generated_at);
+    println!("  after : {} ({})", after_run.run_id, after_run.generated_at);
+    let cmp = compare::compare(&before_run, &after_run);
+    print!("{}", compare::render(&cmp));
+    Ok(cmp.verdict.exit_code())
+}
+
+/// `eval baseline --name <n> [--run <file>]`: record a run as a named baseline.
+///
+/// The source is validated as a results file before it is copied (round-trip:
+/// what compare later loads must be what was saved), and the name is restricted
+/// to a safe path component so a baseline can never be written outside
+/// `<eval-dir>/baselines/`.
+pub fn baseline_command(name: &str, run: Option<&str>, eval_dir: &Path) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("eval baseline needs --name <n>".to_string());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        || name == "."
+        || name == ".."
+    {
+        return Err(format!(
+            "invalid baseline name '{name}': use letters, digits, '-', '_' or '.'"
+        ));
+    }
+    let source = match run {
+        Some(path) => super::resolve_run_path(path, eval_dir)?,
+        None => latest_run(eval_dir)?,
+    };
+    let parsed = compare::load_run(&source)?;
+    let dir = eval_dir.join("baselines");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let dest = dir.join(format!("{name}.json"));
+    let text = serde_json::to_string_pretty(&parsed)
+        .map_err(|e| format!("cannot serialise the baseline: {e}"))?;
+    std::fs::write(&dest, text).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    println!(
+        "recorded baseline '{}' from {}: {}/{} passed, {:.3}s, ${:.6}, manifest {}",
+        name,
+        source.display(),
+        parsed.totals.passes,
+        parsed.totals.attempts,
+        parsed.totals.total_wall_seconds,
+        parsed.totals.estimated_cost_usd,
+        &parsed.manifest_hash[..parsed.manifest_hash.len().min(12)]
+    );
+    Ok(dest)
+}
+
+/// The newest `results.json` under `<eval-dir>/runs/`, by modification time.
+fn latest_run(eval_dir: &Path) -> Result<PathBuf, String> {
+    let runs = eval_dir.join("runs");
+    let entries = std::fs::read_dir(&runs).map_err(|e| {
+        format!(
+            "cannot read {} to find the latest run: {e} (pass --run <results.json>)",
+            runs.display()
+        )
+    })?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path().join("results.json");
+        if !path.is_file() {
+            continue;
+        }
+        let modified = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path).ok_or_else(|| {
+        format!(
+            "no runs under {} yet (pass --run <results.json>)",
+            runs.display()
+        )
+    })
+}
