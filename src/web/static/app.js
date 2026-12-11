@@ -107,6 +107,10 @@ let swarmStateSyncTimer = null;
 let sessionArtifacts = [];
 let browserSnapshots = [];
 let selectedSnapshotIndex = -1;
+// The model's browser mirror: what the last BrowserSnapshot event showed,
+// plus the failed-request count and parked session id that a browser_ui
+// result JSON reports (the event itself carries neither).
+let browserMirror = { failedRequests: [], sessionId: '' };
 let currentViewerContent = '';
 let currentViewerIsMarkdown = false;
 let currentViewerPreviewMd = false;
@@ -216,6 +220,9 @@ const btnSwarmQuickPost = document.getElementById('btn-swarm-quick-post');
 const btnSwarmExpand = document.getElementById('btn-swarm-expand');
 const swarmTitleLabel = document.getElementById('swarm-title-label');
 const swarmLiveIndicator = document.getElementById('swarm-live-indicator');
+const swarmVerdictBar = document.getElementById('swarm-verdict-bar');
+const swarmVerdictDot = document.getElementById('swarm-verdict-dot');
+const swarmVerdictText = document.getElementById('swarm-verdict-text');
 const swarmBoardCount = document.getElementById('swarm-board-count');
 const swarmMembersActiveCount = document.getElementById('swarm-members-active-count');
 const swarmBoardSearch = document.getElementById('swarm-board-search');
@@ -246,6 +253,7 @@ const inspectorArtifactsList = document.getElementById('inspector-artifacts-list
 const workspaceRootLabel = document.getElementById('workspace-root-label');
 const btnWorkspaceRefresh = document.getElementById('btn-workspace-refresh');
 const workspaceTreeList = document.getElementById('workspace-tree-list');
+const workspaceTreeFilter = document.getElementById('workspace-tree-filter');
 const workspaceFileViewer = document.getElementById('workspace-file-viewer');
 const fileViewerPath = document.getElementById('file-viewer-path');
 const fileViewerLang = document.getElementById('file-viewer-lang');
@@ -458,6 +466,10 @@ const statTokensOut = document.getElementById('stat-tokens-out');
 const statPrefillRate = document.getElementById('stat-prefill-rate');
 const statDecodeRate = document.getElementById('stat-decode-rate');
 const statModelCalls = document.getElementById('stat-model-calls');
+const statTurns = document.getElementById('stat-turns');
+const statTools = document.getElementById('stat-tools');
+const statCost = document.getElementById('stat-cost');
+const statWall = document.getElementById('stat-wall');
 const statsTurns = document.getElementById('stats-turns');
 // One session's measured telemetry. Per-turn rows are pushed as turns complete,
 // so the averages are over finished turns only - a live estimate is not an
@@ -476,6 +488,9 @@ let lastStatsSessionId = null;
 let sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
 // The previous sample's counters, used for the deltas above.
 let lastUsageSample = null;
+// The server's estimated cost for the session, or null until it reports one:
+// the Stats cell shows "--" rather than a confident $0.0000.
+let lastCostUsd = null;
 // A reconnect to the same session replays the whole stored transcript, usage
 // events included. That replay must not ADD to the ledger again - it is the
 // same numbers the client already folded in - so the first replay after an
@@ -494,6 +509,7 @@ function resetTurnStats(sessionId) {
     turnStats = [];
     sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
     lastUsageSample = null;
+    lastCostUsd = null;
     renderTurnStats();
 }
 
@@ -512,6 +528,7 @@ const browserDirsOnlyToggle = document.getElementById('browser-dirs-only-toggle'
 const browserFavoritesList = document.getElementById('browser-favorites-list');
 const browserDrivesList = document.getElementById('browser-drives-list');
 const browserEntriesList = document.getElementById('browser-entries-list');
+const browserSearchInput = document.getElementById('browser-search-input');
 const browserSelectedLabel = document.getElementById('browser-selected-label');
 
 // Task Running & Stop Button Elements
@@ -2734,6 +2751,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 continue;
             }
+            if (overlay === fileBrowserModal) {
+                // Through the closer, not by hiding the element: the modal
+                // remembers where focus came from and hands it back.
+                if (!fileBrowserModal.classList.contains('hidden')) closeFileBrowser();
+                continue;
+            }
             if (!overlay.classList.contains('hidden')) {
                 overlay.classList.add('hidden');
             }
@@ -2860,7 +2883,64 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Workspace Tree & File Viewer Controls
-    if (btnWorkspaceRefresh) btnWorkspaceRefresh.addEventListener('click', loadWorkspaceTree);
+    if (btnWorkspaceRefresh) btnWorkspaceRefresh.addEventListener('click', () => loadWorkspaceTree());
+    if (workspaceTreeFilter) {
+        workspaceTreeFilter.addEventListener('input', applyWorkspaceTreeFilter);
+        workspaceTreeFilter.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                workspaceTreeFilter.value = '';
+                applyWorkspaceTreeFilter();
+            } else if (e.key === 'ArrowDown') {
+                const row = workspaceTreeList && workspaceTreeList.querySelector('.ws-tree-row');
+                if (row) {
+                    e.preventDefault();
+                    row.focus();
+                }
+            }
+        });
+    }
+    // Keyboard navigation for the tree: arrows move, left/right collapse and
+    // expand, Enter opens. Rows use a roving tabindex so the whole tree is one
+    // tab stop.
+    if (workspaceTreeList) {
+        workspaceTreeList.addEventListener('keydown', (e) => {
+            const row = e.target.closest && e.target.closest('.ws-tree-row');
+            if (!row) return;
+            const rows = [...workspaceTreeList.querySelectorAll('.ws-tree-row')]
+                .filter(r => !r.closest('.ws-filtered-out'));
+            const idx = rows.indexOf(row);
+            const node = row.parentElement;
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const next = rows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+                if (next) next.focus();
+            } else if (e.key === 'ArrowRight') {
+                if (node && node.querySelector(':scope > .ws-tree-children') && node.classList.contains('collapsed')) {
+                    e.preventDefault();
+                    node.classList.remove('collapsed');
+                    setWorkspaceDirIcon(row, false);
+                }
+            } else if (e.key === 'ArrowLeft') {
+                if (node && node.querySelector(':scope > .ws-tree-children') && !node.classList.contains('collapsed')) {
+                    e.preventDefault();
+                    node.classList.add('collapsed');
+                    setWorkspaceDirIcon(row, true);
+                } else {
+                    const parentRow = node && node.parentElement && node.parentElement.closest('.ws-tree-node')?.querySelector(':scope > .ws-tree-row');
+                    if (parentRow) parentRow.focus();
+                }
+            } else if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                row.click();
+            }
+        });
+        workspaceTreeList.addEventListener('focusin', (e) => {
+            const row = e.target.closest && e.target.closest('.ws-tree-row');
+            if (!row) return;
+            workspaceTreeList.querySelectorAll('.ws-tree-row').forEach(r => { r.tabIndex = -1; });
+            row.tabIndex = 0;
+        });
+    }
     if (btnCloseFileViewer) {
         btnCloseFileViewer.addEventListener('click', () => {
             if (workspaceFileViewer) workspaceFileViewer.classList.add('hidden');
@@ -2931,7 +3011,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnCloseCtxBreakdown) {
         btnCloseCtxBreakdown.addEventListener('click', () => {
             if (ctxBreakdownPopover) ctxBreakdownPopover.classList.add('hidden');
-            if (btnCtxRing) btnCtxRing.setAttribute('aria-expanded', 'false');
+            if (btnCtxRing) {
+                btnCtxRing.setAttribute('aria-expanded', 'false');
+                btnCtxRing.focus(); // focus return: the ring opened it
+            }
         });
     }
     if (document.getElementById('btn-stats-reset')) {
@@ -3793,8 +3876,53 @@ document.addEventListener('DOMContentLoaded', () => {
         browserPathInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                fetchDirectory(browserPathInput.value.trim(), { strict: true, pushHistory: true });
+                // A pasted path often ends in a separator; the server treats
+                // "C:\" and "C:" differently, so normalize before asking.
+                fetchDirectory(browserPathInput.value, { strict: true, pushHistory: true });
             }
+        });
+    }
+    if (browserSearchInput) {
+        browserSearchInput.addEventListener('input', () => {
+            if (lastBrowseData) renderBrowserEntries(lastBrowseData);
+        });
+        browserSearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                browserSearchInput.value = '';
+                if (lastBrowseData) renderBrowserEntries(lastBrowseData);
+            } else if (e.key === 'ArrowDown') {
+                const first = browserEntriesList && browserEntriesList.querySelector('.browser-entry-row');
+                if (first) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            }
+        });
+    }
+    if (browserEntriesList) {
+        browserEntriesList.addEventListener('keydown', (e) => {
+            const row = e.target.closest && e.target.closest('.browser-entry-row');
+            if (!row) return;
+            const rows = [...browserEntriesList.querySelectorAll('.browser-entry-row')];
+            const idx = rows.indexOf(row);
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const next = rows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+                if (next) next.focus();
+            } else if (e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                const next = e.key === 'Home' ? rows[0] : rows[rows.length - 1];
+                if (next) next.focus();
+            } else if (e.key === 'Enter') {
+                e.preventDefault();
+                if (row.dataset.isDir === '1') fetchDirectory(row.dataset.path, { pushHistory: true });
+            }
+        });
+        browserEntriesList.addEventListener('focusin', (e) => {
+            const row = e.target.closest && e.target.closest('.browser-entry-row');
+            if (!row) return;
+            browserEntriesList.querySelectorAll('.browser-entry-row').forEach(r => { r.tabIndex = -1; });
+            row.tabIndex = 0;
         });
     }
     if (fileBrowserModal) {
@@ -4706,6 +4834,7 @@ function renderSwarmHeader() {
         inspectorSwarmBadge.textContent = String(badgeCount);
         inspectorSwarmBadge.classList.toggle('hidden', badgeCount === 0);
     }
+    renderSwarmVerdict();
 }
 
 function resetInspectorState() {
@@ -4724,6 +4853,7 @@ function resetInspectorState() {
     sessionArtifacts = [];
     browserSnapshots = [];
     selectedSnapshotIndex = -1;
+    browserMirror = { failedRequests: [], sessionId: '' };
     userClosedInspector = false;
 
     renderSwarmHeader();
@@ -4839,6 +4969,59 @@ function renderInspectorSwarmTags() {
     }
 }
 
+/// The verifier's latest verdict, when the swarm has one.
+///
+/// There is no dedicated API field: a verifier is a specialist that speaks on
+/// the shared board, so the newest message from a sender that names itself a
+/// verifier IS the verdict. No verifier, no line - an empty board must not read
+/// as "verified".
+function renderSwarmVerdict() {
+    if (!swarmVerdictBar) return;
+    const verifierMsg = [...swarmBoardMessages].reverse().find(m => /verif/i.test(String(m.sender || '')));
+    const verifierSpec = (sessionSwarmSpecialists || []).find(s => /verif/i.test(String(s.name || s.id || '')));
+    let text = '';
+    if (verifierMsg) text = compactPreviewText(verifierMsg.content || '', 140);
+    else if (verifierSpec) text = compactPreviewText(verifierSpec.specialty || `${verifierSpec.name || 'Verifier'} ready`, 140);
+    if (!text) {
+        swarmVerdictBar.classList.add('hidden');
+        return;
+    }
+    swarmVerdictBar.classList.remove('hidden');
+    swarmVerdictText.textContent = verifierMsg ? `Verifier: ${text}` : text;
+    const lower = text.toLowerCase();
+    const bad = /\b(fail|failed|failing|reject|rejected|blocked|broken)\b/.test(lower);
+    const good = /\b(pass|passed|approve|approved|ok|clean|verified)\b/.test(lower);
+    if (swarmVerdictDot) {
+        swarmVerdictDot.className = `swarm-verdict-dot ${bad ? 'bad' : (good ? 'good' : 'neutral')}`;
+    }
+}
+
+/// One worker's state as a dot and a word: queued, running, done or failed.
+function swarmMemberState(member) {
+    const s = String((member && member.status) || '').toLowerCase();
+    if (s === 'running') return { cls: 'running', label: 'Running' };
+    if (s === 'waiting') return { cls: 'queued', label: 'Waiting' };
+    if (s === 'queued' || s === 'pending') return { cls: 'queued', label: 'Queued' };
+    if (s === 'failed' || s === 'error') return { cls: 'failed', label: 'Failed' };
+    if (s === 'stopped' || s === 'interrupted') return { cls: 'failed', label: 'Stopped' };
+    if (s === 'completed' || s === 'done') return { cls: 'done', label: 'Done' };
+    return { cls: 'idle', label: s ? s.charAt(0).toUpperCase() + s.slice(1) : 'Idle' };
+}
+
+/// Elapsed since a worker was created, for the states that are still moving.
+/// A finished worker's age would keep counting after its work stopped, so the
+/// pill only shows this while running or queued.
+function formatElapsedSince(iso) {
+    if (!iso) return '';
+    const t = new Date(iso).getTime();
+    if (!Number.isFinite(t)) return '';
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 function buildMemberRowHtml(member, isRetired) {
     const isCoord = member.id === 'coordinator';
     const isActive = !isCoord && (member.status === 'running' || member.status === 'waiting');
@@ -4869,6 +5052,8 @@ function buildMemberRowHtml(member, isRetired) {
             ${member.specialist ? `<span class="swarm-inline-tag specialist">(member ${escapeHtml(compactPreviewText(member.specialist, 24))})</span>` : ''}
            </div>`
         : '';
+    const state = swarmMemberState(member);
+    const elapsed = (state.cls === 'running' || state.cls === 'queued') ? formatElapsedSince(member.created_at) : '';
 
     return `
         ${buildSwarmAvatarHtml(member.id)}
@@ -4879,6 +5064,7 @@ function buildMemberRowHtml(member, isRetired) {
                     <span class="swarm-member-role" title="${escapeHtml(member.task || member.role || '')}">${escapeHtml(roleOrTask)}</span>
                 </div>
                 <div class="swarm-member-meta">
+                    <span class="swarm-state-pill ${state.cls}" title="${escapeHtml(state.label)}${elapsed ? ` for ${elapsed}` : ''}"><span class="swarm-state-dot"></span>${escapeHtml(state.label)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}</span>
                     ${metaRight ? `<span title="${escapeHtml(modelLabel)}">${escapeHtml(metaRight)}</span>` : ''}
                     ${isActive ? `<button type="button" class="subagent-stop-btn" data-stop-sub="${escapeHtml(member.id)}">Stop</button>` : ''}
                 </div>
@@ -4887,6 +5073,25 @@ function buildMemberRowHtml(member, isRetired) {
             ${tagsHtml}
         </div>
     `;
+}
+
+function appendSwarmMemberRow(container, member, isRetired) {
+    const row = document.createElement('div');
+    row.className = `swarm-member-row${isRetired ? ' retired' : ''}`;
+    row.innerHTML = buildMemberRowHtml(member, isRetired);
+    const stopBtn = row.querySelector('[data-stop-sub]');
+    if (stopBtn) {
+        stopBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            stopSubagent(member.id);
+        });
+    }
+    row.addEventListener('click', () => {
+        if (swarmBoardSearch) swarmBoardSearch.value = `@${member.id}`;
+        switchSwarmSubtab('board');
+        renderInspectorBoard();
+    });
+    container.appendChild(row);
 }
 
 function renderInspectorSwarm() {
@@ -4922,23 +5127,34 @@ function renderInspectorSwarm() {
     activeWorkers.filter(matchesFilter).forEach(w => activeItems.push(w));
 
     swarmMembersActive.innerHTML = '';
-    activeItems.forEach(member => {
-        const row = document.createElement('div');
-        row.className = 'swarm-member-row';
-        row.innerHTML = buildMemberRowHtml(member, false);
-        const stopBtn = row.querySelector('[data-stop-sub]');
-        if (stopBtn) {
-            stopBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                stopSubagent(member.id);
-            });
-        }
-        row.addEventListener('click', () => {
-            if (swarmBoardSearch) swarmBoardSearch.value = `@${member.id}`;
-            switchSwarmSubtab('board');
-            renderInspectorBoard();
-        });
-        swarmMembersActive.appendChild(row);
+    // The coordinator is the hub, not a worker: it stays above the job groups.
+    const coordItem = activeItems.find(m => m.id === 'coordinator');
+    if (coordItem) appendSwarmMemberRow(swarmMembersActive, coordItem, false);
+
+    // Job groups: a job's specialists under one header, so a board with three
+    // jobs reads as three groups rather than one flat list of handles.
+    const jobById = new Map((sessionSwarmJobs || []).map(j => [String(j.id), j]));
+    const groups = new Map();
+    activeItems.filter(m => m.id !== 'coordinator').forEach(member => {
+        const key = member.job_tag ? String(member.job_tag) : '';
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(member);
+    });
+    groups.forEach((members, jobTag) => {
+        const groupEl = document.createElement('div');
+        groupEl.className = 'swarm-job-group';
+        const job = jobTag ? jobById.get(jobTag) : null;
+        const status = job ? String(job.status || 'open').toLowerCase() : '';
+        const statusClass = status === 'done' ? 'done' : (status === 'in_progress' ? 'in_progress' : 'open');
+        const head = document.createElement('div');
+        head.className = 'swarm-job-head';
+        head.innerHTML = `
+            <span class="swarm-job-title">${escapeHtml(compactPreviewText(job ? (job.title || job.id) : (jobTag || 'Unassigned'), 40))}</span>
+            ${status ? `<span class="swarm-tag-status ${statusClass}">${escapeHtml(status)}</span>` : ''}
+            <span class="swarm-job-count">${members.length}</span>`;
+        groupEl.appendChild(head);
+        members.forEach(member => appendSwarmMemberRow(groupEl, member, false));
+        swarmMembersActive.appendChild(groupEl);
     });
 
     const filteredRetired = retiredWorkers.filter(matchesFilter);
@@ -4950,17 +5166,7 @@ function renderInspectorSwarm() {
     }
 
     swarmMembersRetired.innerHTML = '';
-    filteredRetired.forEach(member => {
-        const row = document.createElement('div');
-        row.className = 'swarm-member-row retired';
-        row.innerHTML = buildMemberRowHtml(member, true);
-        row.addEventListener('click', () => {
-            if (swarmBoardSearch) swarmBoardSearch.value = `@${member.id}`;
-            switchSwarmSubtab('board');
-            renderInspectorBoard();
-        });
-        swarmMembersRetired.appendChild(row);
-    });
+    filteredRetired.forEach(member => appendSwarmMemberRow(swarmMembersRetired, member, true));
 
     if (activeSwarmSubtab === 'graph') renderSwarmGraph();
 }
@@ -5249,9 +5455,34 @@ function addBrowserSnapshot(snap) {
         title: snap.title || snap.url || 'Browser Snapshot',
         screenshot_url: snap.screenshot_url || null,
         console_errors: Array.isArray(snap.console_errors) ? snap.console_errors : [],
+        failed_requests: browserMirror.failedRequests.slice(),
+        session_id: browserMirror.sessionId,
         dom_summary: snap.dom_summary || ''
     });
     selectedSnapshotIndex = browserSnapshots.length - 1;
+    renderBrowserSnapshotViewer();
+}
+
+/// Fold a browser_ui result JSON into the mirror.
+///
+/// The BrowserSnapshot event carries url/title/screenshot/console errors but
+/// not the failed-request list or the parked session id; those exist only in
+/// the tool's own result JSON. Both sources feed the same mirror so the pane
+/// shows one honest picture of what the model saw.
+function ingestBrowserToolSummary(summary) {
+    if (!summary || typeof summary !== 'object') return;
+    if (Array.isArray(summary.failed_requests)) browserMirror.failedRequests = summary.failed_requests.slice();
+    if (typeof summary.session_id === 'string' && summary.session_id) browserMirror.sessionId = summary.session_id;
+    const latest = browserSnapshots[browserSnapshots.length - 1];
+    if (latest) {
+        latest.failed_requests = browserMirror.failedRequests.slice();
+        latest.session_id = browserMirror.sessionId;
+        if (summary.url) latest.url = String(summary.url);
+        if (summary.title) latest.title = String(summary.title);
+        if (summary.screenshot_url) latest.screenshot_url = String(summary.screenshot_url);
+        if (Array.isArray(summary.console_errors)) latest.console_errors = summary.console_errors.map(String);
+        if (summary.dom_summary) latest.dom_summary = String(summary.dom_summary);
+    }
     renderBrowserSnapshotViewer();
 }
 
@@ -5266,12 +5497,13 @@ function renderBrowserSnapshotViewer() {
     if (browserSnapshots.length === 0) {
         if (browserConsoleBadge) browserConsoleBadge.classList.add('hidden');
         if (browserSnapshotGallery) browserSnapshotGallery.classList.add('hidden');
-        browserSnapshotViewer.innerHTML = '<div class="empty-state">Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>';
+        browserSnapshotViewer.innerHTML = '<div class="empty-state">The model has not browsed yet. Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>';
         return;
     }
 
     const snap = browserSnapshots[selectedSnapshotIndex] || browserSnapshots[browserSnapshots.length - 1];
     const errCount = snap.console_errors ? snap.console_errors.length : 0;
+    const failedCount = snap.failed_requests ? snap.failed_requests.length : 0;
 
     if (browserConsoleBadge) {
         browserConsoleBadge.classList.remove('hidden');
@@ -5287,7 +5519,12 @@ function renderBrowserSnapshotViewer() {
     let html = `
         <div class="snapshot-meta-card">
             <div class="snapshot-title">${escapeHtml(snap.title || 'Untitled Page')}</div>
-            <div class="snapshot-url">${escapeHtml(snap.url)}</div>
+            <div class="snapshot-url" title="${escapeHtml(snap.url)}">${escapeHtml(snap.url)}</div>
+            <div class="snapshot-counters">
+                <span class="snapshot-counter${errCount > 0 ? ' bad' : ''}" title="Console errors">⌁ ${errCount} console</span>
+                <span class="snapshot-counter${failedCount > 0 ? ' bad' : ''}" title="Failed network requests">⇅ ${failedCount} failed</span>
+                ${snap.session_id ? `<span class="snapshot-session" title="Reused browser session">session <code>${escapeHtml(snap.session_id)}</code></span>` : ''}
+            </div>
             ${snap.dom_summary ? `<div class="browser-dom-summary">${escapeHtml(snap.dom_summary)}</div>` : ''}
         </div>
     `;
@@ -5413,11 +5650,11 @@ async function inspectArtifact(artifact) {
     showFileInViewer(artifact.title, 'markdown', artifact.preview || '');
 }
 
-async function loadWorkspaceTree() {
+async function loadWorkspaceTree(depth = 3) {
     if (!workspaceTreeList) return;
     workspaceTreeList.innerHTML = '<div class="empty-state">Loading workspace tree...</div>';
     try {
-        let url = '/api/workspace/tree?depth=3';
+        let url = `/api/workspace/tree?depth=${depth}`;
         if (currentSessionId) url += `&session_id=${encodeURIComponent(currentSessionId)}`;
         const res = await fetch(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -5440,6 +5677,29 @@ function renderWorkspaceTreeNodes(entries, container) {
         return;
     }
     entries.forEach(entry => container.appendChild(createWorkspaceTreeNode(entry)));
+    const firstRow = container.querySelector('.ws-tree-row');
+    if (firstRow) firstRow.tabIndex = 0;
+    applyWorkspaceTreeFilter();
+}
+
+/// Short glyph per file kind, so the tree scans by shape rather than by
+/// reading every extension. Plain text glyphs: no icon font, no new dep.
+function workspaceFileGlyph(name) {
+    const ext = String(name || '').split('.').pop().toLowerCase();
+    if (['rs'].includes(ext)) return '⚙';
+    if (['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx'].includes(ext)) return '{}';
+    if (['html', 'htm', 'xml', 'svg'].includes(ext)) return '<>';
+    if (['css', 'scss', 'less'].includes(ext)) return '#';
+    if (['json', 'toml', 'yaml', 'yml', 'lock'].includes(ext)) return '≡';
+    if (['md', 'txt', 'rst', 'log'].includes(ext)) return '¶';
+    if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'ico', 'pdf'].includes(ext)) return '▣';
+    if (['sh', 'ps1', 'bat', 'cmd'].includes(ext)) return '$';
+    return '📄';
+}
+
+function setWorkspaceDirIcon(row, collapsed) {
+    const iconEl = row.querySelector('.ws-tree-icon');
+    if (iconEl) iconEl.textContent = collapsed ? '▸ 📁' : '▾ 📂';
 }
 
 function createWorkspaceTreeNode(entry) {
@@ -5448,12 +5708,17 @@ function createWorkspaceTreeNode(entry) {
 
     const row = document.createElement('div');
     row.className = 'ws-tree-row';
-    const icon = entry.is_dir ? '▸ 📁' : '📄';
+    row.tabIndex = -1;
+    const icon = entry.is_dir ? '▸ 📁' : workspaceFileGlyph(entry.name);
     const sizeText = !entry.is_dir && typeof entry.size_bytes === 'number' ? formatBytes(entry.size_bytes) : '';
     row.innerHTML = `
-        <span>${icon}</span>
+        <span class="ws-tree-icon">${icon}</span>
         <span class="ws-tree-name" title="${escapeHtml(entry.path)}">${escapeHtml(entry.name)}</span>
         ${sizeText ? `<span class="ws-tree-size">${sizeText}</span>` : ''}
+        ${entry.is_dir ? '' : `<span class="ws-tree-actions">
+            <button type="button" class="ws-tree-action" data-ws-action="reveal" title="Open in folder" aria-label="Open ${escapeHtml(entry.name)} in its folder">⌖</button>
+            <button type="button" class="ws-tree-action" data-ws-action="copy" title="Copy path" aria-label="Copy the path of ${escapeHtml(entry.name)}">⧉</button>
+        </span>`}
     `;
 
     node.appendChild(row);
@@ -5467,8 +5732,7 @@ function createWorkspaceTreeNode(entry) {
         node.appendChild(childrenWrap);
         row.addEventListener('click', () => {
             node.classList.toggle('collapsed');
-            const isCollapsed = node.classList.contains('collapsed');
-            row.firstElementChild.textContent = isCollapsed ? '▸ 📁' : '▾ 📂';
+            setWorkspaceDirIcon(row, node.classList.contains('collapsed'));
         });
     } else {
         row.addEventListener('click', () => {
@@ -5476,8 +5740,106 @@ function createWorkspaceTreeNode(entry) {
             row.classList.add('active');
             openWorkspaceFile(entry.path);
         });
+        const revealBtn = row.querySelector('[data-ws-action="reveal"]');
+        if (revealBtn) {
+            revealBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                revealWorkspacePath(entry.path);
+            });
+        }
+        const copyBtn = row.querySelector('[data-ws-action="copy"]');
+        if (copyBtn) {
+            copyBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                copyTextWithFeedback(entry.path, copyBtn, 'Copy path');
+            });
+        }
     }
     return node;
+}
+
+/// Expand a folder and every folder above it, then focus its row.
+function revealWorkspaceDirInTree(dir) {
+    if (!workspaceTreeList) return false;
+    const want = String(dir || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (!want) return false;
+    const nodes = [...workspaceTreeList.querySelectorAll('.ws-tree-node')];
+    for (const node of nodes) {
+        const row = node.querySelector(':scope > .ws-tree-row');
+        const nameEl = row && row.querySelector('.ws-tree-name');
+        if (!nameEl) continue;
+        const nodePath = String(nameEl.title || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        if (nodePath !== want) continue;
+        let n = node;
+        while (n && n !== workspaceTreeList) {
+            if (n.classList && n.classList.contains('ws-tree-node')) {
+                n.classList.remove('collapsed');
+                const r = n.querySelector(':scope > .ws-tree-row');
+                if (r && !r.querySelector('.ws-tree-action')) setWorkspaceDirIcon(r, false);
+            }
+            n = n.parentElement;
+        }
+        node.scrollIntoView({ block: 'nearest' });
+        workspaceTreeList.querySelectorAll('.ws-tree-row.active').forEach(el => el.classList.remove('active'));
+        row.classList.add('active');
+        row.focus();
+        return true;
+    }
+    return false;
+}
+
+/// Reveal a file's containing folder in the workspace tree.
+///
+/// This is IN-APP navigation, never an OS file manager: a web page cannot open
+/// Explorer, and a button that claimed to would be lying. The tree loads to
+/// depth 3 by default; an explicit reveal re-fetches deeper when the folder is
+/// past that edge, then reveals again.
+async function revealWorkspacePath(path) {
+    const normalized = String(path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const dir = normalized.split('/').slice(0, -1).join('/');
+    if (!dir) {
+        showToast('This file sits at the workspace root.', 'info', 3000);
+        return;
+    }
+    if (revealWorkspaceDirInTree(dir)) return;
+    await loadWorkspaceTree(5);
+    if (revealWorkspaceDirInTree(dir)) return;
+    showToast(`Could not find ${dir} in the workspace tree.`, 'info', 4000);
+}
+
+/// The tree's filter: a folder stays when its name or any visible descendant
+/// matches. Hidden rows keep their DOM so expanding and filtering compose.
+function applyWorkspaceTreeFilter() {
+    if (!workspaceTreeList) return;
+    const filter = workspaceTreeFilter ? workspaceTreeFilter.value.trim().toLowerCase() : '';
+    const nodes = [...workspaceTreeList.querySelectorAll('.ws-tree-node')];
+    for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        const nameEl = node.querySelector(':scope > .ws-tree-row .ws-tree-name');
+        const name = (nameEl ? nameEl.textContent : '').toLowerCase();
+        const isDir = !!node.querySelector(':scope > .ws-tree-children');
+        let visible;
+        if (!filter) visible = true;
+        else if (isDir) {
+            visible = name.includes(filter)
+                || !!node.querySelector(':scope > .ws-tree-children > .ws-tree-node:not(.ws-filtered-out)');
+        } else {
+            visible = name.includes(filter);
+        }
+        node.classList.toggle('ws-filtered-out', !visible);
+    }
+    let hint = workspaceTreeList.querySelector('.ws-filter-empty');
+    const anyVisible = !!workspaceTreeList.querySelector(':scope > .ws-tree-node:not(.ws-filtered-out)');
+    if (filter && !anyVisible) {
+        if (!hint) {
+            hint = document.createElement('div');
+            hint.className = 'empty-state ws-filter-empty';
+            workspaceTreeList.appendChild(hint);
+        }
+        hint.textContent = `No file matches “${filter}”.`;
+    } else if (hint) {
+        hint.remove();
+    }
 }
 
 /// The pane resolves paths against the active PROJECT's folder, but a path the
@@ -6794,23 +7156,41 @@ let parentBrowsePath = null;
 let browseHistory = [];
 let lastBrowseData = null;
 let fileBrowserConfirmCallback = null;
+// Where focus came from, so Escape / Cancel / the backdrop all hand it back.
+let fileBrowserReturnFocus = null;
+
+/// One path shape for the modal: trim, collapse the trailing separator, but
+/// keep a drive root ("C:\\") and a POSIX root ("/") intact - dropping those
+/// turns "C:\\" into "C:" which the server reads as the process's cwd on C:.
+function normalizeBrowsePath(path) {
+    const s = String(path || '').trim();
+    if (!s) return '';
+    if (/^[a-zA-Z]:[\\/]$/.test(s) || s === '/') return s;
+    return s.replace(/[\\/]+$/, '');
+}
 
 async function openFileBrowser(initialPath, options = {}) {
     if (!fileBrowserModal) return;
     closeAllPopovers();
+    fileBrowserReturnFocus = document.activeElement;
     const titleEl = document.getElementById('file-browser-title');
     if (titleEl) titleEl.textContent = options.title || 'Select Project Directory';
     fileBrowserConfirmCallback = typeof options.onSelect === 'function' ? options.onSelect : null;
     browseHistory = [];
     selectedBrowsePath = '';
     if (browserSelectedLabel) browserSelectedLabel.textContent = '--';
+    if (browserSearchInput) browserSearchInput.value = '';
     fileBrowserModal.classList.remove('hidden');
-    await fetchDirectory(initialPath || '', { strict: false, pushHistory: false });
+    await fetchDirectory(normalizeBrowsePath(initialPath), { strict: false, pushHistory: false });
 }
 
 function closeFileBrowser() {
     if (fileBrowserModal) fileBrowserModal.classList.add('hidden');
     fileBrowserConfirmCallback = null;
+    if (fileBrowserReturnFocus && fileBrowserReturnFocus.isConnected) {
+        fileBrowserReturnFocus.focus();
+    }
+    fileBrowserReturnFocus = null;
 }
 
 function renderBrowserSidebarShortcuts(data) {
@@ -6858,14 +7238,18 @@ function renderBrowserEntries(data) {
 
     const dirsOnly = browserDirsOnlyToggle ? browserDirsOnlyToggle.checked : true;
     const rawEntries = data.entries || [];
-    const entries = dirsOnly ? rawEntries.filter(e => e.is_dir) : rawEntries;
+    const needle = browserSearchInput ? browserSearchInput.value.trim().toLowerCase() : '';
+    let entries = dirsOnly ? rawEntries.filter(e => e.is_dir) : rawEntries;
+    if (needle) entries = entries.filter(e => String(e.name || '').toLowerCase().includes(needle));
 
     if (entries.length === 0) {
         const emptyEl = document.createElement('div');
         emptyEl.style.cssText = 'padding: 24px; text-align: center; color: var(--text-dim); font-size: 0.85rem;';
-        emptyEl.textContent = dirsOnly
-            ? '(No subfolders in this directory — click "Select Folder" to choose this folder or "+ New Folder")'
-            : '(Empty folder)';
+        emptyEl.textContent = needle
+            ? `(Nothing here matches "${needle}")`
+            : (dirsOnly
+                ? '(No subfolders in this directory — click "Select Folder" to choose this folder or "+ New Folder")'
+                : '(Empty folder)');
         browserEntriesList.appendChild(emptyEl);
         return;
     }
@@ -6875,12 +7259,15 @@ function renderBrowserEntries(data) {
         const isSelected = entry.is_dir && entry.path === selectedBrowsePath;
         row.className = `browser-entry-row ${isSelected ? 'selected' : ''} ${entry.is_dir ? '' : 'disabled-file'}`;
         row.dataset.path = entry.path;
-        const icon = entry.is_dir ? '📁' : '📄';
+        row.dataset.isDir = entry.is_dir ? '1' : '0';
+        row.tabIndex = -1;
+        row.setAttribute('role', 'button');
+        const icon = entry.is_dir ? '📁' : workspaceFileGlyph(entry.name);
         const sizeStr = entry.is_dir ? '--' : formatBytes(entry.size_bytes || 0);
         const dateStr = entry.modified ? formatTimeAgo(entry.modified) : '--';
 
         row.innerHTML = `
-            <span class="col-name"><span>${icon}</span><span class="entry-title">${escapeHtml(entry.name)}</span>${entry.is_dir ? '<button type="button" class="browser-entry-open-btn" title="Open folder">Open</button>' : ''}</span>
+            <span class="col-name"><span>${icon}</span><span class="entry-title">${escapeHtml(entry.name)}</span>${entry.is_dir ? '<button type="button" class="browser-entry-open-btn" title="Open in folder">Open</button>' : ''}</span>
             <span class="col-type">${entry.is_dir ? 'Folder' : 'File'}</span>
             <span class="col-size">${sizeStr}</span>
             <span class="col-date">${dateStr}</span>
@@ -6912,10 +7299,15 @@ function renderBrowserEntries(data) {
         // Right-click for a context menu (open, use, rename, delete, copy path).
         row.addEventListener('contextmenu', (ev) => showBrowserContextMenu(ev, entry));
     });
+
+    // Roving tabindex: the list is one tab stop, arrows move inside it.
+    const firstRow = browserEntriesList.querySelector('.browser-entry-row');
+    if (firstRow) firstRow.tabIndex = 0;
 }
 
 async function fetchDirectory(path, opts = {}) {
     if (!browserEntriesList) return;
+    path = normalizeBrowsePath(path);
     const prevPath = currentBrowsePath;
     browserEntriesList.innerHTML = '<div class="loading-state">Loading directory...</div>';
 
@@ -6929,7 +7321,14 @@ async function fetchDirectory(path, opts = {}) {
         if (!res.ok) {
             const err = await res.json().catch(() => ({}));
             const msg = err.error || `Failed to read directory (HTTP ${res.status})`;
-            browserEntriesList.innerHTML = `<div class="error-state">${escapeHtml(msg)}</div>`;
+            // Say WHICH directory could not be read and offer the retry: a bare
+            // message under a path bar that shows the last good path is a lie
+            // by omission.
+            browserEntriesList.innerHTML = `
+                <div class="error-state">Could not read <code>${escapeHtml(path || 'the workspace root')}</code>: ${escapeHtml(msg)}</div>
+                <div class="browser-error-actions"><button type="button" class="btn-secondary" id="btn-browser-retry">Retry</button></div>`;
+            const retryBtn = document.getElementById('btn-browser-retry');
+            if (retryBtn) retryBtn.addEventListener('click', () => fetchDirectory(path, { strict: opts.strict, pushHistory: false }));
             if (!lastBrowseData) {
                 const fbRes = await fetch('/api/filesystem/browse').catch(() => null);
                 if (fbRes && fbRes.ok) {
@@ -8500,7 +8899,11 @@ function handleGlobalKeydown(e) {
     }
 
     if (e.key === 'Escape') {
+        // Escape closes every popover; the context breakdown is the one that
+        // was opened from a button, so it hands focus back to that button.
+        const ctxWasOpen = ctxBreakdownPopover && !ctxBreakdownPopover.classList.contains('hidden');
         closeAllPopovers();
+        if (ctxWasOpen && btnCtxRing) btnCtxRing.focus();
         if (commandPaletteModal && !commandPaletteModal.classList.contains('hidden')) closeCommandPalette();
         if (projectModal && !projectModal.classList.contains('hidden')) closeNewProjectModal();
         if (configModal && !configModal.classList.contains('hidden')) configModal.classList.add('hidden');
@@ -9079,6 +9482,7 @@ function replayHistoryEvents(events) {
     turnStats = [];
     sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
     lastUsageSample = null;
+    lastCostUsd = null;
     events.forEach(ev => handleHarnessEvent(ev, true));
     scrollToBottom(true);
 }
@@ -9396,18 +9800,30 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
         }
 
-        case 'ToolCallStarted':
+        case 'ToolCallStarted': {
             const _tcCard = appendToolCall(data.call_id, data.tool, data.args || {});
             if (_tcCard) {
-                const _agTool = ensureActivityGroup(isReplay);
-                const _stepsTool = _agTool.querySelector('.ag-activity-steps');
-                if (_stepsTool && _tcCard.parentNode !== _stepsTool) _stepsTool.appendChild(_tcCard);
-                refreshActivityGroupSummary(_agTool);
+                // De-dup: a replayed (or repeated) call id already has its card
+                // inside a group. Re-parenting it minted a SECOND group and left
+                // the first one's label stale, which is the duplicate-activity
+                // bug the reconnect path showed. The card stays where it lives.
+                const _ownedGroup = _tcCard.closest('.ag-activity-group');
+                if (_ownedGroup) {
+                    refreshActivityGroupSummary(_ownedGroup);
+                } else {
+                    const _agTool = ensureActivityGroup(isReplay);
+                    const _stepsTool = _agTool.querySelector('.ag-activity-steps');
+                    if (_stepsTool && _tcCard.parentNode !== _stepsTool) _stepsTool.appendChild(_tcCard);
+                    refreshActivityGroupSummary(_agTool);
+                }
             }
             // Name the call that is now running: "Writing src/foo.rs…" is what the
             // operator asked for, and ToolCallWriting only ever knew the tool name.
+            // This row is the ONE owner of the live verb; the activity summary
+            // below it carries counts and state only.
             if (!isReplay) showProgressIndicator(formatToolFocusVerb(data.tool, data.args || {}));
             break;
+        }
 
         case 'ToolCallFinished':
             updateToolCallResult(data.call_id, data.tool, data.success, data.output, data.duration_ms, data.truncated, isReplay);
@@ -9650,6 +10066,18 @@ function ensureActivityGroup(isReplay = false) {
     if (activeActivityGroup && activeActivityGroup.isConnected) {
         return activeActivityGroup;
     }
+    if (isReplay && streamContainer) {
+        // A reconnect replays the stored history into the DOM that is already
+        // on screen. Appending a fresh group per replayed call stacked
+        // duplicates under the transcript, so a replay reuses the group its
+        // turn already has. It is deliberately NOT adopted as the live group:
+        // replay must not steer what the next live event appends to.
+        const turnKey = String(activeTurnId ?? '');
+        const groups = streamContainer.querySelectorAll('.ag-activity-group');
+        for (let i = groups.length - 1; i >= 0; i--) {
+            if (groups[i].dataset.turnId === turnKey) return groups[i];
+        }
+    }
     const group = document.createElement('details');
     group.className = isReplay ? 'ag-activity-group' : 'ag-activity-group is-running';
     group.dataset.turnId = String(activeTurnId ?? '');
@@ -9690,7 +10118,7 @@ function refreshActivityGroupSummary(group) {
     let otherCount = 0;
     let errCount = 0;
     let totalMs = 0;
-    let latestRunningLabel = '';
+    let runningCount = 0;
 
     cards.forEach(card => {
         const callId = card.id.replace(/^tool-/, '');
@@ -9698,9 +10126,7 @@ function refreshActivityGroupSummary(group) {
         const toolName = rec ? rec.tool : (card.querySelector('.tool-kind-badge')?.textContent || '');
         if (rec && typeof rec.durationMs === 'number') totalMs += rec.durationMs;
         if (card.dataset.success === 'false' || (rec && rec.success === false)) errCount += 1;
-        if (!rec || rec.success === null) {
-            latestRunningLabel = formatToolFocusVerb(toolName, rec ? rec.args : {});
-        }
+        if (!rec || rec.success === null) runningCount += 1;
         if (toolName === 'read_file' || toolName === 'list_dir') readCount += 1;
         else if (toolName === 'grep_search' || toolName === 'web_search' || toolName === 'web_fetch') searchCount += 1;
         else if (toolName === 'edit_file' || toolName === 'write_file') editCount += 1;
@@ -9718,20 +10144,20 @@ function refreshActivityGroupSummary(group) {
 
     const labelEl = group.querySelector('.ag-activity-label');
     if (labelEl) {
-        if (isRunning && latestRunningLabel) {
-            labelEl.textContent = latestRunningLabel;
-        } else if (isRunning && cards.length === 0) {
-            labelEl.textContent = 'Thinking…';
+        if (isRunning) {
+            // The turn-progress row above owns the live verb; this summary is
+            // counts and state only, so the same tool never names itself twice.
+            const running = runningCount > 0 ? ` · ${runningCount} running` : '';
+            labelEl.textContent = cards.length > 0
+                ? `${cards.length} step${cards.length === 1 ? '' : 's'}${running}`
+                : 'Thinking…';
         } else if (group.open && cards.length > 0) {
             const firstTool = cards[0].querySelector('.tool-kind-badge')?.textContent || 'action';
             labelEl.textContent = cards.length === 1 ? `Used 1 ${firstTool}` : `Used ${cards.length} actions`;
         } else if (cards.length > 0) {
-            const lastCard = cards[cards.length - 1];
-            const callId = lastCard.id.replace(/^tool-/, '');
-            const rec = toolCallsMap.get(callId);
-            const toolName = rec ? rec.tool : (lastCard.querySelector('.tool-kind-badge')?.textContent || '');
-            const verb = formatToolFocusVerb(toolName, rec ? rec.args : {});
-            labelEl.textContent = cards.length === 1 ? verb : `${verb} (+${cards.length - 1} more)`;
+            // A sealed group never repeats the last tool's verb: that label
+            // outlived the call and read as a second, stale activity bar.
+            labelEl.textContent = cards.length === 1 ? 'Used 1 action' : `Used ${cards.length} actions`;
         } else if (reasonings > 0) {
             labelEl.textContent = 'Thought';
         } else {
@@ -10447,6 +10873,9 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
         }
     } else if (tool === 'browser_ui') {
         parsedMeta.browser = parseBrowserUiOutput(output);
+        // The snapshot event has no failed-request list or session id; the
+        // tool's result JSON does, so the mirror reads both.
+        if (parsedMeta.browser) ingestBrowserToolSummary(parsedMeta.browser);
     }
     if (!existingRecord.copyPayload) existingRecord.copyPayload = output || '';
     toolCallsMap.set(callId, existingRecord);
@@ -15615,6 +16044,16 @@ function formatTokenCount(num) {
     return num.toLocaleString();
 }
 
+/// A span of milliseconds as the shortest honest string ("42s", "3m 12s").
+function formatWallTime(ms) {
+    if (!(ms > 0)) return '--';
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 /// One place that writes the context readouts (token pill, analytics panel).
 ///
 /// `max` is the COMPACTION BUDGET the engine uses, not necessarily a property of
@@ -15625,11 +16064,23 @@ function formatTokenCount(num) {
 /// functions wrote those strings, so fixing one left the others lying.
 ///
 /// The bar still needs a number; the WORDS now say which number it is.
+// The ring's last numbers, so a viewport change re-renders its label without
+// waiting for the next token sample. The count replaces the bare percent only
+// when the toolbar is wide enough to hold it (the <=64em layout keeps the ring
+// compact); the percent stays in the title and aria-label either way.
+let lastCtxBudget = { current: 0, max: 0 };
+const ctxCountQuery = window.matchMedia('(min-width: 64.0625em)');
+
+function shortTokenCount(num) {
+    return formatTokenCount(num).replace(/\.0k$/, 'k').replace(/\.0m$/, 'm');
+}
+
 function renderContextBudget(current, max) {
     const modelId = (currentConfig && currentConfig.model) || '';
     const known = knownModelContextWindow(modelId);
     const cur = current || 0;
     const pct = max > 0 ? Math.min(100, Math.round((cur / max) * 1000) / 10) : 0;
+    lastCtxBudget = { current: cur, max: max || 0 };
     const shown = known ? formatTokenCount(max) : `~${formatTokenCount(max)}`;
     const shownPlain = known ? formatTokenCount(max) : `${formatTokenCount(max)} (estimated - not reported by the provider)`;
 
@@ -15658,14 +16109,21 @@ function renderContextBudget(current, max) {
         ctxRingFill.style.strokeDashoffset = `${CIRC * (1 - clamped / 100)}`;
         ctxRingFill.classList.toggle('warn', pct >= 65 && pct < 85);
         ctxRingFill.classList.toggle('crit', pct >= 85);
-        // The percentage only, in the middle. The absolute numbers are one click
-        // away, because "1,847 / 262,144" is more than a glance wants.
-        ctxRingLabel.textContent = `${Math.round(pct)}%`;
+        // Narrow (the <=64em layout): the percentage only, in the middle of the
+        // circle. Wide: the shortened count reads "12k/128k" beside the ring,
+        // because a fraction says what a percent cannot - how much room is left.
+        ctxRingLabel.textContent = ctxCountQuery.matches
+            ? `${shortTokenCount(cur)}/${shortTokenCount(max)}`
+            : `${Math.round(pct)}%`;
         if (btnCtxRing) {
             btnCtxRing.title = `Context ${Math.round(pct)}% full (${cur.toLocaleString()} of ${shown}) — click for the breakdown`;
-            btnCtxRing.setAttribute('aria-label', `Context usage ${Math.round(pct)} percent — click for the breakdown`);
+            btnCtxRing.setAttribute('aria-label', `Context usage ${Math.round(pct)} percent, ${cur.toLocaleString()} of ${shown} tokens — click for the breakdown`);
         }
     }
+}
+
+if (typeof ctxCountQuery.addEventListener === 'function') {
+    ctxCountQuery.addEventListener('change', () => renderContextBudget(lastCtxBudget.current, lastCtxBudget.max));
 }
 
 // The ring's click: fetch the composition from the server and draw the rows.
@@ -15688,12 +16146,21 @@ async function openCtxBreakdown() {
         closeAllPopovers();
         if (wasHidden) {
             const rect = btnCtxRing.getBoundingClientRect();
-            // Open to the LEFT of the ring, not below it: the ring sits in the
-            // composer's bottom-right corner, so "below" runs off the viewport.
-            ctxBreakdownPopover.style.left = `${Math.max(8, rect.left - 320)}px`;
-            ctxBreakdownPopover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+            // Above the ring, right-aligned to it, and clamped into the
+            // viewport: the ring sits in the composer's bottom-right corner,
+            // so "below" runs off the bottom and an unclamped left edge can
+            // run off either side on a narrow window.
+            const width = ctxBreakdownPopover.offsetWidth || 320;
+            const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+            ctxBreakdownPopover.style.left = `${left}px`;
+            ctxBreakdownPopover.style.bottom = `${Math.min(window.innerHeight - 8, window.innerHeight - rect.top + 8)}px`;
             ctxBreakdownPopover.classList.remove('hidden');
             btnCtxRing.setAttribute('aria-expanded', 'true');
+            // Keyboard users land inside the popover, and its close paths put
+            // them back on the ring.
+            if (ctxBreakdownPopover.querySelector('#btn-close-ctx-breakdown')) {
+                ctxBreakdownPopover.querySelector('#btn-close-ctx-breakdown').focus();
+            }
         }
     }
     if (!ctxBreakRows) return;
@@ -15825,6 +16292,17 @@ function recordTurnStats(data, isReplay = false) {
     if (statCacheRate) statCacheRate.textContent = `${pct.toFixed(1)}% of prompt`;
     if (statTokensOut) statTokensOut.textContent = sessionTotals.completion.toLocaleString();
     if (statModelCalls) statModelCalls.textContent = String(sessionTotals.modelCalls);
+    // The compact summary's derived figures. Cost and wall time are "--" until
+    // the data that measures them exists - a 0 would be a lie with a number's
+    // confidence.
+    if (statTurns) statTurns.textContent = String(streamContainer ? streamContainer.querySelectorAll('.user-msg-bubble').length : 0);
+    if (statTools) statTools.textContent = String(toolCallsMap.size);
+    if (statCost) statCost.textContent = lastCostUsd === null ? '--' : `$${lastCostUsd.toFixed(4)}`;
+    // A replay arrives in milliseconds, so only live samples can measure wall
+    // time; a replayed conversation honestly shows "--".
+    const liveSamples = turnStats.filter(t => !t.replay);
+    const wallMs = liveSamples.length >= 2 ? liveSamples[liveSamples.length - 1].at - liveSamples[0].at : null;
+    if (statWall) statWall.textContent = wallMs === null ? '--' : formatWallTime(wallMs);
 
     // The averages, over the samples that had a predecessor to measure against.
     const pf = turnStats.map(t => t.prefill).filter(v => typeof v === 'number' && v > 0);
@@ -15853,14 +16331,19 @@ function recordTurnStats(data, isReplay = false) {
         return;
     }
     statsTurns.innerHTML = '';
+    // The bar is relative, not absolute: a turn's decode speed against the
+    // fastest turn on screen, so the shape of the session reads at a glance.
+    const maxDecode = turnStats.reduce((m, t) => (typeof t.decode === 'number' && t.decode > m ? t.decode : m), 0);
     [...turnStats].reverse().slice(0, 12).forEach((t, i) => {
         const idx = turnStats.length - i;
         const row = document.createElement('div');
         row.className = 'stats-turn-row';
         const pfTxt = t.prefill !== null ? `${t.prefill.toLocaleString()}` : '—';
         const dcTxt = t.decode !== null ? `${t.decode.toLocaleString()}` : '—';
+        const barPct = t.decode && maxDecode > 0 ? Math.max(4, Math.round((t.decode / maxDecode) * 100)) : 0;
         row.innerHTML = `
             <span class="stats-turn-idx">#${idx}</span>
+            <span class="stats-turn-bar${barPct ? '' : ' empty'}" title="${barPct ? 'decode speed relative to the fastest turn' : 'no speed measured for this turn'}"><span style="width:${barPct}%"></span></span>
             <span class="stats-turn-speeds">
                 <span class="speed-prefill"><b>${pfTxt}</b> prefill</span>
                 <span class="speed-decode"><b>${dcTxt}</b> decode</span>
@@ -15882,6 +16365,10 @@ function updateTokenUsageDisplay(data) {
     const pct = max > 0 ? Math.min(100, Math.round((current / max) * 1000) / 10) : 0;
     const cost = data.estimated_cost_usd || 0.0;
     const cacheHit = data.cache_hit_rate_pct || 0.0;
+    if (typeof data.estimated_cost_usd === 'number') {
+        lastCostUsd = data.estimated_cost_usd;
+        if (statCost) statCost.textContent = `$${lastCostUsd.toFixed(4)}`;
+    }
 
     renderContextBudget(current, max);
     if (analyticsPromptTokens) analyticsPromptTokens.textContent = (data.prompt_tokens || 0).toLocaleString();

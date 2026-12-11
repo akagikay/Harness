@@ -3304,12 +3304,23 @@ impl WorkspaceApp {
                 tool,
                 args,
             } => {
-                let idx = self.ensure_activity_group(is_replay);
                 // The call is complete enough to run: the writing line is done.
                 self.writing_tool = None;
                 let arg_summary = summarize_tool_args(&tool, &args);
-                if let TranscriptItem::ActivityGroup { tools, .. } = &mut self.items[idx] {
-                    if !tools.iter().any(|t| t.call_id == call_id) {
+                // De-dup across ALL groups, not just the active one: a repeated
+                // call event across a message boundary used to add a second tool
+                // row under a new group. One call id, one row - a replay never
+                // mints another.
+                let already_drawn = self.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::ActivityGroup { tools, .. }
+                            if tools.iter().any(|t| t.call_id == call_id)
+                    )
+                });
+                if !already_drawn {
+                    let idx = self.ensure_activity_group(is_replay);
+                    if let TranscriptItem::ActivityGroup { tools, .. } = &mut self.items[idx] {
                         tools.push(ActivityTool {
                             call_id,
                             tool,

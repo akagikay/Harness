@@ -430,6 +430,15 @@
                                 </div>
                             </div>
 
+                            <!-- THE VERDICT LINE: the verifier's latest word,
+                                 when the swarm has one. It stays hidden rather
+                                 than claiming "no issues" on a run nobody
+                                 verified. -->
+                            <div class="swarm-verdict-bar hidden" id="swarm-verdict-bar">
+                                <span class="swarm-verdict-dot" id="swarm-verdict-dot"></span>
+                                <span class="swarm-verdict-text" id="swarm-verdict-text"></span>
+                            </div>
+
                             <div class="swarm-subtabs" role="tablist">
                                 <button type="button" class="swarm-subtab active" data-swarm-subtab="board" role="tab">
                                     <span>Board</span>
@@ -555,13 +564,19 @@
                                 </div>
                             </div>
 
+                            <!-- THE MODEL'S BROWSER MIRROR: what the agent is
+                                 looking at right now, not a second tester.
+                                 `#browser-snapshot-viewer` keeps its id and
+                                 renders the mirror from every BrowserSnapshot
+                                 event; the counts and session come from the
+                                 browser_ui result JSON when it reports them. -->
                             <div class="inspector-section browser-snapshot-section">
                                 <div class="inspector-section-head">
-                                    <span>Latest Snapshot</span>
+                                    <span>Model Browser</span>
                                     <span class="console-badge ok hidden" id="browser-console-badge">0 errors</span>
                                 </div>
                                 <div id="browser-snapshot-viewer" class="browser-snapshot-viewer">
-                                    <div class="empty-state">Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>
+                                    <div class="empty-state">The model has not browsed yet. Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>
                                 </div>
                                 <div id="browser-snapshot-gallery" class="browser-snapshot-gallery hidden"></div>
                             </div>
@@ -587,7 +602,10 @@
                                         <button type="button" class="btn-mini-ghost" id="btn-workspace-refresh" title="Refresh Workspace Tree">↻</button>
                                     </div>
                                 </div>
-                                <div class="workspace-tree-list" id="workspace-tree-list">
+                                <div class="workspace-tree-filter-wrap">
+                                    <input type="text" id="workspace-tree-filter" class="workspace-tree-filter" placeholder="Filter files…" autocomplete="off" aria-label="Filter workspace files">
+                                </div>
+                                <div class="workspace-tree-list" id="workspace-tree-list" role="tree" aria-label="Workspace files">
                                     <div class="empty-state">Loading workspace tree...</div>
                                 </div>
                             </div>
@@ -672,6 +690,26 @@
                                     <span class="stats-label">Model calls</span>
                                     <strong class="stats-value" id="stat-model-calls">0</strong>
                                     <span class="stats-sub" id="stat-model-calls-sub">round-trips</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Turns</span>
+                                    <strong class="stats-value" id="stat-turns">0</strong>
+                                    <span class="stats-sub">on screen</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Tools</span>
+                                    <strong class="stats-value" id="stat-tools">0</strong>
+                                    <span class="stats-sub">calls this session</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Cost</span>
+                                    <strong class="stats-value" id="stat-cost">&mdash;</strong>
+                                    <span class="stats-sub">estimated USD</span>
+                                </div>
+                                <div class="stats-cell">
+                                    <span class="stats-label">Wall time</span>
+                                    <strong class="stats-value" id="stat-wall">&mdash;</strong>
+                                    <span class="stats-sub">first to last sample</span>
                                 </div>
                             </div>
 
@@ -2375,6 +2413,7 @@
                     <input type="text" id="browser-path-input" class="browser-path-field" placeholder="Directory path...">
                 </div>
                 <div class="browser-nav-right">
+                    <input type="text" id="browser-search-input" class="browser-search-field" placeholder="Filter…" autocomplete="off" aria-label="Filter this folder">
                     <label class="browser-dirs-toggle" title="Show only folders when picking a workspace">
                         <input type="checkbox" id="browser-dirs-only-toggle" checked>
                         <span>Folders only</span>

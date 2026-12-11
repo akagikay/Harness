@@ -2312,4 +2312,48 @@ mod tests {
              that landed; re-run `node target/K4-census.mjs` and paste its table here"
         );
     }
+
+    /// Every new inspector surface is an id in the HTML AND a binding in
+    /// app.js. One without the other is a pane that renders nowhere (or a
+    /// listener on nothing), and both files are edited by different waves -
+    /// so the pair is pinned here rather than trusted.
+    #[test]
+    fn the_mirror_tree_and_stats_ids_are_declared_and_bound() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        for id in [
+            "browser-snapshot-viewer",
+            "browser-snapshot-gallery",
+            "workspace-tree-filter",
+            "browser-search-input",
+            "stat-turns",
+            "stat-tools",
+            "stat-cost",
+            "stat-wall",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "index.html is missing #{id}");
+            assert!(
+                js.contains(&format!("getElementById('{id}')")),
+                "app.js never binds #{id} - the element is dead"
+            );
+        }
+    }
+
+    /// The live tool verb has exactly ONE painter: the progress row. The
+    /// activity-group summary used to call the same formatter, so a running
+    /// tool drew two identical bars side by side ("the 2 browsing bars bug").
+    /// This pins the call sites so the duplication cannot return silently.
+    #[test]
+    fn the_live_tool_verb_has_one_painter() {
+        let js = include_str!("web/static/app.js");
+        let calls = js.matches("formatToolFocusVerb(").count();
+        assert_eq!(
+            calls, 2,
+            "expected the definition plus the progress row only, found {calls} call sites"
+        );
+        assert!(
+            !js.contains("latestRunningLabel"),
+            "the activity summary must show counts/state, not the live verb"
+        );
+    }
 }
