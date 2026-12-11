@@ -1674,6 +1674,18 @@ a.md-url-link:hover {
     flex-shrink: 0;
 }
 
+/* Swarm calls are cards now, not silence: the glyph and badge take the swarm
+   accent so a delegating call reads apart from a file edit at a glance. */
+.tool-card-swarm .tool-card-icon {
+    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
+    color: var(--accent-purple-300);
+}
+.tool-card-swarm .tool-kind-badge {
+    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
+    color: var(--accent-purple-300);
+    border-color: color-mix(in srgb, var(--accent-purple) 28%, transparent);
+}
+
 .tool-arg-summary {
     font-family: var(--font-mono);
     font-size: var(--text-lg);
@@ -6509,6 +6521,7 @@ select.form-input {
 .msg-progress {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-4);
     align-self: flex-start;
     padding: 7px 13px;
@@ -6525,6 +6538,21 @@ select.form-input {
 .msg-progress-label b {
     color: var(--text-secondary);
     font-weight: 600;
+}
+/* The swarm half of the row: who is working and for how long. Kept apart from
+   the label so the live verb still reads first. */
+.msg-progress-meta {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+    padding-left: var(--space-3);
+    border-left: 1px solid var(--border-subtle);
+}
+.msg-progress-elapsed {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
 }
 
 /* Per-Message Action Bar (User & Assistant) */

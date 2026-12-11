@@ -93,6 +93,10 @@ let draftOrchState = {
 let allSkills = [];
 
 const toolCallsMap = new Map();
+// Swarm tool calls that are in flight right now, keyed by call id. The progress
+// row reads this to tell "the swarm is working" from "we are blocked waiting on
+// it", which is the difference the activity audit asked to see.
+const swarmToolCalls = new Map();
 const sessionSubagents = new Map();
 let swarmBoardMessages = [];
 let swarmBoardSeqSet = new Set();
@@ -4841,6 +4845,9 @@ function resetInspectorState() {
     // The wave reports belong to the session being left: keeping them would
     // show the next session's panel a wave it never ran.
     clearRsiReportState();
+    // Same for the progress row: it describes the turn of the session being
+    // left, and its ticker must not survive the switch.
+    clearProgressIndicator();
     toolCallsMap.clear();
     sessionSubagents.clear();
     swarmBoardMessages = [];
@@ -8434,6 +8441,8 @@ function getCommandSvgIcon(key, size = 14) {
         swarm: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
         invoke_subagent: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
         swarm_execute: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+        swarm_wait: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+        swarm_status: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
         swarm_board: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/>',
         plan: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
         compact: '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
@@ -9109,32 +9118,215 @@ function renderUserMessageOnce(content) {
 
 /// The single progress row between a user message and the model's output.
 ///
-/// It carries the prefill state ("Prefilling your request") and the tool-writing
-/// state ("Writing edit_file"), which are the two windows where the UI had
-/// nothing to say while the model was plainly busy. Exactly one row exists; the
-/// next state overwrites it, and every end-of-turn path clears it.
-function showProgressIndicator(label) {
-    clearProgressIndicator();
-    if (!streamContainer) return;
-    const row = document.createElement('div');
-    row.className = 'msg-progress';
-    row.id = 'turn-progress';
-    // The label is caller-owned markup (the tool name is escaped by the caller),
-    // so this inserts it as-is rather than escaping again.
+/// It is one explicit state - a rung of `progressRowLabel`'s ladder - not a
+/// label slot: painters set `kind`, and the row derives the label, the swarm
+/// meta and the elapsed clock from it. Exactly one row exists, and a new state
+/// updates it IN PLACE. The old version recreated the element on every event,
+/// which reset the clock and made a two-minute `swarm_board wait` look frozen
+/// at the first second. Every end-of-turn path still clears it.
+const progressState = {
+    kind: '',
+    tool: '',
+    args: null,
+    attempt: 0,
+    maxAttempts: 0,
+    startedAt: 0,
+    ticker: null,
+};
+
+/// The ladder in one place - the states the activity audit asked for by name.
+/// Swarm outranks the streaming answer (the model can talk while workers run),
+/// a wait outranks orchestration (waiting is what the orchestration is doing),
+/// and compaction/retry are rungs the event source fills in later: nothing sets
+/// them today, so nothing pretends they happened.
+function progressRowLabel() {
+    switch (progressState.kind) {
+        case 'prefill': return 'Prefilling your request';
+        case 'thinking': return 'Thinking…';
+        case 'writing': return `Writing <b>${escapeHtml(progressState.tool)}</b>`;
+        case 'running': return formatToolFocusVerb(progressState.tool, progressState.args || {});
+        case 'orchestrating': return 'Orchestrating swarm';
+        case 'waiting-swarm': return 'Waiting for swarm workers';
+        case 'approval': return 'Waiting for your approval';
+        case 'compacting': return 'Compacting context…';
+        case 'retrying': return `Retrying (attempt ${progressState.attempt}/${progressState.maxAttempts})…`;
+        default: return 'Working…';
+    }
+}
+
+/// m:ss for the progress row. Minutes are the unit that matters here: the
+/// waits this row exists for are 45-120 s each and can repeat for an hour.
+function formatProgressElapsed(ms) {
+    const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+    if (total < 60) return `${total}s`;
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+    return `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`;
+}
+
+function renderProgressRow() {
+    if (!streamContainer || !progressState.kind) return;
+    let row = document.getElementById('turn-progress');
+    if (!row) {
+        row = document.createElement('div');
+        row.className = 'msg-progress';
+        row.id = 'turn-progress';
+        streamContainer.appendChild(row);
+    }
+    const isSwarm = progressState.kind === 'orchestrating' || progressState.kind === 'waiting-swarm';
+    const counts = swarmWorkerCounts();
+    const workerMeta = isSwarm && counts.workers > 0
+        ? `<span class="msg-progress-meta">${counts.workers} worker${counts.workers === 1 ? '' : 's'} · ${counts.running} running</span>`
+        : '';
+    row.dataset.swarm = isSwarm ? '1' : '0';
     row.innerHTML = `
         <span class="pulse-dot"></span>
         <span class="pulse-dot"></span>
         <span class="pulse-dot"></span>
-        <span class="msg-progress-label">${label || 'Working'}</span>
+        <span class="msg-progress-label">${progressRowLabel()}</span>
+        ${workerMeta}
+        <span class="msg-progress-elapsed">${formatProgressElapsed(Date.now() - progressState.startedAt)}</span>
     `;
-    streamContainer.appendChild(row);
     scrollToBottom(true);
 }
 
+/// Move the row to a new rung. The clock belongs to the ROW, not the rung: a
+/// wait that turns into "orchestrating" mid-minute must not restart at 0s.
+function setProgressState(kind, extra = {}) {
+    progressState.kind = kind;
+    if ('tool' in extra) progressState.tool = extra.tool || '';
+    if ('args' in extra) progressState.args = extra.args || null;
+    if ('attempt' in extra) progressState.attempt = Number(extra.attempt) || 0;
+    if ('maxAttempts' in extra) progressState.maxAttempts = Number(extra.maxAttempts) || 0;
+    if (!progressState.startedAt) progressState.startedAt = Date.now();
+    if (!progressState.ticker) {
+        // The row must move even when no event arrives - that is the whole
+        // point of a timer during a blocking wait. One ticker per row.
+        progressState.ticker = setInterval(() => {
+            const el = document.querySelector('#turn-progress .msg-progress-elapsed');
+            if (el) el.textContent = formatProgressElapsed(Date.now() - progressState.startedAt);
+        }, 1000);
+    }
+    renderProgressRow();
+}
+
 function clearProgressIndicator() {
+    if (progressState.ticker) {
+        clearInterval(progressState.ticker);
+        progressState.ticker = null;
+    }
+    progressState.kind = '';
+    progressState.tool = '';
+    progressState.args = null;
+    progressState.attempt = 0;
+    progressState.maxAttempts = 0;
+    progressState.startedAt = 0;
+    // Every caller of this is a turn boundary (end, stop, a model output with
+    // no swarm behind it), so the in-flight swarm calls recorded for the row
+    // are over too. A detached worker still shows up through `sessionSubagents`.
+    swarmToolCalls.clear();
     const row = document.getElementById('turn-progress');
     if (row) row.remove();
 }
+
+/// This session's workers, as counts: total known and how many are still
+/// moving. The server's `active_subagents` is machine-wide (audit F13), so it
+/// is only a fallback for the window before this session has any member event.
+function swarmWorkerCounts() {
+    let workers = 0;
+    let running = 0;
+    sessionSubagents.forEach(sub => {
+        workers += 1;
+        if (sub.status === 'running' || sub.status === 'waiting') running += 1;
+    });
+    if (workers === 0 && activeSubagentsCount > 0) {
+        return { workers: activeSubagentsCount, running: activeSubagentsCount };
+    }
+    return { workers, running };
+}
+
+function swarmIsActive() {
+    return swarmWorkerCounts().running > 0 || swarmToolCalls.size > 0;
+}
+
+/// A blocking swarm call: `swarm_board` with `action: "wait"`, or
+/// `invoke_subagent` with `wait: true`. The row names the wait instead of
+/// leaving the last tool verb on screen for two minutes.
+function swarmIsWaiting() {
+    for (const call of swarmToolCalls.values()) {
+        const callArgs = call.args || {};
+        if (call.tool === 'swarm_wait') return true;
+        if (call.tool === 'swarm_board' && String(callArgs.action || '') === 'wait') return true;
+        if (call.tool === 'invoke_subagent' && callArgs.wait === true) return true;
+    }
+    return false;
+}
+
+/// Paint the swarm rung when one applies. Returns whether it did, so a caller
+/// that would otherwise clear the row can keep it instead.
+function refreshSwarmProgress(force = false) {
+    const active = swarmIsActive();
+    if (active) {
+        const kind = swarmIsWaiting() ? 'waiting-swarm' : 'orchestrating';
+        if (force || progressState.kind !== kind || !document.getElementById('turn-progress')) {
+            setProgressState(kind);
+        }
+    } else if (force && (progressState.kind === 'orchestrating' || progressState.kind === 'waiting-swarm')) {
+        // The swarm settled under a row that still claims it: say what is true
+        // now instead of leaving a stale wait on screen.
+        if (isMainSessionRunning) setProgressState('working');
+        else clearProgressIndicator();
+    }
+    if (force) {
+        const group = activeActivityGroup && activeActivityGroup.isConnected ? activeActivityGroup : null;
+        if (group) refreshActivityGroupSummary(group);
+    }
+    return active;
+}
+
+/// The model is writing again. Normally that is real output and the row goes
+/// away - but a coordinator can stream text WHILE workers run, and the whole
+/// point of the swarm state is that it stays visible exactly then.
+function modelOutputStarted() {
+    if (!refreshSwarmProgress()) clearProgressIndicator();
+}
+
+/// Rebuild the progress row from replayed events. A reconnect used to restore
+/// the transcript and nothing else, so a turn sitting in `swarm_board wait`
+/// looked finished (audit F9). The record it reads is the same one the live
+/// path writes: unfinished tool calls plus the swarm's member state.
+function restoreProgressFromReplay() {
+    if (!isMainSessionRunning) return;
+    let lastRunning = null;
+    toolCallsMap.forEach((rec, callId) => {
+        if (rec.success === null) lastRunning = { callId, tool: rec.tool, args: rec.args || {} };
+    });
+    if (lastRunning && isSwarmTool(lastRunning.tool)) {
+        swarmToolCalls.set(lastRunning.callId, { tool: lastRunning.tool, args: lastRunning.args });
+    }
+    if (refreshSwarmProgress(true)) return;
+    if (lastRunning) {
+        setProgressState('running', { tool: lastRunning.tool, args: lastRunning.args });
+    } else if (progressState.kind) {
+        // Nothing is in flight in the replay: the streaming answer (or the
+        // finished turn) is the state, so a restored row must not outlive it.
+        clearProgressIndicator();
+    }
+}
+
+// The replayed events that can move the progress row. Everything else in a
+// replay is transcript content and does not change what the turn is doing.
+const REPLAY_PROGRESS_EVENTS = new Set([
+    'ToolCallStarted',
+    'ToolCallFinished',
+    'SubagentSpawned',
+    'SubagentUpdate',
+    'SubagentCompleted',
+    'SwarmBoardMessage',
+    'SessionCompleted',
+    'Error',
+]);
 
 function renderOrUpgradeUserMessage(turnId, content, attachments = []) {
     if (turnId) {
@@ -9436,6 +9628,10 @@ function finalizeOrphanedStreamStates(outcome = 'stopped') {
         refreshActivityGroupSummary(group);
     });
     activeActivityGroup = null;
+    // Nothing is running any more, so the progress row and the in-flight swarm
+    // calls it was tracking are over - a stale "waiting" here would survive
+    // into the next turn.
+    clearProgressIndicator();
     if (!streamContainer) return;
     const label = outcome === 'failed' ? 'Failed' : 'Stopped';
     streamContainer.querySelectorAll('.tool-status-pill.running, .tool-status-pill.retrying').forEach(pill => {
@@ -9453,6 +9649,9 @@ function finalizeOrphanedStreamStates(outcome = 'stopped') {
 
 function replayHistoryEvents(events) {
     streamContainer.innerHTML = '';
+    // The row belonged to the DOM just wiped - its ticker would keep running
+    // against nothing. A running session rebuilds it from the replay below.
+    clearProgressIndicator();
     // The transcript is empty, so nothing is "already drawn": forget the record of
     activeActivityGroup = null;
     // which reasoning blocks this client created, or the replay guard in
@@ -9593,6 +9792,13 @@ function connectEventStream(sessionId) {
             // events from double-rendering what the client already drew.
             if (evt && evt.__replay && evt.event) {
                 handleHarnessEvent(evt.event, true);
+                // A reconnect replays the turn into a DOM that is already drawn:
+                // rebuild the progress row from it so a turn sitting in a wait
+                // does not look finished (audit F9). Only the events that can
+                // move that state are worth a repaint.
+                if (isMainSessionRunning && REPLAY_PROGRESS_EVENTS.has(evt.event.type)) {
+                    restoreProgressFromReplay();
+                }
             } else {
                 skipReplayUsage = false; // a live event ends any replay skip
                 handleHarnessEvent(evt);
@@ -9684,9 +9890,13 @@ function handleHarnessEvent(event, isReplay = false) {
             // A turn has no output yet, so the row where the answer will be says
             // so: three pulsing dots and "Prefilling your request". Cleared by
             // the first output event, or by the turn ending - never left on
-            // screen over a finished turn.
-            if (!isReplay) showProgressIndicator('Prefilling your request');
-            if (!isReplay) setSessionRunning(true);
+            // screen over a finished turn. A swarm that is still working keeps
+            // its state instead: a new turn does not make the workers vanish.
+            if (!isReplay) {
+                swarmToolCalls.clear();
+                if (!refreshSwarmProgress(true)) setProgressState('prefill');
+                setSessionRunning(true);
+            }
             break;
         }
 
@@ -9761,7 +9971,7 @@ function handleHarnessEvent(event, isReplay = false) {
         case 'ThoughtDelta':
             // `isReplay` is passed through so the accordion gets the same guard
             // the answer bubble has (see `appendReasoningDelta`).
-            if (!isReplay) clearProgressIndicator(); // reasoning is real output
+            if (!isReplay) modelOutputStarted(); // reasoning is real output, unless a swarm is running
             appendReasoningDelta(data.delta || '', isReplay);
             break;
 
@@ -9775,12 +9985,12 @@ function handleHarnessEvent(event, isReplay = false) {
             // attaches to the bubble for ITS OWN turn, and is dropped when the
             // user has moved on to a different one.
             appendMessageDelta(data.delta || '', isReplay);
-            if (!isReplay) clearProgressIndicator(); // the streaming answer IS the progress
+            if (!isReplay) modelOutputStarted(); // the streaming answer IS the progress, unless a swarm is running
             break;
 
         case 'PermissionRequested':
             renderPermissionPrompt(data.perm_id, data.tool, data.description, data.args);
-            if (!isReplay) showProgressIndicator('Waiting for your approval');
+            if (!isReplay) setProgressState('approval');
             break;
 
         case 'PermissionDecided':
@@ -9788,7 +9998,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // `false`, so a replayed "approve & always allow" read as a plain
             // "Approved" (round-10 UX P2-8).
             updatePermissionPromptDecision(data.perm_id, data.approved, !!data.always_allow, data.reason);
-            if (!isReplay) showProgressIndicator('Working…');
+            if (!isReplay && !refreshSwarmProgress(true)) setProgressState('working');
             break;
 
         case 'ToolCallWriting': {
@@ -9796,7 +10006,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // streamed tool_calls delta, so the progress row names it. The
             // finished card (ToolCallStarted) replaces this row.
             const writing = String(data.tool || '').trim();
-            if (writing && !isReplay) showProgressIndicator(`Writing <b>${escapeHtml(writing)}</b>`);
+            if (writing && !isReplay) setProgressState('writing', { tool: writing });
             break;
         }
 
@@ -9821,30 +10031,43 @@ function handleHarnessEvent(event, isReplay = false) {
             // operator asked for, and ToolCallWriting only ever knew the tool name.
             // This row is the ONE owner of the live verb; the activity summary
             // below it carries counts and state only.
-            if (!isReplay) showProgressIndicator(formatToolFocusVerb(data.tool, data.args || {}));
+            if (isSwarmTool(data.tool)) {
+                swarmToolCalls.set(data.call_id, { tool: data.tool, args: data.args || {} });
+            }
+            if (!isReplay) {
+                if (!refreshSwarmProgress(true)) {
+                    setProgressState('running', { tool: data.tool, args: data.args || {} });
+                }
+            }
             break;
         }
 
         case 'ToolCallFinished':
             updateToolCallResult(data.call_id, data.tool, data.success, data.output, data.duration_ms, data.truncated, isReplay);
-            if (!isReplay && isInvisibleSwarmTool(data.tool)) {
-                scheduleSwarmStateSync();
+            if (isSwarmTool(data.tool)) {
+                swarmToolCalls.delete(data.call_id);
+                if (!isReplay) scheduleSwarmStateSync();
             }
-            // The tool is done but the model has not produced its next output yet,
-            // so the row must say something true rather than keep lying.
-            if (!isReplay) showProgressIndicator('Working…');
+            if (!isReplay) {
+                // The call is over but its workers may not be: fall back to the
+                // swarm state, or to "Working…" when it is all done.
+                if (!refreshSwarmProgress(true)) setProgressState('working');
+            }
             break;
 
         case 'SubagentSpawned':
             handleSubagentSpawned(data, isReplay);
+            if (!isReplay) refreshSwarmProgress(true);
             break;
 
         case 'SubagentUpdate':
             handleSubagentUpdate(data);
+            if (!isReplay) refreshSwarmProgress(true);
             break;
 
         case 'SubagentCompleted':
             handleSubagentCompleted(data);
+            if (!isReplay) refreshSwarmProgress(true);
             break;
 
         case 'SwarmBoardMessage':
@@ -9853,6 +10076,7 @@ function handleHarnessEvent(event, isReplay = false) {
                 if (inspectorPane && inspectorPane.classList.contains('collapsed') && inspectorActivityDot) {
                     inspectorActivityDot.classList.remove('hidden');
                 }
+                refreshSwarmProgress(true);
                 scheduleSwarmStateSync();
             }
             break;
@@ -9892,14 +10116,18 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'ToolRetryScheduled': {
+            const toolName = data.tool || 'tool';
+            const attempt = data.attempt || 1;
+            const maxAttempts = data.max_attempts || 1;
             const statusPill = document.getElementById(`tool-status-${data.call_id}`);
             if (statusPill) {
                 statusPill.className = 'tool-status-pill retrying';
-                const toolName = data.tool || 'tool';
-                const attempt = data.attempt || 1;
-                const maxAttempts = data.max_attempts || 1;
                 statusPill.textContent = `↻ Retrying ${toolName} (attempt ${attempt}/${maxAttempts})`;
                 if (data.reason) statusPill.title = String(data.reason);
+            } else if (!isReplay) {
+                // No card to badge (a call that was never drawn): the row is
+                // the only place left to say the tool is backing off.
+                setProgressState('retrying', { attempt, maxAttempts, tool: toolName });
             }
             break;
         }
@@ -10059,6 +10287,22 @@ function formatToolFocusVerb(tool, args) {
     if (tool === 'browser_ui') return `Browsing ${compactPreviewText(safeArgs.url || safeArgs.action || 'page', 44)}…`;
     if (tool === 'web_search') return `Searching web for "${compactPreviewText(safeArgs.query || '', 38)}"…`;
     if (tool === 'web_fetch') return `Fetching ${compactPreviewText(safeArgs.url || 'page', 44)}…`;
+    // Swarm calls are named by what they DO, never by their raw tool name: a
+    // row that said "Running invoke_subagent…" told the operator nothing.
+    if (tool === 'invoke_subagent') {
+        const roles = swarmArgRoles(safeArgs);
+        return roles.length > 0
+            ? `Delegating to ${compactPreviewText(roles.join(', '), 44)}…`
+            : 'Orchestrating swarm…';
+    }
+    if (tool === 'swarm_board') {
+        return String(safeArgs.action || '') === 'wait'
+            ? 'Waiting for swarm workers…'
+            : `Swarm board: ${compactPreviewText(safeArgs.action || 'status', 24)}…`;
+    }
+    if (tool === 'swarm' || tool === 'swarm_wait' || tool === 'swarm_execute' || tool === 'swarm_status') {
+        return 'Orchestrating swarm…';
+    }
     return `Running ${tool}…`;
 }
 
@@ -10148,9 +10392,18 @@ function refreshActivityGroupSummary(group) {
             // The turn-progress row above owns the live verb; this summary is
             // counts and state only, so the same tool never names itself twice.
             const running = runningCount > 0 ? ` · ${runningCount} running` : '';
-            labelEl.textContent = cards.length > 0
-                ? `${cards.length} step${cards.length === 1 ? '' : 's'}${running}`
-                : 'Thinking…';
+            const swarm = swarmIsActive() ? swarmWorkerCounts() : null;
+            if (swarm) {
+                // A swarm is a state, not a tool: while it runs the group says
+                // so even if the coordinator is streaming text at the same time.
+                labelEl.textContent = swarm.workers > 0
+                    ? `Orchestrating swarm · ${swarm.workers} worker${swarm.workers === 1 ? '' : 's'}`
+                    : 'Orchestrating swarm';
+            } else {
+                labelEl.textContent = cards.length > 0
+                    ? `${cards.length} step${cards.length === 1 ? '' : 's'}${running}`
+                    : 'Thinking…';
+            }
         } else if (group.open && cards.length > 0) {
             const firstTool = cards[0].querySelector('.tool-kind-badge')?.textContent || 'action';
             labelEl.textContent = cards.length === 1 ? `Used 1 ${firstTool}` : `Used ${cards.length} actions`;
@@ -10299,7 +10552,11 @@ function appendMessageDelta(delta, isReplay = false) {
 // ==========================================================================
 // Interactive Tool Execution Cards (Bash, Diff, Browser UI, Generic)
 // ==========================================================================
-const INVISIBLE_SWARM_TOOLS = new Set([
+// Swarm tools are ordinary transcript citizens. They used to be erased here,
+// together with their output (audit F1), so delegating to eight workers left
+// the conversation blank. The set now only CLASSIFIES them: the card, glyph,
+// worker roles and result are drawn like any other tool's.
+const SWARM_TOOL_NAMES = new Set([
     'invoke_subagent',
     'swarm_board',
     'swarm',
@@ -10308,17 +10565,29 @@ const INVISIBLE_SWARM_TOOLS = new Set([
     'swarm_status'
 ]);
 
-function isInvisibleSwarmTool(toolName) {
-    return INVISIBLE_SWARM_TOOLS.has(String(toolName || '').trim().toLowerCase());
+function isSwarmTool(toolName) {
+    return SWARM_TOOL_NAMES.has(String(toolName || '').trim().toLowerCase());
+}
+
+/// The worker roles a swarm call names, deduplicated: a batch carries one per
+/// task, a single call carries one at the top level.
+function swarmArgRoles(args) {
+    const safe = args && typeof args === 'object' ? args : {};
+    const roles = [];
+    if (Array.isArray(safe.tasks)) {
+        safe.tasks.forEach(task => {
+            const role = String((task && task.role) || '').trim();
+            if (role) roles.push(role);
+        });
+    }
+    const single = String(safe.role || '').trim();
+    if (single) roles.push(single);
+    return [...new Set(roles)];
 }
 
 function appendToolCall(callId, tool, args) {
     const safeArgs = args && typeof args === 'object' ? args : {};
     toolCallsMap.set(callId, { tool, args: safeArgs, success: null, output: '', copyPayload: '' });
-
-    if (isInvisibleSwarmTool(tool)) {
-        return null;
-    }
 
     const existingCard = document.getElementById(`tool-${callId}`);
     if (existingCard) {
@@ -10327,7 +10596,7 @@ function appendToolCall(callId, tool, args) {
 
     const card = document.createElement('div');
     card.id = `tool-${callId}`;
-    card.className = `tool-card${activeDisplayVerbosity === 'verbose' ? ' expanded' : ''}`;
+    card.className = `tool-card${isSwarmTool(tool) ? ' tool-card-swarm' : ''}${activeDisplayVerbosity === 'verbose' ? ' expanded' : ''}`;
 
     let argSummary = '';
     let bodyHtml = '';
@@ -10362,6 +10631,8 @@ function appendToolCall(callId, tool, args) {
             ? `:${safeArgs.start_line || 1}-${safeArgs.end_line || 'end'}`
             : '';
         argSummary = `${filePath}${rangeHint}`;
+    } else if (isSwarmTool(tool)) {
+        argSummary = summarizeSwarmToolArgs(tool, safeArgs);
     } else {
         argSummary = summarizeGenericArgs(safeArgs);
     }
@@ -10447,6 +10718,51 @@ function summarizeGenericArgs(args) {
         const shortV = String(v).length > 48 ? String(v).slice(0, 45) + '...' : String(v);
         return `${k}: ${shortV}`;
     }).join(' · ');
+}
+
+/// A swarm call's one-line argument summary: the worker roles for a delegation,
+/// the board action (and target) for a board call. The roles are the point -
+/// "invoke_subagent" alone never said who was asked to do what.
+function summarizeSwarmToolArgs(tool, args) {
+    const safe = args && typeof args === 'object' ? args : {};
+    if (tool === 'invoke_subagent') {
+        const roles = swarmArgRoles(safe);
+        const count = Array.isArray(safe.tasks) ? safe.tasks.length : (roles.length || 1);
+        const who = roles.length > 0
+            ? roles.join(', ')
+            : `${count} worker${count === 1 ? '' : 's'}`;
+        return safe.wait === true ? `${who} · waits` : who;
+    }
+    const action = String(safe.action || '').trim();
+    if (action) {
+        const target = String(safe.target || '').trim();
+        return target ? `${action} → ${target}` : action;
+    }
+    return summarizeGenericArgs(safe);
+}
+
+/// The inline result summary for a swarm card, kept to what the output proves -
+/// a count the tool printed, a timeout, the board head - rather than echoing a
+/// whole worker report into the header. The full output stays in the card body.
+function summarizeSwarmToolResult(tool, success, output) {
+    const raw = String(output || '').trim();
+    if (!raw) return success ? 'done' : 'failed';
+    const first = raw.split(/\r?\n/)[0].trim();
+    if (tool === 'invoke_subagent') {
+        const spawned = first.match(/^Spawned (\d+) background subagent/i);
+        if (spawned) return `${spawned[1]} spawned`;
+        const finished = (raw.match(/^### Subagent /gm) || []).length;
+        if (finished > 0) return `${finished} finished`;
+    }
+    if (tool === 'swarm_board') {
+        const timedOut = first.match(/^Wait timed out after (\d+)s/i);
+        if (timedOut) return `timed out · ${timedOut[1]}s`;
+        if (/^Woken by swarm activity/i.test(first)) {
+            const active = first.match(/(\d+) active background subagent/);
+            return active ? `woken · ${active[1]} active` : 'woken by activity';
+        }
+    }
+    return compactPreviewText(first.replace(/^#\d+\s*/, ''), 44);
 }
 
 function buildDiffPreviewHtml(tool, args) {
@@ -10635,6 +10951,7 @@ function tryParseJsonOutput(output) {
 
 function summarizeToolResultInline(tool, success, output, meta = {}) {
     const raw = String(output || '').trim();
+    if (isSwarmTool(tool)) return summarizeSwarmToolResult(tool, success, output);
     if (tool === 'bash') {
         const b = meta.bash || parseBashResult(output, success);
         if (b.empty) return b.exitCode === 0 ? 'exit 0 · empty' : `exit ${b.exitCode}`;
@@ -10857,11 +11174,6 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
     existingRecord.durationMs = durationMs;
     existingRecord.truncated = !!truncated;
 
-    if (isInvisibleSwarmTool(tool)) {
-        toolCallsMap.set(callId, existingRecord);
-        return;
-    }
-
     const parsedMeta = { args: existingRecord.args };
     if (tool === 'bash') parsedMeta.bash = parseBashResult(output, success);
     else if (tool === 'list_dir') parsedMeta.listDir = parseListDirResult(output);
@@ -10884,15 +11196,19 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
     if (card) {
         card.dataset.success = success ? 'true' : 'false';
         if (card.dataset.userToggled !== '1') {
-            const shouldExpand = activeDisplayVerbosity === 'verbose'
-                || (activeDisplayVerbosity === 'balanced' && !success);
+            // A swarm call is a receipt, not a failure surface: balanced keeps
+            // it collapsed and only verbose opens it, exactly as it arrived.
+            const shouldExpand = isSwarmTool(tool)
+                ? activeDisplayVerbosity === 'verbose'
+                : (activeDisplayVerbosity === 'verbose'
+                    || (activeDisplayVerbosity === 'balanced' && !success));
             card.classList.toggle('expanded', shouldExpand);
             const hdr = card.querySelector('.tool-card-header');
             if (hdr) hdr.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
         }
         const parentGroup = card.closest('.ag-activity-group');
         if (parentGroup) {
-            if (!success && parentGroup.dataset.userToggled !== '1' && activeDisplayVerbosity === 'balanced') {
+            if (!isSwarmTool(tool) && !success && parentGroup.dataset.userToggled !== '1' && activeDisplayVerbosity === 'balanced') {
                 parentGroup.open = true;
             }
             refreshActivityGroupSummary(parentGroup);
@@ -11589,6 +11905,10 @@ async function loadHistoricalSession(id, task) {
         }
         if (sess && sess.status === 'running') {
             setSessionRunning(true);
+            // The history above is the replay: if the last turn is still in a
+            // tool or a swarm wait, draw that state now instead of a static
+            // transcript that looks finished (audit F9).
+            restoreProgressFromReplay();
             connectEventStream(id);
         } else {
             finalizeOrphanedStreamStates();

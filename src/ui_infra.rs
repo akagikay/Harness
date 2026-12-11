@@ -2356,4 +2356,101 @@ mod tests {
             "the activity summary must show counts/state, not the live verb"
         );
     }
+
+    /// The body of a top-level JS function, from its declaration to its
+    /// column-zero closing brace. Panics when the function is missing and
+    /// when the slice looks empty: an extraction that silently yielded ""
+    /// would make every `contains` below pass for the wrong reason.
+    fn js_function<'a>(js: &'a str, name: &str) -> &'a str {
+        let marker = format!("function {name}(");
+        let start = js
+            .find(&marker)
+            .unwrap_or_else(|| panic!("app.js has no {name}"));
+        let rest = &js[start..];
+        let end = rest.find("\n}\n").map(|i| i + 2).unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.len() > marker.len() + 20,
+            "{name} looks empty: {} bytes",
+            body.len()
+        );
+        body
+    }
+
+    /// The transcript used to ERASE swarm tool calls and their output: a
+    /// silent early return in `appendToolCall`/`updateToolCallResult` with no
+    /// replacement row. There was no error to notice, so the guard is
+    /// grep-level and positive: the erase predicate is gone AND the swarm
+    /// painters are wired in.
+    #[test]
+    fn swarm_tool_calls_are_rendered_not_erased() {
+        let js = include_str!("web/static/app.js");
+        assert!(!js.contains("INVISIBLE_SWARM_TOOLS"), "the invisible-swarm set is back");
+        assert!(!js.contains("isInvisibleSwarmTool"), "the erase predicate is back");
+
+        let append = js_function(js, "appendToolCall");
+        assert!(append.contains("isSwarmTool(tool)"), "appendToolCall does not classify swarm calls");
+        assert!(!append.contains("return null"), "appendToolCall still erases something");
+        assert!(append.contains("summarizeSwarmToolArgs("), "no swarm arg summary on the card");
+
+        let update = js_function(js, "updateToolCallResult");
+        assert!(update.contains("isSwarmTool(tool)"), "updateToolCallResult has no swarm branch");
+
+        // The roles and the result are what make the card more than a shell.
+        let roles = js_function(js, "swarmArgRoles");
+        assert!(roles.contains("tasks"), "roles are not read from a batch");
+        assert!(roles.contains("role"), "roles are not read from a single call");
+        let result = js_function(js, "summarizeSwarmToolResult");
+        assert!(result.contains("swarm_board"), "the board result is not summarised");
+        assert!(result.contains("invoke_subagent"), "the delegation result is not summarised");
+    }
+
+    /// The activity ladder must exist by NAME: the audit's directive was a
+    /// state that says "Orchestrating swarm" instead of falling back to
+    /// "Thinking…". Labels are read out of the ladder function itself, so one
+    /// that survives only in a comment does not count.
+    #[test]
+    fn the_activity_state_ladder_is_explicit() {
+        let js = include_str!("web/static/app.js");
+        let ladder = js_function(js, "progressRowLabel");
+        for rung in [
+            "case 'prefill'",
+            "case 'thinking'",
+            "case 'writing'",
+            "case 'running'",
+            "case 'orchestrating'",
+            "case 'waiting-swarm'",
+            "case 'approval'",
+            "case 'compacting'",
+            "case 'retrying'",
+        ] {
+            assert!(ladder.contains(rung), "the ladder has no {rung} rung");
+        }
+        for label in [
+            "Orchestrating swarm",
+            "Waiting for swarm workers",
+            "Waiting for your approval",
+            "Compacting context…",
+            "Retrying (attempt",
+        ] {
+            assert!(ladder.contains(label), "the ladder never renders '{label}'");
+        }
+
+        // A swarm tool is never printed as its raw name.
+        let verb = js_function(js, "formatToolFocusVerb");
+        assert!(verb.contains("invoke_subagent"), "the row can still print a raw invoke_subagent");
+        assert!(verb.contains("swarm_board"), "the row can still print a raw swarm_board");
+
+        // The swarm rung outranks streaming, and the row itself carries a
+        // ticking clock and the worker counts.
+        let output = js_function(js, "modelOutputStarted");
+        assert!(output.contains("refreshSwarmProgress()"), "streaming still clears a live swarm row");
+        let row = js_function(js, "renderProgressRow");
+        assert!(row.contains("msg-progress-elapsed"), "the row has no elapsed timer");
+        assert!(row.contains("workers"), "the row has no worker count");
+        assert!(row.contains("running"), "the row has no running count");
+        let tick = js_function(js, "setProgressState");
+        assert!(tick.contains("setInterval("), "the row never ticks without an event");
+        assert!(tick.contains("startedAt"), "the clock is not preserved across states");
+    }
 }
