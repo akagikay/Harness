@@ -43,6 +43,11 @@ pub struct AttemptResult {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub estimated_cost_usd: f64,
+    /// The session cost endpoint did not answer, so the zero above is an
+    /// absence, not a measurement. `#[serde(default)]` keeps every results
+    /// file written before the marker existed loadable.
+    #[serde(default)]
+    pub cost_unknown: bool,
     pub model_turns: u64,
 }
 
@@ -82,6 +87,10 @@ pub struct Totals {
     pub cached_tokens: u64,
     pub total_tokens: u64,
     pub estimated_cost_usd: f64,
+    /// At least one attempt's cost could not be fetched: the USD total is a
+    /// lower bound, not the bill. Aggregated, never silently zeroed.
+    #[serde(default)]
+    pub cost_unknown: bool,
     pub model_turns: u64,
 }
 
@@ -204,6 +213,7 @@ pub fn aggregate(attempts: Vec<AttemptResult>, elapsed_seconds: f64) -> (Vec<Tas
         cached_tokens,
         total_tokens: prompt_tokens + completion_tokens,
         estimated_cost_usd: attempts.iter().map(|a| a.estimated_cost_usd).sum(),
+        cost_unknown: attempts.iter().any(|a| a.cost_unknown),
         model_turns: attempts.iter().map(|a| a.model_turns).sum(),
     };
     (tasks, totals)

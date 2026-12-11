@@ -9,9 +9,18 @@
 //!
 //! Every wait is bounded and says what it waited for: the turn deadline names
 //! the task, the attempt and the seconds; the check timeout names the command.
+//! The deadline is a budget for the WHOLE attempt, checked before and after
+//! every request and handed to each request as its timeout - a hung poll cannot
+//! stretch an attempt to the client's 120 s HTTP cap past the deadline. After a
+//! timeout the session is stopped and the runner waits until it SEES the
+//! session leave `running` before the next attempt may reuse the sandbox: the
+//! sandbox is resolved from the shared eval project on every tool call, so a
+//! zombie turn would otherwise write into the next attempt's fresh directory.
+//!
 //! A hung wait is the failure mode the harness has paid for before, so none of
 //! them is an unbounded `await`.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -21,12 +30,22 @@ use tokio::process::Command;
 
 use crate::api::HarnessClient;
 
-use super::compare;
+use super::compare::{self, Gates, MIN_GATE_REPEATS};
 use super::ledger::{self, LedgerEntry};
 use super::manifest;
 use super::results::{self, AttemptResult, RunResults, RESULTS_SCHEMA};
 use super::server::{self, EvalServer};
 use super::tasks::{self, TaskSpec};
+
+/// The stop request itself: a wedged server must not hang the run.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// After the stop, how long the runner waits to SEE the session leave
+/// `running` before it refuses to reuse the sandbox.
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How often the stop confirmation re-reads the session list.
+const STOP_CONFIRM_POLL: Duration = Duration::from_millis(100);
 
 /// Everything one `eval run` needs, parsed by the CLI.
 pub struct RunOptions {
@@ -38,13 +57,21 @@ pub struct RunOptions {
     pub seed: u64,
     pub note: String,
     /// Compare against this baseline (name under `<eval-dir>/baselines/` or a
-    /// results.json path) at the end, and exit 1 if quality regressed.
+    /// results.json path) at the end, and exit non-zero if it regressed.
     pub baseline: Option<String>,
     pub deadline: Duration,
     pub check_timeout: Duration,
     pub mock: bool,
     /// Where `ledger.jsonl` and `baselines/` live (`eval/` by default).
     pub eval_dir: PathBuf,
+    /// Workspace the manifest and the eval project resolve against: `--project`
+    /// or the eval directory. Never the CWD, so the manifest has one identity.
+    pub project_root: PathBuf,
+    /// The operator's harness database (`--db`): its persisted config is the
+    /// harness the server would run, so it is the harness the eval measures.
+    pub db: Option<PathBuf>,
+    /// Opt-in ceilings checked against the baseline at the end.
+    pub gates: Gates,
 }
 
 /// The written results plus the exit code the baseline verdict asks for.
@@ -64,11 +91,34 @@ fn new_run_id() -> String {
     )
 }
 
+/// Why `--baseline` refuses to judge a run at this repeat count, if it does.
+///
+/// A comparison that can fail a wave needs enough samples that one flaky task
+/// is not the whole signal. Warn and refuse rather than produce a fatal verdict
+/// from a single attempt per task.
+pub fn baseline_refusal(repeats: usize) -> Option<String> {
+    (repeats < MIN_GATE_REPEATS).then(|| {
+        format!(
+            "--baseline is refused at --repeats {repeats}: with fewer than {MIN_GATE_REPEATS} repeats one flaky task can fail a wave. Re-run with --repeats {MIN_GATE_REPEATS}, or drop --baseline and read the report."
+        )
+    })
+}
+
 /// Run the task set. Writes `<out>/results.json`, appends one ledger line, and
 /// (with `--baseline`) prints the comparison.
 pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
     if opts.repeats == 0 {
         return Err("--repeats must be at least 1".to_string());
+    }
+    if opts.baseline.is_some() {
+        if let Some(reason) = baseline_refusal(opts.repeats) {
+            return Err(reason);
+        }
+    } else if opts.repeats < MIN_GATE_REPEATS {
+        eprintln!(
+            "warning: --repeats {} is below {}: this run reports noise and cannot gate a wave",
+            opts.repeats, MIN_GATE_REPEATS
+        );
     }
     let raw = std::fs::read_to_string(&opts.tasks_path)
         .map_err(|e| format!("cannot read tasks file {}: {e}", opts.tasks_path.display()))?;
@@ -77,7 +127,7 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
 
     // The config the run boots: the same one `eval manifest` describes, so the
     // manifest hash in results.json is the hash of the harness that ran.
-    let config = server::eval_config(opts.mock);
+    let config = server::eval_config(opts.mock, &opts.project_root, opts.db.as_deref())?;
     let manifest_doc = manifest::build(&config);
     let manifest_hash = manifest_doc
         .get("hash")
@@ -143,7 +193,7 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
         })?;
         server::point_project_at(&server.state, &sandbox).await;
 
-        let attempt = run_attempt(
+        let (attempt, stop_confirmed) = run_attempt(
             &client,
             task,
             *repeat,
@@ -152,8 +202,13 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
             opts.check_timeout,
         )
         .await;
+        let cost = if attempt.cost_unknown {
+            "cost unknown".to_string()
+        } else {
+            format!("${:.6}", attempt.estimated_cost_usd)
+        };
         println!(
-            "  [{}/{}] {:<24} r{}  {}  {:>6.3}s  tokens {:>6}  ${:.6}",
+            "  [{}/{}] {:<24} r{}  {}  {:>6.3}s  tokens {:>6}  {}",
             index + 1,
             plan.len(),
             task.id,
@@ -161,9 +216,19 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
             if attempt.passed { "pass" } else { "FAIL" },
             attempt.wall_seconds,
             attempt.prompt_tokens + attempt.completion_tokens,
-            attempt.estimated_cost_usd,
+            cost,
         );
         attempts.push(attempt);
+        if !stop_confirmed && index + 1 < plan.len() {
+            // The shared eval project is about to be repointed at the next
+            // sandbox; a turn that never confirmed its stop could still write
+            // into it. Refuse rather than grade a polluted directory.
+            return Err(format!(
+                "cannot confirm that the timed-out turn for task '{}' attempt {} stopped; refusing to repoint the sandbox for the next attempt",
+                task.id,
+                repeat + 1
+            ));
+        }
     }
     let elapsed = started.elapsed().as_secs_f64();
     server.abort();
@@ -212,13 +277,18 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
     )?;
 
     println!(
-        "  total: {}/{} passed, {:.3}s elapsed ({:.3}s in attempts), {} tokens, ${:.6}",
+        "  total: {}/{} passed, {:.3}s elapsed ({:.3}s in attempts), {} tokens, ${:.6}{}",
         totals.passes,
         totals.attempts,
         totals.elapsed_seconds,
         totals.total_wall_seconds,
         totals.total_tokens,
-        totals.estimated_cost_usd
+        totals.estimated_cost_usd,
+        if totals.cost_unknown {
+            " (cost incomplete: at least one attempt's cost is unknown)"
+        } else {
+            ""
+        }
     );
     println!("  results: {}", results_path.display());
 
@@ -226,10 +296,10 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
     if let Some(baseline) = &opts.baseline {
         let baseline_path = super::resolve_run_path(baseline, &opts.eval_dir)?;
         let before = compare::load_run(&baseline_path)?;
-        let cmp = compare::compare(&before, &run);
+        let cmp = compare::compare_with_gates(&before, &run, &opts.gates);
         println!("  against baseline '{}':", baseline);
         print!("{}", compare::render(&cmp));
-        exit_code = cmp.verdict.exit_code();
+        exit_code = cmp.exit_code();
     }
 
     Ok(RunOutcome {
@@ -261,7 +331,44 @@ fn number(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
+/// One attempt's shared deadline, checked around every request.
+pub(crate) struct AttemptClock {
+    at: Instant,
+}
+
+impl AttemptClock {
+    pub(crate) fn new(budget: Duration) -> Self {
+        Self {
+            at: Instant::now() + budget,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.at.saturating_duration_since(Instant::now())
+    }
+
+    fn expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Run one request inside what is left of the budget.
+    ///
+    /// The HTTP client has a fixed 120 s per-request cap and no per-request
+    /// override, so the remaining budget is applied by racing the future
+    /// against it: the same effect, without editing the client.
+    async fn within<T>(&self, fut: impl Future<Output = T>) -> Option<T> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::timeout(remaining, fut).await.ok()
+    }
+}
+
 /// Start one conversation, wait for its turn, price it, and grade it.
+///
+/// The bool is `stop_confirmed`: true unless the turn timed out and its stop
+/// could not be observed, in which case the caller must not reuse the sandbox.
 async fn run_attempt(
     client: &HarnessClient,
     task: &TaskSpec,
@@ -269,22 +376,31 @@ async fn run_attempt(
     sandbox: &Path,
     deadline: Duration,
     check_timeout: Duration,
-) -> AttemptResult {
+) -> (AttemptResult, bool) {
     let started = Instant::now();
-    let session = match client.start_conversation(&task.prompt).await {
-        Ok(value) => {
+    let clock = AttemptClock::new(deadline);
+
+    let (session, start_timed_out) = match clock.within(client.start_conversation(&task.prompt)).await {
+        None => (
+            Err(format!(
+                "the {}s attempt deadline expired while starting the conversation",
+                deadline.as_secs()
+            )),
+            true,
+        ),
+        Some(Ok(value)) => {
             let id = value
                 .get("session_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
             if id.is_empty() {
-                Err("the harness answered no session_id".to_string())
+                (Err("the harness answered no session_id".to_string()), false)
             } else {
-                Ok(id)
+                (Ok(id), false)
             }
         }
-        Err(e) => Err(e.to_string()),
+        Some(Err(e)) => (Err(e.to_string()), false),
     };
     let session_id = match session {
         Ok(id) => id,
@@ -294,86 +410,145 @@ async fn run_attempt(
                 task.id,
                 repeat + 1
             );
-            return AttemptResult {
-                task_id: task.id.clone(),
-                repeat,
-                session_id: String::new(),
-                passed: false,
-                timed_out: false,
-                turn_status: format!("start failed: {e}"),
-                wall_seconds: results::round3(started.elapsed().as_secs_f64()),
-                turn_seconds: 0.0,
-                check_seconds: 0.0,
-                check_exit: None,
-                check_output: String::new(),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                cached_tokens: 0,
-                estimated_cost_usd: 0.0,
-                model_turns: 0,
-            };
+            return (
+                AttemptResult {
+                    task_id: task.id.clone(),
+                    repeat,
+                    session_id: String::new(),
+                    passed: false,
+                    timed_out: start_timed_out,
+                    turn_status: if start_timed_out {
+                        format!("deadline before start: {e}")
+                    } else {
+                        format!("start failed: {e}")
+                    },
+                    wall_seconds: results::round3(started.elapsed().as_secs_f64()),
+                    turn_seconds: 0.0,
+                    check_seconds: 0.0,
+                    check_exit: None,
+                    check_output: String::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    // No session means no spend to fetch: zero is a measurement.
+                    cost_unknown: false,
+                    model_turns: 0,
+                },
+                true,
+            );
         }
     };
 
-    let (turn_status, timed_out, turn_seconds) =
-        wait_for_turn(client, &session_id, &task.id, repeat, deadline).await;
+    let wait = wait_for_turn(client, &session_id, &task.id, repeat, &clock, deadline).await;
 
     // Priced after the turn, from the session's own rollup: the ledger is
-    // per-session, so this is exactly what THIS attempt spent.
-    let cost = client
-        .session_cost(&session_id)
-        .await
-        .unwrap_or(Value::Null);
+    // per-session, so this is exactly what THIS attempt spent. A failed or
+    // timed-out fetch is marked, never recorded as a confident $0.00.
+    let (cost, cost_unknown) = match clock.within(client.session_cost(&session_id)).await {
+        Some(Ok(value)) => (value, false),
+        Some(Err(e)) => {
+            eprintln!(
+                "task '{}' attempt {}: the cost fetch failed ({e}); the attempt is marked cost_unknown",
+                task.id,
+                repeat + 1
+            );
+            (Value::Null, true)
+        }
+        None => {
+            eprintln!(
+                "task '{}' attempt {}: the cost fetch did not answer inside the attempt deadline; the attempt is marked cost_unknown",
+                task.id,
+                repeat + 1
+            );
+            (Value::Null, true)
+        }
+    };
 
     let check = run_check(&task.check, sandbox, check_timeout).await;
     // A timed-out turn is a failure even if the check would pass: the harness
     // did not finish the job, and counting a late artifact as a win would make
     // the deadline meaningless.
-    let passed = !timed_out && check.exit == Some(0);
+    let passed = !wait.timed_out && check.exit == Some(0);
 
-    AttemptResult {
-        task_id: task.id.clone(),
-        repeat,
-        session_id,
-        passed,
-        timed_out,
-        turn_status,
-        wall_seconds: results::round3(started.elapsed().as_secs_f64()),
-        turn_seconds: results::round3(turn_seconds),
-        check_seconds: results::round3(check.seconds),
-        check_exit: check.exit,
-        check_output: check.output,
-        prompt_tokens: number(&cost, "prompt_tokens"),
-        completion_tokens: number(&cost, "completion_tokens"),
-        cached_tokens: number(&cost, "cached_tokens"),
-        estimated_cost_usd: cost
-            .get("estimated_cost_usd")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        model_turns: number(&cost, "model_turns"),
-    }
+    (
+        AttemptResult {
+            task_id: task.id.clone(),
+            repeat,
+            session_id,
+            passed,
+            timed_out: wait.timed_out,
+            turn_status: wait.status,
+            wall_seconds: results::round3(started.elapsed().as_secs_f64()),
+            turn_seconds: results::round3(wait.seconds),
+            check_seconds: results::round3(check.seconds),
+            check_exit: check.exit,
+            check_output: check.output,
+            prompt_tokens: number(&cost, "prompt_tokens"),
+            completion_tokens: number(&cost, "completion_tokens"),
+            cached_tokens: number(&cost, "cached_tokens"),
+            estimated_cost_usd: cost
+                .get("estimated_cost_usd")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            cost_unknown,
+            model_turns: number(&cost, "model_turns"),
+        },
+        wait.stop_confirmed,
+    )
 }
 
-/// Poll the session list until the turn leaves `running`, bounded by `deadline`.
-///
-/// Returns `(terminal status, timed out, seconds)`. On the deadline the session
-/// is stopped (best effort, itself bounded) and the caller records a failure.
-async fn wait_for_turn(
+/// What waiting for one turn produced.
+pub(crate) struct TurnWait {
+    pub(crate) status: String,
+    pub(crate) timed_out: bool,
+    pub(crate) seconds: f64,
+    /// The stop was requested AND the session was seen out of `running`, so the
+    /// sandbox cannot still be written to by this turn.
+    pub(crate) stop_confirmed: bool,
+}
+
+/// Poll the session list until the turn leaves `running`, bounded by the
+/// attempt clock.
+pub(crate) async fn wait_for_turn(
     client: &HarnessClient,
     session_id: &str,
     task_id: &str,
     repeat: usize,
+    clock: &AttemptClock,
     deadline: Duration,
-) -> (String, bool, f64) {
+) -> TurnWait {
     let started = Instant::now();
     loop {
-        // What this poll saw, kept for the deadline message: a timeout says
-        // WHAT it was waiting for and what the last answer was.
-        let observed = match client.list_sessions().await {
-            Ok(list) => match list.as_array().and_then(|rows| {
-                rows.iter().find(|row| {
-                    row.get("id").and_then(Value::as_str) == Some(session_id)
-                })
+        // Before the await: an exhausted budget must not even start a request.
+        if clock.expired() {
+            return stop_and_report(
+                client,
+                session_id,
+                task_id,
+                repeat,
+                started,
+                deadline,
+                "the budget was gone before the next poll".to_string(),
+            )
+            .await;
+        }
+        let observed = match clock.within(client.list_sessions()).await {
+            None => {
+                return stop_and_report(
+                    client,
+                    session_id,
+                    task_id,
+                    repeat,
+                    started,
+                    deadline,
+                    "the poll did not answer inside the deadline".to_string(),
+                )
+                .await
+            }
+            Some(Ok(list)) => match list.as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(session_id))
             }) {
                 Some(session) => {
                     let status = session
@@ -381,28 +556,120 @@ async fn wait_for_turn(
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
                     if status != "running" {
-                        return (status.to_string(), false, started.elapsed().as_secs_f64());
+                        // The turn ended on its own: nothing is left to stop.
+                        return TurnWait {
+                            status: status.to_string(),
+                            timed_out: false,
+                            seconds: started.elapsed().as_secs_f64(),
+                            stop_confirmed: true,
+                        };
                     }
                     format!("status '{status}'")
                 }
                 None => "no session row yet".to_string(),
             },
-            Err(e) => format!("poll failed: {e}"),
+            Some(Err(e)) => format!("poll failed: {e}"),
         };
-        if started.elapsed() >= deadline {
-            eprintln!(
-                "task '{}' attempt {}: waited {}s for the turn to finish (deadline {}s, last seen: {}) - stopping it and recording a failure",
+        // After the await: a response that used the whole budget is the last
+        // one this attempt can afford.
+        if clock.expired() {
+            return stop_and_report(
+                client,
+                session_id,
                 task_id,
-                repeat + 1,
-                started.elapsed().as_secs(),
-                deadline.as_secs(),
-                observed
-            );
-            // Bounded too: a stop against a wedged server must not hang the run.
-            let _ = tokio::time::timeout(Duration::from_secs(5), client.stop_session(session_id)).await;
-            return ("deadline".to_string(), true, started.elapsed().as_secs_f64());
+                repeat,
+                started,
+                deadline,
+                observed,
+            )
+            .await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The deadline path: say what was waited for, stop the turn, and confirm it.
+async fn stop_and_report(
+    client: &HarnessClient,
+    session_id: &str,
+    task_id: &str,
+    repeat: usize,
+    started: Instant,
+    deadline: Duration,
+    observed: String,
+) -> TurnWait {
+    eprintln!(
+        "task '{}' attempt {}: waited {}s for the turn to finish (deadline {}s, last seen: {}) - stopping it and recording a failure",
+        task_id,
+        repeat + 1,
+        started.elapsed().as_secs(),
+        deadline.as_secs(),
+        observed
+    );
+    // Bounded too: a stop against a wedged server must not hang the run.
+    match tokio::time::timeout(STOP_TIMEOUT, client.stop_session(session_id)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!(
+            "task '{}' attempt {}: the stop request failed ({e}); confirming anyway",
+            task_id,
+            repeat + 1
+        ),
+        Err(_) => eprintln!(
+            "task '{}' attempt {}: the stop request did not answer within {}s; confirming anyway",
+            task_id,
+            repeat + 1,
+            STOP_TIMEOUT.as_secs()
+        ),
+    }
+    let stop_confirmed = confirm_stopped(client, session_id).await;
+    if !stop_confirmed {
+        eprintln!(
+            "task '{}' attempt {}: could not confirm the turn left 'running' within {}s; its sandbox must not be reused",
+            task_id,
+            repeat + 1,
+            STOP_CONFIRM_TIMEOUT.as_secs()
+        );
+    }
+    TurnWait {
+        status: "deadline".to_string(),
+        timed_out: true,
+        seconds: started.elapsed().as_secs_f64(),
+        stop_confirmed,
+    }
+}
+
+/// Wait until the stopped session is no longer `running`, bounded and named.
+///
+/// False means the session still looked alive when the bound expired (or the
+/// list never answered), which is exactly when the caller must not repoint the
+/// shared eval project at a new sandbox.
+async fn confirm_stopped(client: &HarnessClient, session_id: &str) -> bool {
+    let at = Instant::now() + STOP_CONFIRM_TIMEOUT;
+    loop {
+        let remaining = at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if let Ok(Ok(list)) = tokio::time::timeout(remaining, client.list_sessions()).await {
+            if let Some(rows) = list.as_array() {
+                match rows
+                    .iter()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(session_id))
+                {
+                    // Gone from the list: it cannot still be running.
+                    None => return true,
+                    Some(session) => {
+                        let status = session.get("status").and_then(Value::as_str);
+                        if matches!(status, Some(s) if s != "running") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // A transport error or a hung list keeps trying until the bound; the
+        // caller treats expiry as "not confirmed".
+        tokio::time::sleep(STOP_CONFIRM_POLL).await;
     }
 }
 

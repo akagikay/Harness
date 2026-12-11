@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use super::compare::{self, Verdict};
+use super::compare::{self, Gates, Verdict};
 use super::ledger::{self, LedgerEntry};
 use super::manifest;
-use super::results::{RunResults, TaskResult, Totals, RESULTS_SCHEMA};
+use super::results::{self, AttemptResult, RunResults, TaskResult, Totals, RESULTS_SCHEMA};
 use super::runner::{self, RunOptions};
 use super::tasks;
 use super::server;
@@ -41,7 +41,7 @@ fn task(id: &str, passes: usize, attempts: usize, median: f64, cost: f64) -> Tas
     }
 }
 
-fn run_of(tasks: Vec<TaskResult>) -> RunResults {
+fn run_at(tasks: Vec<TaskResult>, repeats: usize) -> RunResults {
     let passes: usize = tasks.iter().map(|t| t.passes).sum();
     let attempts: usize = tasks.iter().map(|t| t.attempts).sum();
     let prompt_tokens: u64 = tasks.iter().map(|t| t.prompt_tokens).sum();
@@ -60,7 +60,7 @@ fn run_of(tasks: Vec<TaskResult>) -> RunResults {
         reasoning_effort: "high".to_string(),
         mock: true,
         seed: 1,
-        repeats: 1,
+        repeats,
         tasks,
         totals: Totals {
             attempts,
@@ -75,9 +75,36 @@ fn run_of(tasks: Vec<TaskResult>) -> RunResults {
             cached_tokens,
             total_tokens: prompt_tokens + completion_tokens,
             estimated_cost_usd: cost,
+            cost_unknown: false,
             model_turns: 2 * attempts as u64,
         },
         attempts: Vec::new(),
+    }
+}
+
+fn run_of(tasks: Vec<TaskResult>) -> RunResults {
+    run_at(tasks, 1)
+}
+
+fn attempt(cost_unknown: bool) -> AttemptResult {
+    AttemptResult {
+        task_id: "a".to_string(),
+        repeat: 0,
+        session_id: "s".to_string(),
+        passed: true,
+        timed_out: false,
+        turn_status: "completed".to_string(),
+        wall_seconds: 1.0,
+        turn_seconds: 0.5,
+        check_seconds: 0.1,
+        check_exit: Some(0),
+        check_output: String::new(),
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        cached_tokens: 0,
+        estimated_cost_usd: if cost_unknown { 0.0 } else { 0.01 },
+        cost_unknown,
+        model_turns: 1,
     }
 }
 
@@ -121,6 +148,52 @@ fn the_manifest_is_deterministic_and_its_hash_recomputes() {
         c.get("hash"),
         "adding a workspace skill must change the manifest hash"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_changed_persisted_config_changes_the_manifest_hash() {
+    let dir = temp_dir("manifest-db");
+    let db_path = dir.join("harness.db");
+    let project = dir.join("workspace");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let hash_of = |db: Option<&std::path::Path>| {
+        let config = server::eval_config(false, &project, db).unwrap();
+        assert_eq!(
+            config.sandbox_root, project,
+            "the manifest's workspace is the one named, never the CWD"
+        );
+        manifest::build(&config)
+            .get("hash")
+            .and_then(|h| h.as_str())
+            .unwrap()
+            .to_string()
+    };
+
+    {
+        let db = crate::db::HarnessDb::open(&db_path).unwrap();
+        let mut config = HarnessConfig::default();
+        config.model = "eval-model-one".to_string();
+        db.save_config(&config).unwrap();
+    }
+    let first = hash_of(Some(&db_path));
+
+    {
+        let db = crate::db::HarnessDb::open(&db_path).unwrap();
+        let mut config = db.load_config().unwrap().unwrap();
+        config.model = "eval-model-two".to_string();
+        db.save_config(&config).unwrap();
+    }
+    let second = hash_of(Some(&db_path));
+    assert_ne!(
+        first, second,
+        "the manifest must describe the persisted server config, not HarnessConfig::default()"
+    );
+
+    // No database is the only fallback to defaults, and it is deterministic.
+    assert_eq!(hash_of(None), hash_of(None));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -191,17 +264,18 @@ fn quality_up_is_not_fatal() {
     let after = run_of(vec![task("a", 1, 1, 1.0, 0.1)]);
     let cmp = compare::compare(&before, &after);
     assert_eq!(cmp.verdict, Verdict::QualityUp);
-    assert_eq!(cmp.verdict.exit_code(), 0);
+    assert_eq!(cmp.exit_code(), 0);
     assert!(compare::render(&cmp).contains("verdict : quality up"));
 }
 
 #[test]
 fn quality_down_exits_one() {
-    let before = run_of(vec![task("a", 2, 2, 1.0, 0.1)]);
-    let after = run_of(vec![task("a", 1, 2, 1.0, 0.1)]);
+    // A drop of more than one attempt is outside the noise band.
+    let before = run_at(vec![task("a", 3, 3, 1.0, 0.1)], 3);
+    let after = run_at(vec![task("a", 1, 3, 1.0, 0.1)], 3);
     let cmp = compare::compare(&before, &after);
     assert_eq!(cmp.verdict, Verdict::QualityDown);
-    assert_eq!(cmp.verdict.exit_code(), 1);
+    assert_eq!(cmp.exit_code(), 1);
     assert!(compare::render(&cmp).contains("exit 1"));
 }
 
@@ -211,7 +285,58 @@ fn one_task_up_and_one_down_is_mixed_and_not_fatal() {
     let after = run_of(vec![task("a", 1, 1, 1.0, 0.1), task("b", 0, 1, 1.0, 0.1)]);
     let cmp = compare::compare(&before, &after);
     assert_eq!(cmp.verdict, Verdict::Mixed);
-    assert_eq!(cmp.verdict.exit_code(), 0);
+    assert_eq!(cmp.exit_code(), 0);
+}
+
+#[test]
+fn a_single_task_losing_one_attempt_is_mixed_not_fatal() {
+    // 3/3 -> 2/3: one flaky check, indistinguishable from a coin flip.
+    let before = run_at(vec![task("a", 3, 3, 1.0, 0.1)], 3);
+    let after = run_at(vec![task("a", 2, 3, 1.0, 0.1)], 3);
+    let cmp = compare::compare(&before, &after);
+    assert_eq!(cmp.verdict, Verdict::Mixed);
+    assert_eq!(cmp.exit_code(), 0);
+}
+
+#[test]
+fn a_one_attempt_drop_at_one_repeat_is_refused_not_fatal() {
+    // 1/1 -> 0/1: at one repeat there is no way to tell noise from regression.
+    let before = run_of(vec![task("a", 1, 1, 1.0, 0.1)]);
+    let after = run_of(vec![task("a", 0, 1, 1.0, 0.1)]);
+    let cmp = compare::compare(&before, &after);
+    assert_eq!(cmp.verdict, Verdict::Refused);
+    assert_eq!(cmp.exit_code(), 2);
+    let rendered = compare::render(&cmp);
+    assert!(rendered.contains("only 1 repeat(s)"), "{rendered}");
+    assert!(rendered.contains("--repeats >= 3"), "{rendered}");
+}
+
+#[test]
+fn two_tasks_losing_one_attempt_each_still_add_up_to_a_regression() {
+    let before = run_at(
+        vec![task("a", 3, 3, 1.0, 0.1), task("b", 3, 3, 1.0, 0.1)],
+        3,
+    );
+    let after = run_at(
+        vec![task("a", 2, 3, 1.0, 0.1), task("b", 2, 3, 1.0, 0.1)],
+        3,
+    );
+    let cmp = compare::compare(&before, &after);
+    assert_eq!(cmp.verdict, Verdict::QualityDown);
+    assert_eq!(cmp.exit_code(), 1);
+}
+
+#[test]
+fn a_changed_task_set_is_refused() {
+    let before = run_of(vec![task("a", 1, 1, 1.0, 0.1), task("b", 1, 1, 1.0, 0.1)]);
+    let mut after = run_of(vec![task("a", 1, 1, 1.0, 0.1)]);
+    after.task_set_hash = "tasks-b".to_string();
+    let cmp = compare::compare(&before, &after);
+    assert_eq!(cmp.verdict, Verdict::Refused);
+    assert_eq!(cmp.exit_code(), 2);
+    let rendered = compare::render(&cmp);
+    assert!(rendered.contains("task set changed"), "{rendered}");
+    assert!(rendered.contains("new baseline"), "{rendered}");
 }
 
 #[test]
@@ -220,7 +345,8 @@ fn a_speed_regression_at_equal_quality_is_reported_not_fatal() {
     let after = run_of(vec![task("a", 1, 1, 3.0, 0.1)]);
     let cmp = compare::compare(&before, &after);
     assert_eq!(cmp.verdict, Verdict::Slower);
-    assert_eq!(cmp.verdict.exit_code(), 0, "speed must never be fatal");
+    assert_eq!(cmp.exit_code(), 0, "speed must never be fatal by default");
+    assert!(cmp.gate_failures.is_empty(), "no gate was configured");
     let rendered = compare::render(&cmp);
     assert!(rendered.contains("verdict : slower"));
     assert!(rendered.contains("reported, not fatal"));
@@ -232,8 +358,105 @@ fn a_faster_run_at_equal_quality_is_the_win() {
     let after = run_of(vec![task("a", 1, 1, 1.0, 0.1)]);
     let cmp = compare::compare(&before, &after);
     assert_eq!(cmp.verdict, Verdict::FasterAtEqualQuality);
-    assert_eq!(cmp.verdict.exit_code(), 0);
+    assert_eq!(cmp.exit_code(), 0);
     assert!(cmp.total_wall_seconds_delta < 0.0);
+}
+
+// ------------------------------------------------------------- gate flags ---
+
+#[test]
+fn the_cost_ceiling_trips_with_a_named_reason() {
+    let before = run_at(vec![task("a", 3, 3, 1.0, 0.10)], 3);
+    let after = run_at(vec![task("a", 3, 3, 1.0, 0.10)], 3);
+    let gates = Gates {
+        max_cost_usd: Some(0.05),
+        ..Gates::default()
+    };
+    let cmp = compare::compare_with_gates(&before, &after, &gates);
+    assert_eq!(cmp.verdict, Verdict::Unchanged);
+    assert_eq!(cmp.gate_failures.len(), 1);
+    assert_eq!(cmp.exit_code(), 1, "a crossed ceiling is a failed wave");
+    let rendered = compare::render(&cmp);
+    assert!(rendered.contains("--max-cost-usd $0.050000"), "{rendered}");
+    assert!(rendered.contains("measured $0.100000"), "{rendered}");
+    assert!(rendered.contains("gates   : FAILED"), "{rendered}");
+
+    // Under the ceiling the same pair passes and keeps the default verdict.
+    let ok = Gates {
+        max_cost_usd: Some(0.20),
+        ..Gates::default()
+    };
+    let cmp = compare::compare_with_gates(&before, &after, &ok);
+    assert!(cmp.gate_failures.is_empty());
+    assert_eq!(cmp.exit_code(), 0);
+
+    // An unmeasured cost fails closed even under a generous ceiling: the gate
+    // cannot certify a budget it cannot see.
+    let mut unknown = after.clone();
+    unknown.totals.cost_unknown = true;
+    let cmp = compare::compare_with_gates(&before, &unknown, &ok);
+    assert_eq!(cmp.gate_failures.len(), 1);
+    assert!(cmp.gate_failures[0].contains("lower bound"), "{:?}", cmp.gate_failures);
+    assert_eq!(cmp.exit_code(), 1);
+}
+
+#[test]
+fn the_task_floor_trips_with_a_named_reason() {
+    let before = run_at(vec![task("hard", 1, 3, 1.0, 0.1)], 3);
+    let after = run_at(vec![task("hard", 2, 3, 1.0, 0.1)], 3);
+    let gates = Gates {
+        min_task_pass_rate: Some(0.8),
+        ..Gates::default()
+    };
+    let cmp = compare::compare_with_gates(&before, &after, &gates);
+    assert_eq!(cmp.gate_failures.len(), 1);
+    assert_eq!(cmp.exit_code(), 1);
+    let rendered = compare::render(&cmp);
+    assert!(
+        rendered.contains("task 'hard': pass rate 0.667 (2/3) is below --min-task-pass-rate 0.800"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn the_time_regression_gate_trips_with_a_named_reason() {
+    let before = run_at(vec![task("a", 3, 3, 10.0, 0.1)], 3);
+    let after = run_at(vec![task("a", 3, 3, 13.0, 0.1)], 3);
+    let gates = Gates {
+        fail_on_time_regression_pct: Some(10.0),
+        ..Gates::default()
+    };
+    let cmp = compare::compare_with_gates(&before, &after, &gates);
+    assert_eq!(cmp.gate_failures.len(), 1);
+    assert_eq!(cmp.exit_code(), 1);
+    let rendered = compare::render(&cmp);
+    assert!(
+        rendered.contains("total wall 39.000s is +30.0% over the baseline 30.000s (--fail-on-time-regression 10.0%)"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn baseline_is_refused_below_three_repeats() {
+    assert!(runner::baseline_refusal(1).unwrap().contains("--repeats 1"));
+    assert!(runner::baseline_refusal(2).is_some());
+    assert!(runner::baseline_refusal(3).is_none());
+}
+
+// --------------------------------------------------------------- cost marks ---
+
+#[test]
+fn a_failed_cost_fetch_is_marked_in_the_attempt_and_the_totals() {
+    let (_, totals) = results::aggregate(vec![attempt(false), attempt(true)], 2.0);
+    assert!(totals.cost_unknown, "an unknown attempt makes the total a lower bound");
+    let (_, clean) = results::aggregate(vec![attempt(false)], 1.0);
+    assert!(!clean.cost_unknown);
+
+    // Results files written before the marker existed still load (serde default).
+    let mut old = serde_json::to_value(attempt(false)).unwrap();
+    old.as_object_mut().unwrap().remove("cost_unknown");
+    let loaded: AttemptResult = serde_json::from_value(old).unwrap();
+    assert!(!loaded.cost_unknown);
 }
 
 // --------------------------------------------------------------- baseline ---
@@ -246,8 +469,13 @@ fn a_baseline_round_trips_through_disk() {
     let source = dir.join("results.json");
     std::fs::write(&source, serde_json::to_string_pretty(&original).unwrap()).unwrap();
 
-    let saved = super::commands::baseline_command("wave-1", Some(source.to_str().unwrap()), &eval_dir)
-        .expect("baseline saved");
+    let saved = super::commands::baseline_command(
+        "wave-1",
+        Some(source.to_str().unwrap()),
+        &eval_dir,
+        false,
+    )
+    .expect("baseline saved");
     assert!(saved.ends_with("baselines/wave-1.json") || saved.ends_with("baselines\\wave-1.json"));
 
     let loaded = compare::load_run(&saved).expect("baseline loads");
@@ -260,9 +488,51 @@ fn a_baseline_round_trips_through_disk() {
 }
 
 #[test]
+fn a_baseline_overwrite_is_refused_without_force() {
+    let dir = temp_dir("baseline-overwrite");
+    let eval_dir = dir.join("eval");
+    let first = run_of(vec![task("a", 1, 1, 1.0, 0.01)]);
+    let second = run_of(vec![task("a", 0, 1, 2.0, 0.02)]);
+    let first_path = dir.join("first.json");
+    let second_path = dir.join("second.json");
+    std::fs::write(&first_path, serde_json::to_string_pretty(&first).unwrap()).unwrap();
+    std::fs::write(&second_path, serde_json::to_string_pretty(&second).unwrap()).unwrap();
+
+    let saved =
+        super::commands::baseline_command("keep", Some(first_path.to_str().unwrap()), &eval_dir, false)
+            .unwrap();
+    let err = super::commands::baseline_command(
+        "keep",
+        Some(second_path.to_str().unwrap()),
+        &eval_dir,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("--force"), "got: {err}");
+    assert!(
+        err.contains(&first.run_id),
+        "the refusal must name what would be lost: {err}"
+    );
+    assert_eq!(
+        compare::load_run(&saved).unwrap(),
+        first,
+        "a refused overwrite must not touch the old evidence"
+    );
+
+    super::commands::baseline_command(
+        "keep",
+        Some(second_path.to_str().unwrap()),
+        &eval_dir,
+        true,
+    )
+    .unwrap();
+    assert_eq!(compare::load_run(&saved).unwrap(), second);
+}
+
+#[test]
 fn a_baseline_name_cannot_escape_its_directory() {
     let dir = temp_dir("baseline-name");
-    let err = super::commands::baseline_command("../evil", None, &dir).unwrap_err();
+    let err = super::commands::baseline_command("../evil", None, &dir, false).unwrap_err();
     assert!(err.contains("invalid baseline name"), "got: {err}");
 }
 
@@ -325,6 +595,9 @@ async fn a_mock_run_grades_one_pass_and_one_failure_with_time_and_cost() {
         check_timeout: Duration::from_secs(60),
         mock: true,
         eval_dir: eval_dir.clone(),
+        project_root: dir.join("workspace"),
+        db: None,
+        gates: Gates::default(),
     })
     .await
     .expect("the mock run completes");
@@ -332,6 +605,7 @@ async fn a_mock_run_grades_one_pass_and_one_failure_with_time_and_cost() {
     assert_eq!(outcome.results.attempts.len(), 2);
     assert_eq!(outcome.results.totals.passes, 1, "exactly one check passes");
     assert_eq!(outcome.results.totals.attempts, 2);
+    assert!(!outcome.results.totals.cost_unknown, "the mock prices every attempt");
     let passing = outcome.results.tasks.iter().find(|t| t.id == "always-passes").unwrap();
     let failing = outcome.results.tasks.iter().find(|t| t.id == "always-fails").unwrap();
     assert_eq!((passing.passes, passing.attempts), (1, 1));
@@ -345,14 +619,32 @@ async fn a_mock_run_grades_one_pass_and_one_failure_with_time_and_cost() {
             "the cost endpoint must have priced the attempt: {attempt:?}"
         );
         assert!(attempt.estimated_cost_usd >= 0.0);
+        assert!(!attempt.cost_unknown);
     }
     assert!(outcome.results.totals.total_wall_seconds >= 0.0);
     assert!(outcome.results.totals.total_tokens > 0);
 
-    // The artifacts the loop is built on exist and agree.
+    // The artifacts the loop is built on exist and agree. USD is compared with
+    // a tolerance: serde_json's default float parser is best-effort, so a sum
+    // can come back one ULP off after a file round-trip.
     let written: RunResults =
         serde_json::from_str(&std::fs::read_to_string(out_dir.join("results.json")).unwrap()).unwrap();
-    assert_eq!(written.totals, outcome.results.totals);
+    assert_eq!(written.totals.attempts, outcome.results.totals.attempts);
+    assert_eq!(written.totals.passes, outcome.results.totals.passes);
+    assert_eq!(written.totals.total_tokens, outcome.results.totals.total_tokens);
+    assert_eq!(written.totals.cost_unknown, outcome.results.totals.cost_unknown);
+    assert!(
+        (written.totals.total_wall_seconds - outcome.results.totals.total_wall_seconds).abs() < 1e-9,
+        "wall seconds must survive the round-trip: {} vs {}",
+        written.totals.total_wall_seconds,
+        outcome.results.totals.total_wall_seconds
+    );
+    assert!(
+        (written.totals.estimated_cost_usd - outcome.results.totals.estimated_cost_usd).abs() < 1e-9,
+        "USD must survive the round-trip within a hair: {} vs {}",
+        written.totals.estimated_cost_usd,
+        outcome.results.totals.estimated_cost_usd
+    );
     let ledger_text = std::fs::read_to_string(eval_dir.join("ledger.jsonl")).unwrap();
     assert_eq!(ledger_text.lines().count(), 1);
     let line: serde_json::Value = serde_json::from_str(ledger_text.lines().next().unwrap()).unwrap();
@@ -370,7 +662,8 @@ async fn a_mock_run_grades_one_pass_and_one_failure_with_time_and_cost() {
 // the credential-less client acceptable.
 #[tokio::test]
 async fn the_eval_server_binds_an_ephemeral_loopback_port() {
-    let server = server::EvalServer::start(server::eval_config(true))
+    let dir = temp_dir("server");
+    let server = server::EvalServer::start(server::eval_config(true, &dir, None).unwrap())
         .await
         .expect("the in-process server starts");
     assert!(server.addr.ip().is_loopback());
@@ -379,4 +672,117 @@ async fn the_eval_server_binds_an_ephemeral_loopback_port() {
     let sessions = client.list_sessions().await.expect("the server answers");
     assert!(sessions.is_array());
     server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The other half of the deadline contract: when the stop IS observable, the
+// runner must record that, not refuse every timed-out attempt.
+#[tokio::test]
+async fn a_timed_out_turn_is_released_once_its_stop_is_confirmed() {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/api/sessions",
+            get({
+                let polls = polls.clone();
+                move || {
+                    let polls = polls.clone();
+                    async move {
+                        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            // The first poll hangs: only the deadline ends it.
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                        }
+                        Json(serde_json::json!([{"id": "s1", "status": "stopped"}]))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/:id/stop",
+            post(|| async { Json(serde_json::json!({"ok": true})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = crate::api::HarnessClient::new(format!("http://{addr}")).unwrap();
+
+    let deadline = Duration::from_millis(300);
+    let wait = runner::wait_for_turn(
+        &client,
+        "s1",
+        "hung-once",
+        0,
+        &runner::AttemptClock::new(deadline),
+        deadline,
+    )
+    .await;
+    handle.abort();
+
+    assert!(wait.timed_out);
+    assert!(
+        wait.stop_confirmed,
+        "a stop the server shows as no longer running is confirmed"
+    );
+    assert!(polls.load(Ordering::SeqCst) >= 2, "the stop was re-observed");
+}
+
+// A mock that accepts the poll but never answers it: the attempt must be cut
+// off at the deadline, not at the client's 120 s HTTP cap, and a stop it cannot
+// observe must be reported as unconfirmed so the sandbox is not reused.
+#[tokio::test]
+async fn a_hung_poll_is_cut_off_at_the_deadline() {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    let app = Router::new()
+        .route(
+            "/api/sessions",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Json(serde_json::json!([]))
+            }),
+        )
+        .route(
+            "/api/sessions/:id/stop",
+            post(|| async { Json(serde_json::json!({"ok": true})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = crate::api::HarnessClient::new(format!("http://{addr}")).unwrap();
+
+    let deadline = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let wait = runner::wait_for_turn(
+        &client,
+        "s1",
+        "hung",
+        0,
+        &runner::AttemptClock::new(deadline),
+        deadline,
+    )
+    .await;
+    handle.abort();
+
+    assert!(wait.timed_out);
+    assert_eq!(wait.status, "deadline");
+    assert!(
+        !wait.stop_confirmed,
+        "a server that never answers cannot confirm the stop"
+    );
+    let elapsed = started.elapsed();
+    assert!(elapsed >= deadline, "it cannot finish before the deadline");
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "the poll must be bounded by the deadline, not the 120s HTTP cap: {elapsed:?}"
+    );
 }

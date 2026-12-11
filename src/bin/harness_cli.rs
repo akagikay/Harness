@@ -105,12 +105,17 @@ async fn run() -> Result<(), String> {
         err_line("  model select <provider_id> <model>  select the active model");
         err_line("  cost                                the install's token ledger");
         err_line("");
-        err_line("  eval manifest [--mock]             the active harness manifest (hashed, deterministic)");
+        err_line("  eval manifest [--mock] [--db F] [--project D]  the active harness manifest (hashed, deterministic)");
         err_line("  eval run --tasks F [--repeats N] [--out D] [--seed S] [--note T]");
         err_line("           [--baseline NAME] [--mock] [--deadline-secs S] [--check-timeout-secs S]");
+        err_line("           [--db F] [--project D] [--max-cost-usd X] [--min-task-pass-rate P]");
+        err_line("           [--fail-on-time-regression PCT]");
         err_line("                                     run a JSONL task set and record time/tokens/cost");
-        err_line("  eval compare <before> <after>      pass-rate + time/cost deltas; exit 1 only when quality is worse");
-        err_line("  eval baseline --name NAME [--run F] record a run as a named baseline");
+        err_line("  eval compare <before> <after> [--max-cost-usd X] [--min-task-pass-rate P]");
+        err_line("           [--fail-on-time-regression PCT]");
+        err_line("                                     pass-rate + time/cost deltas; exit 1 only when quality is worse or a gate trips");
+        err_line("  eval baseline --name NAME [--run F] [--force] record a run as a named baseline");
+        err_line("  (eval reads the server's persisted config from its harness.db; --db names another)");
         err_line("  (eval commands start their own ephemeral loopback server; no token is needed)");
         return Ok(());
     }
@@ -356,9 +361,28 @@ let _remote = parsed.remote;
             let eval_dir = std::path::PathBuf::from(
                 parsed.eval_dir.clone().unwrap_or_else(|| "eval".to_string()),
             );
+            // The manifest's identity is an explicit project, never the CWD:
+            // `--project` names the workspace, and when it is omitted the eval
+            // directory is the eval's own workspace.
+            let project_root = std::path::PathBuf::from(
+                parsed
+                    .project
+                    .clone()
+                    .unwrap_or_else(|| eval_dir.to_string_lossy().into_owned()),
+            );
+            let db = parsed
+                .db
+                .clone()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(eval::server::default_db_path);
+            let gates = eval::compare::Gates {
+                max_cost_usd: parsed.max_cost_usd,
+                min_task_pass_rate: parsed.min_task_pass_rate,
+                fail_on_time_regression_pct: parsed.fail_on_time_regression,
+            };
             let code = match rest.first().map(|s| s.as_str()).unwrap_or("") {
                 "manifest" => {
-                    eval::commands::manifest_command(parsed.mock)?;
+                    eval::commands::manifest_command(parsed.mock, &project_root, Some(&db))?;
                     0
                 }
                 "run" => {
@@ -366,9 +390,16 @@ let _remote = parsed.remote;
                         err_line("usage: harness-cli eval run --tasks <file> [--repeats N] [--out DIR] [--seed S] [--note T] [--baseline NAME] [--mock]");
                         std::process::exit(2);
                     });
+                    let repeats = parsed.repeats.unwrap_or(1);
+                    if parsed.baseline.is_some() {
+                        if let Some(reason) = eval::runner::baseline_refusal(repeats) {
+                            err_line(&reason);
+                            std::process::exit(2);
+                        }
+                    }
                     let outcome = eval::runner::run(eval::runner::RunOptions {
                         tasks_path: std::path::PathBuf::from(tasks_path),
-                        repeats: parsed.repeats.unwrap_or(1),
+                        repeats,
                         out_dir: parsed.out.clone().map(std::path::PathBuf::from),
                         seed: parsed.seed.unwrap_or(42),
                         note: parsed.note.clone(),
@@ -381,6 +412,9 @@ let _remote = parsed.remote;
                         ),
                         mock: parsed.mock,
                         eval_dir: eval_dir.clone(),
+                        project_root,
+                        db: Some(db),
+                        gates,
                     })
                     .await?;
                     out(&format!("results: {}", outcome.results_path.display()));
@@ -396,17 +430,18 @@ let _remote = parsed.remote;
                         err_line("usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>");
                         std::process::exit(2);
                     });
-                    eval::commands::compare_command(&before, &after, &eval_dir)?
+                    eval::commands::compare_command(&before, &after, &eval_dir, &gates)?
                 }
                 "baseline" => {
                     if !parsed.name_set {
-                        err_line("usage: harness-cli eval baseline --name <n> [--run <results.json>]");
+                        err_line("usage: harness-cli eval baseline --name <n> [--run <results.json>] [--force]");
                         std::process::exit(2);
                     }
                     let dest = eval::commands::baseline_command(
                         &parsed.name,
                         parsed.run_source.as_deref(),
                         &eval_dir,
+                        parsed.force,
                     )?;
                     out(&format!("baseline: {}", dest.display()));
                     0
@@ -418,7 +453,9 @@ let _remote = parsed.remote;
             };
             if code != 0 {
                 // The exit code IS the gate: a wave can run compare in CI and
-                // fail on a run that is strictly worse in quality.
+                // fail on a run that is strictly worse in quality (1), a
+                // configured ceiling (1), or a comparison with no defensible
+                // verdict (2).
                 std::process::exit(code);
             }
         }
@@ -485,6 +522,13 @@ struct Args {
     baseline: Option<String>,
     run_source: Option<String>,
     mock: bool,
+    // ---- eval context and gates ----
+    db: Option<String>,
+    project: Option<String>,
+    force: bool,
+    max_cost_usd: Option<f64>,
+    min_task_pass_rate: Option<f64>,
+    fail_on_time_regression: Option<f64>,
     /// Whether `--name` was actually given: `eval baseline` must not record a
     /// baseline called "harness-cli" just because that is the key default.
     name_set: bool,
@@ -518,6 +562,12 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut baseline: Option<String> = None;
     let mut run_source: Option<String> = None;
     let mut mock = false;
+    let mut db: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut force = false;
+    let mut max_cost_usd: Option<f64> = None;
+    let mut min_task_pass_rate: Option<f64> = None;
+    let mut fail_on_time_regression: Option<f64> = None;
     let mut name_set = false;
     let mut command: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -545,6 +595,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 | "--note"
                 | "--baseline"
                 | "--run"
+                | "--db"
+                | "--project"
+                | "--max-cost-usd"
+                | "--min-task-pass-rate"
+                | "--fail-on-time-regression"
         )
     }
 
@@ -586,6 +641,29 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 "--note" => note = v,
                 "--baseline" => baseline = Some(v),
                 "--run" => run_source = Some(v),
+                "--db" => db = Some(v),
+                "--project" => project = Some(v),
+                "--max-cost-usd" => {
+                    max_cost_usd = Some(v.parse::<f64>().map_err(|_| {
+                        format!("invalid --max-cost-usd '{v}': expected a dollar amount")
+                    })?)
+                }
+                "--min-task-pass-rate" => {
+                    let rate = v.parse::<f64>().map_err(|_| {
+                        format!("invalid --min-task-pass-rate '{v}': expected a fraction 0..=1")
+                    })?;
+                    if !(0.0..=1.0).contains(&rate) {
+                        return Err(format!(
+                            "invalid --min-task-pass-rate '{v}': expected a fraction 0..=1"
+                        ));
+                    }
+                    min_task_pass_rate = Some(rate)
+                }
+                "--fail-on-time-regression" => {
+                    fail_on_time_regression = Some(v.parse::<f64>().map_err(|_| {
+                        format!("invalid --fail-on-time-regression '{v}': expected a percentage")
+                    })?)
+                }
                 _ => unreachable!(),
             }
             continue;
@@ -597,6 +675,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         }
         if a == "--mock" {
             mock = true;
+            i += 1;
+            continue;
+        }
+        if a == "--force" {
+            force = true;
             i += 1;
             continue;
         }
@@ -634,6 +717,12 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         baseline,
         run_source,
         mock,
+        db,
+        project,
+        force,
+        max_cost_usd,
+        min_task_pass_rate,
+        fail_on_time_regression,
         name_set,
     })
 }
