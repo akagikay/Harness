@@ -961,10 +961,11 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     border-radius: 50%;
     background: var(--accent-amber);
     box-shadow: 0 0 8px var(--accent-amber);
-    /* Looping status feedback is not movement: the reduced level keeps it, the
-       disabled level's kill rule (above) stops it. This and the other
-       `... infinite` loops below keep their literal durations for that
-       reason. */
+    /* Looping status feedback is not movement, but it is not free either:
+       the decision table at the end of this file narrows the play count per
+       family - this one plays ONCE at the reduced level and holds, and the
+       `disabled` kill rule above stops it outright. The duration stays
+       literal because the table changes the count, not the speed. */
     animation: pulse 1.2s infinite;
     flex-shrink: 0;
 }
@@ -4250,24 +4251,6 @@ a.md-url-link:hover {
     color: var(--neutral-500);
     cursor: not-allowed;
     transform: none;
-}
-
-.icon-mic.listening {
-    color: var(--accent-red-400);
-    background: color-mix(in srgb, var(--accent-red) 14%, transparent);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-red) 35%, transparent);
-    animation: micPulse 1.4s ease-in-out infinite;
-}
-
-.icon-mic.listening.vad-speaking {
-    color: var(--accent-green-300);
-    background: color-mix(in srgb, var(--accent-green) 18%, transparent);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-green) 45%, transparent);
-}
-
-@keyframes micPulse {
-    0%, 100% { transform: scale(1); }
-    50% { transform: scale(1.06); }
 }
 
 .btn-stop-circle {
@@ -9062,6 +9045,46 @@ body[data-verbosity="compact"] .ag-activity-steps {
         scroll-behavior: auto !important;
     }
 }
+
+/* ==========================================================================
+   MOTION - the looping animations' decision table
+
+   One kill rule (`[data-motion="disabled"] *` above) cannot say WHICH loops
+   stop and which keep going, so the per-family answer lives here - AFTER
+   every rule that sets an `animation` shorthand, because the shorthand
+   resets `animation-iteration-count` and a longhand written earlier in the
+   file would lose to it.
+
+   PULSE family - the status dots (`.pulse-amber-dot`, `.pulse-dot`,
+   `.swarm-live-pill.live .swarm-live-dot`, `.permission-badge`,
+   `.ag-activity-dot.running`): a pulse reports a STATE that is just as true
+   at the reduced level, so it plays ONCE and holds its last frame instead of
+   blinking at the operator forever. At `disabled` it stops outright (the
+   kill rule already says so; the family's own `animation: none` says it in
+   words, and survives a future narrowing of that rule).
+
+   SPINNERS (`.model-head-icon-btn.spinning`, `.update-restart-spinner`): a
+   spinner reports LIVENESS - a frozen spinner reads as a hung process, which
+   is a lie the reduced level must not tell - so it keeps its loop until the
+   level that stops everything. No reduced rule: "keep looping" is the base
+   rule's behaviour, and only `disabled` changes it.
+   ========================================================================== */
+[data-motion="reduced"] .pulse-amber-dot,
+[data-motion="reduced"] .pulse-dot,
+[data-motion="reduced"] .swarm-live-pill.live .swarm-live-dot,
+[data-motion="reduced"] .permission-badge,
+[data-motion="reduced"] .ag-activity-dot.running {
+    animation-iteration-count: 1;
+}
+
+[data-motion="disabled"] .pulse-amber-dot,
+[data-motion="disabled"] .pulse-dot,
+[data-motion="disabled"] .swarm-live-pill.live .swarm-live-dot,
+[data-motion="disabled"] .permission-badge,
+[data-motion="disabled"] .ag-activity-dot.running {
+    animation: none;
+}
+
 /* ==========================================================================
    BUTTONS THAT HAD MARKUP BUT NO RULE
    ==========================================================================

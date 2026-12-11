@@ -283,6 +283,10 @@ const thinkingEffortSubmenu = document.getElementById('thinking-effort-submenu')
 const thinkingEffortList = document.getElementById('thinking-effort-list');
 const thinkingSubmenuModelHint = document.getElementById('thinking-submenu-model-hint');
 const permModePopover = document.getElementById('perm-mode-popover');
+// The composer pill that opens it. The popover spent a while with no trigger
+// on this surface (the mode was reachable only from Settings > Tools &
+// Permissions), which hid state the native surface shows in its own toolbar.
+const btnPermMode = document.getElementById('btn-perm-mode');
 
 // Separated Sidebar Conversations & Server / Orchestrator UI Elements
 const sidebarConversationsList = document.getElementById('sidebar-conversations-list');
@@ -3032,6 +3036,32 @@ document.addEventListener('DOMContentLoaded', () => {
             if (wasHidden || wasCustom) {
                 openUnifiedModelPicker(btnModelDropdown, null);
             }
+            btnModelDropdown.setAttribute('aria-expanded',
+                (!wasHidden && !wasCustom) ? 'false' : 'true');
+        });
+    }
+
+    // Popover Trigger: Permission Mode. The pill carries the mode the server
+    // currently holds (setPermissionMode labels it) and this is what makes the
+    // mode switchable from the composer without a trip to Settings.
+    if (btnPermMode && permModePopover) {
+        btnPermMode.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const wasHidden = permModePopover.classList.contains('hidden');
+            closeAllPopovers();
+            if (wasHidden) {
+                const rect = btnPermMode.getBoundingClientRect();
+                // Open above the pill and clamp into the viewport, like the
+                // attach menu and the model picker: the pill sits on the
+                // composer's bottom edge, so "below" runs off-screen.
+                const popWidth = permModePopover.offsetWidth || 320;
+                permModePopover.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - popWidth - 8))}px`;
+                permModePopover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+                permModePopover.classList.remove('hidden');
+                btnPermMode.setAttribute('aria-expanded', 'true');
+            } else {
+                btnPermMode.setAttribute('aria-expanded', 'false');
+            }
         });
     }
 
@@ -3427,11 +3457,11 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // The permission-mode popover has no trigger in the composer: the pill that
-    // used to open it was removed, and the mode is global, so it is set from
-    // Settings > Tools & Permissions (`#perm-global-mode`). The element stays in
-    // the DOM - it is the thing both that control and any later selection UI
-    // read back from, and it is still closed by every close path below.
+    // The permission-mode popover is opened by the restored composer pill
+    // (`#btn-perm-mode`), so this is the outside-tap close for it: the pill's
+    // own handler stops propagation while the popover is on screen. It is
+    // still the element the Settings control (`#perm-global-mode`) and every
+    // later selection UI read back from.
     // Popover Trigger: More Options
     document.addEventListener('click', closeAllPopovers);
 
@@ -3846,6 +3876,11 @@ function closeAllPopovers() {
         if (el) el.classList.add('hidden');
     });
     if (btnCtxRing) btnCtxRing.setAttribute('aria-expanded', 'false');
+    // The two composer pills announce their popovers the same way the context
+    // ring does, and a close path that forgot one left a collapsed pill
+    // claiming its menu was open.
+    if (btnPermMode) btnPermMode.setAttribute('aria-expanded', 'false');
+    if (btnModelDropdown) btnModelDropdown.setAttribute('aria-expanded', 'false');
     activeModelPickerContext = null;
     hideThinkingEffortSubmenu();
     closeAllCustomDropdowns();
@@ -7808,6 +7843,17 @@ function buildPaletteCommands() {
             sub: 'Auto-approve, Ask before executing, or Read-only policy',
             icon: '🛡',
             action: () => openSettingsModal('tools')
+        },
+        {
+            // The mode itself, reachable without the mouse: one row cycles
+            // safe -> autonomous -> read_only, like the native palette's
+            // CyclePermissionMode, and through the same setPermissionMode
+            // path the pill and the Settings control use.
+            category: 'Configuration',
+            title: 'Permission Mode',
+            sub: `Now ${describePermissionMode(currentPermissionMode())} - press Enter to cycle safe, autonomous, read only`,
+            icon: '🛡',
+            action: () => cyclePermissionMode()
         },
         {
             category: 'Configuration',
@@ -12780,15 +12826,28 @@ function setReasoningEffort(effort, shouldClosePopovers = true, persist = true, 
 }
 
 function setPermissionMode(mode, persist = true) {
-    // This sets state, not chrome: the popover's own items and the Settings
-    // control below are what a reader sees, and there is no composer pill to
-    // restyle. `#perm-mode-popover` styles exist in style.css but no element
-    // carries the class yet.
+    // One write, every surface: the popover's items, the Settings control and
+    // the composer pill all follow the mode the server echoed back, so no
+    // control can claim a mode the harness is not in. The pill's colour class
+    // is what the dormant `.mode-*` rules in style.css were written for.
     const labels = { 'safe': 'Safe (Ask)', 'autonomous': 'Autonomous', 'read_only': 'Read Only' };
 
     document.querySelectorAll('#perm-mode-popover .popover-item').forEach(el => {
         el.classList.toggle('active', el.getAttribute('data-perm-mode') === mode);
     });
+
+    if (btnPermMode) {
+        const label = labels[mode] || mode;
+        // Safe is the pill's default amber; the other two modes recolour it.
+        btnPermMode.classList.toggle('mode-autonomous', mode === 'autonomous');
+        btnPermMode.classList.toggle('mode-read_only', mode === 'read_only');
+        const pillLabel = btnPermMode.querySelector('.mode-label');
+        if (pillLabel) pillLabel.textContent = label;
+        // The narrow-viewport rule hides the label and reads this attribute
+        // back through `::after`, so the shield still has an accessible name.
+        btnPermMode.setAttribute('data-mode-label', label);
+        btnPermMode.title = `Permission mode — ${label}. Click to change`;
+    }
 
     const permGlobalMode = document.getElementById('perm-global-mode');
     if (permGlobalMode) {
@@ -12823,6 +12882,25 @@ function setPermissionMode(mode, persist = true) {
         })();
     }
     closeAllPopovers();
+}
+
+/// The mode the harness believes it is in. The snapshot is the source of
+/// truth because the server owns the policy; `safe` is what an unset or
+/// unanswered config means.
+function currentPermissionMode() {
+    return (currentConfig && currentConfig.permissions && currentConfig.permissions.mode) || 'safe';
+}
+
+/// Advance the mode through the same three states the pill lists, in the same
+/// order as the native surface's cycle: safe -> autonomous -> read_only ->
+/// safe. It goes through `setPermissionMode`, so the endpoint write, the
+/// optimistic repaint and the revert-on-refusal are the one path, not a copy.
+function cyclePermissionMode() {
+    const cur = currentPermissionMode().toLowerCase();
+    const next = cur === 'safe' ? 'autonomous'
+        : (cur === 'autonomous' || cur === 'auto') ? 'read_only'
+        : 'safe';
+    setPermissionMode(next);
 }
 
 // Voice Input & Voice Activity Detection (VAD)

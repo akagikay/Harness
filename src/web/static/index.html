@@ -284,11 +284,11 @@
                                     <button class="tool-btn icon-plus" id="btn-prompt-attach" title="Attach, drop or paste images and files · @ mentions tools · / opens skills and commands">+</button>
                                     
                                     <!-- Unified Model & Thinking Effort Picker Pill -->
-                                    <div class="model-picker-pill" id="btn-model-dropdown" title="Select Model &amp; Thinking Effort">
+                                    <button type="button" class="model-picker-pill" id="btn-model-dropdown" aria-haspopup="listbox" aria-expanded="false" title="Select Model &amp; Thinking Effort">
                                         <span class="model-name" id="label-active-model">Nemotron-3-Nano Reasoning</span>
                                         <span class="model-effort-inline" id="label-reasoning-effort">High</span>
                                         <span class="arrow-down">⌵</span>
-                                    </div>
+                                    </button>
                                 </div>
 
                                 <div class="toolbar-right">
@@ -308,20 +308,17 @@
                         </svg>
                         <span class="ctx-ring-label" id="ctx-ring-label">0%</span>
                     </button>
-                                    <!-- No permission-mode pill lives here. The mode
-                                         is global, and Settings > Tools & Permissions
-                                         already owns it; a composer pill would be a
-                                         second live control for state one setting
-                                         owns, and a pill that can disagree with its
-                                         own setting is worse than no pill. There is
-                                         no composer-level signal either - `#perm-mode-
-                                         popover` below holds the selection UI and is
-                                         reached from that settings panel. -->
-
-                                    <!-- The mic went with it: one niche control in
-                                         permanent real estate. Voice input is still
-                                         reachable by attaching an audio file, which is
-                                         the path that actually works headless. -->
+                                    <!-- The permission-mode pill: the mode is global
+                                         state, and this is where the operator sees
+                                         it and switches it without leaving the
+                                         composer. It is the trigger for `#perm-mode-
+                                         popover` below, and setPermissionMode keeps
+                                         its label in sync with what the server echoes
+                                         back, so the pill cannot disagree with the
+                                         setting it writes. -->
+                                    <button type="button" class="permission-mode-pill" id="btn-perm-mode" aria-haspopup="true" aria-expanded="false" title="Permission mode — Safe (Ask)">
+                                        <span class="mode-label">Safe (Ask)</span>
+                                    </button>
 
                                     <button class="btn-send-circle" id="btn-submit" title="Send (Enter)">
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -991,12 +988,12 @@
                         <div class="settings-pref-card">
                             <div class="settings-pref-meta">
                                 <span class="settings-pref-title">Interface Motion</span>
-                                <span class="settings-pref-desc">How panels, drawers and the transcript animate. Reduced honors the system preference until you choose.</span>
+                                <span class="settings-pref-desc">How panels, drawers and the transcript animate. Reduced honors the system preference until you choose; liveness spinners keep turning at every level but Disabled, where nothing moves at all.</span>
                             </div>
                             <div class="segmented-control motion-segmented" id="settings-ui-motion" role="group" aria-label="Interface Motion">
-                                <button type="button" class="seg-btn active" data-motion="full" title="Full animation: panels slide, drawers ease in (default)">Full</button>
-                                <button type="button" class="seg-btn" data-motion="reduced" title="Reduced animation: the same movements cut to a flick">Reduced</button>
-                                <button type="button" class="seg-btn" data-motion="disabled" title="No animation: everything appears and changes instantly">Disabled</button>
+                                <button type="button" class="seg-btn active" data-motion="full" title="Full animation: panels slide, drawers ease in, status pulses loop (default)">Full</button>
+                                <button type="button" class="seg-btn" data-motion="reduced" title="Reduced animation: movements cut to a flick and status pulses play once; the spinners that report liveness keep turning">Reduced</button>
+                                <button type="button" class="seg-btn" data-motion="disabled" title="No animation: everything, spinners included, appears and changes instantly">Disabled</button>
                             </div>
                         </div>
 
