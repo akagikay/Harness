@@ -826,6 +826,20 @@ pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
             read_only: true,
             system_prompt: String::new(),
         },
+        // The specialist an RSI or swarm wave sends its acceptance check to:
+        // when to use it is the whole definition, because the orchestrator
+        // chooses a type by reading these descriptions.
+        SubagentProfileConfig {
+            id: "verifier".to_string(),
+            name: "Verifier".to_string(),
+            description: "Independent acceptance check: confirm claims, rerun the commands, and check artifacts against the acceptance criteria".to_string(),
+            provider_id: String::new(),
+            model: String::new(),
+            thinking_effort: "high".to_string(),
+            server_id: "local".to_string(),
+            read_only: true,
+            system_prompt: String::new(),
+        },
     ]
 }
 
@@ -1421,6 +1435,16 @@ pub struct HarnessConfig {
     pub memory: MemoryConfig,
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
+    /// Whether a `/rsi` turn forces the session into swarm mode.
+    ///
+    /// "Swarm mode" here is the session's `orchestrator_mode` - the flag that
+    /// unlocks `invoke_subagent`/`swarm_board` - not a separate switch. The
+    /// default is ON because an RSI wave is meant to fan survey, implementation
+    /// and verification out to parallel subagents; an operator can turn it off
+    /// to run `/rsi` as a single agent. The `/rsi` directive text is the same
+    /// either way: only the forced flag is skipped.
+    #[serde(default = "default_true")]
+    pub rsi_auto_swarm: bool,
     /// Automatically resume a turn that ended abnormally.
     #[serde(default)]
     pub auto_continue: AutoContinueConfig,
@@ -1664,6 +1688,7 @@ impl Default for HarnessConfig {
             skills_dirs: Vec::new(),
             memory: MemoryConfig::default(),
             orchestrator: OrchestratorConfig::default(),
+            rsi_auto_swarm: true,
             auto_continue: AutoContinueConfig {
                 // Env overrides so a headless or scripted run (and a test) can
                 // switch retries on without editing the config payload.
@@ -2993,5 +3018,69 @@ mod local_host_tests {
     fn a_remote_endpoint_is_not_local() {
         assert!(!is_local_provider_endpoint("https://api.openai.com/v1"));
         assert!(!is_local_provider_endpoint("https://api.schizodev.com/v1"));
+    }
+}
+
+/// The verifier profile and the RSI swarm toggle, pinned where they are decided:
+/// the shipped defaults and the serde contract for saved configs.
+#[cfg(test)]
+mod verifier_and_rsi_swarm_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_configs_carry_a_read_only_verifier() {
+        let profiles = default_subagent_profiles();
+        let verifier = profiles
+            .iter()
+            .find(|p| p.id == "verifier")
+            .expect("the verifier ships with a fresh config");
+        assert_eq!(verifier.name, "Verifier");
+        assert_eq!(verifier.thinking_effort, "high");
+        assert_eq!(verifier.server_id, "local");
+        assert!(verifier.read_only, "a verifier inspects and reruns; it does not edit");
+        assert!(verifier.model.is_empty() && verifier.provider_id.is_empty());
+        // WHEN to use it lives in the description - the orchestrator picks a
+        // type by reading these, so one that does not say when is never picked.
+        for when in ["confirm claims", "rerun the commands", "acceptance criteria"] {
+            assert!(
+                verifier.description.contains(when),
+                "description must say when: missing '{when}'"
+            );
+        }
+    }
+
+    /// A saved profile list is the operator's. The serde field default applies
+    /// only when the KEY is absent, so an install that already has profiles must
+    /// not silently gain the new one on load.
+    #[test]
+    fn saved_profiles_are_not_augmented_with_new_defaults() {
+        let mut cfg = HarnessConfig::default();
+        cfg.orchestrator.subagent_profiles.retain(|p| p.id != "verifier");
+        let json = serde_json::to_string(&cfg).expect("serializes");
+        let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
+        assert!(
+            !back.orchestrator.subagent_profiles.iter().any(|p| p.id == "verifier"),
+            "loading a saved list must not insert a default into it"
+        );
+    }
+
+    #[test]
+    fn rsi_auto_swarm_defaults_true_for_a_config_that_predates_it() {
+        let mut value = serde_json::to_value(HarnessConfig::default()).expect("serializes");
+        value.as_object_mut().expect("object").remove("rsi_auto_swarm");
+        let cfg: HarnessConfig = serde_json::from_value(value).expect("legacy config parses");
+        assert!(
+            cfg.rsi_auto_swarm,
+            "RSI forces swarm mode unless the operator turns it off"
+        );
+    }
+
+    #[test]
+    fn rsi_auto_swarm_off_round_trips() {
+        let mut cfg = HarnessConfig::default();
+        cfg.rsi_auto_swarm = false;
+        let json = serde_json::to_string(&cfg).expect("serializes");
+        let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
+        assert!(!back.rsi_auto_swarm, "the operator's OFF must survive a save/load");
     }
 }

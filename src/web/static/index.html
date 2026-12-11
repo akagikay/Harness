@@ -1554,6 +1554,17 @@
                         </div>
 
                         <div class="form-group">
+                            <label class="mcp-toggle-label ui-switch-row">
+                                <span class="ui-switch">
+                                    <input type="checkbox" id="orch-rsi-auto-swarm">
+                                    <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+                                </span>
+                                <span>RSI always activates swarm mode</span>
+                            </label>
+                            <span class="settings-sub-caption">When on, a /rsi turn forces this session into orchestrator (swarm) mode so it can delegate waves to subagents. Off runs /rsi as a single agent.</span>
+                        </div>
+
+                        <div class="form-group">
                             <div class="label-with-action">
                                 <label for="orch-system-prompt">Orchestrator System Prompt</label>
                                 <button type="button" class="btn-text-action" id="btn-reset-orch-prompt">Reset Default</button>

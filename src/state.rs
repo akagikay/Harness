@@ -624,7 +624,7 @@ pub fn build_slash_command_directive(
                 "[SYSTEM COMMAND DIRECTIVE /swarm] Activate multi-agent Background Swarm Orchestration mode. \
                  1) Call `swarm_board{{action:\"set_title\", title:\"...\"}}` with a concise title for this swarm. \
                  2) Create `(job)` tags (`swarm_board{{action:\"create_job\"}}`) and `(member specialist)` tags (`swarm_board{{action:\"create_specialist\"}}`). \
-                 3) Delegate parallel work using `invoke_subagent` (all workers execute asynchronously in the background by default with `wait: false`; pass `job_tag` and `specialist`), including an independent verifier. \
+                 3) Delegate parallel work using `invoke_subagent` (all workers execute asynchronously in the background by default with `wait: false`; pass `job_tag` and `specialist`), including the independent `verifier` specialist (`specialist:\"verifier\"`, read-only). \
                  4) Monitor progress by sleeping zero-CPU with `swarm_board{{action:\"wait\", since:<seq>}}` — NEVER busy-poll with repeated `status`/`read`. Update finished jobs to `done` and write your final summary only after all background workers finish.{}",
                 args_suffix
             ),
@@ -803,6 +803,7 @@ pub fn build_slash_command_directive(
                      Choose the ONE highest-leverage lens and state why in 1 sentence.{wave_line}\n\n\
                      WAVE BUDGET: run AT MOST {max_waves} waves in this turn. Delegate disjoint survey, \
                      implementation, and verification tasks to parallel subagents via `invoke_subagent` \
+                     (route the acceptance check to the read-only `verifier` specialist with `specialist:\"verifier\"`) \
                      and coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, \
                      `send_message`, `wait` with `wait_all:true`, `complete_job`).\n\n\
                      Per wave: 1. SURVEY via parallel `read_only:true` scouts (`file:line` + baseline numbers) -> \
@@ -1186,6 +1187,10 @@ struct TurnPreamble {
     /// The standing goal to inject into this turn's context, or `None` when no
     /// goal is set or the operator paused it.
     standing_goal: Option<String>,
+    /// Whether a `/rsi` turn may force the session into swarm mode. Snapshotted
+    /// with the rest of the preamble so `finish_turn_locked` never reaches for
+    /// the config lock while it holds `sessions.write()`.
+    rsi_auto_swarm: bool,
 }
 
 impl AppState {
@@ -2680,6 +2685,7 @@ if !saved_conf.onboarded {
             }
         };
 
+        let mut rsi_auto_swarm = true;
         let resolved_cmd = if let Some(cmd) = clean_cmd {
             let sandbox = self.resolve_session_sandbox(session_id).await;
             // READ-ONLY from here down. `/goal <args>` used to WRITE the standing
@@ -2693,6 +2699,7 @@ if !saved_conf.onboarded {
             // exactly one place, the handler's `apply_goal_directive` path, which
             // checks ownership; this resolves the directive and changes nothing.
             let fresh_conf = self.config.read().await.clone();
+            rsi_auto_swarm = fresh_conf.rsi_auto_swarm;
             let (icon, label, directive) =
                 build_slash_command_directive(&fresh_conf, &sandbox, &cmd, &clean_args);
             Some((cmd, clean_args, icon, label, directive))
@@ -2717,6 +2724,7 @@ if !saved_conf.onboarded {
             resolved_cmd,
             auto_skill_directives,
             standing_goal,
+            rsi_auto_swarm,
         }
     }
 
@@ -2734,7 +2742,13 @@ if !saved_conf.onboarded {
         preamble: &TurnPreamble,
     ) -> (usize, Vec<ChatMessage>, Arc<Mutex<VecDeque<String>>>) {
         let resolved_cmd = preamble.resolved_cmd.clone();
-        if resolved_cmd.as_ref().is_some_and(|(cmd, _, _, _, _)| cmd == "rsi") {
+        // "Swarm mode" is the session's orchestrator_mode - the flag that
+        // unlocks invoke_subagent/swarm_board - not a separate switch. RSI
+        // forces it by default (rsi_auto_swarm), and the operator can turn
+        // that off; /rsi itself still runs either way, directive unchanged.
+        if resolved_cmd.as_ref().is_some_and(|(cmd, _, _, _, _)| cmd == "rsi")
+            && preamble.rsi_auto_swarm
+        {
             session.orchestrator_mode = true;
         }
 
@@ -5202,6 +5216,67 @@ mod auto_skill_router_tests {
             build_slash_command_directive(&conf, std::path::Path::new("."), "rsi", "  ");
         assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
         assert!(!directive.contains("User's focus for this wave"), "an empty focus must not add the line");
+    }
+
+    /// Both swarm directives must name the verifier PROFILE, not just the idea
+    /// of verification: a specialist is chosen by id, so "an independent
+    /// verifier" without the id is a role the model invents instead.
+    #[test]
+    fn the_swarm_and_rsi_directives_name_the_verifier_profile() {
+        let conf = default_conf();
+        for cmd in ["swarm", "rsi"] {
+            let (_kind, _label, directive) =
+                build_slash_command_directive(&conf, std::path::Path::new("."), cmd, "");
+            assert!(
+                directive.contains("`verifier`") && directive.contains("specialist:\"verifier\""),
+                "/{cmd} must name the actual verifier profile: {directive}"
+            );
+        }
+    }
+
+    /// `/rsi` forces swarm (orchestrator) mode by default, and `rsi_auto_swarm`
+    /// is the switch that stops the force. RSI itself still runs with it off:
+    /// the directive is injected either way, only the flag is skipped.
+    #[tokio::test]
+    async fn rsi_forces_orchestrator_mode_only_when_rsi_auto_swarm_is_on() {
+        async fn rsi_turn(rsi_auto_swarm: bool) -> (bool, bool) {
+            let mut cfg = default_conf();
+            cfg.mock_mode = true;
+            cfg.rsi_auto_swarm = rsi_auto_swarm;
+            let state = crate::state::AppState::new(cfg);
+            let session_id = format!("ses_rsi_swarm_{rsi_auto_swarm}");
+            state
+                .create_session_with_options(
+                    session_id.clone(),
+                    "RSI".to_string(),
+                    "harness".to_string(),
+                    None,
+                    None,
+                    None,
+                    "idle",
+                )
+                .await;
+            state
+                .begin_turn_with_command(&session_id, "", Some("rsi"), None)
+                .await
+                .expect("the /rsi turn starts");
+            let lock = state.sessions.read().await;
+            let session = lock.get(&session_id).expect("session exists");
+            let directive = session
+                .llm_messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
+            (session.orchestrator_mode, directive)
+        }
+
+        let (forced, directive) = rsi_turn(true).await;
+        assert!(forced, "the default is that an RSI wave can fan out to subagents");
+        assert!(directive, "the /rsi directive is injected");
+
+        let (forced, directive) = rsi_turn(false).await;
+        assert!(!forced, "with rsi_auto_swarm off the forced orchestrator flag is skipped");
+        assert!(directive, "/rsi still runs - only the forced flag is skipped");
     }
 
     #[tokio::test]

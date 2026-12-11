@@ -87,7 +87,8 @@ let draftOrchState = {
     subagent_model: '',
     subagent_thinking_effort: 'step_down',
     subagent_server_id: 'local',
-    subagent_profiles: []
+    subagent_profiles: [],
+    rsi_auto_swarm: true
 };
 let allSkills = [];
 
@@ -316,6 +317,7 @@ const orchSubagentServer = document.getElementById('orch-subagent-server');
 const btnAddSubagentProfile = document.getElementById('btn-add-subagent-profile');
 const subagentProfilesContainer = document.getElementById('subagent-profiles-container');
 const orchSystemPrompt = document.getElementById('orch-system-prompt');
+const orchRsiAutoSwarm = document.getElementById('orch-rsi-auto-swarm');
 const btnResetOrchPrompt = document.getElementById('btn-reset-orch-prompt');
 const btnSaveOrchestrator = document.getElementById('btn-save-orchestrator');
 
@@ -13978,10 +13980,14 @@ function syncOrchestratorControls() {
         subagent_server_id: orch.subagent_server_id || 'local',
         subagent_profiles: Array.isArray(orch.subagent_profiles)
             ? JSON.parse(JSON.stringify(orch.subagent_profiles))
-            : []
+            : [],
+        // A missing key is an install that predates the setting: RSI forces
+        // swarm mode unless the operator explicitly turned it off.
+        rsi_auto_swarm: currentConfig.rsi_auto_swarm !== false
     };
 
     if (orchEnabled) orchEnabled.checked = draftOrchState.enabled;
+    if (orchRsiAutoSwarm) orchRsiAutoSwarm.checked = draftOrchState.rsi_auto_swarm;
     if (orchSystemPrompt) orchSystemPrompt.value = orch.system_prompt || DEFAULT_ORCHESTRATOR_PROMPT;
     if (orchSubagentServer) {
         orchSubagentServer.innerHTML = getServerSelectOptionsHtml(draftOrchState.subagent_server_id || 'local');
@@ -14003,6 +14009,9 @@ async function saveOrchestratorConfig() {
         read_only: Boolean(p.read_only)
     }));
 
+    // `rsi_auto_swarm` is a top-level config field, not an orchestrator one:
+    // the toggle lives on this page but the turn-start code reads it there.
+    currentConfig.rsi_auto_swarm = orchRsiAutoSwarm ? !!orchRsiAutoSwarm.checked : true;
     currentConfig.orchestrator = {
         enabled: orchEnabled ? !!orchEnabled.checked : false,
         provider_id: draftOrchState.provider_id || '',
