@@ -1670,6 +1670,67 @@ mod tests {
                 "light: --ink-white is {r:.2}:1 on {name} - surface ink must read on its surface"
             );
         }
+
+        // `--ink-on-accent` is the other half of that pair: the ink painted ON
+        // an accent fill (primary buttons, the stop circle, a checked switch's
+        // thumb). It was a literal `#ffffff` for all seven themes, which is
+        // 2.15:1 on the dark theme's amber and 3.68:1 on its blue - under the
+        // 4.5:1 floor the loop above already pins `text_dark` to. The token
+        // lives only in the stylesheet, so read it there and walk the same
+        // seven themes: every accent fill it can land on must clear 4.5:1.
+        let root_block = |selector: &str| -> String {
+            css.split_once(&format!("{selector} {{"))
+                .map(|(_, rest)| rest[..rest.find('}').unwrap_or(rest.len())].to_string())
+                .unwrap_or_else(|| panic!("style.css declares {selector}"))
+        };
+        // A plain fn rather than a closure: the returned borrow is the block's,
+        // and a closure would have to spell that lifetime out.
+        fn declared(block: &str) -> &str {
+            block
+                .split("--ink-on-accent:")
+                .nth(1)
+                .and_then(|rest| rest.split(';').next())
+                .map(str::trim)
+                .expect("a :root block declares --ink-on-accent")
+        }
+        // An alias resolves per theme - `--text-dark` is near-black on dark and
+        // white on light, and the five themes in between get theirs from the
+        // server-injected canonical tokens - so one declaration covers all
+        // seven. A literal hex would be one value for all seven, which is the
+        // shape that failed, so it is measured rather than trusted.
+        let resolve = |decl: &str, tokens: &ThemeTokens| -> Rgb {
+            match decl {
+                "var(--text-dark)" => tokens.text_dark,
+                hex => {
+                    let hex = hex
+                        .strip_prefix('#')
+                        .unwrap_or_else(|| panic!("--ink-on-accent is neither a token nor a hex: {hex}"));
+                    let channel = |i: usize| {
+                        u8::from_str_radix(&hex[i..i + 2], 16).expect("a hex channel")
+                    };
+                    [channel(0), channel(2), channel(4)]
+                }
+            }
+        };
+        let dark_block = root_block(":root");
+        let decl = declared(&dark_block);
+        for (slug, _label, tokens) in BUILTIN_THEMES {
+            let ink = resolve(decl, &tokens);
+            for accent in [
+                tokens.accent_blue,
+                tokens.accent_cyan,
+                tokens.accent_purple,
+                tokens.accent_green,
+                tokens.accent_amber,
+                tokens.accent_red,
+            ] {
+                let r = contrast(ink, accent);
+                assert!(
+                    r >= 4.5,
+                    "{slug}: --ink-on-accent is {r:.2}:1 on an accent fill - ink ON a fill must read on the fill"
+                );
+            }
+        }
     }
 
     /// Hue separation and border visibility, the two properties an independent
@@ -1928,9 +1989,11 @@ mod tests {
     ///
     /// The sweep is deliberately literal: a rule that paints its own hex is one
     /// the operator's theme choice cannot reach, so a light theme leaves dark
-    /// panels and a custom theme leaves the dark palette behind. The two masks
-    /// are exempt because a fade has to be black on every theme, and a hex in a
-    /// comment is prose about a token rather than a declaration.
+    /// panels and a custom theme leaves the dark palette behind. The same holds
+    /// for a white-alpha `rgba()` wash, which no theme can move at all - it is
+    /// invisible on a light one. The two masks are exempt because a fade has to
+    /// be black on every theme, and a hex in a comment is prose about a token
+    /// rather than a declaration.
     #[test]
     fn no_colour_outside_the_theme_blocks_needs_a_theme_token() {
         let css = include_str!("web/static/style.css");
@@ -1997,6 +2060,18 @@ mod tests {
                     strays.push(format!("{}: {}", n + 1, scan.trim()));
                     break;
                 }
+            }
+            // The same escape in the other syntax: `--hover-surface` is a 6%
+            // wash of `--text-primary`, so it is dark on a light theme. A
+            // literal `rgba(255, 255, 255, .)` wash is therefore white on
+            // white - the control a light-theme operator cannot see. The three
+            // border-ladder steps inside `:root` are the only sources of that
+            // literal, and the block skip above already spares them; a comment
+            // naming it is spared by the same skip that spares prose naming a
+            // hex. This scan is what the hover sweep did not do: an audit of
+            // `:hover` rules alone reads zero while ~75 static washes stand.
+            if scan.contains("rgba(255, 255, 255") || scan.contains("rgba(255,255,255") {
+                strays.push(format!("{}: {}", n + 1, scan.trim()));
             }
         }
         assert!(

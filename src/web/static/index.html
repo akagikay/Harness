@@ -308,17 +308,15 @@
                         </svg>
                         <span class="ctx-ring-label" id="ctx-ring-label">0%</span>
                     </button>
-                                    <!-- The permission-mode pill that used to live
-                                         here is gone. Settings > Tools & Permissions
-                                         already owns "Global Permission Mode", so the
-                                         composer carried a second live control for
-                                         state that is global - a pill that can
-                                         disagree with its own setting is worse than no
-                                         pill. Safety is not lost: when the mode is
-                                         anything other than safe, the send button and
-                                         the composer border say so, which is the one
-                                         moment a reminder is wanted rather than a
-                                         permanent control. -->
+                                    <!-- No permission-mode pill lives here. The mode
+                                         is global, and Settings > Tools & Permissions
+                                         already owns it; a composer pill would be a
+                                         second live control for state one setting
+                                         owns, and a pill that can disagree with its
+                                         own setting is worse than no pill. There is
+                                         no composer-level signal either - `#perm-mode-
+                                         popover` below holds the selection UI and is
+                                         reached from that settings panel. -->
 
                                     <!-- The mic went with it: one niche control in
                                          permanent real estate. Voice input is still
@@ -444,13 +442,13 @@
                                 <div class="inspector-tags-group">
                                     <span class="inspector-tags-label">Jobs</span>
                                     <div class="inspector-tags-strip" id="inspector-swarm-jobs">
-                                        <span class="inspector-tags-empty">None</span>
+                                        <span class="empty-state inline">None</span>
                                     </div>
                                 </div>
                                 <div class="inspector-tags-group">
                                     <span class="inspector-tags-label">Specialists</span>
                                     <div class="inspector-tags-strip" id="inspector-swarm-specialists">
-                                        <span class="inspector-tags-empty">None</span>
+                                        <span class="empty-state inline">None</span>
                                     </div>
                                 </div>
                             </div>
@@ -476,7 +474,7 @@
                                 </div>
 
                                 <div class="inspector-board-feed" id="inspector-board-messages">
-                                    <div class="inspector-empty">Shared board messages will stream here in real time.</div>
+                                    <div class="empty-state">Shared board messages will stream here in real time.</div>
                                 </div>
 
                                 <div class="swarm-composer">
@@ -516,7 +514,7 @@
                             <!-- Subview 3: GRAPH -->
                             <div class="swarm-subview hidden" id="swarm-subview-graph">
                                 <div class="swarm-graph-wrap" id="swarm-graph-canvas">
-                                    <div class="inspector-empty">Spawn swarm workers to visualize agent topology.</div>
+                                    <div class="empty-state">Spawn swarm workers to visualize agent topology.</div>
                                 </div>
                             </div>
                         </section>
@@ -547,7 +545,7 @@
                                 <div class="link-preview-url" id="link-preview-url"></div>
                                 <div class="link-preview-title" id="link-preview-title"></div>
                                 <div class="link-preview-body" id="link-preview-body">
-                                    <div class="inspector-empty">Click a link in the conversation to read it here.</div>
+                                    <div class="empty-state">Click a link in the conversation to read it here.</div>
                                 </div>
                             </div>
 
@@ -557,7 +555,7 @@
                                     <span class="console-badge ok hidden" id="browser-console-badge">0 errors</span>
                                 </div>
                                 <div id="browser-snapshot-viewer" class="browser-snapshot-viewer">
-                                    <div class="inspector-empty">Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>
+                                    <div class="empty-state">Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>
                                 </div>
                                 <div id="browser-snapshot-gallery" class="browser-snapshot-gallery hidden"></div>
                             </div>
@@ -571,7 +569,7 @@
                                     <span class="inspector-sub-pill" id="inspector-artifacts-count">0</span>
                                 </div>
                                 <div class="inspector-artifacts-list" id="inspector-artifacts-list">
-                                    <div class="inspector-empty">Artifacts created via <code>create_artifact</code> appear here.</div>
+                                    <div class="empty-state">Artifacts created via <code>create_artifact</code> appear here.</div>
                                 </div>
                             </div>
 
@@ -584,7 +582,7 @@
                                     </div>
                                 </div>
                                 <div class="workspace-tree-list" id="workspace-tree-list">
-                                    <div class="inspector-empty">Loading workspace tree...</div>
+                                    <div class="empty-state">Loading workspace tree...</div>
                                 </div>
                             </div>
 
@@ -621,7 +619,7 @@
                                 <button type="button" class="btn-mini-ghost" id="btn-rsi-clear" title="Clear the wave report for this session">Clear</button>
                             </div>
                             <div class="rsi-report-body" id="rsi-report-body">
-                                <div class="inspector-empty">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>
+                                <div class="empty-state">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>
                             </div>
                         </section>
 
@@ -678,7 +676,7 @@
                                 </div>
                             </div>
                             <div class="stats-turns" id="stats-turns">
-                                <div class="inspector-empty">No finished turn yet. Speeds appear here as turns complete.</div>
+                                <div class="empty-state">No finished turn yet. Speeds appear here as turns complete.</div>
                             </div>
                         </section>
                     </div>

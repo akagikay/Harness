@@ -115,11 +115,14 @@
     --ink-white: #ffffff;
 
     /* Ink ON an accent or dark fill: primary buttons, stop circles, a checked
-       switch's thumb. One value for every theme, because the fills are
-       saturated in every theme and white is what survives on them. This is
-       NOT --ink-white: that one follows the surface ink, and using it on a
-       fill is what painted dark-on-dark buttons on a light theme. */
-    --ink-on-accent: #ffffff;
+       switch's thumb. It is the fill's own themed ink - `--text-dark`, near
+       black on the dark theme and white on the light one - because a constant
+       cannot survive every accent: white on the dark theme's amber #f59e0b is
+       2.15:1 and on its blue #3b82f6 3.68:1, both under the 4.5:1 floor the
+       contract test pins. This is NOT --ink-white either: that one follows the
+       SURFACE ink, and using it on a fill is what painted dark-on-dark buttons
+       on a light theme. */
+    --ink-on-accent: var(--text-dark);
     --accent-blue-300: #93c5fd;
     --accent-blue-400: #60a5fa;
     --accent-cyan-300: #7dd3fc;
@@ -521,19 +524,10 @@ body.dark-theme {
 }
 
 /* Two rules were deleted above with the button they styled: the wrapper for the
-   old full-width sidebar CTA, and the CTA itself. `.kbd-hint` has no remaining
-   users after that removal - the palette advertises ⌃K in its title attribute
-   instead - so it is dead too, and kept only until the palette adopts it. */
-.kbd-hint {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-size: 0.68rem;
-    color: var(--text-dim);
-    background: rgba(255, 255, 255, 0.04);
-    padding: 1px 5px;
-    border-radius: 4px;
-    border: 1px solid var(--border-subtle);
-}
+   old full-width sidebar CTA, and the CTA itself. `.kbd-hint` went with them:
+   no element carried it, and the palette advertises ⌃K in its title attribute
+   instead, so a keyboard hint owned by no button was decoration that read as
+   live. */
 
 .nav-item-link {
     display: flex;
@@ -584,7 +578,7 @@ body.dark-theme {
     font-size: 0.65rem;
     padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
     color: var(--text-secondary);
     border: 1px solid var(--border-subtle);
     font-weight: 500;
@@ -626,12 +620,15 @@ body.dark-theme {
 }
 
 .sidebar-nav-item:hover {
-    background: rgba(148, 163, 184, 0.1);
+    background: var(--hover-surface);
     color: var(--ink-white);
 }
 
 .sidebar-nav-item:focus-visible {
-    outline: 2px solid rgba(56, 189, 248, 0.6);
+    /* Cyan is the focus ink: `--accent-cyan` walked back toward transparent,
+       so a keyboard ring survives on every theme instead of only on the dark
+       one that Tailwind's sky was tuned against. */
+    outline: 2px solid color-mix(in srgb, var(--accent-cyan) 60%, transparent);
     outline-offset: 1px;
 }
 
@@ -794,7 +791,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     display: flex;
     align-items: center;
     gap: 6px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 999px;
     padding: 3px 10px;
@@ -1038,8 +1035,8 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 }
 
 .btn-scroll-bottom:hover {
-    background: rgba(37, 99, 235, 0.32);
-    border-color: rgba(96, 165, 250, 0.75);
+    background: color-mix(in srgb, var(--accent-blue) 32%, transparent);
+    border-color: color-mix(in srgb, var(--accent-blue) 75%, transparent);
     color: var(--ink-white);
     transform: translateX(-50%) translateY(-1px);
 }
@@ -1067,7 +1064,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     width: 44px;
     height: 44px;
     border-radius: 13px;
-    background: linear-gradient(135deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.02));
+    background: linear-gradient(135deg, var(--hover-surface-strong), var(--hover-surface));
     border: 1px solid var(--border-card);
     display: flex;
     align-items: center;
@@ -1182,9 +1179,9 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     padding: 2px 9px;
     font-size: 0.7rem;
     letter-spacing: 0.02em;
-    color: var(--text-muted, var(--neutral-400));
-    background: rgba(148, 163, 184, 0.12);
-    border: 1px solid rgba(148, 163, 184, 0.3);
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--neutral-300) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--neutral-300) 30%, transparent);
     border-radius: 999px;
 }
 
@@ -1241,7 +1238,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
 }
 
 .assistant-msg-content code:not(pre code) {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
     border: 1px solid var(--border-solid);
     border-radius: 4px;
     padding: 1px 5px;
@@ -1305,7 +1302,7 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    background: rgba(255, 255, 255, 0.055);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     padding: 1px 6px;
     border-radius: 5px;
@@ -1412,7 +1409,7 @@ a.md-url-link:hover {
     max-width: 100%;
     max-height: 60vh;
     border-radius: 6px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
 }
 
 .file-viewer-body .file-viewer-media.audio-media audio,
@@ -1436,6 +1433,24 @@ a.md-url-link:hover {
     border-radius: 10px;
     margin: 8px 0;
     overflow: hidden;
+}
+/* A system error arrives inside the conversation stream, so it keeps the code
+   card's shape and takes the error accent: `appendSystemError` used to type
+   that red into three style attributes on every message. */
+.code-block-card.code-block-error {
+    border-color: color-mix(in srgb, var(--accent-red) 45%, transparent);
+}
+.code-block-card.code-block-error .code-block-header,
+.code-block-card.code-block-error .code-block-body {
+    color: color-mix(in srgb, var(--accent-red) 65%, var(--text-primary));
+}
+/* The telemetry sibling: informational accent, same shape, no inline styling. */
+.code-block-card.code-block-notice {
+    border-color: color-mix(in srgb, var(--accent-blue) 35%, transparent);
+}
+.code-block-card.code-block-notice .code-block-header,
+.code-block-card.code-block-notice .code-block-body {
+    color: color-mix(in srgb, var(--accent-blue) 70%, var(--text-primary));
 }
 
 .code-block-header {
@@ -1501,7 +1516,7 @@ a.md-url-link:hover {
     align-items: center;
     justify-content: space-between;
     padding: 8px 12px;
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--hover-surface);
     cursor: pointer;
     user-select: none;
     font-size: 0.78rem;
@@ -1636,7 +1651,7 @@ a.md-url-link:hover {
     font-family: var(--font-mono);
     font-size: 0.68rem;
     color: var(--text-dim);
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     padding: 1px 6px;
     border-radius: 999px;
@@ -1760,7 +1775,7 @@ a.md-url-link:hover {
     color: var(--text-muted);
     cursor: pointer;
     user-select: none;
-    background: rgba(255, 255, 255, 0.015);
+    background: var(--hover-surface);
     list-style: none;
 }
 
@@ -2295,8 +2310,8 @@ a.md-url-link:hover {
     color: var(--accent-red-300);
 }
 .rsi-verified-unknown {
-    background: rgba(148, 163, 184, 0.12);
-    border-color: rgba(148, 163, 184, 0.3);
+    background: color-mix(in srgb, var(--neutral-300) 12%, transparent);
+    border-color: color-mix(in srgb, var(--neutral-300) 30%, transparent);
     color: var(--text-muted);
 }
 
@@ -2512,7 +2527,7 @@ a.md-url-link:hover {
 }
 
 .sent-image-thumb:hover {
-    border-color: rgba(96, 165, 250, 0.65);
+    border-color: color-mix(in srgb, var(--accent-blue) 65%, transparent);
 }
 
 .sent-image-meta {
@@ -2554,7 +2569,7 @@ a.md-url-link:hover {
 }
 
 .artifact-stream-card:hover {
-    border-color: rgba(96, 165, 250, 0.65);
+    border-color: color-mix(in srgb, var(--accent-blue) 65%, transparent);
     background: linear-gradient(135deg, color-mix(in srgb, var(--accent-blue) 16%, transparent), color-mix(in srgb, var(--accent-green) 8%, transparent));
 }
 
@@ -2600,7 +2615,7 @@ a.md-url-link:hover {
 }
 
 .artifact-open-btn {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     color: var(--ink-white);
     font-size: 0.75rem;
@@ -2639,8 +2654,8 @@ a.md-url-link:hover {
    adding anything to the message history. */
 .msg-footer-btn {
     margin-left: auto;
-    background: rgba(56, 189, 248, 0.1);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: color-mix(in srgb, var(--accent-cyan) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-cyan) 35%, transparent);
     color: var(--accent-cyan-300);
     border-radius: 6px;
     font-size: 0.72rem;
@@ -2650,8 +2665,8 @@ a.md-url-link:hover {
 }
 
 .msg-footer-btn:hover:not(:disabled) {
-    background: rgba(56, 189, 248, 0.18);
-    border-color: rgba(56, 189, 248, 0.55);
+    background: color-mix(in srgb, var(--accent-cyan) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent-cyan) 55%, transparent);
 }
 
 .msg-footer-btn:disabled {
@@ -2701,7 +2716,10 @@ a.md-url-link:hover {
     font-size: 0.81rem;
     color: var(--text-secondary);
     font-family: var(--font-mono);
-    background: rgba(0, 0, 0, 0.35);
+    /* The command the operator must READ before approving. A literal black wash
+       turned it into mid-grey on the light theme and dropped the secondary ink
+       under AA, so it is a step of the card's own surface stack instead. */
+    background: color-mix(in srgb, var(--surface-5) 85%, transparent);
     padding: 8px 10px;
     border-radius: 6px;
     overflow-x: auto;
@@ -2789,7 +2807,7 @@ a.md-url-link:hover {
     display: flex;
     align-items: center;
     gap: 4px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     padding: 3px;
     border-radius: 8px;
     border: 1px solid var(--border-subtle);
@@ -2815,7 +2833,7 @@ a.md-url-link:hover {
 }
 
 .inspector-tab.active {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--hover-surface-strong);
     color: var(--ink-white);
 }
 
@@ -2881,14 +2899,14 @@ a.md-url-link:hover {
     font-size: 0.68rem;
     padding: 1px 7px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
     color: var(--text-secondary);
     text-transform: none;
     letter-spacing: 0;
 }
 
 .btn-mini-ghost {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     font-size: 0.7rem;
@@ -2902,14 +2920,53 @@ a.md-url-link:hover {
     color: var(--ink-white);
 }
 
-.inspector-empty {
+/* ---- the one empty-state recipe ----
+   "Nothing here yet" had four answers in this file: a dashed box, a bare
+   italic line, a bare muted line and a plain centered panel. An operator sees
+   the same absence drawn four ways, so the answer is one recipe: a dashed,
+   centered, faintly tinted panel at the dim ink. Sites are panels or list
+   bodies; the recipe follows them. */
+.empty-state {
     padding: 14px;
     text-align: center;
     font-size: 0.78rem;
     color: var(--text-dim);
-    background: rgba(255, 255, 255, 0.015);
+    background: var(--hover-surface);
     border: 1px dashed var(--border-subtle);
     border-radius: 8px;
+}
+/* The tight exception: a tag row or a strip inside another panel, where a
+   dashed box reads as a second panel nested in the first one. Same ink, no
+   box, so the recipe still has ONE face and this is its compact fitting. */
+.empty-state.inline {
+    display: inline-flex;
+    padding: 0;
+    background: none;
+    border: none;
+    text-align: start;
+    font-size: 0.71rem;
+}
+/* The one error-state recipe. "It failed" had no class at all - every site
+   typed its own red into a style attribute, which is the one colour this file
+   keeps out of the rules. It keeps the empty face (a failure IS an absence of
+   content) and swaps the ink, the wash and the dash for the error accent, so
+   an operator learns the error state by the shape it already knows. */
+.error-state {
+    padding: 14px;
+    text-align: center;
+    font-size: 0.78rem;
+    color: color-mix(in srgb, var(--accent-red) 55%, var(--text-primary));
+    background: color-mix(in srgb, var(--accent-red) 9%, transparent);
+    border: 1px dashed color-mix(in srgb, var(--accent-red) 45%, transparent);
+    border-radius: 8px;
+}
+.error-state.inline {
+    display: inline-flex;
+    padding: 0;
+    background: none;
+    border: none;
+    text-align: start;
+    font-size: 0.71rem;
 }
 
 .inspector-tags-section {
@@ -2944,12 +3001,6 @@ a.md-url-link:hover {
     min-width: 0;
 }
 
-.inspector-tags-empty {
-    font-size: 0.71rem;
-    color: var(--text-dim);
-    font-style: italic;
-}
-
 .swarm-tag-pill {
     display: inline-flex;
     align-items: center;
@@ -2972,8 +3023,8 @@ a.md-url-link:hover {
 }
 
 .swarm-tag-pill.specialist {
-    background: rgba(168, 85, 247, 0.14);
-    border: 1px solid rgba(168, 85, 247, 0.32);
+    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-purple) 32%, transparent);
     color: color-mix(in srgb, var(--accent-purple) 30%, var(--text-primary));
 }
 
@@ -2991,7 +3042,7 @@ a.md-url-link:hover {
 }
 
 .swarm-tag-status.open {
-    background: rgba(148, 163, 184, 0.18);
+    background: color-mix(in srgb, var(--neutral-300) 18%, transparent);
     color: var(--neutral-300);
 }
 
@@ -3033,9 +3084,9 @@ a.md-url-link:hover {
 }
 
 .swarm-inline-tag.specialist {
-    background: rgba(168, 85, 247, 0.14);
+    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
     color: color-mix(in srgb, var(--accent-purple) 35%, var(--text-primary));
-    border: 1px solid rgba(168, 85, 247, 0.26);
+    border: 1px solid color-mix(in srgb, var(--accent-purple) 26%, transparent);
 }
 
 /* Swarm UI */
@@ -3069,7 +3120,7 @@ a.md-url-link:hover {
     gap: 6px;
     padding: 3px 10px 3px 8px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
     border: 1px solid var(--border-strong);
     color: var(--neutral-light);
     font-size: 0.78rem;
@@ -3214,7 +3265,7 @@ a.md-url-link:hover {
 .swarm-panel .inspector-tags-section {
     padding: 8px 16px;
     border-bottom: 1px solid var(--border-soft);
-    background: rgba(255, 255, 255, 0.015);
+    background: var(--hover-surface);
     flex-shrink: 0;
 }
 
@@ -3245,7 +3296,7 @@ a.md-url-link:hover {
     display: flex;
     align-items: center;
     gap: 8px;
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-line);
     border-radius: 8px;
     padding: 6px 10px;
@@ -3253,7 +3304,7 @@ a.md-url-link:hover {
 
 .swarm-search-wrap:focus-within {
     border-color: rgba(147, 197, 253, 0.45);
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--hover-surface);
 }
 
 .swarm-search-icon {
@@ -3283,7 +3334,7 @@ a.md-url-link:hover {
     padding: 0 9px;
     border-radius: 7px;
     border: 1px solid var(--border-line);
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     color: var(--text-muted);
     font-size: 0.72rem;
     cursor: pointer;
@@ -3343,7 +3394,7 @@ a.md-url-link:hover {
     border: 1px solid var(--border-solid);
     margin-top: 1px;
     overflow: hidden;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    box-shadow: inset 0 1px 0 var(--hover-surface);
 }
 
 .swarm-pixel-sprite {
@@ -3443,7 +3494,7 @@ a.md-url-link:hover {
 .swarm-inline-code {
     font-family: var(--font-mono);
     font-size: 0.73rem;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--neutral-300);
     padding: 1px 5px;
     border-radius: 4px;
@@ -3453,7 +3504,7 @@ a.md-url-link:hover {
     color: var(--neutral-200);
     font-family: var(--font-mono);
     font-weight: 600;
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     padding: 0 4px;
     border-radius: 4px;
 }
@@ -3472,7 +3523,7 @@ a.md-url-link:hover {
 
 .swarm-target-input {
     width: 92px;
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-strong);
     border-radius: 7px;
     padding: 6px 8px;
@@ -3485,7 +3536,7 @@ a.md-url-link:hover {
 .swarm-msg-input {
     flex: 1;
     min-width: 0;
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-strong);
     border-radius: 7px;
     padding: 6px 10px;
@@ -3982,7 +4033,7 @@ a.md-url-link:hover {
     font-size: 0.66rem;
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     color: var(--text-secondary);
 }
 
@@ -4033,7 +4084,10 @@ a.md-url-link:hover {
     -webkit-backdrop-filter: blur(18px);
     border: 1px solid var(--border-card);
     border-radius: 16px;
-    box-shadow: 0 18px 45px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.03);
+    /* The lift is `--shadow-soft` rather than a literal black: the composer
+       sits on a white page in the light theme, and a 0.58 black smear there
+       reads as dirt under the card. */
+    box-shadow: 0 18px 45px var(--shadow-soft), 0 0 0 1px var(--hover-surface);
     padding: 12px 14px 10px 14px;
     display: flex;
     flex-direction: column;
@@ -4045,7 +4099,7 @@ a.md-url-link:hover {
 
 .prompt-card:focus-within {
     border-color: var(--border-focus);
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), 0 0 0 1px color-mix(in srgb, var(--accent-blue) 25%, transparent);
+    box-shadow: 0 20px 50px var(--shadow-soft), 0 0 0 1px color-mix(in srgb, var(--accent-blue) 25%, transparent);
 }
 
 /* Typed ink sits on the card surface, so it takes surface ink for the same
@@ -4123,7 +4177,7 @@ a.md-url-link:hover {
     display: flex;
     align-items: center;
     gap: 6px;
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 999px;
     padding: 4px 11px;
@@ -4376,7 +4430,7 @@ a.md-url-link:hover {
 }
 
 .model-entry-card.active {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--hover-surface-strong);
 }
 
 .model-row-main {
@@ -4415,7 +4469,7 @@ a.md-url-link:hover {
     border-radius: 999px;
     border: 1px solid var(--border-heavy);
     color: var(--text-secondary);
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     flex-shrink: 0;
     white-space: nowrap;
 }
@@ -4778,7 +4832,7 @@ a.md-url-link:hover {
     justify-content: space-between;
     gap: 14px;
     flex-wrap: wrap;
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     border-radius: 10px;
     padding: 10px 12px;
@@ -4916,7 +4970,7 @@ a.md-url-link:hover {
     gap: 12px;
     padding: 9px 13px;
     border-radius: 10px;
-    background: linear-gradient(90deg, color-mix(in srgb, var(--accent-blue) 14%, transparent), rgba(168, 85, 247, 0.08));
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent-blue) 14%, transparent), color-mix(in srgb, var(--accent-purple) 8%, transparent));
     border: 1px solid color-mix(in srgb, var(--accent-blue) 34%, transparent);
     border-left: 3px solid var(--accent-blue-400);
     align-self: stretch;
@@ -4939,7 +4993,7 @@ a.md-url-link:hover {
     height: 26px;
     border-radius: 7px;
     background: color-mix(in srgb, var(--accent-blue) 20%, transparent);
-    border: 1px solid rgba(96, 165, 250, 0.35);
+    border: 1px solid color-mix(in srgb, var(--accent-blue) 35%, transparent);
     color: var(--accent-blue-300);
     flex-shrink: 0;
 }
@@ -5020,7 +5074,7 @@ a.md-url-link:hover {
     font-size: 0.95em;
     padding: 0 3px;
     border-radius: 3px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
 }
 
 /* The model pill says what is actually configured. "No model set" must not look
@@ -5052,10 +5106,12 @@ button:disabled {
 
 /* The modal focus trap moves focus into these buttons programmatically, so a
    `:focus-visible` ring is the only thing that tells a keyboard user where they
-   are. Without it the trap works but is invisible. */
+   are. Without it the trap works but is invisible. The ring is `--border-focus`
+   with no literal fallback: every `:root` block defines it, so the fallback was
+   a second dark-theme blue that no theme could reach. */
 .permission-card .perm-btn:focus-visible,
 .permission-card .perm-btn:focus {
-    outline: 2px solid var(--border-focus, rgba(96, 165, 250, 0.85));
+    outline: 2px solid var(--border-focus);
     outline-offset: 2px;
 }
 
@@ -5064,10 +5120,10 @@ button:disabled {
 .settings-warning-card {
     margin-top: 10px;
     padding: 10px 12px;
-    border: 1px solid rgba(255, 176, 32, 0.45);
+    border: 1px solid color-mix(in srgb, var(--accent-amber) 45%, transparent);
     border-left: 3px solid var(--accent-amber);
     border-radius: 8px;
-    background: rgba(255, 176, 32, 0.09);
+    background: color-mix(in srgb, var(--accent-amber) 9%, transparent);
     color: color-mix(in srgb, var(--accent-amber) 55%, var(--text-primary));
     font-size: 0.75rem;
     line-height: 1.5;
@@ -5228,13 +5284,13 @@ select.form-input {
 .btn-inline-tree-toggle { background: transparent; border: none; color: var(--text-muted); font-size: 0.75rem; cursor: pointer; padding: 2px 4px; }
 .inline-browser-drawer { display: flex; flex-direction: column; background: var(--bg-inspector); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 5px; max-height: 195px; overflow-y: auto; font-size: 0.74rem; gap: 3px; }
 .inline-browser-shortcuts { display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--border-subtle); }
-.inline-shortcut-chip { background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 0.65rem; padding: 2px 6px; border-radius: 4px; cursor: pointer; font-family: var(--font-mono); }
+.inline-shortcut-chip { background: var(--hover-surface); border: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 0.65rem; padding: 2px 6px; border-radius: 4px; cursor: pointer; font-family: var(--font-mono); }
 .inline-shortcut-chip:hover { background: color-mix(in srgb, var(--accent-blue) 16%, transparent); border-color: color-mix(in srgb, var(--accent-blue) 40%, transparent); color: var(--ink-white); }
 .inline-shortcut-chip.active { background: color-mix(in srgb, var(--accent-blue) 24%, transparent); border-color: var(--accent-blue); color: var(--accent-blue-300); }
 .inline-browser-header { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px; border-bottom: 1px solid var(--border-subtle); color: var(--text-dim); font-size: 0.7rem; font-family: var(--font-mono); gap: 4px; }
 .inline-browser-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .inline-browser-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
-.btn-mini-action { background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 0.65rem; padding: 2px 5px; border-radius: 3px; cursor: pointer; }
+.btn-mini-action { background: var(--hover-surface); border: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 0.65rem; padding: 2px 5px; border-radius: 3px; cursor: pointer; }
 .btn-mini-action:hover { background: var(--hover-surface-strong); color: var(--ink-white); }
 .btn-mini-use { background: color-mix(in srgb, var(--accent-green) 16%, transparent); border-color: color-mix(in srgb, var(--accent-green) 35%, transparent); color: var(--accent-green-200); }
 .btn-mini-use:hover { background: color-mix(in srgb, var(--accent-green) 28%, transparent); color: var(--ink-white); }
@@ -5246,7 +5302,7 @@ select.form-input {
 .inline-item-open-btn { background: transparent; border: none; color: var(--text-dim); font-size: 0.75rem; padding: 0 4px; border-radius: 3px; cursor: pointer; flex-shrink: 0; opacity: 0.7; }
 .inline-browser-item:hover .inline-item-open-btn { opacity: 1; color: var(--accent-blue-300); background: var(--hover-surface); }
 .inline-icon-picker { display: flex; align-items: center; gap: 4px; }
-.inline-icon-choice { background: rgba(255, 255, 255, 0.05); border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; cursor: pointer; font-size: 0.85rem; }
+.inline-icon-choice { background: var(--hover-surface); border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; cursor: pointer; font-size: 0.85rem; }
 .inline-icon-choice.active { background: color-mix(in srgb, var(--accent-blue) 25%, transparent); border-color: var(--accent-blue); }
 .inline-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .btn-inline-cancel { background: transparent; border: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 0.74rem; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
@@ -5259,7 +5315,7 @@ select.form-input {
 .checkbox-label { display: flex; align-items: center; gap: 8px; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; }
 .input-with-action-row { display: flex; align-items: center; gap: 8px; }
 .input-with-action-row .form-input { flex: 1; }
-.btn-action-inline { background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-card); color: var(--text-primary); padding: 8px 12px; border-radius: 6px; font-size: 0.8rem; cursor: pointer; white-space: nowrap; }
+.btn-action-inline { background: var(--hover-surface); border: 1px solid var(--border-card); color: var(--text-primary); padding: 8px 12px; border-radius: 6px; font-size: 0.8rem; cursor: pointer; white-space: nowrap; }
 
 /* Command Palette & Autocomplete */
 /* The palette needs no !important: it is the only modal of its width and the
@@ -5268,7 +5324,7 @@ select.form-input {
 .palette-search-bar { display: flex; align-items: center; padding: 13px 16px; border-bottom: 1px solid var(--border-card); gap: 12px; }
 .palette-search-icon { font-size: 1rem; color: var(--text-muted); }
 #palette-search-input { flex: 1; background: transparent; border: none; color: var(--ink-white); font-size: 0.93rem; outline: none; }
-.palette-shortcut-badge { font-size: 0.68rem; padding: 2px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); color: var(--text-muted); font-family: var(--font-mono); border: 1px solid var(--border-card); }
+.palette-shortcut-badge { font-size: 0.68rem; padding: 2px 6px; border-radius: 4px; background: var(--hover-surface); color: var(--text-muted); font-family: var(--font-mono); border: 1px solid var(--border-card); }
 .palette-results-list { max-height: 380px; overflow-y: auto; padding: 8px 6px; }
 .palette-category-header { font-size: 0.68rem; font-weight: 700; color: var(--text-dim); letter-spacing: 0.05em; padding: 8px 10px 4px 10px; text-transform: uppercase; }
 .palette-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 6px; cursor: pointer; color: var(--text-secondary); font-size: 0.84rem; }
@@ -5279,7 +5335,7 @@ select.form-input {
 .palette-item-sub { font-size: 0.71rem; color: var(--text-muted); }
 .palette-item-badge { font-size: 0.68rem; color: var(--text-dim); font-family: var(--font-mono); }
 .palette-footer { display: flex; align-items: center; justify-content: flex-end; padding: 8px 16px; border-top: 1px solid var(--border-subtle); font-size: 0.72rem; color: var(--text-dim); background: var(--bg-elevated); }
-.palette-hint span { background: rgba(255, 255, 255, 0.08); padding: 1px 5px; border-radius: 3px; font-family: var(--font-mono); color: var(--text-muted); }
+.palette-hint span { background: var(--hover-surface); padding: 1px 5px; border-radius: 3px; font-family: var(--font-mono); color: var(--text-muted); }
 
 .autocomplete-popover { position: fixed; width: 340px; max-height: 270px; overflow-y: auto; z-index: 100; background: var(--bg-elevated); border: 1px solid var(--border-card); border-radius: 10px; box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58); padding: 4px; }
 .autocomplete-header { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; color: var(--text-dim); padding: 6px 8px 4px 8px; }
@@ -5294,7 +5350,7 @@ select.form-input {
 .token-analytics-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 .token-meter-section { display: flex; flex-direction: column; gap: 6px; }
 .meter-labels { display: flex; align-items: center; justify-content: space-between; font-size: 0.76rem; color: var(--text-secondary); }
-.token-progress-track { width: 100%; height: 6px; background: rgba(255, 255, 255, 0.08); border-radius: 3px; overflow: hidden; }
+.token-progress-track { width: 100%; height: 6px; background: var(--hover-surface); border-radius: 3px; overflow: hidden; }
 .token-progress-bar { height: 100%; background: linear-gradient(90deg, var(--accent-blue), var(--accent-green)); border-radius: 3px; transition: width var(--motion-slow) ease; }
 .token-stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
 .stat-card { background: rgba(0, 0, 0, 0.25); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
@@ -5308,7 +5364,7 @@ select.form-input {
 .file-browser-card { width: 780px; max-width: 95vw; height: 540px; max-height: 90vh; padding: 0; background: var(--bg-card); }
 .browser-nav-bar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--bg-inspector); border-bottom: 1px solid var(--border-subtle); }
 .browser-nav-left { display: flex; gap: 4px; }
-.browser-nav-btn { background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-subtle); color: var(--text-secondary); padding: 4px 8px; border-radius: 5px; font-size: 0.85rem; cursor: pointer; }
+.browser-nav-btn { background: var(--hover-surface); border: 1px solid var(--border-subtle); color: var(--text-secondary); padding: 4px 8px; border-radius: 5px; font-size: 0.85rem; cursor: pointer; }
 .browser-path-bar { flex: 1; }
 .browser-path-field { width: 100%; background: rgba(0, 0, 0, 0.35); border: 1px solid var(--border-subtle); color: var(--text-primary); padding: 5px 10px; border-radius: 5px; font-family: var(--font-mono); font-size: 0.78rem; outline: none; }
 .btn-browser-action { background: color-mix(in srgb, var(--accent-blue) 15%, transparent); border: 1px solid color-mix(in srgb, var(--accent-blue) 35%, transparent); color: var(--accent-blue-300); padding: 4px 10px; border-radius: 5px; font-size: 0.78rem; cursor: pointer; }
@@ -5338,7 +5394,7 @@ select.form-input {
 .browser-notice-banner { padding: 7px 14px; font-size: 0.78rem; color: var(--accent-amber-300); background: color-mix(in srgb, var(--accent-amber) 10%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--accent-amber) 25%, transparent); }
 .browser-entry-row.disabled-file { opacity: 0.48; cursor: default; }
 .browser-entry-row.disabled-file:hover { background: transparent; color: var(--text-secondary); }
-.browser-entry-open-btn { background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 0.7rem; padding: 2px 7px; border-radius: 4px; cursor: pointer; margin-left: 8px; }
+.browser-entry-open-btn { background: var(--hover-surface); border: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 0.7rem; padding: 2px 7px; border-radius: 4px; cursor: pointer; margin-left: 8px; }
 .browser-entry-open-btn:hover { background: color-mix(in srgb, var(--accent-blue) 20%, transparent); border-color: color-mix(in srgb, var(--accent-blue) 40%, transparent); color: var(--ink-white); }
 .browser-footer { display: flex; align-items: center; justify-content: space-between; padding: 10px 18px; border-top: 1px solid var(--border-subtle); background: var(--bg-elevated); }
 .browser-selection-info { display: flex; align-items: center; gap: 8px; font-size: 0.78rem; max-width: 480px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -5679,7 +5735,7 @@ select.form-input {
     font-size: 0.7rem;
     padding: 3px 8px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     color: var(--text-secondary);
     font-family: var(--font-mono);
@@ -5759,7 +5815,7 @@ select.form-input {
     cursor: pointer;
     padding: 3px 6px;
     border-radius: 5px;
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
 }
 .ct-remove-field-btn {
@@ -5815,7 +5871,7 @@ select.form-input {
     font-weight: 600;
     padding: 1px 7px;
     border-radius: 5px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover-surface);
     color: var(--text-secondary);
     border: 1px solid var(--border-subtle);
     text-transform: lowercase;
@@ -5871,7 +5927,7 @@ select.form-input {
 .tool-contract-header-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
 .tool-timeout-chip { font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-dim); }
 .tool-expand-btn {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     border-radius: 6px;
@@ -5936,12 +5992,12 @@ select.form-input {
     white-space: nowrap;
 }
 .req-pill.required { background: color-mix(in srgb, var(--accent-blue) 18%, transparent); color: var(--accent-blue-300); border: 1px solid color-mix(in srgb, var(--accent-blue) 35%, transparent); }
-.req-pill.optional { background: rgba(255, 255, 255, 0.05); color: var(--text-dim); border: 1px solid var(--border-subtle); }
+.req-pill.optional { background: var(--hover-surface); color: var(--text-dim); border: 1px solid var(--border-subtle); }
 .contract-constraint-chip {
     display: inline-block;
     font-family: var(--font-mono);
     font-size: 0.68rem;
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 4px;
     padding: 1px 5px;
@@ -6126,7 +6182,7 @@ select.form-input {
     display: flex;
     align-items: center;
     gap: 8px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     padding: 5px 8px;
@@ -6163,7 +6219,7 @@ select.form-input {
 }
 
 .queue-item-btn {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 6px;
     color: var(--text-secondary);
@@ -6252,7 +6308,7 @@ select.form-input {
 }
 
 .msg-action-btn {
-    background: rgba(255, 255, 255, 0.035);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 6px;
     color: var(--text-muted);
@@ -6498,7 +6554,7 @@ select.form-input {
 .form-input:disabled {
     opacity: 0.65;
     cursor: not-allowed;
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--hover-surface);
 }
 
 .settings-toggles-row {
@@ -6804,12 +6860,6 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     font-family: var(--font-mono);
     flex-shrink: 0;
 }
-.ui-combobox-empty {
-    padding: 8px 10px;
-    font-size: 0.76rem;
-    color: var(--text-muted);
-}
-
 /* Custom Toggle Switch (.ui-switch) */
 .ui-switch-row {
     display: inline-flex;
@@ -6842,7 +6892,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     width: 100%;
     height: 100%;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--hover-surface-strong);
     border: 1px solid var(--border-crisp);
     position: relative;
     transition: background var(--motion-med) ease, border-color var(--motion-med) ease;
@@ -6868,7 +6918,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 }
 .ui-switch input:checked + .ui-switch-track {
     background: color-mix(in srgb, var(--accent-blue) 85%, transparent);
-    border-color: rgba(96, 165, 250, 0.9);
+    border-color: color-mix(in srgb, var(--accent-blue) 90%, transparent);
 }
 .ui-switch input:checked + .ui-switch-track .ui-switch-thumb {
     transform: translateX(14px);
@@ -6891,7 +6941,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     font-weight: 500;
     letter-spacing: 0.01em;
     border: 1px solid var(--border-card);
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     color: var(--text-secondary);
 }
 .reasoning-mode-badge.configurable {
@@ -6905,7 +6955,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     color: var(--accent-amber-300);
 }
 .reasoning-mode-badge.unsupported {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border-color: var(--border-solid);
     color: var(--text-muted);
 }
@@ -6917,7 +6967,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 .reasoning-effort-pill.mode-unsupported {
     border-color: var(--border-line);
     color: var(--text-muted);
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--hover-surface);
 }
 .reasoning-popover {
     min-width: 200px;
@@ -6948,12 +6998,16 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     color: var(--text-secondary);
     white-space: pre-line;
 }
+/* A danger variant must still be a fill on the primary button, not a second
+   primary: the accent is the whole message, so it is painted solid rather than
+   as a gradient between the same red. */
 .btn-primary.danger {
-    background: linear-gradient(135deg, var(--accent-red), var(--accent-red));
+    background: var(--accent-red);
+    color: var(--ink-on-accent);
     border-color: color-mix(in srgb, var(--accent-red) 60%, transparent);
 }
 .btn-primary.danger:hover {
-    background: linear-gradient(135deg, var(--accent-red-400), var(--accent-red));
+    background: var(--accent-red-400);
 }
 
 /* Automation run logs: output of automation runs (never conversations) */
@@ -6987,7 +7041,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     gap: 6px;
 }
 .automation-log-row.status-running {
-    border-color: rgba(56, 189, 248, 0.45);
+    border-color: color-mix(in srgb, var(--accent-cyan) 45%, transparent);
 }
 .automation-log-row.status-failed {
     border-color: color-mix(in srgb, var(--accent-red) 40%, transparent);
@@ -7028,7 +7082,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     color: var(--text-muted);
 }
 .automation-log-status.running {
-    border-color: rgba(56, 189, 248, 0.5);
+    border-color: color-mix(in srgb, var(--accent-cyan) 50%, transparent);
     color: var(--accent-cyan-300);
 }
 .automation-log-meta {
@@ -7051,16 +7105,9 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     max-height: 260px;
     overflow-y: auto;
 }
-.automation-log-empty {
-    font-size: 0.78rem;
-    color: var(--text-dim);
-    padding: 22px 12px;
-    text-align: center;
-    line-height: 1.6;
-}
 .badge-running {
-    background: rgba(56, 189, 248, 0.16);
-    border-color: rgba(56, 189, 248, 0.4);
+    background: color-mix(in srgb, var(--accent-cyan) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent-cyan) 40%, transparent);
     color: var(--accent-cyan-300);
 }
 .badge-danger {
@@ -7102,7 +7149,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 }
 body.has-pending-permission .permission-card {
     border-color: color-mix(in srgb, var(--accent-amber) 55%, transparent);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-amber) 28%, transparent), 0 10px 30px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-amber) 28%, transparent), 0 10px 30px var(--shadow-soft);
 }
 
 /* Automatic-update settings strip */
@@ -7198,7 +7245,7 @@ body.has-pending-permission .permission-card {
     position: relative;
     height: 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--hover-surface-strong);
     overflow: hidden;
     display: none;
 }
@@ -7353,8 +7400,8 @@ body.has-pending-permission .permission-card {
 }
 
 .tool-status-pill.interrupted {
-    background: rgba(148, 163, 184, 0.12);
-    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: color-mix(in srgb, var(--neutral-400) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--neutral-400) 25%, transparent);
     color: var(--neutral-400);
 }
 
@@ -7438,7 +7485,7 @@ body.has-pending-permission .permission-card {
     padding: 2px 7px;
     border-radius: 5px;
     border: 1px solid var(--border-strong);
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
 }
 
 .tool-output-copy-btn:hover {
@@ -7661,7 +7708,7 @@ body[data-verbosity="compact"] .reasoning-summary {
     padding: 2px 8px;
     min-height: 22px;
     background: transparent;
-    border-left: 2px solid rgba(148, 163, 184, 0.28);
+    border-left: 2px solid color-mix(in srgb, var(--neutral-400) 28%, transparent);
     font-size: 0.72rem;
     color: var(--text-muted);
 }
@@ -7798,7 +7845,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 7px;
     padding: 4px 7px;
     border-radius: 9px;
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-bold);
     max-width: 240px;
     min-width: 0;
@@ -7941,7 +7988,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     padding: 4px 8px;
     border-radius: 8px;
     border: 1px solid var(--border-crisp);
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     font-size: 0.74rem;
     max-width: 240px;
 }
@@ -7965,7 +8012,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     padding: 7px 10px;
     margin: 2px 0 4px 0;
     border-radius: 9px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     border: 1px solid var(--border-strong);
 }
 .caps-bar-header {
@@ -8006,7 +8053,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     border-color: color-mix(in srgb, var(--accent-green) 25%, transparent);
 }
 .cap-pill.unsupported {
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--hover-surface);
     color: var(--text-dim);
     border-color: var(--border-muted);
     text-decoration: line-through;
@@ -8019,10 +8066,10 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 
 .tag-vision { font-size: 0.65rem; padding: 1px 5px; background: color-mix(in srgb, var(--accent-green) 16%, transparent); color: var(--accent-green-200); border-radius: 4px; }
-.tag-video { font-size: 0.65rem; padding: 1px 5px; background: rgba(236, 72, 153, 0.16); color: color-mix(in srgb, var(--accent-purple) 35%, var(--text-primary)); border-radius: 4px; }
-.tag-audio { font-size: 0.65rem; padding: 1px 5px; background: rgba(14, 165, 233, 0.16); color: var(--accent-cyan-300); border-radius: 4px; }
+.tag-video { font-size: 0.65rem; padding: 1px 5px; background: color-mix(in srgb, var(--accent-purple) 16%, transparent); color: color-mix(in srgb, var(--accent-purple) 35%, var(--text-primary)); border-radius: 4px; }
+.tag-audio { font-size: 0.65rem; padding: 1px 5px; background: color-mix(in srgb, var(--accent-cyan) 16%, transparent); color: var(--accent-cyan-300); border-radius: 4px; }
 .tag-pdf { font-size: 0.65rem; padding: 1px 5px; background: color-mix(in srgb, var(--accent-red) 15%, transparent); color: var(--accent-red-300); border-radius: 4px; }
-.tag-ctx { font-size: 0.65rem; padding: 1px 5px; background: rgba(255, 255, 255, 0.06); color: var(--text-secondary); border-radius: 4px; font-family: var(--font-mono); }
+.tag-ctx { font-size: 0.65rem; padding: 1px 5px; background: var(--hover-surface); color: var(--text-secondary); border-radius: 4px; font-family: var(--font-mono); }
 
 /* Separated Projects (containing project conversations) & Standalone Knowledge Conversations */
 .projects-list-container {
@@ -8055,7 +8102,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 
 .sidebar-projects-section::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.28);
+    background: color-mix(in srgb, var(--neutral-400) 28%, transparent);
     border-radius: 3px;
 }
 
@@ -8105,7 +8152,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 8px;
 }
 .subagent-profile-card {
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     border-radius: 10px;
     padding: 10px 12px;
@@ -8159,7 +8206,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     padding: 1px 7px;
     border-radius: 999px;
     border: 1px solid var(--border-card);
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     color: var(--text-muted);
     cursor: pointer;
     transition: all var(--motion-fast) ease;
@@ -8251,7 +8298,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 10px;
     padding: 4px 8px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--hover-surface);
     border: 1px solid transparent;
 }
 .theme-field-row:hover {
@@ -8362,11 +8409,6 @@ body[data-verbosity="compact"] .msg-footer-bar {
     font-size: 0.76rem;
     line-height: 1.5;
     resize: vertical;
-}
-.theme-editor-empty {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: 0.85rem;
 }
 .danger-btn {
     color: var(--accent-red);
@@ -8485,7 +8527,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 .conv-meta-chip {
     padding: 0 4px;
     border-radius: 3px;
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     color: var(--text-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -8493,13 +8535,13 @@ body[data-verbosity="compact"] .msg-footer-bar {
     max-width: 90px;
 }
 .conv-meta-chip.orch {
-    background: rgba(168, 85, 247, 0.16);
+    background: color-mix(in srgb, var(--accent-purple) 16%, transparent);
     color: color-mix(in srgb, var(--accent-purple) 35%, var(--text-primary));
 }
 
 /* Enhanced Model Picker: Provider Sections, Filters, Orchestrator Row & Hover Card */
 .model-head-filter-btn {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     color: var(--text-secondary);
     border-radius: 5px;
@@ -8522,7 +8564,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: 6px;
     padding: 7px 10px;
     border-bottom: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--hover-surface);
 }
 .model-filter-row {
     display: flex;
@@ -8539,7 +8581,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
     flex-shrink: 0;
 }
 .filter-chip {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-muted);
     border-radius: 5px;
@@ -8596,13 +8638,13 @@ body[data-verbosity="compact"] .msg-footer-bar {
     padding-bottom: 8px;
 }
 .model-orch-row.orch-on {
-    background: rgba(168, 85, 247, 0.12);
-    border-color: rgba(168, 85, 247, 0.35);
+    background: color-mix(in srgb, var(--accent-purple) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent-purple) 35%, transparent);
 }
 .model-row-badge.orch {
-    background: rgba(168, 85, 247, 0.22);
+    background: color-mix(in srgb, var(--accent-purple) 22%, transparent);
     color: color-mix(in srgb, var(--accent-purple) 30%, var(--text-primary));
-    border-color: rgba(168, 85, 247, 0.38);
+    border-color: color-mix(in srgb, var(--accent-purple) 38%, transparent);
 }
 
 .model-hover-detail {
@@ -8660,8 +8702,8 @@ body[data-verbosity="compact"] .msg-footer-bar {
     font-size: 0.64rem;
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(56, 189, 248, 0.14);
-    border: 1px solid rgba(56, 189, 248, 0.28);
+    background: color-mix(in srgb, var(--accent-cyan) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-cyan) 28%, transparent);
     color: var(--accent-cyan-300);
     font-family: var(--font-mono);
 }
@@ -8675,9 +8717,9 @@ body[data-verbosity="compact"] .msg-footer-bar {
     font-size: 0.67rem;
     padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(168, 85, 247, 0.18);
+    background: color-mix(in srgb, var(--accent-purple) 18%, transparent);
     color: color-mix(in srgb, var(--accent-purple) 35%, var(--text-primary));
-    border: 1px solid rgba(168, 85, 247, 0.35);
+    border: 1px solid color-mix(in srgb, var(--accent-purple) 35%, transparent);
     font-weight: 600;
 }
 
@@ -8689,7 +8731,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
    `:focus-visible` keeps the mouse experience clean - a ring appears only for
    keyboard/programmatic focus, which is exactly the case the trap produces. */
 :focus-visible {
-    outline: 2px solid var(--border-focus, rgba(96, 165, 250, 0.85));
+    outline: 2px solid var(--border-focus);
     outline-offset: 2px;
 }
 
@@ -8729,7 +8771,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 .top-verb-btn.active {
     background: color-mix(in srgb, var(--accent-blue) 22%, transparent);
     color: var(--accent-blue-300);
-    box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.35);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-blue) 35%, transparent);
 }
 
 .standing-goal-banner {
@@ -8784,7 +8826,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 
 .standing-goal-btn {
     border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--hover-surface);
     color: var(--text-secondary);
     border-radius: 6px;
     font-size: 0.71rem;
@@ -8869,7 +8911,7 @@ body[data-verbosity="compact"] .msg-footer-bar {
 
 .ag-activity-dot.running {
     background: var(--accent-blue-400);
-    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.22);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-blue) 22%, transparent);
     animation: pulse 1.4s ease-in-out infinite;
 }
 
@@ -8993,7 +9035,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
 .provider-pick-badge {
     font-size: 0.72rem;
     color: var(--text-secondary);
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     border-radius: 4px;
     padding: 1px 6px;
 }
@@ -9035,7 +9077,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
    than a new one invented for the occasion, so the console does not grow a
    sixth small-button family to go with the eight it already has. */
 .btn-card-action {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     font-size: 0.73rem;
@@ -9102,7 +9144,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
    still win on colour and now get a shape underneath them. */
 
 .btn-action-pill {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--hover-surface);
     border: 1px solid var(--border-card);
     color: var(--text-primary);
     font-size: 0.8rem;

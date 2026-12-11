@@ -1991,7 +1991,7 @@ function initCombobox(inputId, menuId, chevronId, getItemsFn, onSelectFn, opts =
         const staleSub = menu.querySelector('.cb-effort-submenu');
         if (staleSub) staleSub.remove();
         if (items.length === 0) {
-            menu.innerHTML = '<div class="ui-combobox-empty">No matching items</div>';
+            menu.innerHTML = '<div class="empty-state inline">No matching items</div>';
             return;
         }
         items.slice(0, 60).forEach(item => {
@@ -3427,10 +3427,11 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // The permission-mode popover used to open from a pill in the composer. With
-    // the pill gone it opens from Settings > Tools & Permissions, which is where
-    // the mode already lived. The popover element itself stays in the DOM and is
-    // still the thing `#perm-mode-popover` selections update.
+    // The permission-mode popover has no trigger in the composer: the pill that
+    // used to open it was removed, and the mode is global, so it is set from
+    // Settings > Tools & Permissions (`#perm-global-mode`). The element stays in
+    // the DOM - it is the thing both that control and any later selection UI
+    // read back from, and it is still closed by every close path below.
     // Popover Trigger: More Options
     document.addEventListener('click', closeAllPopovers);
 
@@ -4167,7 +4168,7 @@ function renderThemeEditor() {
     if (!themeEditorGroups) return;
     themeEditorGroups.innerHTML = '';
     if (!themeDraft) {
-        themeEditorGroups.innerHTML = '<p class="theme-editor-empty">Pick a theme above to edit a copy.</p>';
+        themeEditorGroups.innerHTML = '<p class="empty-state inline">Pick a theme above to edit a copy.</p>';
         return;
     }
     const t = themeDraft;
@@ -4773,7 +4774,7 @@ function renderInspectorSwarmTags() {
 
     if (inspectorSwarmJobs) {
         if (!hasJobs) {
-            inspectorSwarmJobs.innerHTML = '<span class="inspector-tags-empty">No jobs tagged</span>';
+            inspectorSwarmJobs.innerHTML = '<span class="empty-state inline">No jobs tagged</span>';
         } else {
             inspectorSwarmJobs.innerHTML = sessionSwarmJobs.map(job => {
                 const st = (job.status || 'open').toLowerCase();
@@ -4787,7 +4788,7 @@ function renderInspectorSwarmTags() {
 
     if (inspectorSwarmSpecialists) {
         if (!hasSpecs) {
-            inspectorSwarmSpecialists.innerHTML = '<span class="inspector-tags-empty">No specialists</span>';
+            inspectorSwarmSpecialists.innerHTML = '<span class="empty-state inline">No specialists</span>';
         } else {
             inspectorSwarmSpecialists.innerHTML = sessionSwarmSpecialists.map(spec => {
                 const name = compactPreviewText(spec.name || spec.id || 'specialist', 28);
@@ -5004,7 +5005,7 @@ function renderInspectorBoard() {
         const emptyText = swarmBoardMessages.length === 0
             ? 'Shared board messages will stream here in real time.'
             : 'No board messages match the current search or filter.';
-        inspectorBoardMessages.innerHTML = `<div class="inspector-empty">${escapeHtml(emptyText)}</div>`;
+        inspectorBoardMessages.innerHTML = `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
         return;
     }
 
@@ -5062,7 +5063,7 @@ function renderSwarmGraph() {
     if (!swarmGraphCanvas) return;
     const workers = Array.from(sessionSubagents.values());
     if (workers.length === 0) {
-        swarmGraphCanvas.innerHTML = '<div class="inspector-empty">Spawn background workers to inspect the Swarm Graph.</div>';
+        swarmGraphCanvas.innerHTML = '<div class="empty-state">Spawn background workers to inspect the Swarm Graph.</div>';
         return;
     }
 
@@ -5222,7 +5223,7 @@ function renderBrowserSnapshotViewer() {
     if (browserSnapshots.length === 0) {
         if (browserConsoleBadge) browserConsoleBadge.classList.add('hidden');
         if (browserSnapshotGallery) browserSnapshotGallery.classList.add('hidden');
-        browserSnapshotViewer.innerHTML = '<div class="inspector-empty">Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>';
+        browserSnapshotViewer.innerHTML = '<div class="empty-state">Run <code>browser_ui</code> or click Audit to capture a live screenshot, console logs, and DOM summary.</div>';
         return;
     }
 
@@ -5322,7 +5323,7 @@ function renderInspectorArtifacts() {
     }
 
     if (sessionArtifacts.length === 0) {
-        inspectorArtifactsList.innerHTML = '<div class="inspector-empty">Artifacts created via <code>create_artifact</code> appear here.</div>';
+        inspectorArtifactsList.innerHTML = '<div class="empty-state">Artifacts created via <code>create_artifact</code> appear here.</div>';
         return;
     }
 
@@ -5371,7 +5372,7 @@ async function inspectArtifact(artifact) {
 
 async function loadWorkspaceTree() {
     if (!workspaceTreeList) return;
-    workspaceTreeList.innerHTML = '<div class="inspector-empty">Loading workspace tree...</div>';
+    workspaceTreeList.innerHTML = '<div class="empty-state">Loading workspace tree...</div>';
     try {
         let url = '/api/workspace/tree?depth=3';
         if (currentSessionId) url += `&session_id=${encodeURIComponent(currentSessionId)}`;
@@ -5385,14 +5386,14 @@ async function loadWorkspaceTree() {
         }
         renderWorkspaceTreeNodes(data.entries || [], workspaceTreeList);
     } catch (e) {
-        workspaceTreeList.innerHTML = `<div class="inspector-empty" style="color:var(--accent-red);">Failed to load tree: ${escapeHtml(e.message)}</div>`;
+        workspaceTreeList.innerHTML = `<div class="error-state">Failed to load tree: ${escapeHtml(e.message)}</div>`;
     }
 }
 
 function renderWorkspaceTreeNodes(entries, container) {
     container.innerHTML = '';
     if (!entries || entries.length === 0) {
-        container.innerHTML = '<div class="inspector-empty">(Empty workspace)</div>';
+        container.innerHTML = '<div class="empty-state">(Empty workspace)</div>';
         return;
     }
     entries.forEach(entry => container.appendChild(createWorkspaceTreeNode(entry)));
@@ -5505,7 +5506,7 @@ async function openLinkInSidebar(url) {
     if (titleLine) titleLine.textContent = 'Loading...';
     if (body) {
         body.classList.remove('link-preview-error');
-        body.innerHTML = '<div class="inspector-empty">Loading...</div>';
+        body.innerHTML = '<div class="empty-state">Loading...</div>';
     }
     if (liveBtn) {
         liveBtn.onclick = () => window.open(url, '_blank', 'noopener');
@@ -5519,7 +5520,7 @@ async function openLinkInSidebar(url) {
         if (titleLine) titleLine.textContent = 'Preview failed';
         if (body) {
             body.classList.add('link-preview-error');
-            body.innerHTML = `<div class="inspector-empty">Could not load this link: ${escapeHtml(e.message || String(e))}<br><a class="md-url-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">Open in a new tab instead</a></div>`;
+            body.innerHTML = `<div class="empty-state">Could not load this link: ${escapeHtml(e.message || String(e))}<br><a class="md-url-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">Open in a new tab instead</a></div>`;
         }
     }
 }
@@ -5537,7 +5538,7 @@ function renderLinkPreview(data) {
         if (titleLine) titleLine.textContent = 'Not shown';
         if (body) {
             body.classList.add('link-preview-error');
-            body.innerHTML = `<div class="inspector-empty">${escapeHtml(data.error)}</div>`;
+            body.innerHTML = `<div class="empty-state">${escapeHtml(data.error)}</div>`;
         }
         return;
     }
@@ -5546,7 +5547,7 @@ function renderLinkPreview(data) {
     body.classList.remove('link-preview-error');
     const text = (data.text || '').trim();
     if (!text) {
-        body.innerHTML = '<div class="inspector-empty">This page returned no readable text.</div>';
+        body.innerHTML = '<div class="empty-state">This page returned no readable text.</div>';
         return;
     }
     // The server already stripped every tag; this is a second, independent
@@ -5643,7 +5644,7 @@ function renderMediaInViewer(path, kind, truncated = false) {
         // A read failure (permissions, a file that vanished) must not leave a
         // silently empty frame: say so where the file should be.
         media.addEventListener('error', () => {
-            fileViewerBody.innerHTML = `<div class="inspector-empty">This file could not be loaded for preview.</div>`;
+            fileViewerBody.innerHTML = `<div class="empty-state">This file could not be loaded for preview.</div>`;
         });
     }
 }
@@ -5885,7 +5886,7 @@ async function fetchSkills() {
 function renderSkillsList() {
     if (!skillsListContainer) return;
     if (!allSkills || allSkills.length === 0) {
-        skillsListContainer.innerHTML = '<div class="inspector-empty">No skills found in <code>.harness/skills/</code>. Click "+ New Skill" to create a reusable <code>/command</code>.</div>';
+        skillsListContainer.innerHTML = '<div class="empty-state">No skills found in <code>.harness/skills/</code>. Click "+ New Skill" to create a reusable <code>/command</code>.</div>';
         return;
     }
 
@@ -6477,7 +6478,7 @@ async function fetchInlineDirectory(path) {
         if (!res.ok) {
             const err = await res.json().catch(() => ({}));
             const msg = err.error || `Failed to list folders (HTTP ${res.status})`;
-            inlineBrowserTreeList.innerHTML = `<div style="padding: 6px 8px; color: var(--accent-red); font-size: 0.76rem;">${escapeHtml(msg)}</div>`;
+            inlineBrowserTreeList.innerHTML = `<div class="error-state inline">${escapeHtml(msg)}</div>`;
             return;
         }
 
@@ -6564,7 +6565,7 @@ async function fetchInlineDirectory(path) {
             inlineBrowserTreeList.appendChild(item);
         });
     } catch (e) {
-        inlineBrowserTreeList.innerHTML = `<div style="padding: 6px 8px; color: var(--accent-red); font-size: 0.76rem;">${escapeHtml(e.message)}</div>`;
+        inlineBrowserTreeList.innerHTML = `<div class="error-state inline">${escapeHtml(e.message)}</div>`;
     }
 }
 
@@ -6885,7 +6886,7 @@ async function fetchDirectory(path, opts = {}) {
         if (!res.ok) {
             const err = await res.json().catch(() => ({}));
             const msg = err.error || `Failed to read directory (HTTP ${res.status})`;
-            browserEntriesList.innerHTML = `<div style="padding: 16px; color: var(--accent-red); font-size: 0.85rem;">${escapeHtml(msg)}</div>`;
+            browserEntriesList.innerHTML = `<div class="error-state">${escapeHtml(msg)}</div>`;
             if (!lastBrowseData) {
                 const fbRes = await fetch('/api/filesystem/browse').catch(() => null);
                 if (fbRes && fbRes.ok) {
@@ -6913,7 +6914,7 @@ async function fetchDirectory(path, opts = {}) {
         renderBrowserSidebarShortcuts(data);
         renderBrowserEntries(data);
     } catch (e) {
-        browserEntriesList.innerHTML = `<div style="padding: 16px; color: var(--accent-red); font-size: 0.85rem;">Error: ${escapeHtml(e.message)}</div>`;
+        browserEntriesList.innerHTML = `<div class="error-state">Error: ${escapeHtml(e.message)}</div>`;
     }
 }
 
@@ -11012,10 +11013,10 @@ async function continueFailedTurn(btn) {
 function appendSystemError(msg) {
     const el = document.createElement('div');
     el.className = 'code-block-card';
-    el.style.borderColor = 'var(--accent-red)';
+    el.classList.add('code-block-error');
     el.innerHTML = `
-        <div class="code-block-header" style="color: var(--accent-red);"><span>Error</span></div>
-        <div class="code-block-body" style="color: var(--accent-red);">${escapeHtml(msg)}</div>
+        <div class="code-block-header"><span>Error</span></div>
+        <div class="code-block-body">${escapeHtml(msg)}</div>
     `;
     streamContainer.appendChild(el);
 }
@@ -12779,9 +12780,10 @@ function setReasoningEffort(effort, shouldClosePopovers = true, persist = true, 
 }
 
 function setPermissionMode(mode, persist = true) {
-    // The composer pill is gone, so the label and the pill's own styling went
-    // with it. The popover's own items and the Settings control below still
-    // track the mode - this function sets state, not chrome.
+    // This sets state, not chrome: the popover's own items and the Settings
+    // control below are what a reader sees, and there is no composer pill to
+    // restyle. `#perm-mode-popover` styles exist in style.css but no element
+    // carries the class yet.
     const labels = { 'safe': 'Safe (Ask)', 'autonomous': 'Autonomous', 'read_only': 'Read Only' };
 
     document.querySelectorAll('#perm-mode-popover .popover-item').forEach(el => {
@@ -12797,10 +12799,10 @@ function setPermissionMode(mode, persist = true) {
 
     if (persist && currentConfig && currentConfig.permissions) {
         // The permission policy is server-owned: `POST /api/config` deliberately
-        // ignores it, so writing the pill into `currentConfig` and saving the whole
+        // ignores it, so writing the mode into `currentConfig` and saving the whole
         // snapshot used to return 200 and change NOTHING - the control lied. It now
-        // round-trips through its own endpoint, and the pill follows what the server
-        // echoes back rather than what the user clicked.
+        // round-trips through its own endpoint, and the settings control follows
+        // what the server echoes back rather than what the user clicked.
         (async () => {
             try {
                 const res = await fetch('/api/security/permissions', {
@@ -12814,7 +12816,7 @@ function setPermissionMode(mode, persist = true) {
                 if (currentConfig.permissions) Object.assign(currentConfig.permissions, saved.permissions);
                 showToast('Permission mode set to ' + describePermissionMode(saved.permissions.mode), 'success');
             } catch (e) {
-                // Revert: the pill must never claim a mode the server refused.
+                // Revert: the UI must never claim a mode the server refused.
                 setPermissionMode((currentConfig.permissions && currentConfig.permissions.mode) || 'safe', false);
                 showToast('Could not change the permission mode: ' + e.message, 'error');
             }
@@ -13330,12 +13332,12 @@ window.testMcpServer = async function(id) {
                 statusPill.innerHTML = `<span>✕ Error</span>`;
             }
             if (toolsBox) {
-                toolsBox.innerHTML = `<div style="color: var(--accent-red); font-size: 0.74rem;">Error: ${escapeHtml(result.error || 'Connection failed')}</div>`;
+                toolsBox.innerHTML = `<div class="error-state inline">Error: ${escapeHtml(result.error || 'Connection failed')}</div>`;
             }
         }
     } catch (e) {
         if (statusPill) statusPill.innerHTML = `<span>✕ Failed</span>`;
-        if (toolsBox) toolsBox.innerHTML = `<div style="color: var(--accent-red); font-size: 0.74rem;">${escapeHtml(e.message)}</div>`;
+        if (toolsBox) toolsBox.innerHTML = `<div class="error-state inline">${escapeHtml(e.message)}</div>`;
     }
 };
 
@@ -13500,7 +13502,7 @@ async function runSearchTest() {
         btnRunSearchTest.textContent = "Test Search";
     } catch (e) {
         testOutputLatency.textContent = "Error";
-        testOutputRendered.innerHTML = `<span style="color: var(--accent-red)">Search test failed: ${escapeHtml(e.message)}</span>`;
+        testOutputRendered.innerHTML = `<span class="error-state inline">Search test failed: ${escapeHtml(e.message)}</span>`;
         btnRunSearchTest.textContent = "Test Search";
     }
 }
@@ -15600,14 +15602,14 @@ async function openCtxBreakdown() {
         }
     }
     if (!ctxBreakRows) return;
-    ctxBreakRows.innerHTML = '<div class="inspector-empty">Reading the composition…</div>';
+    ctxBreakRows.innerHTML = '<div class="empty-state">Reading the composition…</div>';
     try {
         const res = await fetch(sessionScopedUrl(`/api/sessions/${encodeURIComponent(currentSessionId)}/context`));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         renderCtxBreakdown(data);
     } catch (e) {
-        ctxBreakRows.innerHTML = `<div class="inspector-empty">Could not read the composition: ${escapeHtml(e.message)}</div>`;
+        ctxBreakRows.innerHTML = `<div class="empty-state">Could not read the composition: ${escapeHtml(e.message)}</div>`;
     }
 }
 
@@ -15752,7 +15754,7 @@ function recordTurnStats(data, isReplay = false) {
     // The per-turn rows, newest first.
     if (!statsTurns) return;
     if (!turnStats.length) {
-        statsTurns.innerHTML = '<div class="inspector-empty">No finished turn yet. Speeds appear here as turns complete.</div>';
+        statsTurns.innerHTML = '<div class="empty-state">No finished turn yet. Speeds appear here as turns complete.</div>';
         return;
     }
     statsTurns.innerHTML = '';
@@ -15869,11 +15871,10 @@ async function compactCurrentSession() {
 
 function appendSystemNotice(msg) {
     const el = document.createElement('div');
-    el.className = 'code-block-card';
-    el.style.borderColor = 'var(--accent-blue)';
+    el.className = 'code-block-card code-block-notice';
     el.innerHTML = `
-        <div class="code-block-header" style="color: var(--accent-blue);"><span>Context &amp; Telemetry Notice</span></div>
-        <div class="code-block-body" style="color: #93c5fd;">${escapeHtml(msg)}</div>
+        <div class="code-block-header"><span>Context & Telemetry Notice</span></div>
+        <div class="code-block-body">${escapeHtml(msg)}</div>
     `;
     streamContainer.appendChild(el);
     scrollToBottom();
@@ -16433,7 +16434,7 @@ function rsiHistoricHtml(waves) {
 function renderRsiReportPanel() {
     if (rsiReportBody) {
         if (!rsiWaves || rsiWaves.length === 0) {
-            rsiReportBody.innerHTML = '<div class="inspector-empty">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>';
+            rsiReportBody.innerHTML = '<div class="empty-state">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>';
         } else {
             // The LAST block in the message is the current wave; everything
             // before it is history. Sorting is by wave number rather than parse
@@ -16534,7 +16535,7 @@ async function refreshAutomationLogs() {
     const body = document.getElementById('automation-logs-body');
     const summary = document.getElementById('automation-logs-summary');
     if (!body) return;
-    body.innerHTML = '<div class="automation-log-empty">Loading run log...</div>';
+    body.innerHTML = '<p class="empty-state">Loading run log...</p>';
     try {
         const q = automationLogFilterId ? `?automation_id=${encodeURIComponent(automationLogFilterId)}` : '';
         const res = await fetch(`/api/automation/logs${q}`);
@@ -16546,7 +16547,7 @@ async function refreshAutomationLogs() {
             : null;
         renderAutomationLogs(automationLogs, one);
     } catch (e) {
-        body.innerHTML = `<div class="automation-log-empty" style="color:var(--accent-red)">Failed to load run log: ${escapeHtml(e.message)}</div>`;
+        body.innerHTML = `<div class="error-state">Failed to load run log: ${escapeHtml(e.message)}</div>`;
     }
 }
 
@@ -16574,7 +16575,7 @@ function renderAutomationLogs(logs, detail) {
     }
     if (!logs.length) {
         const empty = document.createElement('div');
-        empty.className = 'automation-log-empty';
+        empty.className = 'empty-state';
         empty.textContent = 'This automation has not run yet. Run it once and the output will appear here - never in your conversations.';
         body.appendChild(empty);
         return;
