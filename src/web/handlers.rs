@@ -626,11 +626,20 @@ async fn prepare_queued_turn(
     session_id: &str,
     queued: &QueuedPrompt,
     remaining: &[QueuedPrompt],
+    // `Some(token)` when the caller is the runner draining its own queue: the
+    // turn-start gate's `resume` proof that this is the SAME run continuing, so
+    // it must start without being refused - and without the gate replacing the
+    // token that loop is still holding. `None` when there is no live runner, in
+    // which case the gate installs a fresh token of its own.
+    resume: Option<&Arc<tokio::sync::Notify>>,
 ) -> Option<(
     String,
     Vec<ChatAttachment>,
     Vec<ChatMessage>,
     Arc<TokioMutex<VecDeque<String>>>,
+    broadcast::Sender<HarnessEvent>,
+    Arc<tokio::sync::Notify>,
+    String,
 )> {
     let display_content = format_session_title_with_attachments(
         &queued.content,
@@ -657,15 +666,31 @@ async fn prepare_queued_turn(
         )
         .await;
 
-    let (_, next_prior, next_steer) = state
-        .begin_turn_with_command_and_attachments(
+    // ONE gate for the turn start too: a queued prompt is the same run continuing,
+    // so `resume` lets it through, while anything else that started a turn on
+    // this session in the meantime makes this a refusal rather than a second
+    // runner. The caller puts the prompt back if it did not start.
+    let (next_prior, next_steer, next_tx, next_notify, next_project) = match state
+        .begin_turn_exclusive(
             session_id,
             &queued.content,
             queued.attachments.clone(),
             queued.slash_command.as_deref(),
             queued.slash_args.as_deref(),
+            resume,
         )
-        .await?;
+        .await
+    {
+        crate::state::TurnStart::Started {
+            prior_messages,
+            steer_inbox,
+            event_tx,
+            cancel_notify,
+            project_id,
+            ..
+        } => (prior_messages, steer_inbox, event_tx, cancel_notify, project_id),
+        _ => return None,
+    };
     let mut runner_task = format_runner_task(
         &queued.content,
         queued.slash_command.as_deref(),
@@ -679,6 +704,9 @@ async fn prepare_queued_turn(
         queued.attachments.clone(),
         next_prior,
         next_steer,
+        next_tx,
+        next_notify,
+        next_project,
     ))
 }
 
@@ -1299,8 +1327,16 @@ pub fn spawn_session_turn(
                     }
 
                     if let Some((queued, remaining)) = state.pop_queued_prompt(&session_id).await {
-                        if let Some((next_task, next_attachments, next_prior, next_steer)) =
-                            prepare_queued_turn(&state, &session_id, &queued, &remaining).await
+                        if let Some((
+                            next_task,
+                            next_attachments,
+                            next_prior,
+                            next_steer,
+                            _next_tx,
+                            _next_notify,
+                            _next_project,
+                        )) =
+                            prepare_queued_turn(&state, &session_id, &queued, &remaining, Some(&cancel_notify)).await
                         {
                             current_task = next_task;
                             current_attachments = next_attachments;
@@ -1308,6 +1344,9 @@ pub fn spawn_session_turn(
                             current_steer = next_steer;
                             continue;
                         }
+                        // The gate refused: another turn owns the session, so put
+                        // the prompt back rather than dropping it on the floor.
+                        let _ = state.requeue_prompt_front(&session_id, queued).await;
                         break;
                     }
 
@@ -1330,8 +1369,16 @@ pub fn spawn_session_turn(
 
                     // Catch any prompt enqueued in the tiny window between pop_queued_prompt and update_session_status
                     if let Some((queued, remaining)) = state.pop_queued_prompt(&session_id).await {
-                        if let Some((next_task, next_attachments, next_prior, next_steer)) =
-                            prepare_queued_turn(&state, &session_id, &queued, &remaining).await
+                        if let Some((
+                            next_task,
+                            next_attachments,
+                            next_prior,
+                            next_steer,
+                            _next_tx,
+                            _next_notify,
+                            _next_project,
+                        )) =
+                            prepare_queued_turn(&state, &session_id, &queued, &remaining, Some(&cancel_notify)).await
                         {
                             current_task = next_task;
                             current_attachments = next_attachments;
@@ -1339,6 +1386,7 @@ pub fn spawn_session_turn(
                             current_steer = next_steer;
                             continue;
                         }
+                        let _ = state.requeue_prompt_front(&session_id, queued).await;
                     }
                     break;
                 }
@@ -1472,23 +1520,32 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
             return;
         }
         let use_mock = { state.config.read().await.mock_mode };
-        let Some((bcast_tx, cancel_notify, project_id)) =
-            state.reset_cancel_notify(&session_id).await
-        else {
-            return;
-        };
-        let Some((turn_id, prior_messages, steer_inbox)) = state
-            .begin_turn_with_command_and_attachments(
-                &session_id,
-                "",
-                Vec::new(),
-                Some("continue"),
-                None,
-            )
-            .await
-        else {
-            return;
-        };
+        // The resume goes through the same atomic gate as a manual send, so a
+        // retry can never start a second turn beside one the operator just
+        // launched by hand - and it cannot replace a live runner's cancel token.
+        let started = state
+            .begin_turn_exclusive(&session_id, "", Vec::new(), Some("continue"), None, None)
+            .await;
+        let (turn_id, prior_messages, steer_inbox, event_tx, cancel_notify, project_id) =
+            match started {
+                crate::state::TurnStart::Started {
+                    turn_id,
+                    prior_messages,
+                    steer_inbox,
+                    event_tx,
+                    cancel_notify,
+                    project_id,
+                } => (
+                    turn_id,
+                    prior_messages,
+                    steer_inbox,
+                    event_tx,
+                    cancel_notify,
+                    project_id,
+                ),
+                crate::state::TurnStart::AlreadyRunning => return,
+                crate::state::TurnStart::NotFound => return,
+            };
         state
             .emit_session_event(
                 &session_id,
@@ -1509,7 +1566,7 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
             project_id,
             prior_messages,
             steer_inbox,
-            bcast_tx,
+            event_tx,
             cancel_notify,
             use_mock,
             // The same account the turn that failed was running as: an
@@ -6283,10 +6340,33 @@ pub async fn send_session_message(
 
     let use_mock = payload.mock.unwrap_or(conf.mock_mode);
 
-    let is_running = {
-        let lock = state.sessions.read().await;
-        lock.get(&id).map(|s| s.status == "running").unwrap_or(false)
-    };
+    // The turn start is ONE atomic gate, not a read followed by a write.
+    //
+    // This used to read `status == "running"` here, under a READ lock that it
+    // released immediately, and only then (after the steer/queue split) take the
+    // WRITE lock to install a fresh `cancel_notify` and begin the turn. Two
+    // requests that arrived in that window - a double-clicked Send, two tabs, an
+    // auto-continue retry landing on a manual send - both saw "not running" and
+    // both began turns. The second `reset_cancel_notify` orphaned the first
+    // runner's cancel handle, so Stop signalled a `Notify` that nobody was
+    // parked on while the first turn kept executing tools, and the two turns
+    // interleaved their history.
+    //
+    // The gate answers Started/AlreadyRunning/NotFound from inside ONE write
+    // lock that also does the `cancel_notify` swap, so a turn starts exactly
+    // once per session and the winner's token is the one Stop reaches. Only when
+    // the gate reports AlreadyRunning do we take the steer/queue path - a steer
+    // still steers the turn that is actually running.
+    let started = state
+        .begin_turn_exclusive(
+            &id,
+            &prompt,
+            payload.attachments.clone(),
+            slash_cmd.as_deref(),
+            slash_args.as_deref(),
+            None,
+        )
+        .await;
 
     // A `/goal <args>` is a WRITE, and it used to only happen on the steer path.
     //
@@ -6313,8 +6393,30 @@ pub async fn send_session_message(
         }
     }
 
-    if is_running {
-        if mode == "steer" {
+    let (turn_id, prior_messages, steer_inbox, event_tx, cancel_notify, project_id) = match started {
+        crate::state::TurnStart::Started {
+            turn_id,
+            prior_messages,
+            steer_inbox,
+            event_tx,
+            cancel_notify,
+            project_id,
+        } => (
+            turn_id,
+            prior_messages,
+            steer_inbox,
+            event_tx,
+            cancel_notify,
+            project_id,
+        ),
+        crate::state::TurnStart::NotFound => {
+            return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+        }
+        crate::state::TurnStart::AlreadyRunning => {
+            // Turn already running: steer steers the live turn, anything else
+            // queues behind it. Both are the pre-existing behaviours; what is new
+            // is that they now happen with certainty about WHO is running.
+            if mode == "steer" {
             let base_steer = if let Some(ref cmd) = slash_cmd {
                 let args_str = slash_args.as_deref().unwrap_or("");
                 // The goal was already applied by the shared block above, before
@@ -6402,51 +6504,50 @@ pub async fn send_session_message(
         };
         if status_now.as_deref() == Some("completed") {
             if let Some((popped, remaining)) = state.pop_queued_prompt(&id).await {
-                if let Some((bcast_tx, cancel_notify, project_id)) = state.reset_cancel_notify(&id).await {
-                    if let Some((next_task, next_attachments, prior_messages, steer_inbox)) =
-                        prepare_queued_turn(&state, &id, &popped, &remaining).await
-                    {
+                // No live runner here (the turn finished), so this is a FRESH
+                // turn-start and the gate installs its own cancel token. If a
+                // request that arrived while this one was enqueueing already
+                // started a turn, the gate refuses and the prompt goes back to
+                // the front of the queue rather than being dropped.
+                if let Some((
+                    next_task,
+                    next_attachments,
+                    prior_messages,
+                    steer_inbox,
+                    next_tx,
+                    next_notify,
+                    next_project,
+                )) = prepare_queued_turn(&state, &id, &popped, &remaining, None).await
+                {
                         spawn_session_turn(
                             state,
                             id,
                             next_task,
                             next_attachments,
-                            project_id,
+                            next_project,
                             prior_messages,
                             steer_inbox,
-                            bcast_tx,
-                            cancel_notify,
+                            next_tx,
+                            next_notify,
                             use_mock,
                             turn_account,
                         );
+                    } else {
+                        let _ = state.requeue_prompt_front(&id, popped).await;
                     }
                 }
             }
+            return Ok(Json(serde_json::json!({
+                "status": "queued",
+                "queue_id": item.id,
+                "position": position,
+                "queue": queue
+            })));
         }
+    };
 
-        return Ok(Json(serde_json::json!({
-            "status": "queued",
-            "queue_id": item.id,
-            "position": position,
-            "queue": queue
-        })));
-    }
-
-    let (bcast_tx, cancel_notify, project_id) = state
-        .reset_cancel_notify(&id)
-        .await
-        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
-    let (turn_id, prior_messages, steer_inbox) = state
-        .begin_turn_with_command_and_attachments(
-            &id,
-            &prompt,
-            payload.attachments.clone(),
-            slash_cmd.as_deref(),
-            slash_args.as_deref(),
-        )
-        .await
-        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
-
+    // Started: this request owns the session's runner, and it holds the gate's
+    // fresh `cancel_notify`, so Stop reaches it.
     let mut runner_task = format_runner_task(&prompt, slash_cmd.as_deref(), slash_args.as_deref());
     if runner_task.trim().is_empty() && !payload.attachments.is_empty() {
         runner_task = "Analyze the attached file(s).".to_string();
@@ -6472,7 +6573,7 @@ pub async fn send_session_message(
         project_id,
         prior_messages,
         steer_inbox,
-        bcast_tx,
+        event_tx,
         cancel_notify,
         use_mock,
         turn_account,
@@ -6516,16 +6617,38 @@ pub async fn continue_session_turn(
     // Read before the `state` move below - `turn_account_id` borrows it.
     let turn_account = turn_account_id(&state, &headers, attached.as_ref().map(|e| &e.0));
 
-    let (bcast_tx, cancel_notify, project_id) = state
-        .reset_cancel_notify(&id)
-        .await
-        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
     // Empty prompt + a command => command-only: a SystemCommand directive, no
     // UserMessage, and a TurnCheckpoint whose prompt is the directive itself.
-    let (turn_id, prior_messages, steer_inbox) = state
-        .begin_turn_with_command_and_attachments(&id, "", Vec::new(), Some("continue"), None)
-        .await
-        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
+    // Through the gate, so a Continue that lands beside a turn that just started
+    // is the same 409 as before instead of a second runner.
+    let (turn_id, prior_messages, steer_inbox, event_tx, cancel_notify, project_id) =
+        match state
+            .begin_turn_exclusive(&id, "", Vec::new(), Some("continue"), None, None)
+            .await
+        {
+            crate::state::TurnStart::Started {
+                turn_id,
+                prior_messages,
+                steer_inbox,
+                event_tx,
+                cancel_notify,
+                project_id,
+            } => (
+                turn_id,
+                prior_messages,
+                steer_inbox,
+                event_tx,
+                cancel_notify,
+                project_id,
+            ),
+            crate::state::TurnStart::AlreadyRunning => {
+                return Err(ApiError::from((StatusCode::CONFLICT,
+                    "That session is already running - wait for the current turn to finish.".to_string(),)));
+            }
+            crate::state::TurnStart::NotFound => {
+                return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+            }
+        };
 
     spawn_session_turn(
         state,
@@ -6535,7 +6658,7 @@ pub async fn continue_session_turn(
         project_id,
         prior_messages,
         steer_inbox,
-        bcast_tx,
+        event_tx,
         cancel_notify,
         use_mock,
         turn_account,
@@ -9609,11 +9732,20 @@ pub fn spawn_boot_recovery(state: AppState) {
         if !can_run_model {
             return;
         }
-        if let Some((bcast_tx, cancel_notify, project_id)) = state.reset_cancel_notify(&sid).await {
-            if let Some((_, prior_messages, steer_inbox)) = state
-                .begin_turn_with_command_and_attachments(&sid, "", Vec::new(), Some("continue"), None)
-                .await
-            {
+        // The same atomic gate the UI uses, so a recovery turn cannot start beside a
+        // turn the operator launched by hand during the boot delay above.
+        match state
+            .begin_turn_exclusive(&sid, "", Vec::new(), Some("continue"), None, None)
+            .await
+        {
+            crate::state::TurnStart::Started {
+                prior_messages,
+                steer_inbox,
+                event_tx: bcast_tx,
+                cancel_notify,
+                project_id,
+                ..
+            } => {
                 spawn_session_turn(
                     state,
                     sid,
@@ -9628,6 +9760,7 @@ pub fn spawn_boot_recovery(state: AppState) {
                     None,
                 );
             }
+            crate::state::TurnStart::AlreadyRunning | crate::state::TurnStart::NotFound => {}
         }
     });
 }

@@ -897,6 +897,45 @@ pub struct AppState {
     pub persist_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
+/// What the atomic turn-start gate decided.
+///
+/// The check "is a turn already running" and the mutations "running + a fresh
+/// cancel Notify + begin_turn" used to be two separate steps separated by an
+/// await, so two racing sends (double click, two tabs, an auto-continue retry
+/// landing on top of a manual send) could both observe "not running" and both
+/// begin turns. The second `reset_cancel_notify` then orphaned the first
+/// runner's cancel handle, so Stop signalled a `Notify` nobody was parked on
+/// while the first turn kept executing tools, and the two turns interleaved
+/// their history. `begin_turn_exclusive` answers this instead of `Option`.
+#[derive(Debug)]
+pub enum TurnStart {
+    /// The turn began; the caller owns the session's runner until it ends.
+    Started {
+        turn_id: usize,
+        prior_messages: Vec<ChatMessage>,
+        steer_inbox: Arc<Mutex<VecDeque<String>>>,
+        event_tx: broadcast::Sender<HarnessEvent>,
+        cancel_notify: Arc<tokio::sync::Notify>,
+        project_id: String,
+    },
+    /// Another turn already owns this session; nothing was mutated.
+    AlreadyRunning,
+    /// No such session.
+    NotFound,
+}
+
+/// What a turn start needs to know BEFORE it takes the session write lock: the
+/// resolved slash command and the auto-routed skill directives.
+///
+/// Computing this ahead of the lock is what lets the gate check "is running" and
+/// mutate in one critical section - the `/goal` write, the directive build and
+/// the skill router all touch only other state, so their position relative to
+/// the lock (and therefore `/goal`'s mutation ordering) is unchanged.
+struct TurnPreamble {
+    resolved_cmd: Option<(String, String, String, String, String)>,
+    auto_skill_directives: Vec<(String, String, String)>,
+}
+
 impl AppState {
     pub fn new(config: HarnessConfig) -> Self {
         let registry = PluginRegistry::new(&config);
@@ -1339,7 +1378,21 @@ if !saved_conf.onboarded {
         };
 
         let db_rec = db.get_conversation(session_id).ok().flatten();
-        let events = db.load_events(session_id).unwrap_or_default();
+        let events = match db.load_events(session_id) {
+            Ok(evts) => evts,
+            Err(e) => {
+                // Propagate, exactly like the message load below: an empty
+                // history hydrated from a FAILED read is indistinguishable from an
+                // empty conversation, and the next persist (which DELETEs and
+                // re-inserts the session's event rows) would then wipe every stored
+                // event on the strength of that read failure.
+                eprintln!(
+                    "[harness-db] skipping event load for session '{}': {}",
+                    session_id, e
+                );
+                return false;
+            }
+        };
         let msgs_tuple = match db.load_messages_and_checkpoints(session_id) {
             // `Ok(None)` = no messages persisted yet; start empty.
             Ok(t) => t.unwrap_or_default(),
@@ -1681,6 +1734,13 @@ if !saved_conf.onboarded {
             const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
             if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
                 session.history.remove(0);
+                // Every checkpoint's `history_index` is an index into THIS vec, so
+                // dropping the front event shifts them all by one. Left unadjusted,
+                // Undo/Fork truncate the wrong place once a session is long enough
+                // to hit the cap.
+                for cp in &mut session.checkpoints {
+                    cp.history_index = cp.history_index.saturating_sub(1);
+                }
             }
             session.history.push(event);
         }
@@ -1711,6 +1771,11 @@ if !saved_conf.onboarded {
             const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
             if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
                 session.history.remove(0);
+                // Same as `append_session_event`: a dropped front event moves every
+                // checkpoint's index, so Undo/Fork stay aimed at the right event.
+                for cp in &mut session.checkpoints {
+                    cp.history_index = cp.history_index.saturating_sub(1);
+                }
             }
             session.history.push(event);
         }
@@ -2194,17 +2259,102 @@ if !saved_conf.onboarded {
         allow.retain(|_, v| !v.is_empty());
     }
 
-    /// Replace a session's `cancel_notify` with a fresh `Notify` when resuming an idle/stopped session.
+    /// Replace an idle/stopped session's `cancel_notify` with a fresh `Notify`.
     /// Returns `(event_tx, fresh_cancel_notify, project_id)`.
+    ///
+    /// The swap is REFUSED while the session is running: replacing the token a
+    /// live runner is parked on orphans its cancel handle, so Stop would wake a
+    /// Notify that nobody listens to while the turn keeps executing tools. Resume
+    /// paths that legitimately need a fresh token get it from
+    /// `begin_turn_exclusive`, which does the swap inside the same critical
+    /// section that starts the turn.
     pub async fn reset_cancel_notify(
         &self,
         session_id: &str,
     ) -> Option<(broadcast::Sender<HarnessEvent>, Arc<tokio::sync::Notify>, String)> {
         let mut lock = self.sessions.write().await;
         let session = lock.get_mut(session_id)?;
+        if session.status == "running" {
+            return None;
+        }
         let fresh = Arc::new(tokio::sync::Notify::new());
         session.cancel_notify = fresh.clone();
         Some((session.event_tx.clone(), fresh, session.project_id.clone()))
+    }
+
+    /// Put a dequeued prompt back at the FRONT of the queue.
+    ///
+    /// A dequeue is not a commitment to run: if the turn that would have run it
+    /// never started (another request won the turn-start gate), the prompt has
+    /// to survive, not vanish.
+    pub async fn requeue_prompt_front(&self, session_id: &str, item: QueuedPrompt) -> bool {
+        let mut lock = self.sessions.write().await;
+        let Some(session) = lock.get_mut(session_id) else {
+            return false;
+        };
+        session.queued_prompts.push_front(item);
+        true
+    }
+
+    /// Begin a turn under ONE write lock, or report that one is already running.
+    ///
+    /// This is the gate every user-facing entry point must go through: a turn
+    /// starts exactly once per session, and the fresh `cancel_notify` is swapped
+    /// in here or nowhere, so the token a live runner is parked on can never be
+    /// replaced underneath it.
+    ///
+    /// `resume` is the caller's OWN live cancel token. The runner draining its
+    /// own queued prompts passes it: the next prompt is a continuation of the
+    /// same run, so the gate accepts it and REUSES the token instead of
+    /// replacing it (the loop is still holding that handle).
+    pub async fn begin_turn_exclusive(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        attachments: Vec<ChatAttachment>,
+        slash_command: Option<&str>,
+        slash_args: Option<&str>,
+        resume: Option<&Arc<tokio::sync::Notify>>,
+    ) -> TurnStart {
+        let preamble = self
+            .resolve_turn_preamble(session_id, prompt, slash_command, slash_args)
+            .await;
+        let (turn_id, prior_messages, steer_inbox, event_tx, cancel_notify, project_id) = {
+            let mut lock = self.sessions.write().await;
+            let Some(session) = lock.get_mut(session_id) else {
+                return TurnStart::NotFound;
+            };
+            let resuming = resume.is_some_and(|mine| Arc::ptr_eq(mine, &session.cancel_notify));
+            if session.status == "running" && !resuming {
+                return TurnStart::AlreadyRunning;
+            }
+            let live = if resuming {
+                session.cancel_notify.clone()
+            } else {
+                let fresh = Arc::new(tokio::sync::Notify::new());
+                session.cancel_notify = fresh.clone();
+                fresh
+            };
+            let (turn_id, prior_messages, steer_inbox) = self
+                .finish_turn_locked(session, prompt, attachments, &preamble)
+                .await;
+            (
+                turn_id,
+                prior_messages,
+                steer_inbox,
+                session.event_tx.clone(),
+                live,
+                session.project_id.clone(),
+            )
+        };
+        TurnStart::Started {
+            turn_id,
+            prior_messages,
+            steer_inbox,
+            event_tx,
+            cancel_notify,
+            project_id,
+        }
     }
 
     /// Start a new turn on `session_id`: increments `next_turn_id`, records a `TurnCheckpoint`,
@@ -2242,6 +2392,11 @@ if !saved_conf.onboarded {
     }
 
     /// Start a new turn on `session_id` with optional attachments and slash command directive.
+    ///
+    /// The UNGATED form: it begins a turn whether or not one is already running,
+    /// which is what session creation and the runner's own queued drain need.
+    /// Anything answering a user request goes through `begin_turn_exclusive`
+    /// instead, so two racing sends cannot start two turns in one session.
     pub async fn begin_turn_with_command_and_attachments(
         &self,
         session_id: &str,
@@ -2250,6 +2405,22 @@ if !saved_conf.onboarded {
         slash_command: Option<&str>,
         slash_args: Option<&str>,
     ) -> Option<(usize, Vec<ChatMessage>, Arc<Mutex<VecDeque<String>>>)> {
+        let preamble = self
+            .resolve_turn_preamble(session_id, prompt, slash_command, slash_args)
+            .await;
+        let mut lock = self.sessions.write().await;
+        let session = lock.get_mut(session_id)?;
+        Some(self.finish_turn_locked(session, prompt, attachments, &preamble).await)
+    }
+
+    /// Everything the turn-start preamble computes before the session write lock.
+    async fn resolve_turn_preamble(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        slash_command: Option<&str>,
+        slash_args: Option<&str>,
+    ) -> TurnPreamble {
         let clean_cmd = slash_command
             .map(|c| c.trim().trim_start_matches('/').to_ascii_lowercase())
             .filter(|c| !c.is_empty());
@@ -2318,8 +2489,26 @@ if !saved_conf.onboarded {
                 Vec::new()
             };
 
-        let mut lock = self.sessions.write().await;
-        let session = lock.get_mut(session_id)?;
+        TurnPreamble {
+            resolved_cmd,
+            auto_skill_directives,
+        }
+    }
+
+    /// The turn-start mutations, run while the caller ALREADY holds the session
+    /// (either through `get_mut` on the write guard or as a `&mut SessionState`).
+    ///
+    /// Keeping the body here is what lets the gate check "is running" and mutate
+    /// in one critical section: the ungated callers use the same code, so a turn
+    /// started through the gate is byte-identical to one started the old way.
+    async fn finish_turn_locked(
+        &self,
+        session: &mut SessionState,
+        prompt: &str,
+        attachments: Vec<ChatAttachment>,
+        preamble: &TurnPreamble,
+    ) -> (usize, Vec<ChatMessage>, Arc<Mutex<VecDeque<String>>>) {
+        let resolved_cmd = preamble.resolved_cmd.clone();
         if resolved_cmd.as_ref().is_some_and(|(cmd, _, _, _, _)| cmd == "rsi") {
             session.orchestrator_mode = true;
         }
@@ -2400,7 +2589,7 @@ if !saved_conf.onboarded {
         // labelled directive per matched skill, at most `skill_router_max_skills`.
         // Skip skills already active in live `llm_messages` so multi-turn
         // conversations do not pay duplicate directive tokens on every message.
-        for (command, label, directive) in auto_skill_directives {
+        for (command, label, directive) in preamble.auto_skill_directives.clone() {
             let header = format!("[SYSTEM COMMAND DIRECTIVE /{}]", command);
             let already_present = session.llm_messages.iter().any(|m| {
                 m.role == "system"
@@ -2502,11 +2691,11 @@ if !saved_conf.onboarded {
         // the running-aware LRU eviction.
         session.updated_at = chrono::Local::now().to_rfc3339();
 
-        Some((
+        (
             turn_id,
             session.llm_messages[..prior_len_before_turn].to_vec(),
             session.steer_inbox.clone(),
-        ))
+        )
     }
 
     /// How many automatic retries this session has used, then bump it.
@@ -3559,6 +3748,376 @@ async fn queued_prompts_also_block_an_update() {
             res2.is_err(),
             "reset_cancel_notify must install a fresh Notify with no stale permit"
         );
+    }
+
+    // ---------- The turn-start gate (BLOCK: two racing sends) ----------
+
+    /// The gate must refuse a `cancel_notify` swap while a turn is running.
+    ///
+    /// Swapping the token of a live runner orphans its cancel handle: Stop then
+    /// wakes a `Notify` nobody is parked on, and the turn keeps executing tools.
+    /// The boot/auto-continue resume paths used to swap unconditionally.
+    #[tokio::test]
+    async fn reset_cancel_notify_refuses_to_swap_a_live_runners_token() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        let state = AppState::with_db(cfg, db);
+        let id = "ses_gate_no_swap".to_string();
+        let (_tx, _live_cancel) = state
+            .create_session_with_options(
+                id.clone(),
+                "Live".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        // Begin a real turn through the gate: this is a runner that is running.
+        let started = state
+            .begin_turn_exclusive(&id, "work", Vec::new(), None, None, None)
+            .await;
+        let started_cancel = match started {
+            crate::state::TurnStart::Started { cancel_notify, .. } => cancel_notify,
+            _ => panic!("a turn must start on an idle session"),
+        };
+        assert_eq!(
+            {
+                let lock = state.sessions.read().await;
+                lock.get(&id).unwrap().status.clone()
+            },
+            "running",
+            "the gate must mark the session running"
+        );
+
+        // A mid-turn Stop signal must still be reachable on the token the gate
+        // installed, and the swap must be refused while it is running.
+        assert!(
+            state.reset_cancel_notify(&id).await.is_none(),
+            "reset_cancel_notify must not replace a live runner's token"
+        );
+        let still_live = {
+            let lock = state.sessions.read().await;
+            Arc::ptr_eq(&lock.get(&id).unwrap().cancel_notify, &started_cancel)
+        };
+        assert!(still_live, "the running turn must keep its own cancel token");
+
+        // Once the turn is over, a resume may swap again.
+        state.update_session_status(&id, "completed").await;
+        assert!(
+            state.reset_cancel_notify(&id).await.is_some(),
+            "an idle session may take a fresh token again"
+        );
+    }
+
+    /// Two concurrent begins on one session must yield exactly ONE turn.
+    ///
+    /// The blocking defect: the running check and the begin were separated by an
+    /// await, so both callers saw "not running", both began turns, and the second
+    /// `reset_cancel_notify` orphaned the first runner's cancel handle. Stop then
+    /// signalled a `Notify` nobody was parked on while the first turn kept
+    /// executing tools, and the two turns interleaved their history.
+    #[tokio::test]
+    async fn two_concurrent_begins_start_exactly_one_turn() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        let state = AppState::with_db(cfg, db);
+        let id = "ses_gate_race".to_string();
+        let (_tx, _cancel) = state
+            .create_session_with_options(
+                id.clone(),
+                "Race".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        assert_eq!(
+            {
+                let lock = state.sessions.read().await;
+                lock.get(&id).unwrap().checkpoints.len()
+            },
+            0,
+            "no turn has begun yet"
+        );
+
+        let state_a = state.clone();
+        let state_b = state.clone();
+        let id_a = id.clone();
+        let id_b = id.clone();
+        let (a, b) = tokio::join!(
+            async {
+                state_a
+                    .begin_turn_exclusive(&id_a, "first", Vec::new(), None, None, None)
+                    .await
+            },
+            async {
+                state_b
+                    .begin_turn_exclusive(&id_b, "second", Vec::new(), None, None, None)
+                    .await
+            }
+        );
+
+        let mut started = 0usize;
+        let mut winners_token = None;
+        for res in [a, b] {
+            match res {
+                crate::state::TurnStart::Started { cancel_notify, turn_id, .. } => {
+                    started += 1;
+                    assert_eq!(turn_id, 1, "the one winner must own turn 1");
+                    winners_token = Some(cancel_notify);
+                }
+                crate::state::TurnStart::AlreadyRunning => {}
+                crate::state::TurnStart::NotFound => panic!("the session exists"),
+            }
+        }
+        assert_eq!(started, 1, "exactly one of two racing begins may start a turn");
+        assert_eq!(
+            {
+                let lock = state.sessions.read().await;
+                lock.get(&id).unwrap().checkpoints.len()
+            },
+            1,
+            "only one TurnCheckpoint may be recorded"
+        );
+
+        // The session's live token is the one handed to the winner, so Stop
+        // reaches the turn that actually started.
+        let live = {
+            let lock = state.sessions.read().await;
+            lock.get(&id).unwrap().cancel_notify.clone()
+        };
+        assert!(
+            Arc::ptr_eq(&live, &winners_token.expect("a winner")),
+            "the winner's cancel token must be the session's live token"
+        );
+    }
+
+    /// The runner draining its OWN queue continues the same run, not a second
+    /// turn: it passes its live token as `resume`, and the gate reuses that
+    /// token instead of replacing the handle the loop is still holding.
+    #[tokio::test]
+    async fn a_queued_drain_resumes_the_same_run_without_replacing_its_token() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        let state = AppState::with_db(cfg, db);
+        let id = "ses_gate_resume".to_string();
+        let (_tx, _cancel) = state
+            .create_session_with_options(
+                id.clone(),
+                "Drain".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        let first = state
+            .begin_turn_exclusive(&id, "first", Vec::new(), None, None, None)
+            .await;
+        let (token, turn_id) = match first {
+            crate::state::TurnStart::Started { cancel_notify, turn_id, .. } => {
+                (cancel_notify, turn_id)
+            }
+            _ => panic!("the first turn must start"),
+        };
+
+        // The SAME run continues: the token it is parked on is the resume proof.
+        let second = state
+            .begin_turn_exclusive(&id, "second", Vec::new(), None, None, Some(&token))
+            .await;
+        match second {
+            crate::state::TurnStart::Started { cancel_notify, turn_id: next, .. } => {
+                assert_eq!(next, turn_id + 1, "the drain continues the turn numbering");
+                assert!(
+                    Arc::ptr_eq(&cancel_notify, &token),
+                    "the drain must REUSE its own token, not replace it"
+                );
+            }
+            _ => panic!("a queued drain must be allowed to continue the same run"),
+        }
+
+        // A request that is NOT the same run is still refused while it runs.
+        let third = state
+            .begin_turn_exclusive(&id, "third", Vec::new(), None, None, None)
+            .await;
+        assert!(
+            matches!(third, crate::state::TurnStart::AlreadyRunning),
+            "an unrelated request must be refused while the run is live"
+        );
+    }
+
+    // ---------- History cap vs TurnCheckpoint.history_index ----------
+
+    /// The 1000-event cap drops the OLDEST event, which shifts every index into
+    /// that vec. `TurnCheckpoint.history_index` was left untouched, so Undo and
+    /// Fork truncated the wrong place after a long session - restoring a turn to
+    /// a checkpoint that no longer marked the same boundary.
+    #[tokio::test]
+    async fn the_history_cap_keeps_checkpoint_indices_pointing_at_the_same_turn() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let id = "ses_history_cap".to_string();
+        state
+            .create_session_with_options(
+                id.clone(),
+                "Long".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        // Two real turns, so there are two checkpoints at known boundaries.
+        let (turn_id, _prior, _steer) = state
+            .begin_turn_with_command_and_attachments(&id, "turn one", Vec::new(), None, None)
+            .await
+            .expect("turn one starts");
+        state
+            .begin_turn_with_command_and_attachments(&id, "turn two", Vec::new(), None, None)
+            .await
+            .expect("turn two starts");
+
+        let before = {
+            let lock = state.sessions.read().await;
+            let s = lock.get(&id).unwrap();
+            (s.history.len(), s.checkpoints.last().unwrap().history_index)
+        };
+        // Push well past the 1000-event cap: the front events go, the tail stays.
+        // MessageDelta coalesces into its predecessor, so grow the history with
+        // events that do not.
+        for i in 0..1100 {
+            state
+                .emit_session_event(
+                    &id,
+                    HarnessEvent::SystemCommand {
+                        turn_id: 2,
+                        command: "chunk".to_string(),
+                        args: format!("{i}"),
+                        icon: "skill".to_string(),
+                        label: format!("chunk {i}"),
+                        timestamp: format!("t{i}"),
+                    },
+                )
+                .await;
+        }
+        let after = {
+            let lock = state.sessions.read().await;
+            let s = lock.get(&id).unwrap();
+            (s.history.len(), s.checkpoints.last().unwrap().history_index)
+        };
+
+        assert_eq!(
+            after.0, 1000,
+            "the buffer is bounded at 1000 events, dropping from the front"
+        );
+        // The cap only ever drops from the front, so the events it removed is the
+        // number emitted minus what survived.
+        let dropped = (before.0 + 1100) - after.0;
+        assert!(
+            dropped > 0,
+            "the long session must actually have hit the cap: {before:?} -> {after:?}"
+        );
+        // The fix: a checkpoint's index moves by exactly the number of events the
+        // cap removed, so Undo/Fork still truncate at the same turn. Without it
+        // the index stayed at `before.1`, which now points past the end of the
+        // history and lands somewhere unrelated.
+        assert_eq!(
+            after.1,
+            before.1.saturating_sub(dropped),
+            "history_index must track the events the cap dropped"
+        );
+        // Every index saturates instead of underflowing.
+        {
+            let lock = state.sessions.read().await;
+            let cps = &lock.get(&id).unwrap().checkpoints;
+            assert_eq!(cps[0].history_index, before.0.saturating_sub(dropped));
+            assert_eq!(cps[1].history_index, after.1);
+        }
+        // Undo restores the turn the checkpoint names, at the boundary the
+        // (adjusted) index now marks.
+        let (restored, remaining) = state
+            .undo_to_turn(&id, turn_id)
+            .await
+            .expect("undo restores");
+        assert_eq!(restored, "turn one");
+        assert_eq!(
+            remaining.len(),
+            before.0.saturating_sub(dropped),
+            "undo must truncate to the adjusted checkpoint boundary"
+        );
+    }
+
+    /// `ensure_session_loaded` must not hydrate a session from a FAILED event
+    /// read. An empty history from an unreadable row is indistinguishable from an
+    /// empty conversation, and the next persist (which deletes and re-inserts the
+    /// session's event rows) would wipe every stored event on the strength of
+    /// that read failure.
+    #[tokio::test]
+    async fn ensure_session_loaded_propagates_an_event_load_failure() {
+        // A file-backed DB: the schema is broken through a SECOND connection, so
+        // the harness's own `load_events` fails the way a corrupt/IO-failed read
+        // does, while every other table still works.
+        let dir = std::env::temp_dir().join(format!("harness-evload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("harness.db");
+        let db = HarnessDb::open(&db_path).expect("open file db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let id = "ses-event-load-fail".to_string();
+        state
+            .create_session_with_options(
+                id.clone(),
+                "Loaded".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        // One stored event that a successful load WOULD return.
+        state
+            .append_session_event(&id, HarnessEvent::MessageDelta { delta: "kept".to_string() })
+            .await;
+        state.save_llm_messages(&id, vec![ChatMessage::user("kept".to_string())]).await;
+        // Drop the in-memory row so the next read comes from the DB.
+        {
+            let mut lock = state.sessions.write().await;
+            lock.remove(&id);
+        }
+
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("second connection");
+            raw.execute_batch("DROP TABLE conversation_events")
+                .expect("drop the events table");
+        }
+
+        let loaded = state.ensure_session_loaded(&id).await;
+        assert!(
+            !loaded,
+            "a failed event load must NOT hydrate the session, or the next persist \
+             deletes every stored event"
+        );
+        {
+            let lock = state.sessions.read().await;
+            assert!(
+                !lock.contains_key(&id),
+                "a failed load must leave no in-memory row to persist"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---------- Finding 2: stored-config load classification ----------
