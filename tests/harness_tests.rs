@@ -17103,3 +17103,198 @@ async fn test_the_history_loader_and_tools_tab_keep_their_error_paths() {
 
     srv.abort();
 }
+
+// ---------------------------------------------------------------------------
+// `harness run`: the headless one-shot
+// ---------------------------------------------------------------------------
+//
+// These drive the real binary end to end: the child starts its own in-process
+// router, talks to the mock model below over HTTP, and prints the one JSON line
+// an adapter parses. The mock is a local axum server, so no network is needed.
+
+#[derive(Clone, Copy)]
+enum MockModelBehavior {
+    /// One prose answer, in the dialect src/models/openai_client.rs parses.
+    Answer(&'static str),
+    /// The endpoint fails outright, which a turn cannot recover from.
+    ServerError,
+    /// Hold the response open past any short deadline.
+    Stall,
+}
+
+async fn spawn_mock_model(behavior: MockModelBehavior) -> (String, tokio::task::JoinHandle<()>) {
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || async move {
+            match behavior {
+                MockModelBehavior::Answer(text) => {
+                    let body = format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices": [{"delta": {"content": text}}]}),
+                        json!({
+                            "choices": [{"delta": {}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+                        }),
+                    );
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+                MockModelBehavior::ServerError => axum::response::Response::builder()
+                    .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(axum::body::Body::from("the mock model exploded"))
+                    .unwrap(),
+                MockModelBehavior::Stall => {
+                    // Longer than any deadline the tests below pass.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from("data: [DONE]\n\n"))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/v1"), server)
+}
+
+/// Run the real `harness run` binary against `api_base`, in a project directory
+/// the harness must treat as the workspace, with its state beside - never
+/// inside - that workspace.
+async fn run_oneshot_cli(
+    root: &std::path::Path,
+    api_base: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let project = root.join("project");
+    tokio::fs::create_dir_all(&project).await.unwrap();
+    let prompt = root.join("instruction.md");
+    tokio::fs::write(&prompt, "Answer the question.\n").await.unwrap();
+    let db = root.join("state").join("harness.db");
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_harness"))
+        .arg("run")
+        .arg("--prompt-file")
+        .arg(&prompt)
+        .arg("--project")
+        .arg(&project)
+        .arg("--db")
+        .arg(&db)
+        .args(extra)
+        .env("MODEL_API_BASE", api_base)
+        .env("MODEL_API_KEY", "test-key")
+        .env("MODEL_NAME", "mock-model")
+        // Deterministic even on a developer machine that exports these.
+        .env_remove("HARNESS_AUTH_TOKEN")
+        .env_remove("HARNESS_ALLOW_PRIVILEGED_SHELL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("the harness binary must start")
+}
+
+fn oneshot_root(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("harness_oneshot_{}_{}", std::process::id(), name))
+}
+
+/// The single JSON line the adapter parses, or a failure that shows what was
+/// actually printed.
+fn only_json_line(stdout: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(stdout);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "stdout must carry exactly one line, got:\n{text}");
+    serde_json::from_str(lines[0]).expect("the one stdout line must be JSON")
+}
+
+#[tokio::test]
+async fn test_run_oneshot_completes_and_prints_one_json_line() {
+    let (base, mock) = spawn_mock_model(MockModelBehavior::Answer("Hello from the mock.")).await;
+    let root = oneshot_root("completed");
+    let _ = tokio::fs::remove_dir_all(&root).await;
+
+    let out = run_oneshot_cli(&root, &base, &["--permissions", "safe", "--deadline-secs", "120"]).await;
+    mock.abort();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = only_json_line(&out.stdout);
+    let session_id = report["session_id"].as_str().expect("session_id");
+    assert!(session_id.starts_with("ses"), "unexpected session id: {session_id}");
+    assert_eq!(report["status"], "completed");
+    assert!(report["answer"]
+        .as_str()
+        .unwrap()
+        .contains("Hello from the mock."));
+    assert!(report["steps"].as_u64().unwrap() >= 1);
+    assert!(report["duration_secs"].as_f64().unwrap() >= 0.0);
+    // 18 from the mock's usage block; a title call may add more before the
+    // cost snapshot is read, so this is a floor, not an equality.
+    assert!(report["tokens"]["total_tokens"].as_u64().unwrap() >= 18);
+    assert_eq!(report["exit_code"], 0);
+
+    // The db lives beside the run, never in the workspace it was given.
+    assert!(!root.join("project").join("harness.db").exists());
+    assert!(root.join("state").join("harness.db").exists());
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn test_run_oneshot_failed_turn_exits_3() {
+    let (base, mock) = spawn_mock_model(MockModelBehavior::ServerError).await;
+    let root = oneshot_root("failed");
+    let _ = tokio::fs::remove_dir_all(&root).await;
+
+    let out = run_oneshot_cli(&root, &base, &["--deadline-secs", "120"]).await;
+    mock.abort();
+
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = only_json_line(&out.stdout);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["answer"], "");
+    assert!(
+        !out.stderr.is_empty(),
+        "the reason must be on stderr in words, not only in the exit code"
+    );
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn test_run_oneshot_deadline_exits_4() {
+    let (base, mock) = spawn_mock_model(MockModelBehavior::Stall).await;
+    let root = oneshot_root("deadline");
+    let _ = tokio::fs::remove_dir_all(&root).await;
+
+    let out = run_oneshot_cli(&root, &base, &["--deadline-secs", "1"]).await;
+    mock.abort();
+
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = only_json_line(&out.stdout);
+    assert_eq!(report["status"], "timeout");
+    assert_eq!(report["exit_code"], 4);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("deadline"),
+        "stderr must name the deadline: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}

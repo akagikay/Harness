@@ -60,13 +60,675 @@ fn crash_dump_dir(args: &[String], config: &HarnessConfig) -> PathBuf {
     dir
 }
 
+// ---------------------------------------------------------------------------
+// `harness run`: one prompt, one process, one JSON line
+// ---------------------------------------------------------------------------
+//
+// The headless one-shot a benchmark adapter drives. It is a subcommand of this
+// binary rather than a new one so it shares the exact machinery the operator's
+// harness has: the same router, the same state, the same client.
+//
+// What it deliberately does NOT do, and why:
+// - No tray and no window (`--no-tray` semantics, without needing the flag):
+//   the tray is a desktop affordance and a benchmark has no desktop.
+// - No auto-update: the updater would check - and could install - a new binary
+//   in the middle of a scored run. Both toggles are forced off and the update
+//   task is never spawned.
+// - No startup banner and no {"port": N} handshake: stdout carries exactly ONE
+//   line, the final JSON report, so a parser never has to skip a banner.
+// - No automation scheduler and no boot recovery: those belong to a long-lived
+//   server, and a one-shot that recovered someone else's interrupted sessions
+//   would be doing work it was not asked for.
+// - No `relocate_default_project_into_sandbox`: that seeds a `Project/` folder
+//   into the workspace, and the workspace here is the task repo whose diff the
+//   verifier scores.
+//
+// Every wait, and what bounds it:
+// - bind: one ephemeral loopback bind. Port 0 cannot collide, so the 30s
+//   relaunch retry of the server path does not apply here.
+// - HTTP: the harness client's own 120s timeout per request.
+// - model retries: the engine's MAX_MODEL_RETRIES with its capped backoff.
+// - tools: 30-1800s per the tool contracts.
+// - permissions: the 120s prompt timeout. A one-shot running `--permissions
+//   safe` therefore fails a turn that asks, rather than waiting forever.
+//   `--permissions autonomous` is the explicit opt-out: it rules the builtin
+//   shell/network tools to Allow (never over a Deny) so a headless bash call
+//   does not sit in that timeout with nobody to answer it.
+// - the whole task: the per-task deadline (default 1800s). It is the only cap
+//   that also stops a slow-trickle stream that never fails, which is why the
+//   poll loop checks the clock instead of trusting the session status.
+mod oneshot {
+    use deepseek_harness_rs::api::HarnessClient;
+    use deepseek_harness_rs::config::{
+        HarnessConfig, PermissionLevel, PermissionMode, Project, ProjectDefaults,
+    };
+    use deepseek_harness_rs::db::HarnessDb;
+    use deepseek_harness_rs::state::AppState;
+    use deepseek_harness_rs::web;
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// The per-task deadline when the caller names none: 30 minutes. A real
+    /// task may legitimately run long; a stream that trickles forever may not
+    /// run at all, and this is the number that separates the two.
+    const DEFAULT_DEADLINE_SECS: u64 = 1800;
+
+    /// How often the session status is asked. Small enough that a fast turn is
+    /// not held back, large enough that a long turn is not a busy loop.
+    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+    const USAGE: &str = "\
+harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|safe|autonomous>]
+            [--model <NAME>] [--db <PATH>] [--deadline-secs <SECONDS>]
+
+  Runs ONE prompt to completion headless, in this process, and prints exactly
+  one JSON line on stdout. The model endpoint comes from MODEL_API_BASE,
+  MODEL_API_KEY and MODEL_NAME. `safe` is the default; `autonomous` rules the
+  builtin shell/network tools to Allow (never over a Deny) for a hands-free run.
+  Exit codes: 0 for a completed turn with a non-empty answer, 3 for a failed
+  turn, 4 for the deadline, 2 for bad usage.";
+
+    struct RunOptions {
+        prompt_file: String,
+        project: PathBuf,
+        permissions: PermissionMode,
+        model: Option<String>,
+        db: PathBuf,
+        deadline: Duration,
+    }
+
+    /// Harness state for one run, kept OUT of the workspace on purpose: the
+    /// session record, its event log and the crash dumps all live beside this
+    /// database, and a database inside the task repo would land in the diff the
+    /// verifier scores. Per process, so two runs never share a SQLite writer.
+    fn default_db_path() -> PathBuf {
+        std::env::temp_dir()
+            .join("harness-oneshot")
+            .join(format!("run-{}", std::process::id()))
+            .join("harness.db")
+    }
+
+    fn parse_args(args: &[String]) -> Result<RunOptions, String> {
+        let mut prompt_file: Option<String> = None;
+        let mut project = std::env::current_dir()
+            .map_err(|e| format!("cannot resolve the current directory: {e}"))?;
+        // Safe by default: the flag may narrow it, never widen it silently.
+        let mut permissions = PermissionMode::Safe;
+        let mut model: Option<String> = None;
+        let mut db: Option<PathBuf> = None;
+        let mut deadline = Duration::from_secs(DEFAULT_DEADLINE_SECS);
+
+        let mut i = 0;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            match flag {
+                "--prompt-file" | "--project" | "--permissions" | "--model" | "--db"
+                | "--deadline-secs" => {}
+                other => return Err(format!("unknown argument '{other}' for `harness run`")),
+            }
+            let value = match args.get(i + 1) {
+                Some(v) => v.clone(),
+                None => return Err(format!("'{flag}' needs a value")),
+            };
+            match flag {
+                "--prompt-file" => prompt_file = Some(value),
+                "--project" => project = PathBuf::from(value),
+                "--permissions" => {
+                    permissions = match value.as_str() {
+                        "read_only" => PermissionMode::ReadOnly,
+                        "safe" => PermissionMode::Safe,
+                        "autonomous" => PermissionMode::Autonomous,
+                        other => {
+                            return Err(format!(
+                                "unknown --permissions '{other}': expected read_only, safe or autonomous"
+                            ))
+                        }
+                    };
+                }
+                "--model" => model = Some(value).filter(|m| !m.trim().is_empty()),
+                "--db" => db = Some(PathBuf::from(value)),
+                "--deadline-secs" => {
+                    let secs = value.parse::<u64>().map_err(|_| {
+                        format!("invalid --deadline-secs '{value}': expected whole seconds")
+                    })?;
+                    // A deadline beyond this is indistinguishable from "no
+                    // deadline", and `Instant + Duration` panics at the extreme,
+                    // so clamp rather than accept a value that crashes.
+                    const MAX_DEADLINE_SECS: u64 = 365 * 24 * 3600;
+                    deadline = Duration::from_secs(secs.min(MAX_DEADLINE_SECS));
+                }
+                _ => unreachable!("the flag was checked above"),
+            }
+            i += 2;
+        }
+
+        let prompt_file = prompt_file
+            .ok_or_else(|| "--prompt-file is required (use '-' for stdin)".to_string())?;
+        Ok(RunOptions {
+            prompt_file,
+            project,
+            permissions,
+            model,
+            db: db.unwrap_or_else(default_db_path),
+            deadline,
+        })
+    }
+
+    /// Read the prompt: a file, or stdin for `-`. Synchronous stdin is fine -
+    /// the one-shot has nothing else to do until the prompt arrives.
+    fn read_prompt(path: &str) -> Result<String, String> {
+        if path == "-" {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("cannot read the prompt from stdin: {e}"))?;
+            Ok(text)
+        } else {
+            std::fs::read_to_string(path).map_err(|e| format!("cannot read --prompt-file '{path}': {e}"))
+        }
+    }
+
+    pub async fn run(args: &[String]) -> i32 {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            println!("{USAGE}");
+            return 0;
+        }
+        let opts = match parse_args(args) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("[harness run] {e}");
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        };
+        let prompt = match read_prompt(&opts.prompt_file) {
+            Ok(p) if !p.trim().is_empty() => p,
+            Ok(_) => {
+                eprintln!("[harness run] the prompt is empty; nothing to run");
+                return 2;
+            }
+            Err(e) => {
+                eprintln!("[harness run] {e}");
+                return 2;
+            }
+        };
+
+        // The crash hook follows the database, never the workspace. An
+        // operator who names the task repo as --project must not find
+        // debug_*.txt inside it after a crash (the work order's rule).
+        let crash_dir = opts
+            .db
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| opts.db.clone());
+        let _ = deepseek_harness_rs::crash_report::install(&crash_dir);
+
+        let report = execute(&opts, &prompt).await;
+        let line = serde_json::to_string(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
+        // Exactly one stdout line: no banner, no port handshake, nothing else.
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+        report.exit_code
+    }
+
+    /// Apply the `--permissions` choice to a config.
+    ///
+    /// `PermissionMode::Autonomous` alone is not enough to make a run
+    /// hands-free: for a tool whose declared tier is `ShellOrNetwork`,
+    /// `policy_for_contract` falls back to the tier and answers `Ask` even
+    /// when `bash_policy` is `Allow` (config.rs). With no human attached that
+    /// `Ask` is the 120s permission timeout, and the turn dies. The config's
+    /// own `rules` map is consulted BEFORE the mode, so `autonomous` - an
+    /// explicit operator choice - rules the four builtin shell/network tools
+    /// to `Allow`. A `Deny` rule is left alone: autonomous answers "nobody is
+    /// here to answer", it does not overrule a deliberate refusal, and other
+    /// (HighRisk MCP/custom) tools keep the mode's fail-closed fallback.
+    /// `safe` and `read_only` leave everything exactly as configured.
+    fn apply_permission_mode(conf: &mut HarnessConfig, mode: PermissionMode) {
+        conf.permissions.mode = mode;
+        if mode == PermissionMode::Autonomous {
+            for tool in ["bash", "web_search", "web_fetch", "browser_ui"] {
+                let rule = conf
+                    .permissions
+                    .rules
+                    .entry(tool.to_string())
+                    .or_insert(PermissionLevel::Allow);
+                if *rule == PermissionLevel::Ask {
+                    *rule = PermissionLevel::Allow;
+                }
+            }
+        }
+    }
+
+    async fn execute(opts: &RunOptions, prompt: &str) -> RunReport {
+        let started = Instant::now();
+        let mut report = RunReport::default();
+
+        let mut config = HarnessConfig::default();
+        config.host = "127.0.0.1".to_string();
+        config.port = 0; // an ephemeral loopback port: no --port to collide with
+        config.sandbox_root = opts.project.clone();
+        // One project, the directory the operator named. The default config
+        // seeds `Project/` beside the executable; replacing it is what keeps
+        // the run out of the build tree AND out of the task repo's parent.
+        config.projects = vec![Project {
+            id: "project".to_string(),
+            name: opts
+                .project
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Project".to_string()),
+            path: opts.project.clone(),
+            icon: "\u{1F4C1}".to_string(),
+            created_at: chrono::Local::now().to_rfc3339(),
+            is_active: true,
+            defaults: ProjectDefaults::default(),
+            extra_paths: Vec::new(),
+        }];
+        config.active_project_id = "project".to_string();
+        config.db_path = Some(opts.db.clone());
+        apply_permission_mode(&mut config, opts.permissions);
+        // A one-shot runs one turn: retrying a failed turn is the adapter's
+        // decision, not a background surprise that outlives the deadline.
+        config.auto_continue.enabled = false;
+        // Forced off: an update check is a network call and an install is a
+        // binary swap - neither belongs inside a scored run.
+        config.auto_update_check = false;
+        config.auto_update_apply = false;
+        if let Some(model) = &opts.model {
+            config.model = model.clone();
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&opts.project) {
+            eprintln!(
+                "[harness run] cannot create the project directory '{}': {e}",
+                opts.project.display()
+            );
+            return report.finish("error", 3, started);
+        }
+
+        let db = match HarnessDb::open(&opts.db) {
+            Ok(db) => db,
+            Err(e) => {
+                eprintln!(
+                    "[harness run] cannot open the database '{}': {e}",
+                    opts.db.display()
+                );
+                return report.finish("error", 3, started);
+            }
+        };
+        let state = AppState::with_db(config, db);
+        // `with_db` may have loaded a stored config from a reused --db. The mode
+        // the operator typed is explicit and is not negotiable - a persisted
+        // `yolo` must never widen a run that asked for `safe`.
+        {
+            let mut conf = state.config.write().await;
+            apply_permission_mode(&mut conf, opts.permissions);
+            conf.auto_continue.enabled = false;
+        }
+
+        let router = web::build_router(state.clone());
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[harness run] cannot bind the loopback port: {e}");
+                return report.finish("error", 3, started);
+            }
+        };
+        let addr = match listener.local_addr() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("[harness run] cannot read the bound address: {e}");
+                return report.finish("error", 3, started);
+            }
+        };
+        // The server is a task, never joined: the one-shot ends when its
+        // session does, and the process exit stops the server.
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = match HarnessClient::new(format!("http://127.0.0.1:{}", addr.port())) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[harness run] cannot build the harness client: {e}");
+                return report.finish("error", 3, started);
+            }
+        };
+
+        // The deadline starts with the task, not with process startup.
+        let deadline = tokio::time::Instant::now() + opts.deadline;
+
+        let created = match client.start_conversation(prompt).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[harness run] could not start the session: {e}");
+                return report.finish("error", 3, started);
+            }
+        };
+        let session_id = match created["session_id"].as_str() {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => {
+                eprintln!("[harness run] the server created no session id: {created}");
+                return report.finish("error", 3, started);
+            }
+        };
+        report.session_id = session_id.clone();
+
+        let mut status = "running".to_string();
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                eprintln!(
+                    "[harness run] deadline of {}s exceeded: session {session_id} was still '{status}' and has been abandoned",
+                    opts.deadline.as_secs()
+                );
+                return report.finish("timeout", exit_code_for("timeout", ""), started);
+            }
+            if let Ok(list) = client.list_sessions().await {
+                let found = list.as_array().and_then(|arr| {
+                    arr.iter().find(|s| s["id"].as_str() == Some(session_id.as_str()))
+                });
+                if let Some(session) = found {
+                    status = session["status"].as_str().unwrap_or("running").to_string();
+                    // The same definition of "active" the server uses for
+                    // eviction: running and waiting are alive, everything
+                    // else is terminal.
+                    if !matches!(status.as_str(), "running" | "waiting") {
+                        break;
+                    }
+                }
+            }
+            // The server lives in this process, so a transport error above is
+            // transient by construction; the deadline is what stops it.
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
+        }
+
+        let (answer, steps, last_error) = match client.history(&session_id).await {
+            Ok(history) => summarize_history(&history),
+            Err(e) => {
+                eprintln!("[harness run] could not read the session history: {e}");
+                (String::new(), 0, None)
+            }
+        };
+        let cost = client
+            .session_cost(&session_id)
+            .await
+            .unwrap_or(serde_json::Value::Null);
+
+        report.answer = answer;
+        report.steps = steps;
+        report.prompt_tokens = usize_field(&cost, "prompt_tokens");
+        report.completion_tokens = usize_field(&cost, "completion_tokens");
+        report.total_tokens = usize_field(&cost, "total_tokens");
+        report.cached_tokens = usize_field(&cost, "cached_tokens");
+        report.model_turns = usize_field(&cost, "model_turns");
+        report.estimated_cost_usd = cost["estimated_cost_usd"].as_f64().unwrap_or(0.0);
+
+        let code = exit_code_for(&status, &report.answer);
+        if code != 0 {
+            let why = match last_error {
+                Some(message) => format!(": {message}"),
+                None if report.answer.trim().is_empty() => {
+                    ": no final answer was produced".to_string()
+                }
+                None => String::new(),
+            };
+            eprintln!("[harness run] session {session_id} ended as '{status}'{why}");
+        }
+        report.finish(&status, code, started)
+    }
+
+    /// The adapter's contract, in one place: 0 only for a completed turn that
+    /// actually answered, 4 for the deadline, 3 for every other terminal state
+    /// (failed, panic, stopped, or "completed" with nothing said).
+    fn exit_code_for(status: &str, answer: &str) -> i32 {
+        match status {
+            "timeout" => 4,
+            "completed" if !answer.trim().is_empty() => 0,
+            _ => 3,
+        }
+    }
+
+    /// Read the last turn's terminal record out of the session history.
+    ///
+    /// `SessionCompleted` is the one event that carries the answer and the step
+    /// count; `IterationStep` is the fallback for a turn that never completed,
+    /// so a failed run still reports how far it got. The last `Error` is kept
+    /// too: it is the only place a failed turn says WHY, and the exit code
+    /// alone is not a reason in words.
+    fn summarize_history(history: &serde_json::Value) -> (String, usize, Option<String>) {
+        let mut answer = String::new();
+        let mut steps = 0usize;
+        let mut last_error = None;
+        for evt in history.as_array().into_iter().flatten() {
+            match evt["type"].as_str().unwrap_or_default() {
+                "SessionCompleted" => {
+                    let data = &evt["data"];
+                    answer = data["final_answer"].as_str().unwrap_or_default().to_string();
+                    steps = data["total_steps"].as_u64().unwrap_or(steps as u64) as usize;
+                }
+                "IterationStep" => {
+                    steps = steps.max(evt["data"]["step"].as_u64().unwrap_or(0) as usize);
+                }
+                "Error" => {
+                    if let Some(message) = evt["data"]["message"].as_str() {
+                        last_error = Some(message.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (answer, steps, last_error)
+    }
+
+    fn usize_field(v: &serde_json::Value, key: &str) -> usize {
+        v[key].as_u64().unwrap_or(0) as usize
+    }
+
+    #[derive(Default)]
+    struct RunReport {
+        session_id: String,
+        status: String,
+        answer: String,
+        steps: usize,
+        duration_secs: f64,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        total_tokens: usize,
+        cached_tokens: usize,
+        model_turns: usize,
+        estimated_cost_usd: f64,
+        exit_code: i32,
+    }
+
+    impl RunReport {
+        fn finish(mut self, status: &str, code: i32, started: Instant) -> Self {
+            self.status = status.to_string();
+            self.exit_code = code;
+            // Wall clock for the whole command, the same meaning for every
+            // status: a consumer comparing it against its own timeout is
+            // comparing like with like. Milliseconds are the resolution that
+            // matters for a run; a raw f64 prints seventeen digits of noise.
+            self.duration_secs = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+            self
+        }
+
+        fn to_json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "session_id": self.session_id,
+                "status": self.status,
+                "answer": self.answer,
+                "steps": self.steps,
+                "duration_secs": self.duration_secs,
+                "tokens": {
+                    "prompt_tokens": self.prompt_tokens,
+                    "completion_tokens": self.completion_tokens,
+                    "total_tokens": self.total_tokens,
+                    "cached_tokens": self.cached_tokens,
+                    "model_turns": self.model_turns,
+                    "estimated_cost_usd": self.estimated_cost_usd,
+                },
+                "exit_code": self.exit_code,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod run_tests {
+        use super::*;
+
+        #[test]
+        fn the_exit_code_contract_is_exact() {
+            assert_eq!(exit_code_for("completed", "done"), 0);
+            // "completed" alone is not enough: an empty answer is a failure.
+            assert_eq!(exit_code_for("completed", ""), 3);
+            assert_eq!(exit_code_for("completed", "   \n"), 3);
+            assert_eq!(exit_code_for("failed", ""), 3);
+            assert_eq!(exit_code_for("panic", ""), 3);
+            assert_eq!(exit_code_for("stopped", "partial"), 3);
+            assert_eq!(exit_code_for("idle", ""), 3);
+            assert_eq!(exit_code_for("timeout", ""), 4);
+        }
+
+        #[test]
+        fn the_history_summary_reads_the_terminal_event() {
+            let history = serde_json::json!([
+                {"type": "SessionStarted", "data": {"session_id": "s", "task": "t"}},
+                {"type": "IterationStep", "data": {"step": 1, "max_steps": 0}},
+                {"type": "MessageDelta", "data": {"delta": "hel"}},
+                {"type": "IterationStep", "data": {"step": 2, "max_steps": 0}},
+                {"type": "SessionCompleted", "data": {
+                    "session_id": "s", "final_answer": "hello", "total_steps": 2, "duration_secs": 1.25
+                }}
+            ]);
+            let (answer, steps, last_error) = summarize_history(&history);
+            assert_eq!(answer, "hello");
+            assert_eq!(steps, 2);
+            assert!(last_error.is_none());
+        }
+
+        #[test]
+        fn a_failed_history_still_reports_its_steps() {
+            let history = serde_json::json!([
+                {"type": "IterationStep", "data": {"step": 3, "max_steps": 0}},
+                {"type": "Error", "data": {"message": "boom", "fatal": true}}
+            ]);
+            let (answer, steps, last_error) = summarize_history(&history);
+            assert!(answer.is_empty());
+            assert_eq!(steps, 3);
+            assert_eq!(last_error.as_deref(), Some("boom"));
+        }
+
+        #[test]
+        fn the_json_report_has_the_adapter_shape() {
+            let report = RunReport {
+                session_id: "ses_1".into(),
+                status: "completed".into(),
+                answer: "the answer".into(),
+                steps: 4,
+                duration_secs: 2.5,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                cached_tokens: 2,
+                model_turns: 3,
+                estimated_cost_usd: 0.001,
+                exit_code: 0,
+            };
+            let v = report.to_json();
+            assert_eq!(v["session_id"], "ses_1");
+            assert_eq!(v["status"], "completed");
+            assert_eq!(v["answer"], "the answer");
+            assert_eq!(v["steps"], 4);
+            assert_eq!(v["duration_secs"], 2.5);
+            assert_eq!(v["tokens"]["prompt_tokens"], 10);
+            assert_eq!(v["tokens"]["completion_tokens"], 5);
+            assert_eq!(v["tokens"]["total_tokens"], 15);
+            assert_eq!(v["tokens"]["cached_tokens"], 2);
+            assert_eq!(v["tokens"]["model_turns"], 3);
+            assert_eq!(v["exit_code"], 0);
+        }
+
+        #[test]
+        fn parsing_defaults_to_safe_and_strict_values() {
+            let opts = parse_args(&["--prompt-file".into(), "p.md".into()]).unwrap();
+            assert_eq!(opts.permissions, PermissionMode::Safe);
+            assert_eq!(opts.deadline, Duration::from_secs(DEFAULT_DEADLINE_SECS));
+            assert!(parse_args(&[
+                "--prompt-file".into(),
+                "p.md".into(),
+                "--permissions".into(),
+                "yolo".into()
+            ])
+            .is_err());
+            assert!(parse_args(&[]).is_err(), "--prompt-file is required");
+        }
+
+        #[test]
+        fn autonomous_answers_ask_but_never_overrules_deny() {
+            let mut conf = HarnessConfig::default();
+            apply_permission_mode(&mut conf, PermissionMode::Safe);
+            assert_eq!(conf.permissions.mode, PermissionMode::Safe);
+            assert!(
+                conf.permissions.rules.is_empty(),
+                "safe must never widen anything"
+            );
+
+            apply_permission_mode(&mut conf, PermissionMode::Autonomous);
+            assert_eq!(conf.permissions.mode, PermissionMode::Autonomous);
+            for tool in ["bash", "web_search", "web_fetch", "browser_ui"] {
+                assert_eq!(
+                    conf.permissions.rules.get(tool),
+                    Some(&PermissionLevel::Allow),
+                    "{tool} must not prompt a run nobody can answer"
+                );
+            }
+
+            // A deliberate deny survives: autonomous answers "nobody is here
+            // to answer", it does not overrule a refusal.
+            let mut denied = HarnessConfig::default();
+            denied
+                .permissions
+                .rules
+                .insert("bash".into(), PermissionLevel::Deny);
+            apply_permission_mode(&mut denied, PermissionMode::Autonomous);
+            assert_eq!(
+                denied.permissions.rules.get("bash"),
+                Some(&PermissionLevel::Deny)
+            );
+
+            // read_only narrows the mode and leaves the rules alone.
+            let mut ro = HarnessConfig::default();
+            apply_permission_mode(&mut ro, PermissionMode::ReadOnly);
+            assert_eq!(ro.permissions.mode, PermissionMode::ReadOnly);
+            assert!(ro.permissions.rules.is_empty());
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = HarnessConfig::default();
 
     let args: Vec<String> = std::env::args().collect();
-    // Install the crash hook AFTER argument parsing, so it points at the
-    // directory the db is actually in. Installing before parsing - which is
+    // `harness run` is a self-contained one-shot: its own in-process router,
+    // its own database, its own JSON line. Dispatch it BEFORE the crash hook and
+    // the server startup below, so no banner, tray or updater can ever print to
+    // the stdout the adapter parses. It installs its own crash hook beside its
+    // own database.
+    if args.get(1).map(String::as_str) == Some("run") {
+        let code = oneshot::run(&args[2..]).await;
+        std::process::exit(code);
+    }
+    // Install the crash hook AFTER argument parsing, so it points at
+    // the directory the db is actually in. Installing before parsing - which is
     // where this started - pointed it at `sandbox_root`, the wrong directory on
     // every `--db <path>` launch: the dump landed beside the sandbox instead of
     // beside the database it describes.
@@ -119,7 +781,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "harness {} — ultra-efficient agentic workspace runtime\n\n\
-             USAGE:\n  harness [OPTIONS]\n\n\
+             USAGE:\n  harness [OPTIONS]\n  harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <MODE>]\n\n\
              OPTIONS:\n\
              \x20 --mode <standalone|server>   Run mode (default: standalone)\n\
              \x20 --host <ADDR>                Bind address (default: 127.0.0.1)\n\
@@ -139,6 +801,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              \x20 --no-tray                    Do not open the tray\n\
              \x20 --version, -V                Print version and exit\n\
              \x20 --help, -h                   Print this help and exit\n\n\
+             RUN (headless one-shot, prints one JSON line; see `harness run --help`):\n\
+             \x20 --prompt-file <PATH|->       Prompt to run, or - for stdin\n\
+             \x20 --project <DIR>              Workspace to run in (default: cwd)\n\
+             \x20 --permissions <MODE>         read_only | safe (default) | autonomous\n\
+             \x20 --model <NAME>               Model override (default: MODEL_NAME)\n\
+             \x20 --deadline-secs <N>          Per-task deadline (default: 1800)\n\n\
              ENVIRONMENT:\n\
              \x20 HARNESS_AUTH_TOKEN           Require a bearer token on /api/*\n\
              \x20 HARNESS_MASTER_KEY           AES-256 key (hex or base64) for stored credentials\n\
