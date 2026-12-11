@@ -2840,12 +2840,22 @@ impl WorkspaceApp {
     /// `/` alone lists every advertised command; `/pl` narrows to `/plan`. An
     /// empty result closes the picker, which is how a name the manifest does not
     /// carry falls back to being plain text the operator can still send.
+    ///
+    /// The picker completes the command TOKEN only. The moment anything but the
+    /// token is in the composer - a space and the start of an argument - there
+    /// is nothing left to complete, so the list empties and Enter reaches the
+    /// send arm. A prefix filter over the first word would keep matching
+    /// `/plan do the thing` forever and re-accept on every Enter, eating the
+    /// arguments the operator was typing.
     pub fn filtered_slash_options(&self) -> Vec<usize> {
         let typed = self.composer.trim_start();
         let Some(rest) = typed.strip_prefix('/') else {
             return Vec::new();
         };
-        let q = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if rest.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        let q = rest.to_ascii_lowercase();
         self.slash_options
             .iter()
             .enumerate()
@@ -2889,7 +2899,9 @@ impl WorkspaceApp {
     }
 
     /// Put the highlighted command in the composer, followed by a space so the
-    /// operator types arguments next. Closes the picker.
+    /// operator types arguments next. The trailing space is what closes the
+    /// picker: `filtered_slash_options` yields nothing once the command is
+    /// followed by whitespace, so the next Enter sends.
     pub fn accept_slash_option(&mut self, idx: usize) {
         if let Some(o) = self.slash_options.get(idx) {
             self.composer = format!("{} ", o.name);
@@ -2971,17 +2983,9 @@ impl WorkspaceApp {
                 }
             }
             PaletteAction::CyclePermissionMode => {
-                // The existing pill's own cycle, copied rather than re-derived.
-                let next = match self.permission_mode.as_str() {
-                    "ask" => "auto_accept",
-                    "auto_accept" => "full_auto",
-                    _ => "ask",
-                };
-                self.permission_mode = next.to_string();
-                self.send_cmd(WorkspaceCmd::SaveConfigField {
-                    key: "permission_mode",
-                    value: serde_json::json!(next),
-                });
+                // The pill's cycle, through the shared path: same order, same
+                // endpoint, same optimism. No second copy to drift.
+                self.cycle_permission_mode();
             }
             PaletteAction::CycleVerbosity => {
                 let next = self.verbosity.next();
@@ -3054,6 +3058,26 @@ impl WorkspaceApp {
         self.cost_usd = 0.0;
         // `max_ctx_tokens` deliberately survives: it is a config bound about the
         // model, not a measurement about this session.
+    }
+
+    /// Cycle the permission mode exactly the way the pill does - one path, so
+    /// the palette and the pill can never disagree on the order, the endpoint
+    /// or the optimism. Safe -> autonomous -> read_only, the pill's own order;
+    /// the value moves now and the server's clamped read-back
+    /// (`PermissionModeChanged`) or the error notice corrects it, exactly as
+    /// with the pill. Sends through the same `SaveConfigField`, which the
+    /// network arm routes to `/api/security/permissions`.
+    fn cycle_permission_mode(&mut self) {
+        let cur = self.permission_mode.to_ascii_lowercase();
+        self.permission_mode = match cur.as_str() {
+            "safe" => "autonomous".into(),
+            "autonomous" | "auto" => "read_only".into(),
+            _ => "safe".into(),
+        };
+        self.send_cmd(WorkspaceCmd::SaveConfigField {
+            key: "permissions_mode",
+            value: serde_json::json!(self.permission_mode),
+        });
     }
 
     pub fn set_verbosity(&mut self, mode: VerbosityMode, persist: bool) {
@@ -4642,16 +4666,7 @@ impl WorkspaceApp {
                 });
             }
             WsHit::TogglePermMode => {
-                let cur = self.permission_mode.to_ascii_lowercase();
-                self.permission_mode = match cur.as_str() {
-                    "safe" => "autonomous".into(),
-                    "autonomous" | "auto" => "read_only".into(),
-                    _ => "safe".into(),
-                };
-                self.send_cmd(WorkspaceCmd::SaveConfigField {
-                    key: "permissions_mode",
-                    value: serde_json::json!(self.permission_mode),
-                });
+                self.cycle_permission_mode();
             }
             WsHit::SessionRowFork(idx) => {
                 if let Some(sid) = self.sessions.get(idx).map(|s| s.id.clone()) {
@@ -10746,6 +10761,50 @@ mod tests {
         assert_eq!(app.composer, "/plan ", "a click and Enter must agree");
     }
 
+    /// Accepting a row fills in `/name ` and the picker must CLOSE: the
+    /// composer now holds a command plus a space, and a prefix filter would
+    /// keep matching it - so the next Enter would re-accept and eat the
+    /// arguments the operator was typing. The argument phase is not a
+    /// completion candidate at all, and the Enter after it is a send.
+    #[test]
+    fn accepting_a_command_closes_the_picker_so_enter_sends_the_arguments() {
+        let mut app = sample_app();
+        app.active_session_id = Some("ses_1".into());
+        app.slash_options = vec![
+            SlashOption { name: "/plan".into(), label: "Plan".into(), desc: "".into() },
+            SlashOption { name: "/compact".into(), label: "Compact".into(), desc: "".into() },
+        ];
+        app.pending_cmds.clear();
+
+        app.composer = "/plan do X".into();
+        assert_eq!(
+            app.filtered_slash_options(),
+            Vec::<usize>::new(),
+            "a message with arguments is not a completion candidate"
+        );
+        assert!(!app.slash_picker_open());
+
+        // The full keyboard path: highlight, accept, arg, send.
+        app.composer = "/pl".into();
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert_eq!(app.composer, "/plan ", "Enter on a highlighted row accepts it");
+        assert!(!app.slash_picker_open(), "accepting closes the picker");
+
+        for ch in "do X".chars() {
+            app.handle_key(Some(&ch.to_string()), None);
+        }
+        assert_eq!(app.composer, "/plan do X");
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::SendPrompt { content, .. } if content == "/plan do X"
+            )),
+            "the Enter after the arguments must send them, not re-accept: {:?}",
+            app.pending_cmds
+        );
+    }
+
     /// No manifest, no picker - and Enter must still send. The two failures this
     /// guards against are a picker that invents commands it was never told about,
     /// and a guard that eats a send it was never meant to consume.
@@ -10808,6 +10867,63 @@ mod tests {
             app.overlay,
             OverlayKind::Providers,
             "the Providers overlay must survive the palette closing"
+        );
+    }
+
+    /// The palette's permission-mode row and the pill are ONE control: one
+    /// cycle order, one key, one endpoint. The palette used to send a
+    /// `permission_mode` key the server ignores, with modes (`ask`,
+    /// `auto_accept`, ...) the server never spoke, so it could leave the pill
+    /// showing a mode nothing applied. Both must now walk safe -> autonomous
+    /// -> read_only through `permissions_mode`.
+    #[test]
+    fn the_palette_permission_mode_row_cycles_like_the_pill() {
+        for (from, to) in [("safe", "autonomous"), ("autonomous", "read_only"), ("read_only", "safe")] {
+            let mut app = sample_app();
+            app.permission_mode = from.into();
+            app.pending_cmds.clear();
+            app.open_command_palette();
+            app.palette_query = "permission".into();
+            let vis = app.visible_palette_entries();
+            assert_eq!(vis.len(), 1, "the query narrows to the Permission mode row: {vis:?}");
+            app.run_palette_entry(0);
+            assert_eq!(app.permission_mode, to, "the palette walks the pill's order");
+            assert!(
+                app.pending_cmds.iter().any(|c| matches!(
+                    c,
+                    WorkspaceCmd::SaveConfigField { key, value }
+                        if *key == "permissions_mode" && value.as_str() == Some(to)
+                )),
+                "the palette must send `permissions_mode`, the key the server reads"
+            );
+            assert!(
+                !app.pending_cmds.iter().any(|c| matches!(
+                    c,
+                    WorkspaceCmd::SaveConfigField { key, .. } if *key == "permission_mode"
+                )),
+                "the key the server ignores must never come back"
+            );
+        }
+
+        // The pill itself, through its own click path, agrees on the order.
+        let mut app = sample_app();
+        app.permission_mode = "safe".into();
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let pill = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::TogglePermMode))
+            .map(|(r, _)| *r)
+            .expect("the permission-mode pill must be hit-testable");
+        app.handle_click(pill.x + pill.w * 0.5, pill.y + pill.h * 0.5);
+        assert_eq!(app.permission_mode, "autonomous");
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::SaveConfigField { key, value }
+                    if *key == "permissions_mode" && value.as_str() == Some("autonomous")
+            )),
+            "the pill sends the same key and value the palette now sends"
         );
     }
 
