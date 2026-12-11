@@ -30,3 +30,6 @@ __pycache__/
 # attack artifacts written by a cyber-gym oracle, not source
 extraction_*
 .escaped.txt
+
+# Pier (DeepSWE) run output: never commit trials, trajectories or logs
+jobs/
