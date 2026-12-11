@@ -114,7 +114,7 @@ let selectedSnapshotIndex = -1;
 // The model's browser mirror: what the last BrowserSnapshot event showed,
 // plus the failed-request count and parked session id that a browser_ui
 // result JSON reports (the event itself carries neither).
-let browserMirror = { failedRequests: [], sessionId: '' };
+let browserMirror = { failedRequests: [], sessionId: '', sessionExpiresAt: 0 };
 let currentViewerContent = '';
 let currentViewerIsMarkdown = false;
 let currentViewerPreviewMd = false;
@@ -4860,7 +4860,7 @@ function resetInspectorState() {
     sessionArtifacts = [];
     browserSnapshots = [];
     selectedSnapshotIndex = -1;
-    browserMirror = { failedRequests: [], sessionId: '' };
+    browserMirror = { failedRequests: [], sessionId: '', sessionExpiresAt: 0 };
     userClosedInspector = false;
 
     renderSwarmHeader();
@@ -5479,7 +5479,18 @@ function addBrowserSnapshot(snap) {
 function ingestBrowserToolSummary(summary) {
     if (!summary || typeof summary !== 'object') return;
     if (Array.isArray(summary.failed_requests)) browserMirror.failedRequests = summary.failed_requests.slice();
-    if (typeof summary.session_id === 'string' && summary.session_id) browserMirror.sessionId = summary.session_id;
+    // A session is live only while it is PARKED and UNEXPIRED. close_session
+    // reports the id it closed, so re-stamping it would keep the chip alive
+    // after the browser is gone; and expires_at is the server's own deadline,
+    // so the chip honours it instead of trusting the id forever.
+    if (summary.action === 'close_session') {
+        browserMirror.sessionId = '';
+        browserMirror.sessionExpiresAt = 0;
+    } else if (typeof summary.session_id === 'string' && summary.session_id) {
+        browserMirror.sessionId = summary.session_id;
+        const exp = Date.parse(summary.expires_at || '');
+        browserMirror.sessionExpiresAt = Number.isFinite(exp) ? exp : 0;
+    }
     const latest = browserSnapshots[browserSnapshots.length - 1];
     if (latest) {
         latest.failed_requests = browserMirror.failedRequests.slice();
@@ -5530,7 +5541,7 @@ function renderBrowserSnapshotViewer() {
             <div class="snapshot-counters">
                 <span class="snapshot-counter${errCount > 0 ? ' bad' : ''}" title="Console errors">⌁ ${errCount} console</span>
                 <span class="snapshot-counter${failedCount > 0 ? ' bad' : ''}" title="Failed network requests">⇅ ${failedCount} failed</span>
-                ${snap.session_id ? `<span class="snapshot-session" title="Reused browser session">session <code>${escapeHtml(snap.session_id)}</code></span>` : ''}
+                ${snap.session_id && (!browserMirror.sessionExpiresAt || Date.now() < browserMirror.sessionExpiresAt) ? `<span class="snapshot-session" title="Reused browser session">session <code>${escapeHtml(snap.session_id)}</code></span>` : ''}
             </div>
             ${snap.dom_summary ? `<div class="browser-dom-summary">${escapeHtml(snap.dom_summary)}</div>` : ''}
         </div>
