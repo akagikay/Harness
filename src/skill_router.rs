@@ -350,6 +350,12 @@ fn push_token(
     seen: &mut std::collections::HashSet<String>,
 ) {
     let lower = raw.to_ascii_lowercase();
+    // Stopwords are checked on the raw token as well as the stem: `this` ->
+    // `thi` and `does` -> `doe` are not stopwords, but the words are. The
+    // possessive form is checked too, so `this's` does not sneak through.
+    if STOPWORDS.contains(&lower.as_str()) || STOPWORDS.contains(&strip_possessive(&lower)) {
+        return;
+    }
     let stemmed = stem(&lower);
     if stemmed.len() < MIN_KEYWORD_LEN || STOPWORDS.contains(&stemmed.as_str()) {
         return;
@@ -372,6 +378,17 @@ fn push_unique(
 /// Compound words containing `-` or `_` are left whole: `read_file` must stay a
 /// tool name, not become `read_file`.
 ///
+/// A trailing possessive apostrophe is not part of the word: `page's` is
+/// `page`, `pages'` is `pages`. Stripped before any other rule runs so a
+/// possessive cannot fool the suffix logic (or leak an apostrophe into a stem).
+fn strip_possessive(word: &str) -> &str {
+    word.strip_suffix("'s")
+        .or_else(|| word.strip_suffix("\u{2019}s"))
+        .or_else(|| word.strip_suffix('\''))
+        .or_else(|| word.strip_suffix('\u{2019}'))
+        .unwrap_or(word)
+}
+
 /// The two rules that keep a letter instead of throwing it away carry the
 /// weight:
 /// - `-es` keeps its `e` unless the stem already ends in a doubled sibilant
@@ -387,9 +404,11 @@ fn push_unique(
 /// A suffix is removed once, not repeatedly: `trim_end_matches` used to eat
 /// `needed` down to `ne` and `exceeded` down to `exce`.
 pub fn stem(word: &str) -> String {
-    let w = word.to_ascii_lowercase();
+    // Possessives first: "page's" -> "page", "pages'" -> "pages" -> "page".
+    let lower = word.to_ascii_lowercase();
+    let w = strip_possessive(&lower);
     if w.contains('-') || w.contains('_') {
-        return w;
+        return w.to_string();
     }
     let strip = |suffix: &str| {
         w.strip_suffix(suffix)
@@ -429,7 +448,7 @@ pub fn stem(word: &str) -> String {
     if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
         return strip("s");
     }
-    w
+    w.to_string()
 }
 
 /// The full skill name plus each `-`/`_` separated part, longest first.
@@ -481,12 +500,25 @@ fn dedupe(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Two stems are the same word when they differ at most by a silent trailing
+/// `e`: `optimiz` ~ `optimize`, `trac` ~ `trace`, `profil` ~ `profile`. The
+/// message stemmer must strip a silent `e` to match real `-ing`/`-e` verbs, and
+/// without this the two sides of the comparison never line up either way.
+fn stem_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    a.strip_suffix('e') == Some(b) || b.strip_suffix('e') == Some(a)
+}
+
 /// True when a message stem matches a keyword, exactly or by prefix.
 ///
-/// Prefix matching is one-directional and single-word only: `refactor` matches
-/// `refactoring`, but the phrase `refactor plan` never matches just `refactor`
-/// (a phrase trigger is graded by [`phrase_match`]), and `skill-authoring` never
-/// matches just `skill` (that is a name *part* hit).
+/// Matching tolerates a silent trailing `e` in either direction, so `optimiz`
+/// (from `optimizing`) matches `optimize` and vice versa. Prefix matching is
+/// one-directional and single-word only: `refactor` matches `refactoring`, but
+/// the phrase `refactor plan` never matches just `refactor` (a phrase trigger
+/// is graded by [`phrase_match`]), and `skill-authoring` never matches just
+/// `skill` (that is a name *part* hit).
 ///
 /// Prefixes are only trusted at 5+ characters. A 4-letter abbreviation such as
 /// `diff` (a `reviewer` trigger) is a *word*, not a stem family: letting it
@@ -500,7 +532,7 @@ fn keyword_matches(keyword: &str, stems: &[String]) -> bool {
     }
     stems
         .iter()
-        .any(|s| *s == key || (key.len() >= PREFIX_MATCH_MIN_LEN && s.starts_with(&key)))
+        .any(|s| stem_eq(s, &key) || (key.len() >= PREFIX_MATCH_MIN_LEN && s.starts_with(&key)))
 }
 
 /// True when two stems are members of the same word family, in either
@@ -512,7 +544,7 @@ fn keyword_matches(keyword: &str, stems: &[String]) -> bool {
 /// matching stays one-directional, because there the shorter keyword is the
 /// authored signal and the longer message stem is the guess.
 fn same_word_family(a: &str, b: &str) -> bool {
-    if a == b {
+    if stem_eq(a, b) {
         return true;
     }
     if a.len() < PREFIX_MATCH_MIN_LEN || b.len() < PREFIX_MATCH_MIN_LEN {
@@ -546,6 +578,25 @@ enum PhraseMatch {
     Full,
 }
 
+/// The attestable word stems of a phrase: stopwords and sub-keyword-length
+/// words are not evidence either way.
+fn phrase_words(phrase: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for word in phrase.split_whitespace() {
+        // Raw word first for the same reason as in `push_token`.
+        let lower = word.to_ascii_lowercase();
+        if STOPWORDS.contains(&lower.as_str()) || STOPWORDS.contains(&strip_possessive(&lower)) {
+            continue;
+        }
+        let stemmed = stem(word);
+        if stemmed.len() < MIN_KEYWORD_LEN || STOPWORDS.contains(&stemmed.as_str()) {
+            continue;
+        }
+        words.push(stemmed);
+    }
+    words
+}
+
 /// Grade a phrase trigger against the message stems.
 ///
 /// A word the router can never attest - shorter than [`MIN_KEYWORD_LEN`], or a
@@ -554,14 +605,7 @@ enum PhraseMatch {
 /// reaches [`PhraseMatch::Full`]: `link to` is worth a hint on the word `link`,
 /// never a trigger hit.
 fn phrase_match(phrase: &str, stems: &[String]) -> PhraseMatch {
-    let mut words: Vec<String> = Vec::new();
-    for word in phrase.split_whitespace() {
-        let stemmed = stem(word);
-        if stemmed.len() < MIN_KEYWORD_LEN || STOPWORDS.contains(&stemmed.as_str()) {
-            continue;
-        }
-        words.push(stemmed);
-    }
+    let words = phrase_words(phrase);
     if words.is_empty() {
         return PhraseMatch::None;
     }
@@ -605,19 +649,20 @@ pub fn route_skills_detailed(
         return (Vec::new(), Vec::new());
     }
 
-    // Compute corpus document frequency (how many skills claim each trigger stem)
-    // so unambiguous, unique specialist triggers (e.g. "ssrf", "sqlite", "parquet")
-    // receive a specificity boost over shared words.
+    // Corpus document frequency: how many skills claim each trigger stem. A
+    // stem claimed by exactly one skill in the corpus is that skill's subject
+    // matter, so it earns a specificity bonus (see score_skill). Phrases carry
+    // no df: a phrase hit is already one signal, not a bag of words.
     let mut trigger_df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for skill in skills {
         let mut skill_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
         for kw in &skill.triggers {
             if !kw.contains(char::is_whitespace) {
-                let st = stem(kw);
-                if skill_stems.insert(st.clone()) {
-                    *trigger_df.entry(st).or_insert(0) += 1;
-                }
+                skill_stems.insert(stem(kw));
             }
+        }
+        for st in skill_stems {
+            *trigger_df.entry(st).or_insert(0) += 1;
         }
     }
 
@@ -679,6 +724,10 @@ fn score_skill(
     // A fragment of a phrase trigger is only a hint, so it shares the hint
     // budget with the description/body keywords.
     let mut hint_hits = 0usize;
+    // Every stem that already scored this call. A stem that counted as a
+    // trigger hit must not score again as a name part or a hint, so one
+    // surface form of a word is one signal, never three.
+    let mut counted_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
     let name_part_stems: std::collections::HashSet<String> = skill
         .name
         .split(|c| c == '-' || c == '_')
@@ -686,35 +735,39 @@ fn score_skill(
         .collect();
     for keyword in &skill.triggers {
         let stemmed = stem(keyword);
-        if STOPWORDS.contains(&stemmed.as_str()) || !seen_triggers.insert(stemmed.clone()) {
+        if STOPWORDS.contains(&keyword.to_ascii_lowercase().as_str())
+            || STOPWORDS.contains(&stemmed.as_str())
+            || !seen_triggers.insert(stemmed.clone())
+        {
             continue;
         }
         if keyword.contains(char::is_whitespace) {
-            // A phrase trigger is graded as a phrase, never as its bare words.
+            // A phrase trigger is graded as a phrase, never as its bare words,
+            // and whichever way it scores, its words are spent: they must not
+            // score again as name parts or hints.
             match phrase_match(keyword, &features.stems) {
                 PhraseMatch::Full => trigger_hits += 1,
                 PhraseMatch::Partial => hint_hits += 1,
                 PhraseMatch::None => continue,
+            }
+            for word in phrase_words(keyword) {
+                if keyword_matches(&word, &features.stems) {
+                    counted_stems.insert(word);
+                }
             }
             matched.push(keyword.clone());
             continue;
         }
         if keyword_matches(keyword, &features.stems) {
             trigger_hits += 1;
-            // Corpus-unique specialist technical trigger (e.g. "sqlite", "parquet",
-            // "segfault", "postmortem", "ssrf", "sqli") earns a modest specificity bonus
-            // so a single unambiguous technical signal clears the 0.35 gate, while
-            // ordinary verbs on generalist skills ("write", "read", "fix") never get boosted.
-            let is_generalist = matches!(skill.name.as_str(), "code" | "reviewer" | "web-research");
-            let is_technical_term = matches!(
-                keyword.as_str(),
-                "ssrf" | "sqli" | "csrf" | "xxe" | "idor" | "rbac" | "jwt" | "csv" | "eda"
-                    | "sqlite" | "pytest" | "rebase" | "bisect" | "pandas" | "parquet"
-                    | "segfault" | "deadlock"
-            );
-            if !is_generalist
-                && corpus_size >= 4
-                && is_technical_term
+            counted_stems.insert(stemmed.clone());
+            // A trigger claimed by exactly one skill in the corpus is that
+            // skill's subject matter, so it earns a modest specificity bonus:
+            // one unambiguous signal clears the gate. Derived from the corpus
+            // itself (no term whitelist), capped as before, and withheld in
+            // tiny corpora where an arbitrary "unique" verb says nothing - a
+            // generalist verb unique in a tiny corpus must not clear the gate.
+            if corpus_size >= 4
                 && !name_part_stems.contains(&stemmed)
                 && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1
             {
@@ -732,29 +785,43 @@ fn score_skill(
     // the skill that word belongs to - `swarm-review` beat `reviewer` on every
     // message that said "review", and injected the fan-out skill for it.
     let parts: Vec<&str> = skill.name.split(|c| c == '-' || c == '_').collect();
+    let name_stem = stem(&skill.name);
+    let name_counted = counted_stems.contains(&name_stem);
     let single_word_named = parts.len() == 1
+        && !name_counted
         && features
             .stems
             .iter()
             .any(|s| same_word_family(&stem(&skill.name), s));
-    let whole_name = keyword_matches(&skill.name, &features.stems)
-        || (parts.len() > 1
-            && parts
-                .iter()
-                .all(|p| keyword_matches(p, &features.stems)))
-        || single_word_named;
-    let part_hit = parts
-        .iter()
-        .any(|p| keyword_matches(p, &features.stems))
-        || single_word_named;
+    // A part that already scored as a trigger (or phrase) signal earns no
+    // second signal: web-research's `research` counted as a trigger hit, so it
+    // cannot also fire the `research` name part.
+    let part_scored = |p: &str| !counted_stems.contains(&stem(p)) && keyword_matches(p, &features.stems);
+    let whole_name = !name_counted
+        && (keyword_matches(&skill.name, &features.stems)
+            || single_word_named
+            || (parts.len() > 1
+                && parts.iter().all(|p| part_scored(p))));
+    let part_hit = parts.iter().any(|p| part_scored(p)) || single_word_named;
     if whole_name || part_hit {
+        // The name signal spends its stems too.
+        for p in &parts {
+            counted_stems.insert(stem(p));
+        }
+        if parts.len() == 1 {
+            counted_stems.insert(name_stem);
+        }
         matched.push(skill.name.clone());
     }
 
     let mut seen_hints: std::collections::HashSet<String> = std::collections::HashSet::new();
     for keyword in &skill.hints {
         let stemmed = stem(keyword);
-        if STOPWORDS.contains(&stemmed.as_str()) || !seen_hints.insert(stemmed) {
+        if STOPWORDS.contains(&keyword.to_ascii_lowercase().as_str())
+            || STOPWORDS.contains(&stemmed.as_str())
+            || counted_stems.contains(&stemmed)
+            || !seen_hints.insert(stemmed)
+        {
             continue;
         }
         if keyword_matches(keyword, &features.stems) {
@@ -1023,14 +1090,18 @@ mod tests {
         assert_eq!(ui.len(), 1, "a dominant UI-intent message must stay single");
         assert_eq!(ui[0].name, "browser-ui-audit");
 
-        // A genuine two-intent message routes to both, in rank order.
+        // A genuine two-intent message routes to both, in rank order. The
+        // one-signal-per-stem rule removed web-research's name-part echo of the
+        // `research` trigger, so the two tie and rank alphabetically; the
+        // assertion keeps the pair, not a particular order.
         let both = route_skills(
             "Research and cite the latest sources, then implement and test the fix",
             &skills,
             RouterSettings::default(),
         );
-        let names: Vec<&str> = both.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, vec!["web-research", "code"]);
+        let mut names: Vec<&str> = both.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["code", "web-research"]);
 
         assert!(route_skills("ok", &skills, RouterSettings::default()).is_empty());
     }
@@ -1152,10 +1223,14 @@ mod tests {
         // stems to both of them, so one phrase scored two trigger hits and a
         // database-tuning skill displaced the code skill it should have deferred
         // to - the same shape as the round-18 `rows read` regression.
+        // The phrase must remain one signal: sql-tuning scores it once (1.2),
+        // below the gate on its own. (`modify-harness` does clear the gate on
+        // `config` since the df==1 specificity bonus - that is the specificity
+        // rule working as specified, so the assertion targets sql-tuning.)
+        let routed = route_names("write a helper that reads the config and returns the rows", &skills);
         assert!(
-            route_names("write a helper that reads the config and returns the rows", &skills)
-                .is_empty(),
-            "one phrase is one signal, never two"
+            !routed.iter().any(|n| n == "sql-tuning"),
+            "one phrase is one signal, never two: {routed:?}"
         );
     }
 
@@ -1315,6 +1390,121 @@ mod tests {
             delivery.score < swarm.score,
             "a phrase fragment must score below a full phrase match"
         );
+    }
+
+    #[test]
+    fn sr_11_a_unique_corpus_trigger_routes_without_a_whitelist() {
+        // `kubernetes`, `graphql` and `wasm` were absent from the old hard-coded
+        // technical-term whitelist, so a message naming only one of them never
+        // cleared the gate, while `sqlite` (which was whitelisted) did. The bonus
+        // now comes from the corpus itself: a trigger exactly one skill in the
+        // corpus claims is that skill's subject.
+        // Names share no stem with the tested trigger - a name-part trigger
+        // is self-referential and never earns the specificity bonus.
+        let skills = vec![
+            skill("k8s-deploys", &["kubernetes", "helm"]),
+            skill("gql-edge", &["graphql", "schema"]),
+            skill("bytecode-forge", &["wasm", "wasmtime"]),
+            skill("notes", &["summary", "notes"]),
+            skill("tickets", &["jira", "ticket"]),
+        ];
+        for (msg, want) in [
+            ("kubernetes", "k8s-deploys"),
+            ("graphql", "gql-edge"),
+            ("wasm", "bytecode-forge"),
+        ] {
+            assert_eq!(
+                route_names(msg, &skills),
+                vec![want.to_string()],
+                "a message naming only {msg:?} must route to the one skill that claims it"
+            );
+        }
+    }
+
+    #[test]
+    fn sr_12_a_unique_verb_in_a_tiny_corpus_stays_below_the_gate() {
+        // The whitelist existed so that a generalist verb which happens to be
+        // unique *somewhere* cannot ride a tiny corpus to the gate on its own.
+        // Uniqueness only means something once the corpus is wide enough.
+        // Names share no stem with the verbs, so no name signal can rescue
+        // them; only the df==1 bonus could, and it must not fire below corpus 4.
+        let tiny = vec![
+            skill("scribe", &["write"]),
+            skill("oracle", &["read"]),
+            skill("bard", &["speak"]),
+        ];
+        assert!(
+            route_skills("write a file please", &tiny, RouterSettings::default()).is_empty(),
+            "a unique verb in a 3-skill corpus is not a routing signal"
+        );
+        // And an ordinary verb routes nothing in the real built-in corpus.
+        assert!(route_names("write a file", &builtin_router()).is_empty());
+    }
+
+    #[test]
+    fn sr_13_one_signal_per_stem_web_page_does_not_route_web_research() {
+        // `web` scored as web-research's trigger AND again as the `web` half of
+        // its own name, lifting the skill over the gate on a message with no
+        // research intent at all. A stem scores once per skill.
+        let routed = route_names("build a web page", &builtin_router());
+        assert!(
+            !routed.contains(&"web-research".to_string()),
+            "web-research must not ride `web` alone to the gate: {routed:?}"
+        );
+    }
+
+    #[test]
+    fn sr_14_ing_forms_meet_their_silent_e_base_verbs() {
+        // `optimizing` stemmed to `optimiz`, which no trigger can match, so the
+        // `-ize` verbs could never fire on the most natural phrasing. Matching
+        // now tolerates a silent trailing `e` in either direction.
+        for (ing, base) in [
+            ("optimizing", "optimize"),
+            ("profiling", "profile"),
+            ("tracing", "trace"),
+            ("compiling", "compile"),
+        ] {
+            let features = analyze_message(&format!("{ing} the hot path"));
+            assert!(
+                keyword_matches(base, &features.stems),
+                "keyword {base:?} must match the {ing} stems {:?}",
+                features.stems
+            );
+            let back = analyze_message(&format!("{base} the hot path"));
+            assert!(
+                keyword_matches(ing, &back.stems),
+                "keyword {ing:?} must match the {base} stems {:?}",
+                back.stems
+            );
+        }
+        // End to end: the `optimize` trigger fires from the `-ing` form.
+        assert!(
+            route_names("we are optimizing the request loop", &builtin_router())
+                .contains(&"benchmark-loop".to_string())
+        );
+    }
+
+    #[test]
+    fn sr_15_possessives_stem_to_the_base_noun() {
+        // `page's` stemmed to `page'`, which no trigger can match, so the
+        // possessive form silently vanished from routing.
+        assert_eq!(stem("page's"), "page");
+        assert_eq!(stem("pages'"), "page");
+        let features = analyze_message("the page's form and the pages' forms");
+        assert!(features.stems.contains(&"page".to_string()), "{:?}", features.stems);
+        assert!(!features.stems.iter().any(|s| s.contains('\'')), "{:?}", features.stems);
+        assert!(keyword_matches("page", &features.stems));
+    }
+
+    #[test]
+    fn sr_16_stopwords_are_checked_before_stemming() {
+        // `this` stemmed to `thi` and `does` to `doe`, so neither was caught by
+        // the stopword list and ordinary function words leaked into matching.
+        let features = analyze_message("this does these those");
+        assert_eq!(features.stems, Vec::<String>::new(), "{:?}", features.stems);
+        // The same hole existed on the phrase side of the stemmer.
+        let routed = route_names("this does these those", &builtin_router());
+        assert!(routed.is_empty(), "{routed:?}");
     }
 
     #[test]
