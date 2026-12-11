@@ -308,14 +308,23 @@
                         </svg>
                         <span class="ctx-ring-label" id="ctx-ring-label">0%</span>
                     </button>
-                                    <!-- The permission-mode pill: the mode is global
-                                         state, and this is where the operator sees
-                                         it and switches it without leaving the
-                                         composer. It is the trigger for `#perm-mode-
-                                         popover` below, and setPermissionMode keeps
-                                         its label in sync with what the server echoes
-                                         back, so the pill cannot disagree with the
-                                         setting it writes. -->
+                                    <!-- The permission-mode pill. WHERE: toolbar-
+                                         RIGHT, between the context ring and Send -
+                                         and that is a decision, not a leftover.
+                                         The mode is a SAFETY state, not a model
+                                         state: the operator's eyes are already on
+                                         this side of the toolbar at the moment of
+                                         sending, which is the only moment the mode
+                                         matters, and Send is the control it guards.
+                                         Putting it in toolbar-left would file a
+                                         safety state beside the model picker, which
+                                         is exactly the confusion the placement rule
+                                         exists to prevent. It is the trigger for
+                                         `#perm-mode-popover` below, and
+                                         setPermissionMode keeps its label in sync
+                                         with what the server echoes back, so the
+                                         pill cannot disagree with the setting it
+                                         writes. -->
                                     <button type="button" class="permission-mode-pill" id="btn-perm-mode" aria-haspopup="true" aria-expanded="false" title="Permission mode — Safe (Ask)">
                                         <span class="mode-label">Safe (Ask)</span>
                                     </button>

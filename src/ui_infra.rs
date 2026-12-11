@@ -2080,4 +2080,236 @@ mod tests {
             strays
         );
     }
+
+    /// One length literal, as this census counts one: an optional minus, digits
+    /// with at most one decimal point, and `px` or `rem`.
+    ///
+    /// Deliberately not a general parser. A `calc(100% - 8px)` arrives here as
+    /// the tokens `calc(100%`, `-` and `8px)`, and the last of those does not
+    /// end in a unit, so a computed value is never counted as a literal; nor is
+    /// `var(--space-1)`, which is the entire point of the exercise.
+    fn is_length_literal(tok: &str) -> bool {
+        let num = match tok
+            .strip_suffix("px")
+            .or_else(|| tok.strip_suffix("rem"))
+        {
+            Some(n) => n,
+            None => return false,
+        };
+        let num = num.strip_prefix('-').unwrap_or(num);
+        if num.is_empty() {
+            return false;
+        }
+        let mut seen_point = false;
+        for (i, ch) in num.char_indices() {
+            match ch {
+                '.' => {
+                    // No leading point, no trailing point, no second one.
+                    if seen_point || i == 0 || i + 1 == num.len() {
+                        return false;
+                    }
+                    seen_point = true;
+                }
+                d if d.is_ascii_digit() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The spacing and type SCALE is a promise: six space rungs and five type
+    /// rungs, and every other length literal in the stylesheet on a KNOWN LIST.
+    ///
+    /// 945 spacing components and 334 font sizes cannot collapse onto tokens
+    /// without a redesign, so the wave that introduced the rungs migrated the
+    /// 778 that already sat on one and left the rest literal - and a literal
+    /// nobody counted is how a stylesheet drifts back to 51 font sizes. This is
+    /// that count. It walks the same lines the colour guard walks (comments and
+    /// the `:root` blocks are skipped, because prose about `padding: 5px` is not
+    /// a declaration) and does two things with what it finds:
+    ///
+    ///   1. fails when a rung is TYPED literally outside `:root`, because that
+    ///      is a migration undone - `node target/K4-mutate.mjs rung-typed`
+    ///      proves this half is not vacuous; and
+    ///   2. fails when the set of non-rung literals is not exactly the table
+    ///      below - a NEW value outside the scale fails it, and so does a
+    ///      migration that forgot to decrement the count it replaced, which is
+    ///      what makes the table a measurement rather than a snapshot.
+    ///
+    /// When a deliberate migration lands, re-run `node target/K4-census.mjs`
+    /// and paste its table over the one here; that is the contract, not a
+    /// workaround.
+    #[test]
+    fn spacing_and_type_literals_stay_inside_the_census_scale() {
+        use std::collections::BTreeMap;
+        let css = include_str!("web/static/style.css");
+
+        /// The rungs the `SPACING & TYPE SCALE` block in style.css defines.
+        const RUNGS: [&str; 11] = [
+            "2px", "4px", "6px", "8px", "10px", "12px", "0.68rem", "0.72rem", "0.74rem", "0.75rem",
+            "0.78rem",
+        ];
+
+        /// Every length literal on a scaled property outside `:root` that is
+        /// NOT a rung, and how many sites use it, as the scale wave left it.
+        const CENSUS: [(&str, usize); 62] = [
+            ("-4px", 1),
+            ("1px", 39),
+            ("3px", 34),
+            ("5px", 49),
+            ("7px", 56),
+            ("9px", 28),
+            ("11px", 13),
+            ("13px", 6),
+            ("14px", 32),
+            ("15px", 6),
+            ("16px", 12),
+            ("18px", 3),
+            ("20px", 7),
+            ("22px", 2),
+            ("24px", 2),
+            ("26px", 1),
+            ("28px", 1),
+            ("30px", 1),
+            ("32px", 1),
+            ("34px", 1),
+            ("38px", 1),
+            ("40px", 1),
+            ("56px", 1),
+            ("190px", 1),
+            ("0.5rem", 1),
+            ("0.6rem", 1),
+            ("0.7rem", 17),
+            ("0.8rem", 16),
+            ("0.9rem", 6),
+            ("0.55rem", 1),
+            ("0.62rem", 2),
+            ("0.63rem", 3),
+            ("0.64rem", 3),
+            ("0.65rem", 8),
+            ("0.66rem", 16),
+            ("0.67rem", 12),
+            ("0.69rem", 14),
+            ("0.71rem", 13),
+            ("0.73rem", 9),
+            ("0.76rem", 16),
+            ("0.77rem", 2),
+            ("0.79rem", 4),
+            ("0.80rem", 1),
+            ("0.81rem", 4),
+            ("0.82rem", 15),
+            ("0.83rem", 6),
+            ("0.84rem", 6),
+            ("0.85rem", 4),
+            ("0.86rem", 3),
+            ("0.88rem", 1),
+            ("0.92rem", 2),
+            ("0.93rem", 1),
+            ("0.94rem", 1),
+            ("0.95rem", 4),
+            ("0.96rem", 1),
+            ("0.98rem", 1),
+            ("1.1rem", 1),
+            ("1.02rem", 1),
+            ("1.4rem", 1),
+            ("1.05rem", 2),
+            ("1.15rem", 1),
+            ("1rem", 2),
+        ];
+
+        /// The properties whose lengths are on the scale: every padding, margin
+        /// and gap shorthand plus their logical variants, and font-size. A
+        /// width, a border or a radius is not a spacer and is not counted here.
+        const SCALE_PROPS: [&str; 26] = [
+            "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+            "padding-inline", "padding-inline-start", "padding-inline-end", "padding-block",
+            "padding-block-start", "padding-block-end",
+            "gap", "row-gap", "column-gap",
+            "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+            "margin-inline", "margin-inline-start", "margin-inline-end", "margin-block",
+            "margin-block-start", "margin-block-end",
+            "font-size",
+        ];
+
+        let mut outside_scale: BTreeMap<String, usize> = BTreeMap::new();
+        let mut rungs_typed: Vec<String> = Vec::new();
+        let mut in_block = false;
+        let mut depth = 0i32;
+        let mut in_comment = false;
+
+        for (n, raw) in css.lines().enumerate() {
+            // The `:root` blocks DEFINE the rungs, so their literals are the
+            // scale itself and must not be counted against it.
+            if in_comment {
+                if raw.contains("*/") {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if raw.trim_start().starts_with("/*") {
+                if !raw.contains("*/") {
+                    in_comment = true;
+                }
+                continue;
+            }
+            if !in_block && raw.trim_start().starts_with(":root") {
+                in_block = true;
+                depth = 0;
+            }
+            if in_block {
+                for ch in raw.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if depth <= 0 {
+                    in_block = false;
+                }
+                continue;
+            }
+            let Some(colon) = raw.find(':') else { continue };
+            if !SCALE_PROPS.contains(&raw[..colon].trim()) {
+                continue;
+            }
+            // One declaration per line, which is how this file is written. A
+            // `padding:` split across two lines would be missed by this walk
+            // and by every other audit in this module alike.
+            let value = raw[colon + 1..].trim_end();
+            let value = value.strip_suffix(';').unwrap_or(value);
+            for tok in value.split_whitespace() {
+                let tok = tok.strip_suffix(',').unwrap_or(tok);
+                if !is_length_literal(tok) {
+                    continue;
+                }
+                if RUNGS.contains(&tok) {
+                    rungs_typed.push(format!("{}: {}", n + 1, raw.trim()));
+                } else {
+                    *outside_scale.entry(tok.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // (1) the migration held: no rung is still typed by hand.
+        let shown = rungs_typed.len().min(10);
+        assert!(
+            rungs_typed.is_empty(),
+            "{} scale rung(s) typed literally where var(--space-*) / var(--text-*) \
+             belongs - the migration came undone: {:#?}",
+            rungs_typed.len(),
+            &rungs_typed[..shown]
+        );
+
+        // (2) the census is exact: same values, same counts, no new ones. Both
+        // sides are maps, so the comparison is about CONTENT and not about the
+        // order a table happens to be written in.
+        let pinned: BTreeMap<String, usize> =
+            CENSUS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert_eq!(
+            outside_scale, pinned,
+            "the spacing/type census moved - every entry above must be a migration \
+             that landed; re-run `node target/K4-census.mjs` and paste its table here"
+        );
+    }
 }

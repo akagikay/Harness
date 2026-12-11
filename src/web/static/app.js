@@ -3043,7 +3043,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Popover Trigger: Permission Mode. The pill carries the mode the server
     // currently holds (setPermissionMode labels it) and this is what makes the
-    // mode switchable from the composer without a trip to Settings.
+    // mode switchable from the composer without a trip to Settings. It sits in
+    // toolbar-right beside the context ring and Send, so the state and the
+    // control it constrains are one glance apart.
     if (btnPermMode && permModePopover) {
         btnPermMode.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -4552,7 +4554,7 @@ function getSwarmAvatarColors(name) {
             highlight: '#fde68a',
             eye: '#451a03',
             bg: '#1b1710',
-            border: 'rgba(245, 158, 11, 0.36)',
+            border: 'color-mix(in srgb, var(--accent-amber) 36%, transparent)',
             isCoord: true,
             variant: 0
         };
@@ -5111,10 +5113,14 @@ function renderSwarmGraph() {
     const coordX = width / 2;
 
     const statusColor = (status) => {
-        if (status === 'running') return '#22c55e';
-        if (status === 'waiting') return '#f59e0b';
-        if (status === 'failed' || status === 'stopped') return '#ef4444';
-        return '#8b5cf6';
+        // Status ink reads the theme's own accents, so a light or custom
+        // theme paints these states in ITS hues: --accent-red, --accent-amber
+        // and --accent-purple are the dark theme's values verbatim, and the
+        // running green is the theme's green instead of Tailwind's green-500.
+        if (status === 'running') return 'var(--accent-green)';
+        if (status === 'waiting') return 'var(--accent-amber)';
+        if (status === 'failed' || status === 'stopped') return 'var(--accent-red)';
+        return 'var(--accent-purple)';
     };
 
     const nodePositions = new Map();
@@ -5140,7 +5146,7 @@ function renderSwarmGraph() {
         const cPos = nodePositions.get(w.id);
         if (!pPos || !cPos) return;
         const midY = (pPos.y + cPos.y) / 2;
-        const stroke = w.status === 'running' ? 'rgba(34,197,94,0.6)' : 'rgba(148,163,184,0.35)';
+        const stroke = w.status === 'running' ? 'var(--accent-green)' : 'var(--neutral-400)';
         edgesSvg += `<path d="M ${pPos.x} ${pPos.y + 18} C ${pPos.x} ${midY}, ${cPos.x} ${midY}, ${cPos.x} ${cPos.y - 22}" fill="none" stroke="${stroke}" stroke-width="1.6" stroke-dasharray="${w.status === 'running' ? '4 3' : 'none'}"/>`;
         if (w.job_tag) {
             const lx = (pPos.x + cPos.x) / 2;
@@ -7177,7 +7183,7 @@ function startNewConversation(knowledgeMode = false) {
     applyResolvedContextWindow(maxCtx);
     if (analyticsCtxProgress) {
         analyticsCtxProgress.style.width = '0%';
-        analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), #60a5fa)';
+        analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), var(--accent-blue-400))';
     }
     if (analyticsPromptTokens) analyticsPromptTokens.textContent = '0';
     if (analyticsCompletionTokens) analyticsCompletionTokens.textContent = '0';
@@ -7848,7 +7854,9 @@ function buildPaletteCommands() {
             // The mode itself, reachable without the mouse: one row cycles
             // safe -> autonomous -> read_only, like the native palette's
             // CyclePermissionMode, and through the same setPermissionMode
-            // path the pill and the Settings control use.
+            // path the pill and the Settings control use. The pill it stays in
+            // step with lives in toolbar-right beside Send - the safety state
+            // sits next to the control it guards, not next to the model picker.
             category: 'Configuration',
             title: 'Permission Mode',
             sub: `Now ${describePermissionMode(currentPermissionMode())} - press Enter to cycle safe, autonomous, read only`,
@@ -15630,7 +15638,7 @@ function renderContextBudget(current, max) {
         analyticsCtxProgress.style.width = `${Math.min(100, pct)}%`;
         if (pct >= 85) analyticsCtxProgress.style.background = 'var(--accent-red)';
         else if (pct >= 65) analyticsCtxProgress.style.background = 'var(--accent-amber)';
-        else analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), #60a5fa)';
+        else analyticsCtxProgress.style.background = 'linear-gradient(90deg, var(--accent-blue), var(--accent-blue-400))';
     }
     // The ring: a filled circle, so fullness reads at a glance rather than being
     // compared. `dashoffset` runs from the full circumference (empty) to 0

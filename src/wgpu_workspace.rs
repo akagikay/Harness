@@ -1064,7 +1064,7 @@ async fn run_worker(
                             let mut lines = Vec::new();
                             collect_tree_lines(&v, 0, &mut lines, 42);
                             if lines.is_empty() {
-                                lines.push("(workspace empty)".into());
+                                lines.push(empty_state_row("No files in the workspace yet.", None));
                             }
                             emit(WorkspaceUpdate::InspectorFiles(lines));
                         }
@@ -1194,7 +1194,11 @@ async fn run_worker(
                             ));
                         }
                         if lines.is_empty() {
-                            lines.push("No automations configured yet.".into());
+                            // Native lists automations and does not create them,
+                            // so the row carries the reason and no action: an
+                            // action that only exists on the web console is not
+                            // an action this surface can offer.
+                            lines.push(empty_state_row("No automations yet.", None));
                         }
                         emit(WorkspaceUpdate::AutomationsList(lines));
                     }
@@ -1770,6 +1774,29 @@ fn collect_tree_lines(node: &serde_json::Value, depth: usize, out: &mut Vec<Stri
             }
             collect_tree_lines(ch, depth, out, limit);
         }
+    }
+}
+
+/// The marker that opens every empty-state row in the native lists.
+///
+/// The web has exactly one face for "nothing here, and why" - `.empty-state`
+/// in style.css: a dashed, centred panel at the dim ink that says WHY and, when
+/// there is one, what to do about it. This pane has no panel primitive, so the
+/// recipe is carried by the three things it can carry: this marker, the dim ink
+/// and the italic (see the inspector's row loop), and a sentence rather than a
+/// label. A list that said only "(empty)" told an operator nothing they could
+/// act on, which is what the recipe exists to stop.
+pub const EMPTY_STATE_MARK: &str = "— ";
+
+/// One empty-state row: the reason, then the action when there is one.
+///
+/// Both halves are written the way the web writes them - a reason sentence and
+/// a verb - so the native inspector and the web inspector answer the same
+/// absence in the same words.
+pub fn empty_state_row(why: &str, action: Option<&str>) -> String {
+    match action {
+        Some(a) => format!("{EMPTY_STATE_MARK}{why} {a}"),
+        None => format!("{EMPTY_STATE_MARK}{why}"),
     }
 }
 
@@ -2360,7 +2387,7 @@ impl WorkspaceApp {
             sidebar_collapsed: false,
             inspector_open: false,
             inspector_tab: InspectorTab::Swarm,
-            inspector_swarm: vec!["Click Swarm or run /swarm to inspect board.".into()],
+            inspector_swarm: vec![empty_state_row("Swarm board not loaded yet.", None)],
             inspector_files: vec!["Loading workspace files...".into()],
             inspector_tools: vec!["Loading tools...".into()],
             overlay: OverlayKind::None,
@@ -3618,10 +3645,10 @@ impl WorkspaceApp {
                         .unwrap_or("")
                         .trim_end_matches('Z')
                 );
-                // The inspector's own list starts as a placeholder hint ("Click Swarm or run
-                // /swarm to inspect board."). A real post must REPLACE that, not
-                // sit under it, or the tab shows "nothing here yet" above a row
-                // that says otherwise.
+                // The inspector's own list starts as a placeholder hint ("Swarm board not
+                // loaded yet.", the one empty-state recipe). A real post must REPLACE
+                // that, not sit under it, or the tab shows "nothing here yet" above
+                // a row that says otherwise.
                 if self.swarm_board.is_empty() && self.inspector_swarm.len() == 1 {
                     self.inspector_swarm.clear();
                 }
@@ -7457,11 +7484,13 @@ WsHit::RenameSave => {
             }
             if rows.is_empty() {
                 // An empty tab says WHY it is empty. "Nothing here yet" with a
-                // swarm visibly running is a lie by omission.
+                // swarm visibly running is a lie by omission. Both halves go
+                // through the one empty-state recipe, so the row the operator
+                // reads is drawn the same face the web's `.empty-state` draws.
                 rows.push(if self.session_running {
-                    "No swarm activity on this session yet.".into()
+                    empty_state_row("No swarm activity on this session yet.", None)
                 } else {
-                    "Run /swarm or spawn a subagent to see it here.".into()
+                    empty_state_row("Run /swarm or spawn a subagent to see it here.", None)
                 });
             }
             rows.extend(self.inspector_swarm.iter().cloned());
@@ -7490,17 +7519,23 @@ WsHit::RenameSave => {
             if ly + 18.0 > body_clip.y + body_clip.h {
                 break;
             }
+            // The native half of the one empty-state recipe. The web paints
+            // `.empty-state` as a dashed, centred panel at the dim ink; this pane
+            // has no panel primitive, so the recipe is what it CAN carry: the
+            // marker `empty_state_row` writes, the dim ink, the italic and the
+            // centring. One face for "nothing here, and why" on both surfaces.
+            let empty_state = line.starts_with(EMPTY_STATE_MARK);
             texts.push(StyledTextDraw {
                 rect: Rect { x: body_clip.x + 4.0, y: ly, w: body_clip.w - 8.0, h: 18.0 },
                 text: compact_line(line, 40),
-                rgb: self.theme.text_secondary,
-                centred: false,
+                rgb: if empty_state { self.theme.text_dim } else { self.theme.text_secondary },
+                centred: empty_state,
                 left_pad: 0.0,
                 caret_chars: None,
                 font: if self.inspector_tab == InspectorTab::Swarm { FontKind::Sans } else { FontKind::Mono },
                 size_px: 11.5,
                 bold: false,
-                italic: false,
+                italic: empty_state,
                 wrap: false,
                 clip: Some(body_clip),
             });
@@ -10572,6 +10607,42 @@ mod tests {
         let running = count_draws_with(&mut app, "No swarm activity on this session yet");
         assert_eq!(running, 1, "a running session's empty tab must say the swarm is quiet, not absent");
         assert_eq!(count_draws_with(&mut app, "Run /swarm"), 0, "the idle hint must not persist while running");
+    }
+
+    /// The empty-state recipe reaches the SCREEN, not just the state.
+    ///
+    /// The marker is the one thing the painter reads to know a row is an
+    /// absence rather than content, and the inspector cuts every row to 40
+    /// characters - so a row whose own reason eats its marker is drawn as an
+    /// ordinary line and the recipe (dim ink, italic, centred) silently does not
+    /// happen. This pins every empty-state row this surface can emit, and then
+    /// pins that one of them is really drawn.
+    #[test]
+    fn the_empty_state_row_survives_the_inspector_row_cut() {
+        for row in [
+            empty_state_row("No swarm activity on this session yet.", None),
+            empty_state_row("Run /swarm or spawn a subagent to see it here.", None),
+            empty_state_row("No files in the workspace yet.", None),
+            empty_state_row("No automations yet.", None),
+            empty_state_row("Swarm board not loaded yet.", None),
+        ] {
+            let drawn = compact_line(&row, 40);
+            assert!(
+                drawn.starts_with(EMPTY_STATE_MARK),
+                "'{row}' is cut to '{drawn}' and loses the marker - shorten the \
+                 reason, or the row is drawn as ordinary list content"
+            );
+        }
+
+        // And the FILES tab's own empty list, drawn for real.
+        let mut app = WorkspaceApp::new();
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Files;
+        app.inspector_files = vec![empty_state_row("No files in the workspace yet.", None)];
+        assert!(
+            count_draws_with(&mut app, EMPTY_STATE_MARK) == 1,
+            "the marked empty-state row must be the one row the tab draws"
+        );
     }
 
     /// The palette opens with one entry per scope, and the headings appear in scope
