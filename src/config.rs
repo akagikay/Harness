@@ -787,6 +787,48 @@ pub fn validate_subagent_definition_input(id: &str, name: &str) -> Result<(), St
     Ok(())
 }
 
+/// Validate the model-choice fields a subagent definition or specialist tag
+/// may carry.
+///
+/// Effort is the one field with a closed vocabulary: it must be empty
+/// (inherit), a reasoning level, or one of the inherit/step-down sentinels the
+/// spawn path understands - anything else would be stored and then silently
+/// treated as a fixed unknown level. Model and provider are free-form ids, so
+/// they are only bounded: a control character is a paste accident, and a
+/// provider id with whitespace in it can never match a configured provider.
+pub fn validate_subagent_model_choice(
+    model: &str,
+    provider_id: &str,
+    thinking_effort: &str,
+) -> Result<(), String> {
+    let model = model.trim();
+    if model.chars().count() > 128 {
+        return Err("model is too long (128 characters is the maximum).".to_string());
+    }
+    if model.chars().any(char::is_control) {
+        return Err("model must not contain control characters.".to_string());
+    }
+    let provider = provider_id.trim();
+    if provider.chars().count() > 128 {
+        return Err("provider_id is too long (128 characters is the maximum).".to_string());
+    }
+    if provider.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("provider_id must be a single id without whitespace.".to_string());
+    }
+    let effort = thinking_effort.trim().to_ascii_lowercase();
+    if !effort.is_empty()
+        && !REASONING_LEVELS.contains(&effort.as_str())
+        && !is_inherit_sentinel(&effort)
+        && !is_step_down_sentinel(&effort)
+    {
+        return Err(format!(
+            "thinking_effort must be one of {:?} (or 'inherit'/'step_down'), got '{}'.",
+            REASONING_LEVELS, thinking_effort
+        ));
+    }
+    Ok(())
+}
+
 pub fn default_subagent_mode() -> String {
     "single".to_string()
 }
@@ -850,7 +892,8 @@ pub fn default_orchestrator_system_prompt() -> String {
     2. When multiple execution servers are configured, route specialized or independent subagents across servers using `server_id` when helpful, and include clear file ownership and acceptance criteria in each subagent prompt.\n\
     3. Spawn an independent verifier/reviewer subagent before finalizing code changes.\n\
     4. Use `swarm_board{action:\"wait\", since:<seq>}` to sleep zero-CPU while background subagents run rather than busy-polling.\n\
-    5. Synthesize verified outcomes concisely in your final answer without inventing unverified claims."
+    5. Pick each worker's model by cost/fit: the cheapest capable model for read-only verification and simple probes (give the verifier the cheapest configured model), the strongest for the hard core; never pick a model the operator has not configured.\n\
+    6. Synthesize verified outcomes concisely in your final answer without inventing unverified claims."
         .to_string()
 }
 
@@ -1946,7 +1989,26 @@ impl HarnessConfig {
         // endpoint that was never configured to serve it. This runs BEFORE the
         // model-match arm of `resolve_provider_credentials` below, so the model
         // used to match a `CustomProvider` is already the account's.
-        if self.uses_account_provider() {
+        //
+        // It is a DEFAULT, not a lock. Substituting it unconditionally rewrote
+        // every explicit pick - a subagent's fleet model, a project default,
+        // an automation - and the override looked applied because the provider
+        // hint still resolved while its model silently did not. So it applies
+        // only when nothing more specific was named: an empty request or the
+        // install-wide default, with no provider hint that names a configured
+        // provider.
+        let hint_names_provider = provider_hint
+            .and_then(|hint| self.effective_provider_hint(Some(hint)))
+            .is_some_and(|hint| {
+                self.custom_providers.iter().any(|p| {
+                    p.enabled
+                        && p.is_usable()
+                        && (p.id.eq_ignore_ascii_case(hint) || p.name.eq_ignore_ascii_case(hint))
+                })
+            });
+        let requested_is_default = trimmed_model.is_empty()
+            || trimmed_model.eq_ignore_ascii_case(self.model.trim());
+        if self.uses_account_provider() && requested_is_default && !hint_names_provider {
             if let Some(account_model) = self.account_provider_model() {
                 next.model = account_model.to_string();
             }
@@ -2890,6 +2952,31 @@ mod account_provider_tests {
         assert_eq!(turn.model, "llama3");
     }
 
+    /// The account provider is a DEFAULT endpoint, not a lock on the model: a
+    /// subagent that names its fleet model must keep it. Unconditionally
+    /// substituting the account's model made every per-subagent override look
+    /// applied (the provider hint still resolved) while the model silently was
+    /// not.
+    #[test]
+    fn w1_an_explicit_model_pick_survives_the_accounts_default() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(own_provider("acct-9"));
+
+        // An explicit model is kept even when the account serves the endpoint.
+        let picked = cfg.with_model_override("fleet-model", Some("team"), None);
+        assert_eq!(picked.model, "fleet-model");
+        assert_eq!(picked.provider, "account:acct-9");
+
+        // Nothing named: the account's own model is the default.
+        let inherited = cfg.with_model_override("", None, None);
+        assert_eq!(inherited.model, "personal-model");
+        assert_eq!(inherited.provider, "account:acct-9");
+
+        // The install-wide default is not an explicit pick either.
+        let defaulted = cfg.with_model_override("shared-model", None, None);
+        assert_eq!(defaulted.model, "personal-model");
+    }
+
     /// Requirement 5: a POST whose key is the redaction marker is refused, with a
     /// message that NAMES it. This is the trap that cost an hour of live
     /// verification, pinned as a test.
@@ -3082,5 +3169,48 @@ mod verifier_and_rsi_swarm_tests {
         let json = serde_json::to_string(&cfg).expect("serializes");
         let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
         assert!(!back.rsi_auto_swarm, "the operator's OFF must survive a save/load");
+    }
+
+    /// The fleet-model guidance is one line, because the prompt is paid for on
+    /// every turn - and it must name the verifier's cheap default and the
+    /// operator-configured limit, which are the two mistakes the fleet makes.
+    #[test]
+    fn orchestrator_prompt_teaches_cost_fit_and_a_cheap_verifier() {
+        let prompt = default_orchestrator_system_prompt();
+        let guidance_lines: Vec<&str> = prompt.lines().filter(|l| l.contains("cost/fit")).collect();
+        assert_eq!(guidance_lines.len(), 1, "keep the guidance to one line");
+        let line = guidance_lines[0];
+        for expected in [
+            "cheapest capable model",
+            "verifier",
+            "cheapest configured model",
+            "strongest for the hard core",
+            "never pick a model the operator has not configured",
+        ] {
+            assert!(line.contains(expected), "missing '{expected}' in: {line}");
+        }
+    }
+
+    #[test]
+    fn subagent_model_choice_validation() {
+        // Empty means inherit on every field.
+        assert!(validate_subagent_model_choice("", "", "").is_ok());
+        // A model, a provider id and a real level.
+        assert!(validate_subagent_model_choice("deepseek-chat", "deepseek", "high").is_ok());
+        // The spawn path's sentinels are values too, not mistakes.
+        for effort in ["inherit", "step-down", "none", "minimal", "low", "medium"] {
+            assert!(
+                validate_subagent_model_choice("", "", effort).is_ok(),
+                "{effort} should be accepted"
+            );
+        }
+        // A level that does not exist would be stored and then never matched.
+        let err = validate_subagent_model_choice("m", "p", "extra_high").unwrap_err();
+        assert!(err.contains("thinking_effort"), "{err}");
+        // A provider id with whitespace can never match a configured provider.
+        assert!(validate_subagent_model_choice("", "my provider", "").is_err());
+        assert!(validate_subagent_model_choice("", "p", "").is_ok());
+        // Control characters are a paste accident, not an id.
+        assert!(validate_subagent_model_choice("bad\nmodel", "", "").is_err());
     }
 }

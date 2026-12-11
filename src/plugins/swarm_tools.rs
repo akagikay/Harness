@@ -263,18 +263,26 @@ fn allocate_subagent_id(role: &str) -> String {
     format!("sub_{}_{}", slug, seq)
 }
 
+/// The one model id a configured name resolves to.
+///
+/// `is_google_search_model` accepts an alias ("experimental/google-search-model")
+/// but the client branch and the board label must agree on ONE id, or a spawn
+/// can be recorded under a name that no longer selects the Google client.
+fn canonical_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_google_search_model(trimmed) {
+        EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn resolve_effective_model_name(spec: &SubagentSpec, ctx: &SessionToolContext) -> String {
     if ctx.config.mock_mode {
         return "mock".to_string();
     }
-    if let Some(ref m) = spec.model {
-        let trimmed = m.trim();
-        if !trimmed.is_empty() {
-            if is_google_search_model(trimmed) {
-                return EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID.to_string();
-            }
-            return trimmed.to_string();
-        }
+    if let Some(m) = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return canonical_model_id(m);
     }
     let orch = &ctx.config.orchestrator;
     let orch_sub = orch.subagent_model.trim();
@@ -282,30 +290,78 @@ fn resolve_effective_model_name(spec: &SubagentSpec, ctx: &SessionToolContext) -
     if crate::config::is_inherit_sentinel(orch_sub) {
         let orch_model = orch.model.trim();
         if !orch_model.is_empty() {
-            return if is_google_search_model(orch_model) {
-                EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID.to_string()
-            } else {
-                orch_model.to_string()
-            };
+            return canonical_model_id(orch_model);
         }
-        return ctx.config.model.clone();
+        return canonical_model_id(&ctx.config.model);
     }
     if !orch_sub.is_empty() {
-        if is_google_search_model(orch_sub) {
-            return EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID.to_string();
-        }
-        return orch_sub.to_string();
+        return canonical_model_id(orch_sub);
     }
     // No subagent override: follow the orchestrator model when it has one.
     let orch_model = orch.model.trim();
     if !orch_model.is_empty() {
-        return if is_google_search_model(orch_model) {
-            EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID.to_string()
-        } else {
-            orch_model.to_string()
-        };
+        return canonical_model_id(orch_model);
     }
-    ctx.config.model.clone()
+    canonical_model_id(&ctx.config.model)
+}
+
+/// Resolve the provider hint for one subagent.
+///
+/// Precedence mirrors [`resolve_effective_model_name`]: a per-spawn override,
+/// then the orchestrator's subagent provider, then the orchestrator's own
+/// provider when the worker did not name a model of its own (a named model is
+/// better served by the model -> provider match in
+/// `resolve_provider_credentials` than by an unrelated hint).
+///
+/// `inherit`/`follow` are sentinels, not provider ids: passing one through
+/// named no provider at all and silently fell back, which looked like the
+/// override had been applied when it had not.
+fn resolve_effective_provider_id(spec: &SubagentSpec, ctx: &SessionToolContext) -> Option<String> {
+    let orch = &ctx.config.orchestrator;
+    let named_model = spec
+        .model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    pick_provider_id(
+        spec.provider_id.as_deref(),
+        &orch.subagent_provider_id,
+        &orch.provider_id,
+        named_model,
+    )
+}
+
+/// The pure precedence behind [`resolve_effective_provider_id`], split out so
+/// the sentinel rules can be pinned without building a whole tool context.
+fn pick_provider_id(
+    spec_provider: Option<&str>,
+    subagent_provider: &str,
+    orchestrator_provider: &str,
+    named_model: bool,
+) -> Option<String> {
+    let usable = |raw: &str| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty() && !crate::config::is_inherit_sentinel(trimmed))
+            .then(|| trimmed.to_string())
+    };
+    if let Some(raw) = spec_provider {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if crate::config::is_inherit_sentinel(trimmed) {
+                return usable(orchestrator_provider);
+            }
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(p) = usable(subagent_provider) {
+        return Some(p);
+    }
+    if !named_model {
+        if let Some(p) = usable(orchestrator_provider) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn resolve_target_server<'a>(
@@ -460,15 +516,7 @@ async fn run_subagent_task(
     }
 
     let effective_model = resolve_effective_model_name(&spec, &ctx);
-    let effective_provider = spec
-        .provider_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let s = ctx.config.orchestrator.subagent_provider_id.trim();
-            (!s.is_empty()).then_some(s)
-        });
+    let effective_provider = resolve_effective_provider_id(&spec, &ctx);
     // Resolve the subagent reasoning effort. A per-call effort wins; otherwise the
     // orchestrator setting applies, where `inherit` copies the orchestrator level and
     // `step_down` runs one notch cheaper (high -> medium -> low -> ...).
@@ -494,7 +542,7 @@ async fn run_subagent_task(
 
     let mut child_config = ctx
         .config
-        .with_model_override(&effective_model, effective_provider, effective_effort);
+        .with_model_override(&effective_model, effective_provider.as_deref(), effective_effort);
     child_config.sandbox_root = sandbox.clone();
     child_config.max_iterations = 0;
     child_config.knowledge_only = ctx.config.knowledge_only;
@@ -948,6 +996,19 @@ fn extract_job_tag(val: &Value) -> Option<String> {
     extract_opt_str(val, "job_tag").or_else(|| extract_opt_str(val, "job_id"))
 }
 
+/// Everything a `(job)`/`(member specialist)` tag contributes to one spawn,
+/// resolved once. `model`/`provider_id`/`thinking_effort` are the specialist's
+/// stored choice: a specialist is a reusable model pick, not only a prompt.
+struct ResolvedTags {
+    prompt: String,
+    read_only: bool,
+    job_tag: Option<String>,
+    specialist: Option<String>,
+    model: Option<String>,
+    provider_id: Option<String>,
+    thinking_effort: Option<String>,
+}
+
 async fn resolve_subagent_tags(
     swarm: Option<&SwarmBoard>,
     role: &str,
@@ -955,14 +1016,17 @@ async fn resolve_subagent_tags(
     explicit_read_only: Option<bool>,
     raw_job_tag: Option<String>,
     raw_specialist: Option<String>,
-) -> (String, bool, Option<String>, Option<String>) {
+) -> ResolvedTags {
     let Some(sw) = swarm else {
-        return (
-            raw_prompt.to_string(),
-            explicit_read_only.unwrap_or(false),
-            raw_job_tag,
-            raw_specialist,
-        );
+        return ResolvedTags {
+            prompt: raw_prompt.to_string(),
+            read_only: explicit_read_only.unwrap_or(false),
+            job_tag: raw_job_tag,
+            specialist: raw_specialist,
+            model: None,
+            provider_id: None,
+            thinking_effort: None,
+        };
     };
 
     let resolved_job = if let Some(jt) = raw_job_tag {
@@ -995,7 +1059,12 @@ async fn resolve_subagent_tags(
         None
     };
 
-    let (effective_prompt, effective_read_only, resolved_specialist) =
+    let non_empty = |s: &str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+
+    let (effective_prompt, effective_read_only, resolved_specialist, model, provider_id, thinking_effort) =
         if let Some(sp) = raw_specialist {
             let spec_tag = if let Some(existing) = sw.get_specialist(&sp).await {
                 existing
@@ -1019,21 +1088,34 @@ async fn resolve_subagent_tags(
                     raw_prompt
                 )
             };
-            (prompt_with_specialty, ro, Some(spec_tag.id))
+            (
+                prompt_with_specialty,
+                ro,
+                Some(spec_tag.id.clone()),
+                non_empty(&spec_tag.model),
+                non_empty(&spec_tag.provider_id),
+                non_empty(&spec_tag.thinking_effort),
+            )
         } else {
             (
                 raw_prompt.to_string(),
                 explicit_read_only.unwrap_or(false),
                 None,
+                None,
+                None,
+                None,
             )
         };
 
-    (
-        effective_prompt,
-        effective_read_only,
-        resolved_job,
-        resolved_specialist,
-    )
+    ResolvedTags {
+        prompt: effective_prompt,
+        read_only: effective_read_only,
+        job_tag: resolved_job,
+        specialist: resolved_specialist,
+        model,
+        provider_id,
+        thinking_effort,
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1151,7 +1233,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     "tasks",
                     "Optional batch of subagents to execute concurrently in parallel.",
                 )
-                .with_error_hint("Provide a non-empty array of {role, prompt, read_only?, model?, job_tag?, specialist?, files?} objects (maximum 8)."),
+                .with_error_hint("Provide a non-empty array of {role, prompt, read_only?, model?, provider_id?, thinking_effort?, job_tag?, specialist?, files?} objects (maximum 8)."),
             ],
             expected_output: OutputContract::new(
                 "markdown",
@@ -1280,21 +1362,33 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     .and_then(|v| v.as_bool())
                     .or(top_read_only)
                     .or_else(|| matched_profile.map(|p| p.read_only));
+                let raw_job_tag = extract_job_tag(item).or_else(|| top_job_tag.clone());
+                let raw_specialist = explicit_sp;
+                let tags = resolve_subagent_tags(
+                    swarm.as_ref(),
+                    role,
+                    raw_prompt,
+                    explicit_ro,
+                    raw_job_tag,
+                    raw_specialist,
+                )
+                .await;
                 let model = extract_opt_str(item, "model")
                     .or_else(|| default_model.clone())
-                    .or_else(|| matched_profile.map(|p| p.model.trim().to_string()).filter(|s| !s.is_empty()));
+                    .or_else(|| matched_profile.map(|p| p.model.trim().to_string()).filter(|s| !s.is_empty()))
+                    .or_else(|| tags.model.clone());
                 let provider_id = extract_opt_str(item, "provider_id")
                     .or_else(|| default_provider.clone())
-                    .or_else(|| matched_profile.map(|p| p.provider_id.trim().to_string()).filter(|s| !s.is_empty()));
+                    .or_else(|| matched_profile.map(|p| p.provider_id.trim().to_string()).filter(|s| !s.is_empty()))
+                    .or_else(|| tags.provider_id.clone());
                 let thinking_effort = extract_opt_str(item, "thinking_effort")
                     .or_else(|| extract_opt_str(item, "reasoning_effort"))
                     .or_else(|| default_effort.clone())
-                    .or_else(|| matched_profile.map(|p| p.thinking_effort.trim().to_string()).filter(|s| !s.is_empty()));
+                    .or_else(|| matched_profile.map(|p| p.thinking_effort.trim().to_string()).filter(|s| !s.is_empty()))
+                    .or_else(|| tags.thinking_effort.clone());
                 let server_id = extract_opt_str(item, "server_id")
                     .or_else(|| default_server.clone())
                     .or_else(|| matched_profile.map(|p| p.server_id.trim().to_string()).filter(|s| !s.is_empty()));
-                let raw_job_tag = extract_job_tag(item).or_else(|| top_job_tag.clone());
-                let raw_specialist = explicit_sp;
                 let item_files = {
                     let specific = extract_string_array(item, "files");
                     if specific.is_empty() { top_files.clone() } else { specific }
@@ -1304,18 +1398,9 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(top_include_board);
 
-                let (base_prompt, read_only, job_tag, specialist) = resolve_subagent_tags(
-                    swarm.as_ref(),
-                    role,
-                    raw_prompt,
-                    explicit_ro,
-                    raw_job_tag,
-                    raw_specialist,
-                )
-                .await;
                 let prompt = enrich_subagent_prompt(
                     swarm.as_ref(),
-                    base_prompt,
+                    tags.prompt,
                     &item_files,
                     item_include_board,
                 )
@@ -1325,13 +1410,13 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     role: role.to_string(),
                     prompt,
                     task_digest: compact_digest(raw_prompt, MAX_SWARM_DIGEST_CHARS),
-                    read_only,
+                    read_only: tags.read_only,
                     model,
                     provider_id,
                     thinking_effort,
                     server_id,
-                    job_tag,
-                    specialist,
+                    job_tag: tags.job_tag,
+                    specialist: tags.specialist,
                 });
             }
         } else {
@@ -1350,7 +1435,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
 
             let matched_profile = resolve_subagent_profile(ctx, role, top_specialist.as_deref());
             let effective_ro = top_read_only.or_else(|| matched_profile.map(|p| p.read_only));
-            let (base_prompt, read_only, job_tag, specialist) = resolve_subagent_tags(
+            let tags = resolve_subagent_tags(
                 swarm.as_ref(),
                 role,
                 raw_prompt,
@@ -1361,7 +1446,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
             .await;
             let prompt = enrich_subagent_prompt(
                 swarm.as_ref(),
-                base_prompt,
+                tags.prompt,
                 &top_files,
                 top_include_board,
             )
@@ -1371,13 +1456,19 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 role: role.to_string(),
                 prompt,
                 task_digest: compact_digest(raw_prompt, MAX_SWARM_DIGEST_CHARS),
-                read_only,
-                model: default_model.or_else(|| matched_profile.map(|p| p.model.trim().to_string()).filter(|s| !s.is_empty())),
-                provider_id: default_provider.or_else(|| matched_profile.map(|p| p.provider_id.trim().to_string()).filter(|s| !s.is_empty())),
-                thinking_effort: default_effort.or_else(|| matched_profile.map(|p| p.thinking_effort.trim().to_string()).filter(|s| !s.is_empty())),
+                read_only: tags.read_only,
+                model: default_model
+                    .or_else(|| matched_profile.map(|p| p.model.trim().to_string()).filter(|s| !s.is_empty()))
+                    .or_else(|| tags.model.clone()),
+                provider_id: default_provider
+                    .or_else(|| matched_profile.map(|p| p.provider_id.trim().to_string()).filter(|s| !s.is_empty()))
+                    .or_else(|| tags.provider_id.clone()),
+                thinking_effort: default_effort
+                    .or_else(|| matched_profile.map(|p| p.thinking_effort.trim().to_string()).filter(|s| !s.is_empty()))
+                    .or_else(|| tags.thinking_effort.clone()),
                 server_id: default_server.or_else(|| matched_profile.map(|p| p.server_id.trim().to_string()).filter(|s| !s.is_empty())),
-                job_tag,
-                specialist,
+                job_tag: tags.job_tag,
+                specialist: tags.specialist,
             });
         }
 
@@ -1514,6 +1605,38 @@ fn format_tag_suffix(job_tag: Option<&str>, specialist: Option<&str>) -> String 
     }
 }
 
+/// The model choice stored on a specialist tag, as one compact display suffix.
+fn format_specialist_choice(sp: &crate::engine::swarm::SpecialistTag) -> String {
+    let mut parts = Vec::new();
+    if !sp.model.trim().is_empty() {
+        parts.push(format!("model: {}", sp.model.trim()));
+    }
+    if !sp.provider_id.trim().is_empty() {
+        parts.push(format!("provider: {}", sp.provider_id.trim()));
+    }
+    if !sp.thinking_effort.trim().is_empty() {
+        parts.push(format!("effort: {}", sp.thinking_effort.trim()));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(", "))
+    }
+}
+
+/// Read and validate the model-choice fields from a `swarm_board` call that
+/// writes a specialist tag.
+fn specialist_model_choice_from_args(args: &Value) -> Result<(String, String, String), String> {
+    let model = extract_opt_str(args, "model").unwrap_or_default();
+    let provider_id = extract_opt_str(args, "provider_id").unwrap_or_default();
+    let thinking_effort = extract_opt_str(args, "thinking_effort")
+        .or_else(|| extract_opt_str(args, "reasoning_effort"))
+        .unwrap_or_default();
+    crate::config::validate_subagent_model_choice(&model, &provider_id, &thinking_effort)
+        .map_err(|e| format!("Invalid specialist model choice: {}", e))?;
+    Ok((model, provider_id, thinking_effort))
+}
+
 #[async_trait]
 impl ToolPlugin for SwarmBoardPlugin {
     fn advertised_schema(&self) -> Option<Value> {
@@ -1533,7 +1656,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 "job_tag": { "type": "string", "description": "Job tag ID for job actions." },
                 "title": { "type": "string", "description": "Title for 'set_title', 'create_job', or 'create_specialist'." }
             },
-            "description": "Additional fields (mentions_only, job_id, description, status, specialist, specialty, read_only) are inspectable via manage_tools{\"action\":\"inspect\",\"name\":\"swarm_board\"}."
+            "description": "Additional fields (mentions_only, job_id, description, status, specialist, specialty, read_only, model, provider_id, thinking_effort) are inspectable via manage_tools{\"action\":\"inspect\",\"name\":\"swarm_board\"}."
         }))
     }
     fn name(&self) -> &'static str {
@@ -1651,6 +1774,21 @@ impl ToolPlugin for SwarmBoardPlugin {
                     "Default read-only mode for 'create_specialist' (default false).",
                 )
                 .with_error_hint("Pass a boolean true or false for read_only."),
+                ToolFieldSpec::optional_string(
+                    "model",
+                    "Model this 'create_specialist' tag carries into every spawn that names it.",
+                )
+                .with_error_hint("Provide a configured model id, or omit to inherit."),
+                ToolFieldSpec::optional_string(
+                    "provider_id",
+                    "Provider for the specialist's model (must be one the operator configured).",
+                )
+                .with_error_hint("Provide a configured provider ID string."),
+                ToolFieldSpec::optional_string(
+                    "thinking_effort",
+                    "Reasoning effort for the specialist: a level, 'inherit', or 'step_down'.",
+                )
+                .with_error_hint("Provide a valid thinking effort string."),
             ],
             expected_output: OutputContract::new(
                 "text",
@@ -1921,13 +2059,25 @@ impl ToolPlugin for SwarmBoardPlugin {
                     .get("read_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let (model, provider_id, thinking_effort) = specialist_model_choice_from_args(&args)?;
 
                 let sp = swarm
-                    .create_or_update_specialist(id, name, specialty, read_only)
+                    .create_or_update_specialist_with_choice(
+                        id,
+                        name,
+                        specialty,
+                        read_only,
+                        model,
+                        provider_id,
+                        thinking_effort,
+                    )
                     .await;
                 Ok(format!(
-                    "Specialist tag '{}' ready (name: '{}', default_read_only: {})",
-                    sp.id, sp.name, sp.default_read_only
+                    "Specialist tag '{}' ready (name: '{}', default_read_only: {}){}",
+                    sp.id,
+                    sp.name,
+                    sp.default_read_only,
+                    format_specialist_choice(&sp)
                 ))
             }
             "list_specialists" => {
@@ -1943,8 +2093,12 @@ impl ToolPlugin for SwarmBoardPlugin {
                         compact_digest(&s.specialty, 140)
                     };
                     out.push_str(&format!(
-                        "- {} (name: '{}', read_only: {}): {}\n",
-                        s.id, s.name, s.default_read_only, focus
+                        "- {} (name: '{}', read_only: {}{}): {}\n",
+                        s.id,
+                        s.name,
+                        s.default_read_only,
+                        format_specialist_choice(&s),
+                        focus
                     ));
                 }
                 Ok(out.trim_end().to_string())
@@ -1969,12 +2123,17 @@ impl ToolPlugin for SwarmBoardPlugin {
                     if let Some(existing) = swarm.get_specialist(&sp_ref).await {
                         Some(existing.id)
                     } else {
+                        let (model, provider_id, thinking_effort) =
+                            specialist_model_choice_from_args(&args)?;
                         let created = swarm
-                            .create_or_update_specialist(
+                            .create_or_update_specialist_with_choice(
                                 sanitize_slug(&sp_ref, "specialist"),
                                 sp_ref.clone(),
                                 extract_opt_str(&args, "specialty").unwrap_or_default(),
                                 args.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                                model,
+                                provider_id,
+                                thinking_effort,
                             )
                             .await;
                         Some(created.id)
@@ -2326,5 +2485,56 @@ impl CreateArtifactPlugin {
             "bytes": content.len()
         });
         Ok(format!("Artifact created:\n{}", serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Google-search alias must resolve to the ONE id the client branch
+    /// checks, or a spawn is recorded under a name that no longer selects the
+    /// Google client.
+    #[test]
+    fn the_google_search_alias_resolves_to_one_canonical_id() {
+        for alias in [
+            "Google-Search-Model",
+            "google-search-model",
+            " experimental/google-search-model ",
+        ] {
+            assert_eq!(canonical_model_id(alias), EXPERIMENTAL_GOOGLE_SEARCH_MODEL_ID);
+        }
+        assert_eq!(canonical_model_id("  deepseek-chat "), "deepseek-chat");
+    }
+
+    /// An explicit provider wins; an inherit sentinel means the orchestrator's
+    /// provider; the subagent provider is the default; and an orchestrator
+    /// provider only steps in when the worker did not name its own model.
+    #[test]
+    fn provider_precedence_honours_sentinels_and_named_models() {
+        assert_eq!(
+            pick_provider_id(Some("team"), "sub", "orch", false),
+            Some("team".to_string())
+        );
+        assert_eq!(
+            pick_provider_id(Some("inherit"), "sub", "orch", true),
+            Some("orch".to_string()),
+            "inherit skips the subagent provider, like the model sentinel does"
+        );
+        assert_eq!(
+            pick_provider_id(None, "sub", "orch", false),
+            Some("sub".to_string())
+        );
+        assert_eq!(
+            pick_provider_id(None, "", "orch", false),
+            Some("orch".to_string())
+        );
+        assert_eq!(
+            pick_provider_id(None, "", "orch", true),
+            None,
+            "a named model is matched to its provider by the model, not forced onto the orchestrator's"
+        );
+        // The sentinel is never a provider id, even when nothing else is set.
+        assert_eq!(pick_provider_id(Some("follow"), "", "", false), None);
     }
 }

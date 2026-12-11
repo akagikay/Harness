@@ -51,6 +51,16 @@ pub struct SpecialistTag {
     pub specialty: String,
     #[serde(default)]
     pub default_read_only: bool,
+    /// The model choice this specialist carries into every spawn that names
+    /// it. Empty means "inherit", exactly like the same field on a subagent
+    /// profile - the two are the same idea, one stored in config and one on
+    /// the session board.
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub thinking_effort: String,
     pub created_at: String,
 }
 
@@ -683,6 +693,36 @@ impl SwarmBoard {
         specialty: String,
         default_read_only: bool,
     ) -> SpecialistTag {
+        self.create_or_update_specialist_with_choice(
+            id,
+            name,
+            specialty,
+            default_read_only,
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+        .await
+    }
+
+    /// Create or update a `(member specialist)` tag, including the model
+    /// choice it carries into spawns.
+    ///
+    /// Empty `model`/`provider_id`/`thinking_effort` keep what the tag already
+    /// has, matching how `name` and `specialty` update; `default_read_only`
+    /// is always overwritten because it is a mode, not a default. A tag is
+    /// matched by id or display name, case-insensitively, so writing the same
+    /// specialist from two spawns updates one row instead of growing a pile.
+    pub async fn create_or_update_specialist_with_choice(
+        &self,
+        id: String,
+        name: String,
+        specialty: String,
+        default_read_only: bool,
+        model: String,
+        provider_id: String,
+        thinking_effort: String,
+    ) -> SpecialistTag {
         let clean_id = {
             let trimmed = id.trim();
             if trimmed.is_empty() {
@@ -693,6 +733,9 @@ impl SwarmBoard {
         };
         let clean_name = name.trim().to_string();
         let clean_specialty = specialty.trim().to_string();
+        let clean_model = model.trim().to_string();
+        let clean_provider = provider_id.trim().to_string();
+        let clean_effort = thinking_effort.trim().to_ascii_lowercase();
 
         let mut lock = self.inner.specialists.write().await;
         if let Some(existing) = lock
@@ -704,6 +747,15 @@ impl SwarmBoard {
             }
             if !clean_specialty.is_empty() {
                 existing.specialty = clean_specialty;
+            }
+            if !clean_model.is_empty() {
+                existing.model = clean_model;
+            }
+            if !clean_provider.is_empty() {
+                existing.provider_id = clean_provider;
+            }
+            if !clean_effort.is_empty() {
+                existing.thinking_effort = clean_effort;
             }
             existing.default_read_only = default_read_only;
             return existing.clone();
@@ -718,6 +770,9 @@ impl SwarmBoard {
             },
             specialty: clean_specialty,
             default_read_only,
+            model: clean_model,
+            provider_id: clean_provider,
+            thinking_effort: clean_effort,
             created_at: chrono::Local::now().to_rfc3339(),
         };
         lock.push(spec.clone());
@@ -914,5 +969,59 @@ mod tests {
         // Cursor advances so previously drained messages are not delivered twice.
         let (empty_msgs, _) = board.read_inbox_for("sub_worker_2", false, seq2).await;
         assert!(empty_msgs.is_empty());
+    }
+
+    /// A specialist is a reusable model choice, not only instructions: the
+    /// choice is stored on the tag, an update with empty fields keeps it (so a
+    /// later prompt-only write cannot silently wipe it), and a new value wins.
+    #[tokio::test]
+    async fn specialist_tags_carry_a_model_choice() {
+        let board = SwarmBoard::new();
+        let created = board
+            .create_or_update_specialist_with_choice(
+                "cheap".into(),
+                "Cheap".into(),
+                "Fast probes".into(),
+                true,
+                "small-model".into(),
+                "prov-a".into(),
+                "Low".into(),
+            )
+            .await;
+        assert_eq!(created.model, "small-model");
+        assert_eq!(created.provider_id, "prov-a");
+        assert_eq!(created.thinking_effort, "low", "effort is normalized");
+
+        // The old prompt-only entry point must not erase the choice.
+        let kept = board
+            .create_or_update_specialist(
+                "cheap".into(),
+                "Cheap".into(),
+                "Fast probes, revised".into(),
+                true,
+            )
+            .await;
+        assert_eq!(kept.model, "small-model");
+        assert_eq!(kept.provider_id, "prov-a");
+        assert_eq!(kept.thinking_effort, "low");
+        assert_eq!(kept.specialty, "Fast probes, revised");
+
+        // A new choice replaces the old one, and the id is still one row.
+        let replaced = board
+            .create_or_update_specialist_with_choice(
+                "cheap".into(),
+                "Cheap".into(),
+                String::new(),
+                false,
+                "strong-model".into(),
+                String::new(),
+                "high".into(),
+            )
+            .await;
+        assert_eq!(replaced.model, "strong-model");
+        assert_eq!(replaced.provider_id, "prov-a", "empty keeps the stored provider");
+        assert_eq!(replaced.thinking_effort, "high");
+        assert!(!replaced.default_read_only);
+        assert_eq!(board.list_specialists().await.len(), 1);
     }
 }
