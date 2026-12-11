@@ -31,6 +31,14 @@ const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_CHARS: usize = 3000;
 const MAX_CONSOLE_ERRORS: usize = 50;
 
+/// How long a parked browser session may sit idle before the next access, or
+/// the background sweep, closes it. The ONE constant every expiry uses.
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How often the background sweep looks for expired parked sessions.
+const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// At most this many sessions stay parked; a new one evicts the oldest idle.
+const MAX_PARKED_SESSIONS: usize = 4;
+
 /// Hidden harness-internal directories that must never be exposed by the
 /// ephemeral workspace server, plus any path whose first segment starts with a
 /// leading dot (dotfile/dot-directory such as `.git`, `.harness`,
@@ -155,17 +163,21 @@ impl BrowserUiPlugin {
     fn advertised_schema_json() -> serde_json::Value {
         serde_json::json!({
             "type": "object",
-            "required": ["action", "url"],
+            "required": ["action"],
             "properties": {
                 "action": {
                     "type": "string",
                     "description": "The browser/UI testing or debugging action to perform.",
                     "enum": ["navigate", "screenshot", "eval", "inspect_dom", "interact",
-                             "snapshot", "debug_audit", "storage", "http_check"]
+                             "snapshot", "debug_audit", "storage", "http_check", "close_session"]
                 },
                 "url": {
                     "type": "string",
-                    "description": "Target URL or workspace-relative file path (e.g. http://127.0.0.1:3000, https://example.com, 'index.html', './dist/index.html', or a workspace file:/// URL)."
+                    "description": "Target URL or workspace-relative file path (e.g. http://127.0.0.1:3000, https://example.com, 'index.html', './dist/index.html', or a workspace file:/// URL). Required for every action except close_session."
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional id that parks this browser between calls: the next call with the same id reuses its cookies, storage and live page. Expires after 10 idle minutes; 'close_session' frees it early. Results report session_id and expires_at."
                 },
                 "expression": {
                     "type": "string",
@@ -275,7 +287,7 @@ impl ToolPlugin for BrowserUiPlugin {
                 ToolFieldSpec::required_string(
                     "action",
                     "The browser/UI testing or debugging action to perform.",
-                    "Choose one of: navigate, screenshot, eval, inspect_dom, interact, snapshot, debug_audit, storage, http_check.",
+                    "Choose one of: navigate, screenshot, eval, inspect_dom, interact, snapshot, debug_audit, storage, http_check, close_session.",
                 )
                 .with_enum([
                     "navigate",
@@ -287,14 +299,20 @@ impl ToolPlugin for BrowserUiPlugin {
                     "debug_audit",
                     "storage",
                     "http_check",
+                    "close_session",
                 ])
                 .non_empty(),
-                ToolFieldSpec::required_string(
+                ToolFieldSpec::optional_string(
                     "url",
-                    "Target URL or workspace-relative file path (e.g. http://127.0.0.1:3000, https://example.com, 'index.html', './dist/index.html', or a workspace file:/// URL). For CDP actions, workspace-relative paths and workspace file:/// URLs are automatically served over an ephemeral loopback http://127.0.0.1 server.",
-                    "Provide a non-empty URL starting with http://, https://, about:, data:, a workspace file:/// URL, or a workspace-relative path like 'index.html' (http_check requires http:// or https://).",
+                    "Target URL or workspace-relative file path (e.g. http://127.0.0.1:3000, https://example.com, 'index.html', './dist/index.html', or a workspace file:/// URL). Required for every action except close_session. For CDP actions, workspace-relative paths and workspace file:/// URLs are automatically served over an ephemeral loopback http://127.0.0.1 server.",
                 )
-                .non_empty(),
+                .non_empty()
+                .with_error_hint("Provide a non-empty URL starting with http://, https://, about:, data:, a workspace file:/// URL, or a workspace-relative path like 'index.html' (http_check requires http:// or https://)."),
+                ToolFieldSpec::optional_string(
+                    "session_id",
+                    "Optional id that parks the browser between calls: a CDP action naming a live id reuses its page, cookies, storage, console buffers and workspace server instead of launching Chromium again. Parked sessions expire after 10 idle minutes, at most 4 are kept (oldest idle evicted first), and action 'close_session' frees one early. Every result that used a session reports session_id and expires_at (RFC3339). Omit it to launch and close a browser for this call only.",
+                )
+                .with_error_hint("Use a short stable id (letters, digits, '-', '_'), or omit it for a one-shot call."),
                 ToolFieldSpec::optional_string(
                     "preset",
                     "Optional viewport preset: 'desktop' (1440x900), 'laptop' (1280x800), 'tablet' (768x1024), or 'mobile' (390x844). Explicit width/height override preset dimensions.",
@@ -548,10 +566,21 @@ impl ToolPlugin for BrowserUiPlugin {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'action'".to_string())?;
 
+        // close_session is the only action without a target: it frees a parked
+        // browser by id, so it must be reachable before 'url' is demanded.
+        if action == "close_session" {
+            return close_parked_session(&args).await;
+        }
+
         let url = args
             .get("url")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing required parameter 'url'".to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "Missing required parameter 'url' for action '{}' (only 'close_session' omits it)",
+                    action
+                )
+            })?
             .trim();
 
         validate_url(url, action == "http_check")?;
@@ -569,7 +598,7 @@ impl ToolPlugin for BrowserUiPlugin {
                 execute_browser_action(action, url, &args, sandbox, timeout_secs).await
             }
             other => Err(format!(
-                "Unknown browser_ui action '{}'. Expected one of: navigate, screenshot, eval, inspect_dom, interact, snapshot, debug_audit, storage, http_check",
+                "Unknown browser_ui action '{}'. Expected one of: navigate, screenshot, eval, inspect_dom, interact, snapshot, debug_audit, storage, http_check, close_session",
                 other
             )),
         }
@@ -1265,21 +1294,39 @@ async fn serve_ephemeral_http_connection(
     }
 }
 
-/// Resolves `url` for CDP browser actions:
-/// - `http://`, `https://`, `about:`, `data:` pass through unchanged with no local server.
-/// - Workspace `file://` URLs and workspace-relative paths are canonicalized strictly inside `sandbox`
-///   and served via an ephemeral read-only loopback HTTP server (`http://127.0.0.1:<port>/<rel_path>`).
-async fn resolve_target_url(
+/// A workspace-local browser target, fully validated: the percent-encoded path
+/// relative to the workspace root, the URL suffix (query/fragment), and the
+/// canonical root that may serve it.
+struct WorkspaceTarget {
+    rel_url_path: String,
+    suffix: String,
+    canon_sandbox: PathBuf,
+}
+
+impl WorkspaceTarget {
+    /// The loopback URL this target is served at on `port`.
+    fn url_on(&self, port: u16) -> String {
+        format!(
+            "http://127.0.0.1:{}/{}{}",
+            port, self.rel_url_path, self.suffix
+        )
+    }
+}
+
+/// Validates `url` as a workspace-local target:
+/// - `http://`, `https://`, `about:`, `data:` pass through: `Ok(None)`.
+/// - Workspace `file://` URLs and workspace-relative paths are canonicalized strictly inside `sandbox`.
+async fn resolve_workspace_target(
     url: &str,
     sandbox: &Path,
-) -> Result<(String, Option<EphemeralWorkspaceServer>), String> {
+) -> Result<Option<WorkspaceTarget>, String> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("about:")
         || lower.starts_with("data:")
     {
-        return Ok((url.to_string(), None));
+        return Ok(None);
     }
 
     let canon_sandbox = tokio::fs::canonicalize(sandbox)
@@ -1357,8 +1404,30 @@ async fn resolve_target_url(
             encoded_segments.push(percent_encode_path_segment(&s));
         }
     }
-    let rel_url_path = encoded_segments.join("/");
 
+    Ok(Some(WorkspaceTarget {
+        rel_url_path: encoded_segments.join("/"),
+        suffix: suffix.to_string(),
+        canon_sandbox,
+    }))
+}
+
+/// Resolves `url` for CDP browser actions:
+/// - `http://`, `https://`, `about:`, `data:` pass through unchanged with no local server.
+/// - Workspace `file://` URLs and workspace-relative paths are canonicalized strictly inside `sandbox`
+///   and served via an ephemeral read-only loopback HTTP server (`http://127.0.0.1:<port>/<rel_path>`).
+async fn resolve_target_url(
+    url: &str,
+    sandbox: &Path,
+) -> Result<(String, Option<EphemeralWorkspaceServer>), String> {
+    let Some(target) = resolve_workspace_target(url, sandbox).await? else {
+        return Ok((url.to_string(), None));
+    };
+    let WorkspaceTarget {
+        rel_url_path,
+        suffix,
+        canon_sandbox,
+    } = target;
     let server = EphemeralWorkspaceServer::start(canon_sandbox).await?;
     let mapped_url = format!(
         "http://127.0.0.1:{}/{}{}",
@@ -1838,6 +1907,293 @@ fn assertion_note(extra: &serde_json::Map<String, Value>) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Parked browser sessions
+// ---------------------------------------------------------------------------
+
+/// A browser kept alive between calls, plus everything that must live with it.
+struct ParkedBrowser {
+    browser: CdpBrowserSession,
+    /// The loopback server an earlier call started for workspace files. It is
+    /// kept for the session's lifetime so the next call lands on the SAME
+    /// origin (port included): a fresh port would silently reset localStorage
+    /// even though the browser itself survived.
+    workspace_server: Option<EphemeralWorkspaceServer>,
+    /// The URL the page was last navigated to, so a follow-up on the same URL
+    /// keeps the live DOM (scroll position, form state) instead of reloading.
+    last_url: String,
+}
+
+impl ParkedBrowser {
+    /// Stops the workspace server and closes the browser process tree.
+    async fn close(self) {
+        drop(self.workspace_server);
+        self.browser.close().await;
+    }
+}
+
+/// One parked item with the bookkeeping that expires and evicts it.
+struct Parked<T> {
+    item: T,
+    last_used: Instant,
+    sandbox_root: PathBuf,
+}
+
+impl<T> Parked<T> {
+    fn new(item: T, last_used: Instant, sandbox_root: PathBuf) -> Self {
+        Self {
+            item,
+            last_used,
+            sandbox_root,
+        }
+    }
+}
+
+/// The parked-session map: idle sessions live in `parked`, checked-out ones are
+/// recorded in `busy`, and anything removed (expired, evicted, closed, or from
+/// another workspace) waits in `retired` for the caller to close outside the
+/// lock.
+///
+/// Generic over the parked item so the expiry, eviction and reuse policy is
+/// testable without launching Chromium.
+struct SessionRegistry<T> {
+    parked: std::collections::HashMap<String, Parked<T>>,
+    busy: std::collections::HashSet<String>,
+    retired: Vec<Parked<T>>,
+}
+
+impl<T> SessionRegistry<T> {
+    fn new() -> Self {
+        Self {
+            parked: std::collections::HashMap::new(),
+            busy: std::collections::HashSet::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    fn is_busy(&self, id: &str) -> bool {
+        self.busy.contains(id)
+    }
+
+    /// Moves every session idle past `SESSION_IDLE_TIMEOUT` into `retired`.
+    fn sweep_expired(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .parked
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.last_used) >= SESSION_IDLE_TIMEOUT)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(p) = self.parked.remove(&id) {
+                self.retired.push(p);
+            }
+        }
+    }
+
+    /// Checks `id` out for `sandbox_root`. An expired entry, or one parked for
+    /// another workspace root, is retired rather than handed out: a session
+    /// must never leak state across sandbox boundaries.
+    fn take(&mut self, id: &str, sandbox_root: &Path, now: Instant) -> Option<Parked<T>> {
+        self.sweep_expired(now);
+        let entry = self.parked.remove(id)?;
+        if entry.sandbox_root != sandbox_root {
+            self.retired.push(entry);
+            return None;
+        }
+        self.busy.insert(id.to_string());
+        Some(entry)
+    }
+
+    /// Parks a checked-out session; at the cap the oldest idle one is retired.
+    fn put(&mut self, id: String, mut entry: Parked<T>, now: Instant) {
+        self.busy.remove(&id);
+        entry.last_used = now;
+        self.sweep_expired(now);
+        while self.parked.len() >= MAX_PARKED_SESSIONS {
+            let Some(oldest) = self
+                .parked
+                .iter()
+                .min_by_key(|(_, p)| p.last_used)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(p) = self.parked.remove(&oldest) {
+                self.retired.push(p);
+            }
+        }
+        if let Some(previous) = self.parked.insert(id, entry) {
+            self.retired.push(previous);
+        }
+    }
+
+    /// Removes a parked session for an explicit close. `false` when it is not
+    /// parked (unknown id, or checked out by another call).
+    fn close(&mut self, id: &str) -> bool {
+        match self.parked.remove(id) {
+            Some(p) => {
+                self.retired.push(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn drain_retired(&mut self) -> Vec<Parked<T>> {
+        std::mem::take(&mut self.retired)
+    }
+}
+
+type ParkedRegistry = SessionRegistry<ParkedBrowser>;
+
+static PARKED_SESSIONS: std::sync::OnceLock<std::sync::Mutex<ParkedRegistry>> =
+    std::sync::OnceLock::new();
+
+fn parked_registry() -> &'static std::sync::Mutex<ParkedRegistry> {
+    PARKED_SESSIONS.get_or_init(|| std::sync::Mutex::new(SessionRegistry::new()))
+}
+
+/// Locks the registry, recovering from a poisoned mutex: a panic elsewhere must
+/// not turn every later browser call into "registry poisoned".
+fn lock_parked_registry() -> std::sync::MutexGuard<'static, ParkedRegistry> {
+    match parked_registry().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// The id a call asked to park under, if any. An empty id is refused rather
+/// than silently treated as "no session".
+fn requested_session_id(args: &Value) -> Result<Option<String>, String> {
+    match args.get("session_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let id = raw.trim();
+            if id.is_empty() {
+                return Err("Parameter 'session_id' must not be empty".to_string());
+            }
+            if id.len() > 128 {
+                return Err("Parameter 'session_id' must be 128 characters or fewer".to_string());
+            }
+            Ok(Some(id.to_string()))
+        }
+        Some(_) => Err("Parameter 'session_id' must be a string".to_string()),
+    }
+}
+
+/// Whether a finished call should leave its browser parked. Only a CDP action
+/// that named a session id does, and the explicit close never re-parks.
+fn should_park(action: &str, session_id: Option<&str>) -> bool {
+    session_id.is_some() && action != "close_session"
+}
+
+/// Parks or retires the browser a finished call used. Returns the entries whose
+/// browsers must be closed: the item itself when nothing was parked, plus any
+/// session evicted to make room.
+fn settle_session<T>(
+    registry: &mut SessionRegistry<T>,
+    session_id: Option<&str>,
+    action: &str,
+    item: T,
+    sandbox_root: &Path,
+    now: Instant,
+) -> Vec<Parked<T>> {
+    if should_park(action, session_id) {
+        let id = session_id.unwrap_or_default().to_string();
+        registry.put(id, Parked::new(item, now, sandbox_root.to_path_buf()), now);
+    } else {
+        registry
+            .retired
+            .push(Parked::new(item, now, sandbox_root.to_path_buf()));
+    }
+    registry.drain_retired()
+}
+
+/// Closes everything the registry retired (expired, evicted, or foreign-root).
+async fn close_retired(entries: Vec<Parked<ParkedBrowser>>) {
+    for entry in entries {
+        entry.item.close().await;
+    }
+}
+
+/// Checks out a parked session for `id`. Retired entries are closed on the way.
+async fn take_parked_session(
+    id: &str,
+    sandbox_root: &Path,
+) -> Result<Option<Parked<ParkedBrowser>>, String> {
+    let (taken, retired) = {
+        let mut registry = lock_parked_registry();
+        if registry.is_busy(id) {
+            return Err(format!(
+                "browser_ui session_id '{}' is already in use by another call",
+                id
+            ));
+        }
+        let taken = registry.take(id, sandbox_root, Instant::now());
+        (taken, registry.drain_retired())
+    };
+    close_retired(retired).await;
+    Ok(taken)
+}
+
+/// What a parked session will report about itself: the id it is parked under and
+/// the RFC3339 wall-clock time it expires.
+fn session_fields(id: &str) -> (String, String) {
+    let expires_at = chrono::DateTime::<Utc>::from(
+        std::time::SystemTime::now() + SESSION_IDLE_TIMEOUT,
+    )
+    .to_rfc3339();
+    (id.to_string(), expires_at)
+}
+
+/// Starts the background sweep once per process. A parked session that nobody
+/// touches again still has to release its browser and workspace server.
+fn ensure_session_sweeper() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        tokio::spawn(async {
+            loop {
+                sleep(SESSION_SWEEP_INTERVAL).await;
+                let retired = {
+                    let mut registry = lock_parked_registry();
+                    registry.sweep_expired(Instant::now());
+                    registry.drain_retired()
+                };
+                close_retired(retired).await;
+            }
+        });
+    });
+}
+
+/// The explicit `close_session` action: frees a parked browser by id.
+async fn close_parked_session(args: &Value) -> Result<String, String> {
+    let Some(id) = requested_session_id(args)? else {
+        return Err("Action 'close_session' requires 'session_id'".to_string());
+    };
+    let (closed, busy, retired) = {
+        let mut registry = lock_parked_registry();
+        let busy = registry.is_busy(&id);
+        let closed = registry.close(&id);
+        (closed, busy, registry.drain_retired())
+    };
+    close_retired(retired).await;
+    if busy {
+        return Err(format!(
+            "browser_ui session_id '{}' is in use by another call; close it after that call finishes",
+            id
+        ));
+    }
+    let mut summary = json!({
+        "action": "close_session",
+        "session_id": id,
+        "closed": closed,
+    });
+    if !closed {
+        summary["note"] = json!("no parked session with that id");
+    }
+    Ok(format_tool_output("close_session", &summary))
+}
+
 async fn execute_browser_action(
     action: &str,
     url: &str,
@@ -1868,16 +2224,89 @@ async fn execute_browser_action(
             .unwrap_or(false);
     let custom_shot_name = args.get("screenshot_name").and_then(|v| v.as_str());
 
-    // Resolve workspace file:// URLs or relative paths into an ephemeral loopback HTTP server
-    // scoped strictly to canonicalized `sandbox`; dropped automatically when this call returns.
-    let (effective_url, _ephemeral_server) = resolve_target_url(url, sandbox).await?;
+    let session_id = requested_session_id(args)?;
+    let parking = should_park(action, session_id.as_deref());
+    if parking {
+        ensure_session_sweeper();
+    }
+    let sandbox_root = tokio::fs::canonicalize(sandbox)
+        .await
+        .unwrap_or_else(|_| sandbox.to_path_buf());
 
-    // Pre-validate screenshot path before launching any browser process!
+    // Validate the target and the screenshot path BEFORE touching the session
+    // registry: a bad URL must not check a browser out.
+    let workspace_target = if parking {
+        resolve_workspace_target(url, sandbox).await?
+    } else {
+        None
+    };
     let screenshot_target = if want_screenshot {
         Some(resolve_screenshot_path(sandbox, custom_shot_name).await?)
     } else {
         None
     };
+
+    // Check out a parked session (if one is idle under this id) before starting
+    // a workspace server: its server is what keeps the origin, and therefore
+    // localStorage, stable across calls.
+    let mut parked = if parking {
+        take_parked_session(session_id.as_deref().unwrap_or_default(), &sandbox_root).await?
+    } else {
+        None
+    };
+
+    // Resolve workspace file:// URLs or relative paths into an ephemeral loopback HTTP server
+    // scoped strictly to canonicalized `sandbox`; a parked session reuses the one it already has.
+    let mut fresh_server = None;
+    let effective_url = match workspace_target {
+        Some(target) => {
+            let port = match parked
+                .as_ref()
+                .and_then(|p| p.item.workspace_server.as_ref())
+            {
+                Some(server) => server.port(),
+                None => match EphemeralWorkspaceServer::start(target.canon_sandbox.clone()).await {
+                    Ok(server) => {
+                        let port = server.port();
+                        fresh_server = Some(server);
+                        port
+                    }
+                    Err(e) => {
+                        // Hand the checked-out session back instead of leaking
+                        // it as "busy" forever.
+                        if let Some(p) = parked.take() {
+                            let retired = {
+                                let mut registry = lock_parked_registry();
+                                settle_session(
+                                    &mut registry,
+                                    session_id.as_deref(),
+                                    action,
+                                    p.item,
+                                    &sandbox_root,
+                                    Instant::now(),
+                                )
+                            };
+                            close_retired(retired).await;
+                        }
+                        return Err(e);
+                    }
+                },
+            };
+            target.url_on(port)
+        }
+        None => {
+            let (resolved, server) = resolve_target_url(url, sandbox).await?;
+            fresh_server = server;
+            resolved
+        }
+    };
+
+    // A follow-up on the same URL keeps the live page; 'navigate' always reloads.
+    let already_at_url = action != "navigate"
+        && parked
+            .as_ref()
+            .map(|p| p.item.last_url == effective_url)
+            .unwrap_or(false);
 
     let has_steps = args
         .get("steps")
@@ -1885,15 +2314,35 @@ async fn execute_browser_action(
         .and_then(|v| v.as_array())
         .is_some();
 
-    let browser_path = match discover_browser() {
-        Some(p) => p,
-        None => {
-            return execute_no_browser_fallback(action, &effective_url, args, timeout_secs).await;
+    // Split the parked session into the live browser this call drives and what
+    // it re-parks with.
+    let mut parked_server = None;
+    let mut session_slot: Option<CdpBrowserSession> = None;
+    if let Some(p) = parked.take() {
+        parked_server = p.item.workspace_server;
+        session_slot = Some(p.item.browser);
+    }
+
+    let browser_path = if session_slot.is_some() {
+        None
+    } else {
+        match discover_browser() {
+            Some(p) => Some(p),
+            None if parking => {
+                return Err(
+                    "browser_ui session_id requires a CDP-capable browser, and none was found"
+                        .to_string(),
+                );
+            }
+            None => {
+                return execute_no_browser_fallback(action, &effective_url, args, timeout_secs)
+                    .await;
+            }
         }
     };
 
     let cdp_res = run_cdp_action(
-        &browser_path,
+        browser_path.as_deref(),
         action,
         &effective_url,
         args,
@@ -1904,13 +2353,50 @@ async fn execute_browser_action(
         element_selector,
         screenshot_target.as_ref(),
         timeout_secs,
+        &mut session_slot,
+        already_at_url,
     )
     .await;
 
     match cdp_res {
-        Ok(summary_json) => Ok(format_tool_output(action, &summary_json)),
+        Ok(mut summary_json) => {
+            if parking {
+                if let Some(browser) = session_slot.take() {
+                    let entry = ParkedBrowser {
+                        browser,
+                        workspace_server: parked_server.take().or_else(|| fresh_server.take()),
+                        last_url: effective_url.clone(),
+                    };
+                    let retired = {
+                        let mut registry = lock_parked_registry();
+                        settle_session(
+                            &mut registry,
+                            session_id.as_deref(),
+                            action,
+                            entry,
+                            &sandbox_root,
+                            Instant::now(),
+                        )
+                    };
+                    close_retired(retired).await;
+                    if let Some(id) = session_id.as_deref() {
+                        let (id_field, expires_at) = session_fields(id);
+                        if let Some(obj) = summary_json.as_object_mut() {
+                            obj.insert("session_id".into(), Value::String(id_field));
+                            obj.insert("expires_at".into(), Value::String(expires_at));
+                        }
+                    }
+                }
+            } else if let Some(browser) = session_slot.take() {
+                browser.close().await;
+            }
+            Ok(format_tool_output(action, &summary_json))
+        }
         Err(cdp_err) => {
-            if cdp_err.contains("timed out after") {
+            if let Some(browser) = session_slot.take() {
+                browser.close().await;
+            }
+            if cdp_err.contains("timed out after") || parking {
                 return Err(cdp_err);
             }
             // Fallback for simple read-only / screenshot actions if CDP port wasn't available
@@ -1918,20 +2404,22 @@ async fn execute_browser_action(
                 && !has_steps
                 && element_selector.is_none()
             {
-                if let Ok(fallback) = run_cli_browser_fallback(
-                    &browser_path,
-                    action,
-                    &effective_url,
-                    args,
-                    viewport.width,
-                    viewport.height,
-                    screenshot_target.as_ref(),
-                    timeout_secs,
-                    &cdp_err,
-                )
-                .await
-                {
-                    return Ok(fallback);
+                if let Some(browser_path) = browser_path.as_deref() {
+                    if let Ok(fallback) = run_cli_browser_fallback(
+                        browser_path,
+                        action,
+                        &effective_url,
+                        args,
+                        viewport.width,
+                        viewport.height,
+                        screenshot_target.as_ref(),
+                        timeout_secs,
+                        &cdp_err,
+                    )
+                    .await
+                    {
+                        return Ok(fallback);
+                    }
                 }
             }
             Err(cdp_err)
@@ -1941,7 +2429,7 @@ async fn execute_browser_action(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_cdp_action(
-    browser_path: &Path,
+    browser_path: Option<&Path>,
     action: &str,
     url: &str,
     args: &Value,
@@ -1952,61 +2440,71 @@ async fn run_cdp_action(
     element_selector: Option<&str>,
     screenshot_target: Option<&(PathBuf, String, String)>,
     timeout_secs: u64,
+    session_slot: &mut Option<CdpBrowserSession>,
+    already_at_url: bool,
 ) -> Result<Value, String> {
     let total_budget = Duration::from_secs(timeout_secs);
     let deadline = tokio::time::Instant::now() + total_budget;
 
-    let mut session = match timeout(
-        total_budget,
-        CdpBrowserSession::launch(browser_path, viewport.width, viewport.height),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => {
-            return Err(format!(
-                "browser_ui action '{}' timed out after {}s while launching browser for '{}' (browser process cleaned up)",
-                action, timeout_secs, url
-            ));
-        }
-    };
-
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let outcome = if remaining.is_zero() {
-        Err(format!(
-            "browser_ui action '{}' timed out after {}s on '{}' (browser process cleaned up)",
-            action, timeout_secs, url
-        ))
-    } else {
-        match timeout(
-            remaining,
-            execute_cdp_steps(
-                &mut session,
-                action,
-                url,
-                args,
-                sandbox,
-                viewport,
-                wait_ms,
-                full_page,
-                element_selector,
-                screenshot_target,
-            ),
+    if session_slot.is_none() {
+        let browser_path = browser_path.ok_or_else(|| {
+            format!(
+                "browser_ui action '{}' has no browser to launch for '{}'",
+                action, url
+            )
+        })?;
+        let launched = match timeout(
+            total_budget,
+            CdpBrowserSession::launch(browser_path, viewport.width, viewport.height),
         )
         .await
         {
-            Ok(res) => res,
-            Err(_) => Err(format!(
-                "browser_ui action '{}' timed out after {}s on '{}' (browser process cleaned up)",
-                action, timeout_secs, url
-            )),
-        }
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(format!(
+                    "browser_ui action '{}' timed out after {}s while launching browser for '{}' (browser process cleaned up)",
+                    action, timeout_secs, url
+                ));
+            }
+        };
+        *session_slot = Some(launched);
+    }
+    let Some(session) = session_slot.as_mut() else {
+        return Err("browser_ui internal error: no session after launch".to_string());
     };
 
-    // Always cleanly close the CDP session and kill the entire Chromium process tree before returning.
-    session.close().await;
-    outcome
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "browser_ui action '{}' timed out after {}s on '{}' (browser process cleaned up)",
+            action, timeout_secs, url
+        ));
+    }
+    match timeout(
+        remaining,
+        execute_cdp_steps(
+            session,
+            action,
+            url,
+            args,
+            sandbox,
+            viewport,
+            wait_ms,
+            full_page,
+            element_selector,
+            screenshot_target,
+            already_at_url,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "browser_ui action '{}' timed out after {}s on '{}' (browser process cleaned up)",
+            action, timeout_secs, url
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2021,9 +2519,14 @@ async fn execute_cdp_steps(
     full_page: bool,
     element_selector: Option<&str>,
     screenshot_target: Option<&(PathBuf, String, String)>,
+    already_at_url: bool,
 ) -> Result<Value, String> {
     session.enable_domains(viewport).await?;
-    session.navigate(url, wait_ms).await?;
+    // A reused session is already on this page: reloading would throw away the
+    // scroll position and form state the session exists to keep.
+    if !already_at_url {
+        session.navigate(url, wait_ms).await?;
+    }
 
     let mut extra = serde_json::Map::new();
     let mut dom_summary = String::new();
@@ -5618,7 +6121,11 @@ fn format_tool_output(action: &str, summary: &Value) -> String {
         .map(|a| a.len())
         .unwrap_or(0);
 
-    let mut out = format!("### Browser UI: `{}` ({})\n", action, url);
+    let mut out = if url.is_empty() {
+        format!("### Browser UI: `{}`\n", action)
+    } else {
+        format!("### Browser UI: `{}` ({})\n", action, url)
+    };
     if !title.is_empty() {
         out.push_str(&format!("Title: {}\n", title));
     }
@@ -5921,6 +6428,7 @@ mod tests {
             "storage_op",
             "storage_type",
             "storage_key",
+            "session_id",
         ] {
             assert!(
                 schema["properties"].get(field).is_some(),
@@ -5928,6 +6436,22 @@ mod tests {
                 field
             );
         }
+
+        // The multi-turn session surface: close_session is an action, and it is
+        // the one action that needs no URL.
+        assert!(
+            actions.iter().any(|v| v == "close_session"),
+            "close_session must be advertised"
+        );
+        assert!(contract
+            .validate_args(&json!({ "action": "close_session", "session_id": "s1" }))
+            .is_ok());
+        assert!(contract
+            .validate_args(&json!({ "action": "navigate" }))
+            .is_ok(), "url is enforced by execute, which needs a per-action message");
+        assert!(contract
+            .validate_args(&json!({ "action": "navigate", "url": "http://127.0.0.1:3000", "session_id": "s1" }))
+            .is_ok());
 
         assert!(schema["properties"]["steps"]["items"]["properties"].is_object());
         assert!(schema["properties"]["actions"]["items"]["properties"].is_object());
@@ -6778,5 +7302,267 @@ mod tests {
             4,
             "the four summary sites are the only callers"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave B1 - the browser is a multi-turn session, not one call
+    // -----------------------------------------------------------------------
+
+    /// A stand-in for a parked browser: an identity plus a shared cookie jar,
+    /// so a test can prove the SAME parked state comes back on the next call.
+    #[derive(Clone, Default)]
+    struct FakeParkedBrowser {
+        id: u64,
+        cookies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeParkedBrowser {
+        fn new(id: u64) -> Self {
+            Self {
+                id,
+                cookies: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn set_cookie(&self, cookie: &str) {
+            self.cookies.lock().unwrap().push(cookie.to_string());
+        }
+
+        fn cookies(&self) -> Vec<String> {
+            self.cookies.lock().unwrap().clone()
+        }
+    }
+
+    fn session_workspace() -> PathBuf {
+        PathBuf::from("workspace")
+    }
+
+    /// Two calls with the same session_id must hit the same parked browser:
+    /// the cookie set by the first is read by the second, instead of a fresh
+    /// Chromium (and a fresh profile) being launched each time.
+    #[test]
+    fn parked_session_reuse_keeps_a_cookie_between_calls() {
+        let mut registry: SessionRegistry<FakeParkedBrowser> = SessionRegistry::new();
+        let root = session_workspace();
+        let now = Instant::now();
+
+        // Call 1 parks under the id.
+        let retired = settle_session(
+            &mut registry,
+            Some("login"),
+            "storage",
+            FakeParkedBrowser::new(1),
+            &root,
+            now,
+        );
+        assert!(retired.is_empty(), "a new session has nothing to close");
+
+        // Call 2 takes the SAME browser and sets a cookie.
+        let taken = registry
+            .take("login", &root, now)
+            .expect("the second call must reuse the parked session");
+        assert_eq!(taken.item.id, 1, "a different browser was handed out");
+        taken.item.set_cookie("token=abc");
+        settle_session(&mut registry, Some("login"), "interact", taken.item, &root, now);
+
+        // Call 3 still sees the cookie: the browser was never relaunched.
+        let again = registry
+            .take("login", &root, now)
+            .expect("the session must still be parked");
+        assert_eq!(again.item.id, 1);
+        assert_eq!(again.item.cookies(), vec!["token=abc".to_string()]);
+    }
+
+    /// A session idle past SESSION_IDLE_TIMEOUT is closed and removed, never
+    /// handed to the next call.
+    #[test]
+    fn parked_session_expires_after_idle_timeout() {
+        let mut registry: SessionRegistry<u32> = SessionRegistry::new();
+        let root = session_workspace();
+        let now = Instant::now();
+        registry.put("idle".into(), Parked::new(7, now, root.clone()), now);
+
+        // One second short of the timeout it is still live.
+        let almost = now + SESSION_IDLE_TIMEOUT - Duration::from_secs(1);
+        assert!(
+            registry.take("idle", &root, almost).is_some(),
+            "a session inside the timeout must be reused"
+        );
+
+        // Put it back, let it sit past the timeout: the next access retires it.
+        registry.put("idle".into(), Parked::new(7, now, root.clone()), now);
+        let expired_at = now + SESSION_IDLE_TIMEOUT;
+        assert!(
+            registry.take("idle", &root, expired_at).is_none(),
+            "an expired session must not be handed out"
+        );
+        let retired = registry.drain_retired();
+        assert_eq!(retired.len(), 1, "the expired session must be closed");
+        assert_eq!(retired[0].item, 7);
+
+        // And the background sweep retires one nobody touched at all.
+        registry.put("stale".into(), Parked::new(8, now, root.clone()), now);
+        registry.sweep_expired(now + SESSION_IDLE_TIMEOUT);
+        assert_eq!(registry.drain_retired().len(), 1);
+        assert!(registry.parked.is_empty());
+    }
+
+    /// At the concurrency cap the OLDEST idle session is evicted, never a
+    /// newer one, and the evicted browser is handed back for closing.
+    #[test]
+    fn parked_session_cap_evicts_the_oldest_idle() {
+        let mut registry: SessionRegistry<u32> = SessionRegistry::new();
+        let root = session_workspace();
+        let base = Instant::now();
+        for i in 0..MAX_PARKED_SESSIONS as u64 {
+            let at = base + Duration::from_secs(i);
+            registry.put(format!("s{i}"), Parked::new(i as u32, at, root.clone()), at);
+        }
+        assert!(registry.drain_retired().is_empty());
+
+        let newest = base + Duration::from_secs(MAX_PARKED_SESSIONS as u64);
+        registry.put("fresh".into(), Parked::new(99, newest, root.clone()), newest);
+
+        assert_eq!(registry.parked.len(), MAX_PARKED_SESSIONS);
+        assert!(
+            !registry.parked.contains_key("s0"),
+            "the oldest idle session must be the one evicted"
+        );
+        assert!(registry.parked.contains_key("fresh"));
+        let retired = registry.drain_retired();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].item, 0);
+    }
+
+    /// Without session_id nothing is parked: the call launches, runs and closes
+    /// exactly as before, and the browser is handed back for closing.
+    #[test]
+    fn no_session_id_parks_nothing() {
+        assert!(!should_park("snapshot", None));
+        assert!(
+            !should_park("close_session", Some("kept")),
+            "the explicit close must never re-park"
+        );
+        assert!(should_park("snapshot", Some("kept")));
+
+        let mut registry: SessionRegistry<u32> = SessionRegistry::new();
+        let root = session_workspace();
+        let retired = settle_session(&mut registry, None, "snapshot", 5, &root, Instant::now());
+        assert!(
+            registry.parked.is_empty(),
+            "no session_id means nothing may stay parked"
+        );
+        assert!(registry.busy.is_empty());
+        assert_eq!(retired.len(), 1, "the browser is handed back for closing");
+        assert_eq!(retired[0].item, 5);
+    }
+
+    /// A session parked for one workspace root is closed instead of being
+    /// shared with a call from another root.
+    #[test]
+    fn parked_session_is_never_shared_across_workspace_roots() {
+        let mut registry: SessionRegistry<u32> = SessionRegistry::new();
+        let root = session_workspace();
+        let now = Instant::now();
+        registry.put("id".into(), Parked::new(7, now, root.clone()), now);
+
+        let other = PathBuf::from("other-workspace");
+        assert!(registry.take("id", &other, now).is_none());
+        let retired = registry.drain_retired();
+        assert_eq!(retired.len(), 1, "the foreign-root session must be closed");
+        assert_eq!(retired[0].item, 7);
+    }
+
+    /// End-to-end against a real browser: two execute calls with the same
+    /// session_id share one browser, so localStorage written by the first is
+    /// read by the second. Skipped when no Chromium/Edge is installed.
+    #[tokio::test]
+    async fn parked_session_reuses_the_live_browser() {
+        if discover_browser().is_none() {
+            return;
+        }
+        let nonce = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sandbox = std::env::temp_dir().join(format!(
+            "harness_browser_ui_session_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        tokio::fs::create_dir_all(&sandbox).await.unwrap();
+        tokio::fs::write(sandbox.join("index.html"), "<h1>session</h1>")
+            .await
+            .unwrap();
+
+        let plugin = BrowserUiPlugin::new();
+        let id = format!("b1-reuse-{}", nonce);
+        let cleanup = ParkedSessionCleanup;
+        let run = async {
+            let first = plugin
+                .execute(
+                    json!({
+                        "action": "storage", "url": "index.html", "session_id": id.clone(),
+                        "storage_op": "set", "storage_type": "local",
+                        "storage_key": "b1", "value": "kept"
+                    }),
+                    &sandbox,
+                )
+                .await
+                .expect("first call");
+            assert!(
+                first.contains("\"session_id\"") && first.contains("\"expires_at\""),
+                "a session result must report its id and expiry: {first}"
+            );
+
+            let second = plugin
+                .execute(
+                    json!({
+                        "action": "storage", "url": "index.html", "session_id": id.clone(),
+                        "storage_op": "get", "storage_type": "local"
+                    }),
+                    &sandbox,
+                )
+                .await
+                .expect("second call");
+            assert!(
+                second.contains("\"b1\": \"kept\""),
+                "localStorage did not survive into the second call: {second}"
+            );
+
+            let closed = plugin
+                .execute(json!({ "action": "close_session", "session_id": id.clone() }), &sandbox)
+                .await
+                .expect("close_session");
+            assert!(closed.contains("\"closed\": true"), "{closed}");
+        };
+        let result = tokio::time::timeout(Duration::from_secs(120), run).await;
+        drop(cleanup);
+        let _ = tokio::fs::remove_dir_all(&sandbox).await;
+        result.expect("the live session test timed out");
+    }
+
+    /// Kills whatever a panicking test left parked: the registry is a static,
+    /// so a leaked entry would keep a Chromium process alive for the whole
+    /// test run (and past it).
+    struct ParkedSessionCleanup;
+
+    impl Drop for ParkedSessionCleanup {
+        fn drop(&mut self) {
+            let retired = {
+                let mut registry = lock_parked_registry();
+                let ids: Vec<String> = registry.parked.keys().cloned().collect();
+                for id in ids {
+                    registry.close(&id);
+                }
+                registry.drain_retired()
+            };
+            for mut entry in retired {
+                if let Some(pid) = entry.item.browser.child.id() {
+                    kill_browser_process(pid);
+                }
+                // The hard kill above is the cleanup; stop Drop from killing a
+                // second time (and from touching a possibly recycled pid).
+                entry.item.browser.closed = true;
+                let _ = entry.item.browser.child.start_kill();
+            }
+        }
     }
 }
