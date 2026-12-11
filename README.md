@@ -90,3 +90,7 @@ Size-optimized release binaries are written to `target/release/`:
 - `target/release/harness` (or `harness.exe`)
 - `target/release/harness-client` (or `harness-client.exe`)
 - `target/release/harness-server` (or `harness-server.exe`)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -5,6 +5,7 @@ edition = "2021"
 default-run = "harness"
 authors = ["Harness Team"]
 description = "Ultra-resource-efficient web-based agentic harness written in Rust"
+license = "MIT"
 
 [[bin]]
 name = "harness"
