@@ -3935,8 +3935,13 @@ mod auto_skill_router_tests {
         conf.skill_router_max_skills = 2;
         let both = crate::state::build_auto_skill_directives(&conf, std::path::Path::new("."), msg);
         assert_eq!(both.len(), 2, "near-tie multi-intent may inject two skills");
-        let names: Vec<&str> = both.iter().map(|d| d.0.as_str()).collect();
-        assert_eq!(names, vec!["web-research", "code"]);
+        // The two skills score identically on this message (verified: both
+        // 4.05, three unique triggers each, no hint or name signal either way),
+        // so their order is the alphabetical tie-break, not an intent ranking.
+        // Assert the pair, not a particular order.
+        let mut names: Vec<&str> = both.iter().map(|d| d.0.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["code", "web-research"]);
     }
 
     #[test]

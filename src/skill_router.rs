@@ -728,11 +728,6 @@ fn score_skill(
     // trigger hit must not score again as a name part or a hint, so one
     // surface form of a word is one signal, never three.
     let mut counted_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let name_part_stems: std::collections::HashSet<String> = skill
-        .name
-        .split(|c| c == '-' || c == '_')
-        .map(stem)
-        .collect();
     for keyword in &skill.triggers {
         let stemmed = stem(keyword);
         if STOPWORDS.contains(&keyword.to_ascii_lowercase().as_str())
@@ -764,13 +759,14 @@ fn score_skill(
             // A trigger claimed by exactly one skill in the corpus is that
             // skill's subject matter, so it earns a modest specificity bonus:
             // one unambiguous signal clears the gate. Derived from the corpus
-            // itself (no term whitelist), capped as before, and withheld in
-            // tiny corpora where an arbitrary "unique" verb says nothing - a
-            // generalist verb unique in a tiny corpus must not clear the gate.
-            if corpus_size >= 4
-                && !name_part_stems.contains(&stemmed)
-                && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1
-            {
+            // itself (no term whitelist) and capped as before. It is withheld
+            // in tiny corpora, where an arbitrary "unique" verb says nothing -
+            // a generalist verb unique in a tiny corpus must not clear the
+            // gate. A trigger that doubles as the skill's name part qualifies
+            // too: naming the subject ("graphql" for graphql-api) is the
+            // strongest evidence there is, and the name-part path adds no score
+            // of its own for the same stem (see `counted_stems`).
+            if corpus_size >= 4 && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1 {
                 unique_trigger_bonus = (unique_trigger_bonus + 0.28).min(0.45);
             }
             matched.push(keyword.clone());
@@ -787,8 +783,13 @@ fn score_skill(
     let parts: Vec<&str> = skill.name.split(|c| c == '-' || c == '_').collect();
     let name_stem = stem(&skill.name);
     let name_counted = counted_stems.contains(&name_stem);
+    // The one-word-name family rule plays by the same rule as the df bonus: it
+    // only means something in a corpus wide enough to have contrast. In a
+    // handful of generic one-word entries, "write" ~ "writer" is an accident of
+    // morphology, not a naming signal, and must not clear the gate on its own.
     let single_word_named = parts.len() == 1
         && !name_counted
+        && corpus_size >= 4
         && features
             .stems
             .iter()
@@ -1399,19 +1400,19 @@ mod tests {
         // cleared the gate, while `sqlite` (which was whitelisted) did. The bonus
         // now comes from the corpus itself: a trigger exactly one skill in the
         // corpus claims is that skill's subject.
-        // Names share no stem with the tested trigger - a name-part trigger
-        // is self-referential and never earns the specificity bonus.
+        // `graphql` in `graphql-api` is a name part too; naming the subject is
+        // the strongest case of all, not a self-reference to discount.
         let skills = vec![
             skill("k8s-deploys", &["kubernetes", "helm"]),
-            skill("gql-edge", &["graphql", "schema"]),
-            skill("bytecode-forge", &["wasm", "wasmtime"]),
+            skill("graphql-api", &["graphql", "schema"]),
+            skill("wasm-build", &["wasm", "wasmtime"]),
             skill("notes", &["summary", "notes"]),
             skill("tickets", &["jira", "ticket"]),
         ];
         for (msg, want) in [
             ("kubernetes", "k8s-deploys"),
-            ("graphql", "gql-edge"),
-            ("wasm", "bytecode-forge"),
+            ("graphql", "graphql-api"),
+            ("wasm", "wasm-build"),
         ] {
             assert_eq!(
                 route_names(msg, &skills),
@@ -1426,12 +1427,13 @@ mod tests {
         // The whitelist existed so that a generalist verb which happens to be
         // unique *somewhere* cannot ride a tiny corpus to the gate on its own.
         // Uniqueness only means something once the corpus is wide enough.
-        // Names share no stem with the verbs, so no name signal can rescue
-        // them; only the df==1 bonus could, and it must not fire below corpus 4.
+        // `writer` is one stem away from `write`: before the corpus-size gate
+        // on the one-word-name family rule, that accident of morphology alone
+        // cleared the gate even with no df bonus to spend.
         let tiny = vec![
-            skill("scribe", &["write"]),
-            skill("oracle", &["read"]),
-            skill("bard", &["speak"]),
+            skill("writer", &["write"]),
+            skill("reader", &["read"]),
+            skill("speaker", &["speak"]),
         ];
         assert!(
             route_skills("write a file please", &tiny, RouterSettings::default()).is_empty(),
