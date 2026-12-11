@@ -555,8 +555,11 @@ pub(crate) async fn wait_for_turn(
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    if status != "running" {
+                    if !crate::state::is_session_status_active(status) {
                         // The turn ended on its own: nothing is left to stop.
+                        // `waiting` (a permission pause) is still active - the
+                        // one shared definition, so a paused turn is never
+                        // mistaken for a finished one.
                         return TurnWait {
                             status: status.to_string(),
                             timed_out: false,
@@ -660,7 +663,7 @@ async fn confirm_stopped(client: &HarnessClient, session_id: &str) -> bool {
                     None => return true,
                     Some(session) => {
                         let status = session.get("status").and_then(Value::as_str);
-                        if matches!(status, Some(s) if s != "running") {
+                        if matches!(status, Some(s) if !crate::state::is_session_status_active(s)) {
                             return true;
                         }
                     }

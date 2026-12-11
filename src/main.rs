@@ -438,8 +438,9 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
                     status = session["status"].as_str().unwrap_or("running").to_string();
                     // The same definition of "active" the server uses for
                     // eviction: running and waiting are alive, everything
-                    // else is terminal.
-                    if !matches!(status.as_str(), "running" | "waiting") {
+                    // else is terminal. One helper, so the eval driver and
+                    // this one can never disagree again.
+                    if !deepseek_harness_rs::state::is_session_status_active(&status) {
                         break;
                     }
                 }
