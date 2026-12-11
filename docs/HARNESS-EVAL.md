@@ -313,3 +313,22 @@ ledger that can be edited in place can be made to agree with any present.
   so a task with a weak check will read as a pass.
 - The sandbox is the eval project's directory, repointed per attempt; tools the
   agent can reach outside it are the harness's own policy, not the eval's.
+
+## Current behaviour (after the yardstick-trust wave)
+
+- **What is measured:** the persisted configuration from the operator's
+  database (`--db`, default like the server), with explicit CLI/env overrides
+  on top; `--project` pins the sandbox root (default: the eval dir, never the
+  CWD), so a manifest has one identity.
+- **Exit codes:** `0` when quality did not regress; `1` on a real quality
+  regression or a crossed gate; `2` on a refused comparison (fewer than three
+  repeats with `--baseline`, a changed task set, an existing baseline without
+  `--force`).
+- **Failing a wave:** `--baseline` requires at least three repeats. A drop of
+  one attempt is noise ("mixed"); a larger or aggregated drop is
+  "quality down". Opt-in gates: `--max-cost-usd`, `--min-task-pass-rate`,
+  `--fail-on-time-regression <pct>`. Defaults keep speed regressions
+  reported, not fatal.
+- **Honest numbers:** a failed cost fetch is marked `cost_unknown` (never a
+  fake $0.00), and a timed-out turn is confirmed stopped before its sandbox
+  is reused.
