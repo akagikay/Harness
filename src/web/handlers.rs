@@ -647,24 +647,6 @@ async fn prepare_queued_turn(
         queued.slash_command.as_deref(),
         queued.slash_args.as_deref(),
     );
-    state
-        .emit_session_event(
-            session_id,
-            HarnessEvent::PromptDequeued {
-                queue_id: queued.id.clone(),
-                content: display_content,
-                mode: "queue".to_string(),
-            },
-        )
-        .await;
-    state
-        .emit_session_event(
-            session_id,
-            HarnessEvent::QueueUpdated {
-                queue: queue_to_json_values(remaining),
-            },
-        )
-        .await;
 
     // ONE gate for the turn start too: a queued prompt is the same run continuing,
     // so `resume` lets it through, while anything else that started a turn on
@@ -689,8 +671,34 @@ async fn prepare_queued_turn(
             project_id,
             ..
         } => (prior_messages, steer_inbox, event_tx, cancel_notify, project_id),
+        // Nothing was announced, so nothing has to be walked back: see the
+        // events below, which are emitted only once the gate has COMMITTED.
         _ => return None,
     };
+
+    // The tray is event-driven, so "dequeued" is a promise. Emitting it before
+    // the gate meant a refusal left the UI holding a prompt as dequeued while it
+    // was back in the queue - the caller requeues it and nothing ever said so.
+    // These now fire after the gate commits, which makes them true by
+    // construction rather than by compensating event.
+    state
+        .emit_session_event(
+            session_id,
+            HarnessEvent::PromptDequeued {
+                queue_id: queued.id.clone(),
+                content: display_content,
+                mode: "queue".to_string(),
+            },
+        )
+        .await;
+    state
+        .emit_session_event(
+            session_id,
+            HarnessEvent::QueueUpdated {
+                queue: queue_to_json_values(remaining),
+            },
+        )
+        .await;
     let mut runner_task = format_runner_task(
         &queued.content,
         queued.slash_command.as_deref(),
@@ -1468,6 +1476,12 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
         if running {
             return;
         }
+        // Taken BEFORE the backoff, because the delay for attempt N is what the number
+        // buys. It is only SPENT once a retry turn has actually started: this is
+        // the consume-after-`Started` half, and the give-backs below. Taking it
+        // for a retry the gate then refused burned one of the bounded attempts
+        // on nothing, so three coincidental manual sends could retire
+        // auto-continue for a turn that had failed exactly once.
         let attempt = match state.take_auto_continue_attempt(&session_id).await {
             Some(n) => n,
             None => {
@@ -1502,6 +1516,7 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
             .await;
         tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
         if !state.ensure_session_loaded(&session_id).await {
+            state.refund_auto_continue_attempt(&session_id).await;
             return;
         }
         // Two re-checks after the sleep, because the sleep is where the world
@@ -1510,6 +1525,7 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
         // retry, and only reading `status == "running"` here (as this did
         // before) caught it by luck - when nothing else had started a turn.
         if !{ state.config.read().await.auto_continue.enabled } {
+            state.refund_auto_continue_attempt(&session_id).await;
             return;
         }
         let running = {
@@ -1517,6 +1533,9 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
             lock.get(&session_id).map(|s| s.status == "running").unwrap_or(false)
         };
         if running {
+            // Someone else owns this session now: the retry did not run, so it
+            // did not spend an attempt.
+            state.refund_auto_continue_attempt(&session_id).await;
             return;
         }
         let use_mock = { state.config.read().await.mock_mode };
@@ -1543,8 +1562,15 @@ fn maybe_schedule_auto_continue(state: AppState, session_id: String, turn_accoun
                     cancel_notify,
                     project_id,
                 ),
-                crate::state::TurnStart::AlreadyRunning => return,
-                crate::state::TurnStart::NotFound => return,
+                crate::state::TurnStart::AlreadyRunning => {
+                    // The gate refused, so no retry ran: give the attempt back.
+                    state.refund_auto_continue_attempt(&session_id).await;
+                    return;
+                }
+                crate::state::TurnStart::NotFound => {
+                    state.refund_auto_continue_attempt(&session_id).await;
+                    return;
+                }
             };
         state
             .emit_session_event(
@@ -6340,6 +6366,35 @@ pub async fn send_session_message(
 
     let use_mock = payload.mock.unwrap_or(conf.mock_mode);
 
+    // The `/goal` write happens BEFORE the gate, and only here.
+    //
+    // It used to happen twice: once inside `resolve_turn_preamble`, which runs
+    // before the gate and with NO ownership check, and once here. A non-owner's
+    // `/goal complete` on a BUSY session cleared the owner's goal and re-stamped
+    // it to the caller inside that preamble, so by the time the gate refused the
+    // turn there was nothing left for the check below to protect. The preamble is
+    // now read-only and this block is the only writer, so the ownership check is
+    // the last word on it.
+    //
+    // It also has to run before the gate rather than after it: the slash
+    // directive and the standing-goal banner are both built from the config
+    // INSIDE the gate, so a goal written after it would reach every LATER turn
+    // and miss the very turn that asked for it - the goal would be stored and
+    // invisible until the next message.
+    if slash_cmd.as_deref() == Some("goal") {
+        let args_str = slash_args.as_deref().unwrap_or("");
+        if !args_str.trim().is_empty() {
+            let mutation = {
+                let mut live = state.config.write().await;
+                crate::state::apply_goal_directive(&mut live, &id, args_str)
+            };
+            if mutation != crate::state::GoalMutation::Unchanged {
+                state.bump_config_revision().await;
+                state.persist_config().await;
+            }
+        }
+    }
+
     // The turn start is ONE atomic gate, not a read followed by a write.
     //
     // This used to read `status == "running"` here, under a READ lock that it
@@ -6367,31 +6422,6 @@ pub async fn send_session_message(
             None,
         )
         .await;
-
-    // A `/goal <args>` is a WRITE, and it used to only happen on the steer path.
-    //
-    // The block that mutated the config sat inside `if mode == "steer"`, which
-    // only runs while the session is ALREADY running. So `/goal Ship v2` sent to
-    // an idle conversation produced a directive telling the model to work toward
-    // it and persisted nothing - and the very next turn, and every turn after,
-    // answered "No goal is set." The goal survived only if the operator happened
-    // to send it while a turn was in flight.
-    //
-    // It now happens for both paths, through one helper that also stamps the
-    // OWNING conversation on the goal.
-    if slash_cmd.as_deref() == Some("goal") {
-        let args_str = slash_args.as_deref().unwrap_or("");
-        if !args_str.trim().is_empty() {
-            let mutation = {
-                let mut live = state.config.write().await;
-                crate::state::apply_goal_directive(&mut live, &id, args_str)
-            };
-            if mutation != crate::state::GoalMutation::Unchanged {
-                state.bump_config_revision().await;
-                state.persist_config().await;
-            }
-        }
-    }
 
     let (turn_id, prior_messages, steer_inbox, event_tx, cancel_notify, project_id) = match started {
         crate::state::TurnStart::Started {
@@ -6502,7 +6532,19 @@ pub async fn send_session_message(
             let lock = state.sessions.read().await;
             lock.get(&id).map(|s| s.status.clone())
         };
-        if status_now.as_deref() == Some("completed") {
+        // EVERY terminal status drains, not only "completed". `completed` was the
+        // one this re-checked, on the theory that a successful turn was the only
+        // thing a queued prompt could be waiting behind. A turn that ends
+        // `failed`, `error`, `panic` or `stopped` leaves the session just as idle
+        // - the runner has already broken out of its loop - so a prompt enqueued
+        // into that window sat behind a `200 {"status":"queued"}` until some
+        // later turn happened to begin, which is the silent drop this route
+        // exists to prevent.
+        let turn_is_over = matches!(
+            status_now.as_deref(),
+            Some("completed" | "failed" | "error" | "stopped" | "panic")
+        );
+        if turn_is_over {
             if let Some((popped, remaining)) = state.pop_queued_prompt(&id).await {
                 // No live runner here (the turn finished), so this is a FRESH
                 // turn-start and the gate installs its own cancel token. If a

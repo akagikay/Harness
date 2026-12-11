@@ -315,6 +315,104 @@ mod goal_ownership_tests {
         assert_eq!(apply_goal_directive(&mut c, "ses-A", "resume"), GoalMutation::Unchanged);
         assert_eq!(apply_goal_directive(&mut c, "ses-A", "complete"), GoalMutation::Unchanged);
     }
+
+    // ---------- Through the TURN path (the preamble must not write) ----------
+
+    /// The turn-start preamble used to mutate the goal config INLINE, before the
+    /// gate: a non-owner's `/goal complete` on a BUSY session cleared the owner's
+    /// goal and re-stamped it to the caller, and only then did the gate refuse the
+    /// turn - which neutralised the handler's own ownership check, because that
+    /// check was validating against a goal this had already stolen. The preamble
+    /// is now read-only, so the gate refusal is the whole story.
+    #[tokio::test]
+    async fn a_non_owner_completing_a_goal_on_a_busy_session_leaves_it_alone() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let owner = "ses_goal_busy_owner".to_string();
+        let stranger = "ses_goal_busy_stranger".to_string();
+        for id in [&owner, &stranger] {
+            state
+                .create_session_with_options(
+                    id.clone(),
+                    "Owned".to_string(),
+                    "harness".to_string(),
+                    None,
+                    None,
+                    None,
+                    "idle",
+                )
+                .await;
+        }
+
+        // The owner states a goal, through the one path that may WRITE it.
+        {
+            let mut live = state.config.write().await;
+            assert_eq!(
+                apply_goal_directive(&mut live, &owner, "Ship the release"),
+                GoalMutation::Set
+            );
+        }
+
+        // The STRANGER's conversation is the busy one: a turn is live in it, so
+        // the gate will refuse a second one. This is the exact shape that used
+        // to walk straight through the preamble - the request is refused AFTER
+        // the damage, or now not done at all.
+        let running = state
+            .begin_turn_exclusive(&stranger, "work", Vec::new(), None, None, None)
+            .await;
+        assert!(
+            matches!(running, TurnStart::Started { .. }),
+            "the stranger's turn must be running"
+        );
+
+        // A non-owner sends `/goal complete` into that busy session.
+        let refused = state
+            .begin_turn_exclusive(&stranger, "", Vec::new(), Some("goal"), Some("complete"), None)
+            .await;
+        assert!(
+            matches!(refused, TurnStart::AlreadyRunning),
+            "a second turn on a running session is refused"
+        );
+
+        let live = state.config.read().await;
+        assert_eq!(live.goal, "Ship the release", "the goal must survive");
+        assert_eq!(live.goal_status, "active", "a stranger may not complete it");
+        assert_eq!(live.goal_note, "", "and may not write a note over it");
+        assert_eq!(
+            live.goal_session_id, owner,
+            "ownership must not move to the stranger"
+        );
+    }
+
+    /// Same preamble, other half of the defect: `/goal` aimed at a session that
+    /// does not exist still rewrote the global goal config before the gate could
+    /// answer `NotFound`. Persistence now lives solely in the handler path, which
+    /// only runs once a session is known to exist.
+    #[tokio::test]
+    async fn a_goal_directive_for_an_unknown_session_persists_nothing() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+
+        let answered = state
+            .begin_turn_exclusive(
+                "ses_goal_never_existed",
+                "",
+                Vec::new(),
+                Some("goal"),
+                Some("Ship it"),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(answered, TurnStart::NotFound),
+            "there is no such session"
+        );
+
+        let live = state.config.read().await;
+        assert!(live.goal.is_empty(), "no goal may be written: {}", live.goal);
+        assert!(live.goal_status.is_empty());
+        assert!(live.goal_session_id.is_empty());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,6 +958,31 @@ pub fn should_skip_resurrect(deleted: &HashSet<String>, session_id: &str) -> boo
     deleted.contains(session_id)
 }
 
+/// Push one event onto a session's bounded replay buffer, dropping the OLDEST
+/// when the cap is reached.
+///
+/// The cap is enforced HERE, once, because `finish_turn_locked` pushes three
+/// events (the slash directive, each auto-routed skill, and the user's own
+/// message) while it already holds a `&mut SessionState` and therefore cannot
+/// call back into `append_session_event`, which would take the sessions write
+/// lock a second time. Pushing straight onto the vec skipped the cap entirely,
+/// and the append-time trim that drops only one event per append could not catch
+/// up with three pushes - so a long session grew its history without bound.
+///
+/// A dropped front event moves every `TurnCheckpoint.history_index`, so those are
+/// adjusted here too: Undo and Fork truncate at an index into THIS vec, and a
+/// session long enough to hit the cap would otherwise restore the wrong turn.
+fn push_capped_history(session: &mut SessionState, event: HarnessEvent) {
+    const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
+    if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
+        session.history.remove(0);
+        for cp in &mut session.checkpoints {
+            cp.history_index = cp.history_index.saturating_sub(1);
+        }
+    }
+    session.history.push(event);
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<HarnessConfig>>,
@@ -925,15 +1048,27 @@ pub enum TurnStart {
 }
 
 /// What a turn start needs to know BEFORE it takes the session write lock: the
-/// resolved slash command and the auto-routed skill directives.
+/// resolved slash command, the auto-routed skill directives, and the standing
+/// goal banner.
 ///
-/// Computing this ahead of the lock is what lets the gate check "is running" and
-/// mutate in one critical section - the `/goal` write, the directive build and
-/// the skill router all touch only other state, so their position relative to
-/// the lock (and therefore `/goal`'s mutation ordering) is unchanged.
+/// Computing all of it ahead of the lock is what lets the gate check "is
+/// running" and mutate in one critical section - the skill router and the
+/// directive build touch only other state, and the standing goal is SNAPSHOTTED
+/// here so that `finish_turn_locked` never has to reach for the config lock
+/// while it is holding `sessions.write()`.
+///
+/// That last part is a lock-order fix, not a tidiness one. `list_projects`
+/// holds `config.read()` and then wants `sessions.read()`; a gate that holds
+/// `sessions.write()` and then wants `config.read()` inverts that pair, and
+/// tokio's fair, write-preferring `RwLock` will park the gate's read behind a
+/// pending config WRITE while the gate parks everyone who wants the sessions
+/// lock - the whole app stops, from three tasks that each look innocent.
 struct TurnPreamble {
     resolved_cmd: Option<(String, String, String, String, String)>,
     auto_skill_directives: Vec<(String, String, String)>,
+    /// The standing goal to inject into this turn's context, or `None` when no
+    /// goal is set or the operator paused it.
+    standing_goal: Option<String>,
 }
 
 impl AppState {
@@ -1730,19 +1865,9 @@ if !saved_conf.onboarded {
             // a reconnecting client needs the tail of the run, and silently
             // dropping the newest (as a `len() < 1000` check did) left a session
             // whose replay stopped mid-conversation with nothing saying so
-            // (round-17 critic P3).
-            const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
-            if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
-                session.history.remove(0);
-                // Every checkpoint's `history_index` is an index into THIS vec, so
-                // dropping the front event shifts them all by one. Left unadjusted,
-                // Undo/Fork truncate the wrong place once a session is long enough
-                // to hit the cap.
-                for cp in &mut session.checkpoints {
-                    cp.history_index = cp.history_index.saturating_sub(1);
-                }
-            }
-            session.history.push(event);
+            // (round-17 critic P3). The cap itself lives in `push_capped_history`,
+            // because this is not the only place a session's history is pushed.
+            push_capped_history(session, event);
         }
     }
 
@@ -1768,16 +1893,7 @@ if !saved_conf.onboarded {
                 }
                 _ => {}
             }
-            const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
-            if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
-                session.history.remove(0);
-                // Same as `append_session_event`: a dropped front event moves every
-                // checkpoint's index, so Undo/Fork stay aimed at the right event.
-                for cp in &mut session.checkpoints {
-                    cp.history_index = cp.history_index.saturating_sub(1);
-                }
-            }
-            session.history.push(event);
+            push_capped_history(session, event);
         }
     }
 
@@ -2426,48 +2542,31 @@ if !saved_conf.onboarded {
             .filter(|c| !c.is_empty());
         let clean_args = slash_args.unwrap_or("").trim().to_string();
 
+        // SNAPSHOT the standing goal before any session lock is taken, so the
+        // banner in `finish_turn_locked` costs no second lock while the write
+        // guard is held. The pause is a status, not an absence: a paused goal
+        // must not be re-injected as if it were live.
+        let standing_goal: Option<String> = {
+            let cfg = self.config.read().await;
+            if !cfg.goal.trim().is_empty() && !cfg.goal_status.eq_ignore_ascii_case("paused") {
+                Some(cfg.goal.trim().to_string())
+            } else {
+                None
+            }
+        };
+
         let resolved_cmd = if let Some(cmd) = clean_cmd {
             let sandbox = self.resolve_session_sandbox(session_id).await;
-            // `/goal <text>` is the ONE builtin whose directive is not the whole
-            // job: it has to persist what it was told, or the goal dies with the
-            // turn that set it and every later turn has to be reminded. Written
-            // back through the config's own path, so the revision counter moves and
-            // a stale snapshot from another tab cannot rewind it.
-            if cmd == "goal" && !clean_args.is_empty() {
-                let low = clean_args.to_ascii_lowercase();
-                {
-                    let mut live = self.config.write().await;
-                    if is_goal_clear_arg(&clean_args) {
-                        live.goal.clear();
-                        live.goal_status.clear();
-                        live.goal_note.clear();
-                        live.goal_session_id.clear();
-                    } else if low == "complete" || low == "done" {
-                        live.goal.clear();
-                        live.goal_status = "completed".to_string();
-                        live.goal_note = "Completed.".to_string();
-                        live.goal_session_id.clear();
-                    } else if low == "resume" {
-                        if !live.goal.trim().is_empty() {
-                            live.goal_status = "active".to_string();
-                            live.goal_note.clear();
-                            live.goal_session_id = session_id.to_string();
-                        }
-                    } else if low == "pause" || low.starts_with("pause ") {
-                        if !live.goal.trim().is_empty() {
-                            live.goal_status = "paused".to_string();
-                            live.goal_note = clean_args[5..].trim().to_string();
-                        }
-                    } else {
-                        live.goal = clean_args.clone();
-                        live.goal_status = "active".to_string();
-                        live.goal_note.clear();
-                        live.goal_session_id = session_id.to_string();
-                    }
-                }
-                self.bump_config_revision().await;
-                self.persist_config().await;
-            }
+            // READ-ONLY from here down. `/goal <args>` used to WRITE the standing
+            // goal right here, in a preamble that runs BEFORE the turn-start
+            // gate: a `/goal complete` from a conversation that did not own the
+            // goal cleared the owner's goal while the session was BUSY (the gate
+            // then refused the turn, and the handler's ownership check was
+            // validating against a goal this block had already re-stamped), and a
+            // `/goal` aimed at a session that does not exist still rewrote the
+            // global config before the `NotFound` answer. The write now lives in
+            // exactly one place, the handler's `apply_goal_directive` path, which
+            // checks ownership; this resolves the directive and changes nothing.
             let fresh_conf = self.config.read().await.clone();
             let (icon, label, directive) =
                 build_slash_command_directive(&fresh_conf, &sandbox, &cmd, &clean_args);
@@ -2492,6 +2591,7 @@ if !saved_conf.onboarded {
         TurnPreamble {
             resolved_cmd,
             auto_skill_directives,
+            standing_goal,
         }
     }
 
@@ -2559,18 +2659,19 @@ if !saved_conf.onboarded {
         // is the first thing the model reads and the last thing it can claim it
         // did not know. One short line per turn, and it disappears entirely when no
         // goal is set.
-        {
-            let cfg_guard = self.config.read().await;
-            if !cfg_guard.goal.trim().is_empty() && !cfg_guard.goal_status.eq_ignore_ascii_case("paused") {
-                let goal = cfg_guard.goal.trim().to_string();
-                let banner = format!(
-                    "[STANDING GOAL] The operator set this objective, and it holds across \
-                     turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
-                     first unfinished step rather than asking what to do; use `goal_control` \
-                     to `pause` if user action is needed or `complete` when verified done."
-                );
-                session.llm_messages.push(ChatMessage::system(banner));
-            }
+        //
+        // From the preamble's snapshot, NOT a fresh `config.read()` here: this
+        // function runs with `sessions.write()` already held, and reaching for a
+        // second global lock inside a held one is how a three-task cycle wedges
+        // the whole app (see `TurnPreamble`).
+        if let Some(goal) = preamble.standing_goal.as_deref() {
+            let banner = format!(
+                "[STANDING GOAL] The operator set this objective, and it holds across \
+                 turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
+                 first unfinished step rather than asking what to do; use `goal_control` \
+                 to `pause` if user action is needed or `complete` when verified done."
+            );
+            session.llm_messages.push(ChatMessage::system(banner));
         }
         if let Some((command, args, icon, label, directive)) = resolved_cmd {
             let sys_evt = HarnessEvent::SystemCommand {
@@ -2581,7 +2682,7 @@ if !saved_conf.onboarded {
                 label,
                 timestamp: timestamp.clone(),
             };
-            session.history.push(sys_evt.clone());
+            push_capped_history(session, sys_evt.clone());
             let _ = session.event_tx.send(sys_evt);
             session.llm_messages.push(ChatMessage::system(directive));
         }
@@ -2618,7 +2719,7 @@ if !saved_conf.onboarded {
                 label,
                 timestamp: timestamp.clone(),
             };
-            session.history.push(sys_evt.clone());
+            push_capped_history(session, sys_evt.clone());
             let _ = session.event_tx.send(sys_evt);
             session.llm_messages.push(ChatMessage::system(directive));
         }
@@ -2637,7 +2738,7 @@ if !saved_conf.onboarded {
                 attachments: attachments.clone(),
                 timestamp,
             };
-            session.history.push(user_evt.clone());
+            push_capped_history(session, user_evt.clone());
             let _ = session.event_tx.send(user_evt);
 
             // AND into `llm_messages`, at turn start, not only in the runner.
@@ -2718,6 +2819,29 @@ if !saved_conf.onboarded {
     /// from scratch next time.
     pub async fn reset_auto_continue_attempts(&self, session_id: &str) {
         self.auto_continue_attempts.write().await.remove(session_id);
+    }
+
+    /// Give back an attempt that was taken but never RAN.
+    ///
+    /// `take_auto_continue_attempt` has to be taken before the retry's backoff
+    /// sleep, because the delay for attempt N is the thing the number buys. The
+    /// turn-start gate, on the other hand, only answers after that sleep - so a
+    /// refusal ("someone else is already running a turn on this session") used to
+    /// burn one of the bounded attempts on a retry that never happened, and three
+    /// coincidental manual sends could retire auto-continue for a turn that had
+    /// failed once. An attempt is therefore consumed only once a retry turn has
+    /// actually started, and every other exit returns it.
+    pub async fn refund_auto_continue_attempt(&self, session_id: &str) {
+        let mut lock = self.auto_continue_attempts.write().await;
+        if let Some(used) = lock.get_mut(session_id) {
+            *used = used.saturating_sub(1);
+            // Do not leave a zeroed entry behind: it is the same state as "no
+            // attempts used", and an empty map is what a fresh turn should look
+            // like to `reset_auto_continue_attempts`.
+            if *used == 0 {
+                lock.remove(session_id);
+            }
+        }
     }
 
     /// Persist the updated LLM `ChatMessage` history after a turn completes or stops.
