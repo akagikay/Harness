@@ -66,6 +66,31 @@ fn paint_vertical_gradient(painter: &mut Painter, rect: crate::tray::Rect, gradi
     }
 }
 
+/// A hairline painted from a `border_*` token, its alpha kept.
+///
+/// The surface edges in this window were five hardcoded greys. A grey is a colour
+/// the operator's theme cannot reach: under a light palette a dark edge is a
+/// smear, and a custom theme left the dark palette behind. `border_subtle` and
+/// `border_card` are what the web paints for the same edges, and a hairline is an
+/// alpha rather than an opaque colour - so it composites over whatever is already
+/// there, which is also why the dark theme keeps the faint light edge it always
+/// had instead of getting a flat grey stripe.
+fn paint_hairline(painter: &mut Painter, rect: crate::tray::Rect, rgba: crate::ui_infra::Rgba) {
+    painter.fill_rect_alpha_pub(rect, [rgba[0], rgba[1], rgba[2]], rgba[3]);
+}
+
+/// A wash of the theme's own ink, derived the way the web derives
+/// `--hover-surface` (`color-mix(in srgb, var(--text-primary) 6%, transparent)`).
+///
+/// A percentage of the ink toward transparent IS an alpha, so one derivation
+/// covers both chips this window paints: the hovered row is the 6% wash and the
+/// badge behind a label is the 12% one. Both move with the palette, which is what
+/// the two fixed greys they replace never did - on a light palette those greys
+/// painted dark smears inside the very picker that offers to change the palette.
+fn ink_wash(tokens: crate::ui_infra::ThemeTokens, pct: u8) -> crate::ui_infra::Rgba {
+    ThemeTokens::rgba(tokens.text_primary, (u32::from(pct) * 255 / 100) as u8)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerbosityMode {
     Compact,
@@ -5201,14 +5226,16 @@ WsHit::RenameSave => {
         } else {
             painter.fill_rect_pub(sb_rect, self.theme.bg_sidebar);
         }
-        painter.fill_rect_pub(
+        // The same edge the web draws as `.sidebar { border-right }`.
+        paint_hairline(
+            painter,
             Rect {
                 x: L.sidebar_w - 1.0,
                 y: 0.0,
                 w: 1.0,
                 h,
             },
-            [0x1d, 0x20, 0x2a],
+            self.theme.border_subtle,
         );
 
         // Brand triangle `▲` + "Harness"
@@ -5561,9 +5588,10 @@ WsHit::RenameSave => {
 
         // Sidebar footer: Settings button
         let foot_y = h - footer_h;
-        painter.fill_rect_pub(
+        paint_hairline(
+            painter,
             Rect { x: 0.0, y: foot_y, w: L.sidebar_w - 1.0, h: 1.0 },
-            [0x1d, 0x20, 0x2a],
+            self.theme.border_subtle,
         );
         let settings_rect = Rect { x: 10.0, y: foot_y + 7.0, w: L.sidebar_w - 20.0, h: 32.0 };
         if is_hovered(&WsHit::OpenOverlay(OverlayKind::Settings)) {
@@ -5602,9 +5630,10 @@ WsHit::RenameSave => {
             h: L.top_nav_h,
         };
         painter.fill_rect_pub(nav_rect, self.theme.bg_nav);
-        painter.fill_rect_pub(
+        paint_hairline(
+            painter,
             Rect { x: shell_x, y: L.top_nav_h - 1.0, w: shell_w, h: 1.0 },
-            [0x1d, 0x20, 0x2a],
+            self.theme.border_subtle,
         );
 
         let mut lx = shell_x + 14.0;
@@ -5886,9 +5915,15 @@ WsHit::RenameSave => {
                     if is_paused { self.theme.accent_amber } else { self.theme.accent_green },
                     if is_paused { 46 } else { 38 },
                 );
-        painter.fill_rect_pub(
+        // The banner's own bottom edge, in the accent it is already tinted with -
+        // the web paints exactly this as `border-bottom: 1px solid rgba(52, 211,
+        // 153, 0.22)`, so the edge moves with the palette instead of staying a
+        // dark smear of brown or green under a light one.
+        let edge = if is_paused { self.theme.accent_amber } else { self.theme.accent_green };
+        paint_hairline(
+            painter,
             Rect { x: shell_x, y: y + L.goal_banner_h - 1.0, w: shell_w, h: 1.0 },
-            if is_paused { [0x4b, 0x36, 0x1a] } else { [0x17, 0x3a, 0x31] },
+            ThemeTokens::rgba(edge, 56),
         );
 
         let badge_w = if is_paused { 58.0 } else { 46.0 };
@@ -6380,14 +6415,17 @@ WsHit::RenameSave => {
                     if *expanded {
                         let rail_top = card_r.y + 28.0;
                         let rail_h = (card.h - 30.0).max(8.0);
-                        painter.fill_rect_pub(
+                        // A guide rail inside a card is the card's own hairline,
+                        // not a grey the palette cannot reach.
+                        paint_hairline(
+                            painter,
                             Rect {
                                 x: card_r.x + 6.0,
                                 y: rail_top.max(area.y),
                                 w: 1.0,
                                 h: (rail_top + rail_h).min(area.y + area.h) - rail_top.max(area.y),
                             },
-                            [0x26, 0x29, 0x35],
+                            self.theme.border_card,
                         );
                         let mut iy = rail_top;
                         if !reasoning.trim().is_empty() {
@@ -6599,9 +6637,12 @@ WsHit::RenameSave => {
                             }
                             MarkdownBlock::Rule => {
                                 if ay + 6.0 >= area.y && ay + 6.0 <= area.y + area.h {
-                                    painter.fill_rect_pub(
+                                    // A rule through prose is the card hairline,
+                                    // as it is on the web.
+                                    paint_hairline(
+                                        painter,
                                         Rect { x: col_x + 4.0, y: ay + 5.0, w: col_w - 8.0, h: 1.0 },
-                                        [0x24, 0x28, 0x34],
+                                        self.theme.border_card,
                                     );
                                 }
                                 ay += 12.0;
@@ -7277,7 +7318,9 @@ WsHit::RenameSave => {
         } else {
             painter.fill_rect_pub(area, self.theme.bg_inspector);
         }
-        painter.fill_rect_pub(Rect { x: area.x, y: area.y, w: 1.0, h: area.h }, [0x1d, 0x20, 0x2a]);
+        // The drawer's seam against the canvas: the web opens the
+        // inspector with the same subtle edge.
+        paint_hairline(painter, Rect { x: area.x, y: area.y, w: 1.0, h: area.h }, self.theme.border_subtle);
 
         // Header Tabs: Swarm | Files | Tools | Stats + Close
         //
@@ -7287,9 +7330,11 @@ WsHit::RenameSave => {
         // stole the close button's clicks. 70/64 puts the right edges at +74,
         // +144, +214 and +284, leaving the close button alone at +304..+328.
         let hdr_h = 40.0;
-        painter.fill_rect_pub(
+        // The header's own underline.
+        paint_hairline(
+            painter,
             Rect { x: area.x + 1.0, y: area.y + hdr_h, w: area.w - 1.0, h: 1.0 },
-            [0x1d, 0x20, 0x2a],
+            self.theme.border_subtle,
         );
         let close_r = Rect { x: area.x + area.w - 32.0, y: area.y + 8.0, w: 24.0, h: 24.0 };
         texts.push(StyledTextDraw {
@@ -8524,7 +8569,13 @@ WsHit::RenameSave => {
 
                 // Search bar row
                 let sr = Rect { x: pr.x + 16.0, y: pr.y + 62.0, w: mw - 32.0, h: 30.0 };
-                painter.fill_rect_pub(Rect { x: sr.x, y: sr.y + sr.h, w: mw - 32.0, h: 1.0 }, [0x26, 0x28, 0x30]);
+                // Search row's underline: the card hairline,
+                // the same rung the web uses inside a card.
+                paint_hairline(
+                    painter,
+                    Rect { x: sr.x, y: sr.y + sr.h, w: mw - 32.0, h: 1.0 },
+                    self.theme.border_card,
+                );
                 texts.push(StyledTextDraw {
                     rect: sr,
                     text: if self.provider_search.is_empty() {
@@ -8579,8 +8630,9 @@ WsHit::RenameSave => {
                             }
                             let row = Rect { x: pr.x + 12.0, y: iy, w: mw - 24.0, h: 28.0 };
                             let hit = WsHit::SelectConnectedProvider(p.id.clone());
+                            // The connected row's wash is the ink, not a grey.
                             if is_hovered(&hit) {
-                                painter.fill_round_rect_rgba_pub(row, 7.0, ThemeTokens::rgba([0x24, 0x26, 0x2c], 255), Some(list_clip));
+                                painter.fill_round_rect_rgba_pub(row, 7.0, ink_wash(self.theme.tokens, 6), Some(list_clip));
                             }
                             texts.push(StyledTextDraw {
                                 rect: Rect { x: row.x + 12.0, y: row.y + 4.0, w: mw - 120.0, h: 20.0 },
@@ -8596,8 +8648,9 @@ WsHit::RenameSave => {
                                 wrap: false,
                                 clip: Some(list_clip),
                             });
+                            // A chip behind a label: the web's `--hover-surface-strong`.
                             let badge = Rect { x: row.x + row.w - 76.0, y: row.y + 5.0, w: 66.0, h: 18.0 };
-                            painter.fill_round_rect_rgba_pub(badge, 4.0, ThemeTokens::rgba([0x2c, 0x2e, 0x36], 255), Some(list_clip));
+                            painter.fill_round_rect_rgba_pub(badge, 4.0, ink_wash(self.theme.tokens, 12), Some(list_clip));
                             texts.push(StyledTextDraw {
                                 rect: badge,
                                 text: compact_line(&p.name, 9),
@@ -8660,8 +8713,11 @@ WsHit::RenameSave => {
                         let row = Rect { x: pr.x + 12.0, y: iy, w: mw - 24.0, h: 28.0 };
                         let hit = WsHit::SelectProviderPreset(idx);
                         let sel = self.provider_selected_idx == Some(idx);
+                        // Selected or hovered, the row is the ink wash: the same
+                        // derivation the web's `--hover-surface` uses, so a light
+                        // palette gets a light wash instead of a dark smear.
                         if sel || is_hovered(&hit) {
-                            painter.fill_round_rect_rgba_pub(row, 7.0, ThemeTokens::rgba([0x24, 0x26, 0x2c], 255), Some(list_clip));
+                            painter.fill_round_rect_rgba_pub(row, 7.0, ink_wash(self.theme.tokens, 6), Some(list_clip));
                         }
                         texts.push(StyledTextDraw {
                             rect: Rect { x: row.x + 12.0, y: row.y + 4.0, w: row.w - 86.0, h: 20.0 },
@@ -8702,7 +8758,12 @@ WsHit::RenameSave => {
 
                 if show_form {
                     let fy = list_bottom + 6.0;
-                    painter.fill_rect_pub(Rect { x: pr.x + 16.0, y: fy, w: mw - 32.0, h: 1.0 }, [0x26, 0x28, 0x30]);
+                    // The form's own top rule.
+                    paint_hairline(
+                        painter,
+                        Rect { x: pr.x + 16.0, y: fy, w: mw - 32.0, h: 1.0 },
+                        self.theme.border_card,
+                    );
                     for (fi, label, val, mask) in [
                         (1usize, "Base URL", self.provider_edit_base.clone(), false),
                         (2usize, "API Key", self.provider_edit_key.clone(), true),
@@ -11818,7 +11879,7 @@ mod tests {
             (bottom as i32 - top as i32) > 80,
             "the bottom of the canvas must be much redder than the top: top={top} bottom={bottom}"
         );
-        assert_eq!(painter.count_rgb([0x09, 0x0a, 0x0e]), 0, "the flat base must be gone");
+        assert_eq!(painter.count_rgb(ThemeTokens::DARK.bg_base), 0, "the flat base must be gone");
     }
 
     /// The theme picker: a click applies AND persists, and the keyboard is the
@@ -12804,6 +12865,266 @@ mod tests {
                 "a letter behind the delete card must not reach the composer");
             app.handle_key(None, Some(NamedKey::Escape));
             assert!(app.pending_delete_session.is_none(), "Escape drops it here too");
+        }
+    }
+
+    /// The native half of the no-unthemed-colour guard.
+    ///
+    /// `ui_infra::no_colour_outside_the_theme_blocks_needs_a_theme_token` sweeps
+    /// the stylesheet and `tray_harness` guards the console's ink; this file had no
+    /// sweep of its own, and it carried THIRTEEN hardcoded greys - the same class
+    /// the CSS guard removed from `style.css`. A grey is a colour the operator's
+    /// theme choice cannot reach: under a light palette a dark hairline is a
+    /// smear, and the Appearance picker - the one surface whose whole job is
+    /// showing themes - showed dark chips on a light card.
+    ///
+    /// The sweep reads this module's own source at compile time, exactly as the
+    /// CSS one reads the stylesheet, so a grey pasted back in fails the suite
+    /// again rather than shipping for a palette nobody tested.
+    ///
+    /// The exemption list is five lines long and every one is a FIXTURE rather than
+    /// a painting: the two gradient endpoints a fade needs to be visible, and the
+    /// three greys the tests below assert are ABSENT, which a test can only do by
+    /// naming them. A mask image is the other exemption the CSS guard names, and
+    /// this file draws none.
+    #[test]
+    fn no_colour_outside_the_theme_in_the_native_workspace_needs_a_theme_token() {
+        const SRC: &str = include_str!("wgpu_workspace.rs");
+        // A needle is what exempts a line, so the reason sits NEXT TO the needle
+        // instead of in a line number that drifts the moment anything above moves.
+        const EXEMPT: [(&str, &str); 5] = [
+            (
+                "from: [0x00, 0x00, 0x00]",
+                "the gradient fixture fades from black so its bands are visible",
+            ),
+            (
+                "to: [0xff, 0x00, 0x00]",
+                "the gradient fixture fades to red so its bands are visible",
+            ),
+            (
+                "[0x24, 0x26, 0x2c]",
+                "the chip test asserts the wash is NOT this grey, so it must name it",
+            ),
+            (
+                "[0x2c, 0x2e, 0x36]",
+                "the chip test asserts the wash is NOT this grey, so it must name it",
+            ),
+            (
+                "[0x1d, 0x20, 0x2a]",
+                "the edge test asserts the hairline is NOT this grey, so it must name it",
+            ),
+        ];
+
+        /// A complete `[0xNN, 0xNN, 0xNN]` triple, or `None`.
+        ///
+        /// Longer arrays are not triples: the PNG magic bytes a drop test writes
+        /// begin the same way and owe the theme nothing.
+        fn hex_triple(inner: &str) -> Option<[u8; 3]> {
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let mut out = [0u8; 3];
+            for (slot, part) in out.iter_mut().zip(parts) {
+                let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"))?;
+                if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                *slot = u8::from_str_radix(hex, 16).ok()?;
+            }
+            Some(out)
+        }
+
+        let mut strays = Vec::new();
+        for (n, raw) in SRC.lines().enumerate() {
+            // Prose ABOUT a grey is not a painting of one.
+            let code = raw.trim_start();
+            if code.starts_with("//") || code.starts_with('*') {
+                continue;
+            }
+            if EXEMPT.iter().any(|(needle, _)| raw.contains(needle)) {
+                continue;
+            }
+            let mut rest = raw;
+            while let Some(open) = rest.find('[') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find(']') else { break };
+                if let Some(rgb) = hex_triple(&after[..close]) {
+                    strays.push(format!(
+                        "{}: {rgb:?} is painted from a literal, not a theme token",
+                        n + 1
+                    ));
+                    break;
+                }
+                rest = &after[close + 1..];
+            }
+        }
+        assert!(
+            strays.is_empty(),
+            "these colour themselves without a theme token: {:#?}",
+            strays
+        );
+    }
+
+    /// The pixel at one logical coordinate, the way a capture reads the frame.
+    fn sample_px(painter: &Painter, x: f32, y: f32) -> [u8; 3] {
+        let w = painter.width() as usize;
+        let px = painter.pixels();
+        let at = (y.round() as usize * w + x.round() as usize) * 4;
+        [px[at], px[at + 1], px[at + 2]]
+    }
+
+    /// Paint the Providers overlay the way an operator opens it: one connected
+    /// provider (so the badge chip paints), one selected preset (so the row wash
+    /// paints) and no pointer, so nothing depends on hover timing.
+    fn providers_scene(tokens: ThemeTokens) -> (Painter, Rect, Rect) {
+        let mut app = sample_app();
+        app.theme = Theme::builtin("", "", tokens);
+        app.connected_providers = vec![ConnectedProviderInfo {
+            id: "nvidia".into(),
+            name: "Nvidia".into(),
+            api_base: "https://integrate.api.nvidia.com/v1".into(),
+            default_model: "nvidia/nemotron-3-nano".into(),
+        }];
+        app.provider_selected_idx = Some(0);
+        app.overlay = OverlayKind::Providers;
+        let mut painter = Painter::new(900, 700, 1.0);
+        app.paint(&mut painter);
+        let row = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SelectProviderPreset(0)))
+            .map(|(r, _)| *r)
+            .expect("the first preset row has a hit region");
+        let connected = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::SelectConnectedProvider(id) if id == "nvidia"))
+            .map(|(r, _)| *r)
+            .expect("the connected row has a hit region");
+        let badge = Rect {
+            x: connected.x + connected.w - 76.0,
+            y: connected.y + 5.0,
+            w: 66.0,
+            h: 18.0,
+        };
+        (painter, row, badge)
+    }
+
+    /// The picker's chips are the theme's ink, not a fixed grey.
+    ///
+    /// The Appearance picker is the one surface whose whole job is showing
+    /// themes, and the Providers list reuses its two chips: a 6% wash of the ink
+    /// for a hovered or selected row, and a 12% one for the badge behind a label.
+    /// Both are derived the way the web derives `--hover-surface` and
+    /// `--hover-surface-strong`, so they move with the palette instead of staying
+    /// `#24262c` and `#2c2e36` on every one of them.
+    ///
+    /// The dark palette keeps the look the literals were standing in for - the
+    /// chips are a LIGHTER step over the card, in ink that is still far from the
+    /// body text - while a light palette finally gets a wash a light card can
+    /// carry rather than a dark smear on white.
+    #[test]
+    fn the_pickers_chips_are_a_wash_of_the_themes_ink() {
+        for tokens in [ThemeTokens::DARK, ThemeTokens::LIGHT] {
+            let card = tokens.bg_card;
+            let ink = tokens.text_primary;
+            let dark_theme = tokens == ThemeTokens::DARK;
+            let (painter, row, badge) = providers_scene(tokens);
+            let row_wash = sample_px(&painter, row.x + 6.0, row.y + row.h * 0.5);
+            let badge_wash = sample_px(&painter, badge.x + 4.0, badge.y + badge.h * 0.5);
+
+            for (what, painted) in [("row wash", row_wash), ("badge wash", badge_wash)] {
+                // A wash sits strictly between the card and the ink, on either
+                // palette: neither the card itself nor the body text.
+                assert!(
+                    painted[0] > card[0] && painted[0] < ink[0]
+                        || painted[0] < card[0] && painted[0] > ink[0],
+                    "theme {}: the {what} must be a step of ink over the card, not {painted:?} \
+                     over card {card:?}",
+                    tokens.slug()
+                );
+                if dark_theme {
+                    assert!(
+                        painted[0] > card[0],
+                        "theme {}: the {what} must stay a LIGHTER step over a dark card, got {painted:?}",
+                        tokens.slug()
+                    );
+                }
+            }
+            // The badge is the stronger wash, as the 12% is stronger than the 6%.
+            let row_lift = row_wash[0].abs_diff(card[0]);
+            let badge_lift = badge_wash[0].abs_diff(card[0]);
+            assert!(
+                badge_lift > row_lift,
+                "theme {}: the badge (12%) must lift further off the card than the row (6%), \
+                 got row lift {row_lift} and badge lift {badge_lift}",
+                tokens.slug()
+            );
+        }
+    }
+
+    /// The fixed greys are gone at the site they used to be, on EVERY palette.
+    ///
+    /// The sweep above keeps a literal out of the source; this reads the pixels it
+    /// used to land in. Sampled at the chip's own coordinates rather than counted
+    /// across the canvas: an anti-aliased text pixel IS legitimately that value on
+    /// a light palette - the ink composited over the white card - so a count of 0
+    /// would be asserting something no correct paint can promise.
+    ///
+    /// `#24262c` and `#2c2e36` were what the Providers overlay painted on every
+    /// palette. On the dark one they were a plausible hover, which is why only the
+    /// light palette can tell a derivation from a grey: there the old chip was a
+    /// dark smear, and the derived one is a wash a light card can carry.
+    #[test]
+    fn the_old_picker_greys_are_not_painted_at_the_chips() {
+        let (painter, row, badge) = providers_scene(ThemeTokens::LIGHT);
+        for (what, painted) in [
+            ("row wash", sample_px(&painter, row.x + 6.0, row.y + row.h * 0.5)),
+            ("badge wash", sample_px(&painter, badge.x + 4.0, badge.y + badge.h * 0.5)),
+        ] {
+            assert_ne!(
+                painted,
+                [0x24, 0x26, 0x2c],
+                "theme light: the {what} is the grey it replaced"
+            );
+            assert_ne!(
+                painted,
+                [0x2c, 0x2e, 0x36],
+                "theme light: the {what} is the grey it replaced"
+            );
+        }
+    }
+
+    /// The surface edges read the theme's own hairlines.
+    ///
+    /// Five edges were `#1d202a` - sidebar, footer, nav, inspector seam and
+    /// inspector header - which a light theme painted as dark stripes across a
+    /// white console. They are now the same `border_subtle`/`border_card` the web
+    /// paints for the same edges, so each theme gets its own edge.
+    #[test]
+    fn the_surface_edges_paint_the_themes_hairline_not_a_grey() {
+        let layout = crate::ui_infra::LayoutSpec::WEB_PARITY;
+        for tokens in [ThemeTokens::DARK, ThemeTokens::LIGHT] {
+            let mut app = sample_app();
+            app.theme = Theme::builtin("", "", tokens);
+            app.inspector_open = true;
+            let mut painter = Painter::new(1280, 800, 1.0);
+            app.paint(&mut painter);
+
+            // The sidebar's right edge and the nav's bottom edge, sampled at
+            // their coordinates, must not be the grey the other themes left.
+            for (what, at) in [
+                ("sidebar edge", (layout.sidebar_w - 1.0, 300.0)),
+                ("nav edge", (400.0, layout.top_nav_h - 1.0)),
+            ] {
+                assert_ne!(
+                    sample_px(&painter, at.0, at.1),
+                    [0x1d, 0x20, 0x2a],
+                    "theme {}: the {what} still paints #1d202a",
+                    tokens.slug()
+                );
+            }
         }
     }
 
