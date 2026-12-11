@@ -3320,6 +3320,102 @@ mod reference_token_tests {
         })
     }
 
+    /// A goal set from the bar after its owner's conversation was deleted must
+    /// not inherit the dead id.
+    ///
+    /// The bar's set path used to leave `goal_session_id` untouched, so the new
+    /// goal was owned by a conversation that no longer existed: `owned` is false
+    /// for every living session, and nobody could pause, complete or clear it.
+    /// Ownership is now re-stamped on every set - to the session the caller
+    /// names, when it names a live one, and to nobody otherwise, which is the
+    /// documented bar semantics (an ownerless goal is actionable by any
+    /// conversation, so an install is never wedged).
+    #[tokio::test]
+    async fn setting_a_goal_from_the_bar_does_not_inherit_a_dead_owner() {
+        let (state, _db) = state_with_db();
+        let headers = axum::http::HeaderMap::new();
+
+        // A dead owner, exactly as a deleted conversation leaves it behind.
+        {
+            let mut conf = state.config.write().await;
+            conf.goal = "the old objective".to_string();
+            conf.goal_status = "active".to_string();
+            conf.goal_session_id = "ses_dead".to_string();
+        }
+
+        // The bar sets a new goal. It is not a conversation, so it names no
+        // session - and the goal it writes must not stay owned by the dead one.
+        let res = set_goal(
+            State(state.clone()),
+            headers,
+            Json(SetGoalRequest {
+                goal: "the new objective".to_string(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("the goal is set");
+        assert_eq!(res.0["goal"], "the new objective");
+        {
+            let conf = state.config.read().await;
+            assert_eq!(
+                conf.goal_session_id, "",
+                "a bar-set goal must not inherit the dead owner's id"
+            );
+        }
+
+        // So a living conversation can act on it.
+        {
+            let mut conf = state.config.write().await;
+            assert_eq!(
+                crate::state::apply_goal_directive(&mut conf, "ses-anyone", "complete"),
+                crate::state::GoalMutation::Completed,
+                "an ownerless goal must not lock out every living session"
+            );
+        }
+    }
+
+    /// A caller that names the setting session gets the goal stamped to it -
+    /// the same ownership a `/goal <text>` turn takes.
+    #[tokio::test]
+    async fn setting_a_goal_restamps_ownership_to_the_named_session() {
+        let (state, _db) = state_with_db();
+        let headers = axum::http::HeaderMap::new();
+        let owner = "ses_goal_bar_owner".to_string();
+        state
+            .create_session_with_options(
+                owner.clone(),
+                "Bar".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        let res = set_goal(
+            State(state.clone()),
+            headers,
+            Json(SetGoalRequest {
+                goal: "ship the release".to_string(),
+                session_id: Some(owner.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("the goal is set");
+
+        assert_eq!(res.0["goal"], "ship the release");
+        {
+            let conf = state.config.read().await;
+            assert_eq!(
+                conf.goal_session_id, owner,
+                "the goal must name the conversation it was set for"
+            );
+        }
+    }
+
     /// THE regression test at the handler layer.
     ///
     /// `route_capability` already refuses an operator at the door, so this reaches
@@ -9620,6 +9716,10 @@ pub struct SetGoalRequest {
     pub action: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The conversation the goal is being set FOR, when the caller is one. The
+    /// goal bar is not a conversation, so it omits this.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// `GET /api/goal` - the standing objective, status, note, and boot-interrupted sessions.
@@ -9668,6 +9768,20 @@ pub async fn set_goal(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
     let reason = payload.reason.as_deref().map(str::trim).unwrap_or("").to_string();
+    // Who the goal will belong to. The goal bar is not a conversation, so a
+    // bar-set goal has no owner, and an ownerless goal is actionable by any
+    // conversation (`apply_goal_directive`'s documented bar semantics). An id
+    // that is not a live session is treated as no owner too: stamping a dead
+    // id is exactly the lockout this wave exists to fix.
+    let owner = match payload
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) if state.sessions.read().await.contains_key(id) => id.to_string(),
+        _ => String::new(),
+    };
 
     let (saved_goal, saved_status, saved_note) = {
         let mut conf = state.config.write().await;
@@ -9709,6 +9823,13 @@ pub async fn set_goal(
                 } else {
                     conf.goal_status = "active".to_string();
                     conf.goal_note.clear();
+                    // Re-stamp the ownership on every set, the same write
+                    // `apply_goal_directive`'s set branch makes. The bar used
+                    // to leave the old `goal_session_id` in place, so a goal
+                    // set after its owner's conversation was deleted inherited
+                    // the dead id - and was then as un-pausable and
+                    // un-completable as the goal it replaced.
+                    conf.goal_session_id = owner.clone();
                 }
             }
         }

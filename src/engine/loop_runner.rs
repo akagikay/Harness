@@ -55,7 +55,7 @@ pub const PERMISSION_TIMEOUT_SECS: u64 = 120;
 /// `session.llm_messages` at turn start so a recovered turn still has its task,
 /// and `prior_messages` is a clone of that. The runner then pushed it AGAIN -
 /// two identical user messages at the end of every request, which
-/// `the_standing_goal_lands_directly_before_each_turns_user_message` caught
+/// `the_standing_goal_is_one_banner_at_a_fixed_depth` caught
 /// immediately: the penultimate message was the turn's prompt rather than the
 /// goal banner, because there were two of them.
 ///
@@ -704,14 +704,14 @@ impl AgentLoopRunner {
              1. 'Everything is a Plugin': Utilize {}{}.\n\
              2. Modular Tool Contracts & Custom Tools (`manage_tools`):\n\
              - Every tool enforces a typed Tool Contract (required/optional fields, constraints, permission tier, expected output, failure modes).\n\
-             - Use `manage_tools` (`list`, `inspect`) to inspect tool contracts, or (`create`, `remove`) to register/remove modular custom tools in `.harness/tools/` (shell command templates or HTTP requests) when specialized repeatable workflows are needed — newly created tools hot-reload on the next turn.\n\
+             - Use `manage_tools` (`list`, `inspect`) to inspect tool contracts, or (`create`, `remove`) to register/remove modular custom tools in `.harness/tools/` (shell command templates or HTTP requests) when specialized repeatable workflows are needed â€” newly created tools hot-reload on the next turn.\n\
              - Save Context Tokens (`undo_read`): After extracting key lines/facts from large file reads or searches, call `undo_read{{mode:\"stale\"|\"paths\"}}` to evict unneeded reads.\n\
              - Standing Goal Lifecycle (`goal_control`): When a `[STANDING GOAL]` is active, work toward it consistently; call `goal_control{{action:\"pause\"}}` if strictly blocked awaiting user action, or `goal_control{{action:\"complete\"}}` once verified done.\n\
              3. Collaboration & Orchestration:\n\
              {}- Swarm Message Board (`swarm_board`): Coordinate across background agents (`set_title`, `create_job`, `create_specialist`, `assign_job`, `send_message`, `post`, `wait`, `read`, `list_agents`, `status`, `cancel`) using `@mentions`, `#seq` references, and direct peer/orchestrator messaging.\n\
              - Artifacts (`create_artifact`): Save plans, walkthroughs, specs, and reports into `.harness_artifacts/` for the UI Artifact Inspector.\n\
              4. Autonomous Browser & Web Verification:\n\
-             {}- Whenever you build or modify a web app, HTML page, game, UI, or HTTP server, you MUST interactively verify it in a real browser using `browser_ui` (`navigate`, `snapshot`, `debug_audit`, multi-step `interact` testing UI controls/gameplay/state, and `screenshot`, plus `storage`/`inspect_dom`/`http_check` as needed) with zero console or runtime errors BEFORE finishing — NEVER substitute `node -e` or regex checks and claim browser verification.\n\
+             {}- Whenever you build or modify a web app, HTML page, game, UI, or HTTP server, you MUST interactively verify it in a real browser using `browser_ui` (`navigate`, `snapshot`, `debug_audit`, multi-step `interact` testing UI controls/gameplay/state, and `screenshot`, plus `storage`/`inspect_dom`/`http_check` as needed) with zero console or runtime errors BEFORE finishing â€” NEVER substitute `node -e` or regex checks and claim browser verification.\n\
              - `browser_ui` directly supports workspace-relative paths (e.g. `\"index.html\"`) and workspace `file://` URLs via automatic local HTTP serving.\n\
              5. Self-Correction & Resource Efficiency:\n\
              - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified (use `edit_file` with `edits` array to batch multiple hunks cleanly in one call; use `create_skill` with `triggers` when capturing repeatable project workflows).\n\
@@ -1259,13 +1259,36 @@ impl AgentLoopRunner {
                         }
                     }
                 }
-                if final_answer.trim().is_empty() && total_tool_calls > 0 && !empty_answer_nudged {
+                if final_answer.trim().is_empty() && !empty_answer_nudged {
+                    // An empty reply is not an answer, tools or no tools. The
+                    // tool-call condition this used to carry meant a reply that
+                    // was empty AND ran no tools completed the turn silently:
+                    // status "completed", an empty bubble, auto-continue reset,
+                    // the prompt consumed - and nothing anywhere saying the
+                    // model produced nothing (a content filter, a provider
+                    // glitch, a reply that is only reasoning). One nudge,
+                    // whatever the tool count.
                     empty_answer_nudged = true;
                     context.messages.push(ChatMessage::user(
-                        "You executed tool calls above but did not write a final user-facing response. Summarize the verified results concisely or complete any remaining step."
+                        if total_tool_calls > 0 {
+                            "You executed tool calls above but did not write a final user-facing response. Summarize the verified results concisely or complete any remaining step."
+                        } else {
+                            "You did not write a user-facing response. Answer the request, or state the next concrete step you are taking."
+                        }
                             .to_string(),
                     ));
                     continue;
+                }
+                if final_answer.trim().is_empty() {
+                    // The second empty reply still completes the turn, but
+                    // never silently: an operator has to be able to tell "the
+                    // model said nothing" from "the model finished", and an
+                    // empty bubble under a completed status says only the
+                    // second.
+                    let _ = event_tx.send(HarnessEvent::Warning {
+                        message: "The model returned no response text after a nudge; this turn completed with an empty answer."
+                            .to_string(),
+                    }).await;
                 }
                 let duration_secs = start_time.elapsed().as_secs_f64();
                 let _ = event_tx.send(HarnessEvent::SessionCompleted {
@@ -2267,15 +2290,17 @@ mod prefix_stability_tests {
         assert_eq!(schema1, calls[2].1.to_string(), "the tool schema moved between turns");
     }
 
-    /// The standing goal is re-injected every turn, and its position is
-    /// the one thing that could silently break the prefix: a goal that
-    /// lands at a different depth each turn pushes every later message
-    /// out of the cached range. It must ALWAYS land directly before the
-    /// turn's own user message - appended after everything already in the
-    /// history - and every earlier goal injection must stay exactly where
-    /// it was, byte-identical.
+    /// The standing goal is ONE banner per conversation, at a fixed depth.
+    ///
+    /// It used to be appended afresh on every turn, which landed a new copy
+    /// directly before each user message - and piled N copies of the same
+    /// objective (~85 tokens each, plus stale copies of an old one) into every
+    /// request, the exact duplicate-directive waste the skill dedupe exists to
+    /// prevent. Depth is still the thing that could silently break the prefix,
+    /// so it is pinned here alongside the count: the banner sits where the
+    /// first turn put it, byte-identical, and there is only ever one of it.
     #[tokio::test]
-    async fn the_standing_goal_lands_directly_before_each_turns_user_message() {
+    async fn the_standing_goal_is_one_banner_at_a_fixed_depth() {
         let model = drive_turns("ses_goal_pos", &["alpha", "beta", "gamma"]).await;
         let calls = model.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
@@ -2287,21 +2312,227 @@ mod prefix_stability_tests {
                 "turn {}: the turn's own prompt must be the last message",
                 turn + 1
             );
-            let penult = req[n - 2].content.as_deref().unwrap_or("");
-            assert!(
-                penult.starts_with("[STANDING GOAL]")
-                    && penult.contains("keep the prompt prefix stable"),
-                "turn {}: the goal must sit directly before the user message, got: {:?}",
+            let banners: Vec<&str> = req
+                .iter()
+                .filter(|m| m.role == "system")
+                .filter_map(|m| m.content.as_deref())
+                .filter(|c| c.starts_with("[STANDING GOAL]"))
+                .collect();
+            assert_eq!(
+                banners.len(),
+                1,
+                "turn {}: one banner per goal, not one per turn: {:?}",
                 turn + 1,
-                penult
+                banners
+            );
+            assert!(
+                banners[0].contains("keep the prompt prefix stable"),
+                "turn {}: the banner must name the live goal",
+                turn + 1
             );
         }
-        // The goal injected on turn 1 is still at the same depth on turn
-        // 3, byte-identical: later turns append, they never rewrite.
+        // The banner never moves and never changes: turn 3's request still
+        // carries turn 1's copy at the same depth, byte-identical.
         assert_eq!(
             canonical(&calls[0].0[1]),
             canonical(&calls[2].0[1]),
-            "an earlier goal injection moved or changed"
+            "the banner must not move between turns"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_reply_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    /// A model that answers with EMPTY text, every time, and runs no tools -
+    /// the shape of a content-filter trip, a provider glitch, or a reply that
+    /// is only reasoning. It records every request it is handed.
+    struct EmptyModel {
+        calls: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for EmptyModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            self.calls.lock().unwrap().push(messages.to_vec());
+            Ok(ModelTurnResult {
+                content: Some(String::new()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+            })
+        }
+    }
+
+    /// Empty the first time, then a real answer: the nudge is what turns a
+    /// silent empty completion into a turn that actually answers.
+    struct EmptyThenAnswerModel {
+        calls: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for EmptyThenAnswerModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let mut seen = self.calls.lock().unwrap();
+            seen.push(messages.to_vec());
+            let first = seen.len() == 1;
+            Ok(ModelTurnResult {
+                content: Some(if first {
+                    String::new()
+                } else {
+                    "here is the answer".to_string()
+                }),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+            })
+        }
+    }
+
+    /// Drive one turn through the real state + runner path and return what the
+    /// operator would see: the final answer, the message list, and the events.
+    async fn drive_one_turn<M>(
+        session_id: &str,
+        model: Arc<M>,
+    ) -> (String, Vec<ChatMessage>, Vec<HarnessEvent>)
+    where
+        M: ModelAdapter + Send + Sync + 'static,
+    {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        state
+            .create_session_with_options(
+                session_id.to_string(),
+                "empty".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let prompt = "say something";
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(session_id, prompt, None, None)
+            .await
+            .expect("turn starts");
+        let (tx, mut rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            session_id.to_string(),
+            prompt.to_string(),
+            cfg.clone(),
+            registry.clone(),
+            model,
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        let (answer, msgs) = runner.run_with_messages(tx).await.expect("the turn completes");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (answer, msgs, events)
+    }
+
+    /// An empty reply with NO tool calls is not a silent success.
+    ///
+    /// The nudge used to fire only when tools had run, so a reply that was empty
+    /// AND tool-less completed the turn: status "completed", an empty bubble,
+    /// auto-continue reset, the prompt consumed, and no error anywhere. One
+    /// nudge first, whatever the tool count - and the nudge is what the model
+    /// is actually handed.
+    #[tokio::test]
+    async fn an_empty_reply_with_no_tool_calls_is_nudged_not_silently_completed() {
+        let model = Arc::new(EmptyThenAnswerModel {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _msgs, _events) = drive_one_turn("ses_empty_nudge", model.clone()).await;
+
+        let seen = model.calls.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "the empty reply must earn exactly one nudge, not a silent completion"
+        );
+        let nudged = seen[1].iter().any(|m| {
+            m.role == "user"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("did not write a user-facing response"))
+        });
+        assert!(
+            nudged,
+            "the second request must carry the nudge: {:?}",
+            seen[1].last().map(|m| m.content.clone())
+        );
+        drop(seen);
+        assert_eq!(
+            answer, "here is the answer",
+            "the turn must recover instead of completing empty"
+        );
+    }
+
+    /// The SECOND empty reply still completes the turn - but never silently.
+    ///
+    /// An operator has to be able to tell "the model said nothing" from "the
+    /// model finished": an empty bubble under a completed status says only the
+    /// second. The turn says so, in a warning, before it completes.
+    #[tokio::test]
+    async fn a_second_empty_reply_says_so_instead_of_completing_silently() {
+        let model = Arc::new(EmptyModel {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _msgs, events) = drive_one_turn("ses_empty_twice", model.clone()).await;
+
+        let seen = model.calls.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "one nudge and then give up: a persistently silent model must not loop"
+        );
+        drop(seen);
+        assert!(
+            answer.trim().is_empty(),
+            "the empty answer is reported as empty, not faked: {answer:?}"
+        );
+        let noticed = events.iter().any(|e| match e {
+            HarnessEvent::Warning { message } => message.contains("empty answer"),
+            _ => false,
+        });
+        assert!(
+            noticed,
+            "the operator must be told the model produced nothing: {events:?}"
+        );
+        // The turn still completes, so the session's lifecycle stays intact.
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::SessionCompleted { .. })),
+            "the completion event must still fire: {events:?}"
         );
     }
 }

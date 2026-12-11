@@ -413,6 +413,99 @@ mod goal_ownership_tests {
         assert!(live.goal_status.is_empty());
         assert!(live.goal_session_id.is_empty());
     }
+
+    /// A goal owned by a DELETED conversation is a goal nobody can act on.
+    ///
+    /// `owned` is the only thing that may pause, complete or clear a goal, and
+    /// it is false for every living session once the owner is gone - so the
+    /// goal sat there while the banner told every model to try `goal_control`,
+    /// and every call was refused. Deleting the owner releases the goal (an
+    /// empty owner is the documented "any conversation may act" state), and
+    /// the goal itself survives for whoever is still here.
+    #[tokio::test]
+    async fn deleting_the_owning_session_releases_the_goal() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let owner = "ses_goal_deleted_owner".to_string();
+        let survivor = "ses_goal_deleted_survivor".to_string();
+        for id in [&owner, &survivor] {
+            state
+                .create_session_with_options(
+                    id.clone(),
+                    "Goal".to_string(),
+                    "harness".to_string(),
+                    None,
+                    None,
+                    None,
+                    "idle",
+                )
+                .await;
+        }
+
+        {
+            let mut live = state.config.write().await;
+            assert_eq!(
+                apply_goal_directive(&mut live, &owner, "Ship the release"),
+                GoalMutation::Set
+            );
+        }
+
+        assert!(state.delete_session(&owner).await, "the owner is deleted");
+
+        let live = state.config.read().await;
+        assert_eq!(
+            live.goal, "Ship the release",
+            "the goal itself must survive its owner"
+        );
+        assert_eq!(
+            live.goal_session_id, "",
+            "ownership must not name a conversation that no longer exists"
+        );
+        drop(live);
+
+        // Everything the dead owner could do, a living session now can.
+        let mut live = state.config.write().await;
+        assert_eq!(
+            apply_goal_directive(&mut live, &survivor, "pause need a token"),
+            GoalMutation::Paused,
+            "a living session must be able to pause a released goal"
+        );
+        assert_eq!(
+            apply_goal_directive(&mut live, &survivor, "resume"),
+            GoalMutation::Resumed,
+            "and to resume it"
+        );
+        assert_eq!(
+            apply_goal_directive(&mut live, &survivor, "complete"),
+            GoalMutation::Completed,
+            "and to complete it"
+        );
+        assert!(live.goal.is_empty(), "completing clears the goal");
+    }
+
+    /// The goal bar sets a goal with no conversation attached, so its owner is
+    /// nobody - and a goal set AFTER a previous owner died must not inherit
+    /// the dead id. This is the state `POST /api/goal`'s set path now leaves
+    /// behind; the handler's own test drives that path end to end.
+    #[test]
+    fn a_bar_set_goal_is_owned_by_nobody_not_by_a_dead_session() {
+        let mut c = conf();
+        apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        assert_eq!(c.goal_session_id, "ses-A");
+
+        // What the bar path now does on every set: re-stamp. A bar that names
+        // no session releases the ownership instead of inheriting the stale
+        // one.
+        c.goal = "A brand new objective".to_string();
+        c.goal_status = "active".to_string();
+        c.goal_session_id.clear();
+
+        assert_eq!(
+            apply_goal_directive(&mut c, "ses-B", "complete"),
+            GoalMutation::Completed,
+            "an ownerless goal must not lock out the session that inherits it"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -973,14 +1066,38 @@ pub fn should_skip_resurrect(deleted: &HashSet<String>, session_id: &str) -> boo
 /// adjusted here too: Undo and Fork truncate at an index into THIS vec, and a
 /// session long enough to hit the cap would otherwise restore the wrong turn.
 fn push_capped_history(session: &mut SessionState, event: HarnessEvent) {
-    const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
     if session.history.len() >= MAX_SESSION_HISTORY_EVENTS {
-        session.history.remove(0);
-        for cp in &mut session.checkpoints {
-            cp.history_index = cp.history_index.saturating_sub(1);
-        }
+        cap_history_events(&mut session.history, &mut session.checkpoints);
     }
     session.history.push(event);
+}
+
+/// How many events a session's replay buffer keeps. Named so the cap and the
+/// hydration trim cannot drift apart.
+const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
+
+/// Trim an event log down to the cap, shifting `TurnCheckpoint.history_index`
+/// by the number of events dropped from the front.
+///
+/// The index shift is the whole point: Undo and Fork truncate at an index into
+/// THIS vec, and a session long enough to hit the cap would otherwise restore
+/// the wrong turn.
+///
+/// A checkpoint pinned at index 0 pointed at the event that just went, and
+/// `saturating_sub` left it at 0 - which reads as "still here". It is not:
+/// Fork cuts at the NEXT checkpoint's index, so forking the first turn silently
+/// replayed it without its opening event, and Undo truncated everything into a
+/// boundary that no longer exists. A turn whose events are gone is not
+/// replayable, so its checkpoint is dropped rather than left lying about where
+/// the turn is.
+fn cap_history_events(history: &mut Vec<HarnessEvent>, checkpoints: &mut Vec<TurnCheckpoint>) {
+    while history.len() >= MAX_SESSION_HISTORY_EVENTS {
+        history.remove(0);
+        checkpoints.retain(|cp| cp.history_index > 0);
+        for cp in checkpoints.iter_mut() {
+            cp.history_index -= 1;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1513,7 +1630,7 @@ if !saved_conf.onboarded {
         };
 
         let db_rec = db.get_conversation(session_id).ok().flatten();
-        let events = match db.load_events(session_id) {
+        let mut events = match db.load_events(session_id) {
             Ok(evts) => evts,
             Err(e) => {
                 // Propagate, exactly like the message load below: an empty
@@ -1558,6 +1675,11 @@ if !saved_conf.onboarded {
         }
         if let Some(session) = lock.get_mut(session_id) {
             if session.history.is_empty() && !events.is_empty() {
+                // Hydration used to assign the DB's log verbatim, so a row
+                // written before the cap existed loaded oversized - and the
+                // capped push, which drops one and pushes one at the cap, then
+                // trimmed nothing net, forever. Trim once, here.
+                cap_history_events(&mut events, &mut session.checkpoints);
                 session.history = events;
             }
             if session.llm_messages.is_empty() {
@@ -1571,7 +1693,10 @@ if !saved_conf.onboarded {
         if let Some(c) = db_rec {
             let (tx, _) = broadcast::channel(100);
             let swarm = SwarmBoard::new();
-            let (llm_messages, checkpoints, next_turn_id) = msgs_tuple;
+            let (llm_messages, mut checkpoints, next_turn_id) = msgs_tuple;
+            // Same cap the live path enforces: a pre-fix DB row can hold more
+            // than the replay buffer ever should.
+            cap_history_events(&mut events, &mut checkpoints);
             let mut recovered = c;
             if recovered.status == "running" {
                 // Correct the zombie "running" row in memory AND in the DB.
@@ -2646,7 +2771,7 @@ if !saved_conf.onboarded {
         session.checkpoints.push(checkpoint);
 
         let has_command = resolved_cmd.is_some();
-        // THE STANDING GOAL, on every turn.
+        // THE STANDING GOAL, in front of every turn.
         //
         // This is the half that makes `/goal` mean anything. Storing the goal in
         // the config and letting `/goal` report it is worthless on its own: a live
@@ -2657,8 +2782,8 @@ if !saved_conf.onboarded {
         //
         // Injected as its own system message, before the turn's directives, so it
         // is the first thing the model reads and the last thing it can claim it
-        // did not know. One short line per turn, and it disappears entirely when no
-        // goal is set.
+        // did not know. One per conversation - updated in place when the goal
+        // changes, never accumulated - and gone entirely when no goal is set.
         //
         // From the preamble's snapshot, NOT a fresh `config.read()` here: this
         // function runs with `sessions.write()` already held, and reaching for a
@@ -2668,10 +2793,25 @@ if !saved_conf.onboarded {
             let banner = format!(
                 "[STANDING GOAL] The operator set this objective, and it holds across \
                  turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
-                 first unfinished step rather than asking what to do; use `goal_control` \
-                 to `pause` if user action is needed or `complete` when verified done."
+                 first unfinished step rather than asking what to do. `goal_control` \
+                 (`pause` when user action is needed, `complete` when verified done) \
+                 belongs to the conversation that set this goal."
             );
-            session.llm_messages.push(ChatMessage::system(banner));
+            // ONE banner per conversation, rewritten where the first turn put
+            // it. Appending a fresh copy every turn made the model carry N
+            // copies of the same objective (~85 tokens each) plus stale copies
+            // of an old one, the exact duplicate-directive waste the skill
+            // dedupe below exists to prevent. Updating in place also keeps the
+            // banner at a fixed depth, so a changed goal does not move a
+            // message the provider's prompt cache has already seen.
+            let existing = session.llm_messages.iter_mut().find(|m| {
+                m.role == "system"
+                    && m.content.as_deref().is_some_and(|c| c.starts_with("[STANDING GOAL]"))
+            });
+            match existing {
+                Some(m) => m.content = Some(banner),
+                None => session.llm_messages.push(ChatMessage::system(banner)),
+            }
         }
         if let Some((command, args, icon, label, directive)) = resolved_cmd {
             let sys_evt = HarnessEvent::SystemCommand {
@@ -3364,6 +3504,19 @@ if !saved_conf.onboarded {
         // A deleted session must not carry its "always allow" trust forward.
         self.clear_tool_allowlist(session_id).await;
         self.clear_session_path_grants(session_id).await;
+        // Nor its standing goal. Ownership is the only thing that may act on a
+        // goal (`owned`, apply_goal_directive), so a goal still naming a
+        // deleted conversation is one no living session can pause, complete or
+        // clear - the slash directive still tells every model to try, and
+        // `goal_control` refuses each of them. Releasing the owner keeps the
+        // goal itself and hands it to whoever is still here.
+        {
+            let mut conf = self.config.write().await;
+            if conf.goal_session_id.trim() == session_id {
+                conf.goal_session_id.clear();
+            }
+        }
+        self.persist_config().await;
         // Record the deletion so ensure_session_loaded cannot resurrect this id from a DB read
         // that raced with the delete.
         {
@@ -4139,7 +4292,7 @@ async fn queued_prompts_also_block_an_update() {
         let after = {
             let lock = state.sessions.read().await;
             let s = lock.get(&id).unwrap();
-            (s.history.len(), s.checkpoints.last().unwrap().history_index)
+            (s.history.len(), s.checkpoints.len())
         };
 
         assert_eq!(
@@ -4153,33 +4306,154 @@ async fn queued_prompts_also_block_an_update() {
             dropped > 0,
             "the long session must actually have hit the cap: {before:?} -> {after:?}"
         );
-        // The fix: a checkpoint's index moves by exactly the number of events the
-        // cap removed, so Undo/Fork still truncate at the same turn. Without it
-        // the index stayed at `before.1`, which now points past the end of the
-        // history and lands somewhere unrelated.
+        // Turn one opened at index 0 and turn two at index 1, so this many front
+        // drops evicted both turns' events - and their checkpoints went with
+        // them. `saturating_sub` used to pin those indices at 0, which reads as
+        // "still here": Undo then truncated at a boundary that no longer
+        // existed, and Fork replayed the first turn without its opening event.
         assert_eq!(
-            after.1,
-            before.1.saturating_sub(dropped),
-            "history_index must track the events the cap dropped"
+            after.1, 0,
+            "a checkpoint whose events the cap evicted must not keep pointing at them"
         );
-        // Every index saturates instead of underflowing.
-        {
-            let lock = state.sessions.read().await;
-            let cps = &lock.get(&id).unwrap().checkpoints;
-            assert_eq!(cps[0].history_index, before.0.saturating_sub(dropped));
-            assert_eq!(cps[1].history_index, after.1);
-        }
-        // Undo restores the turn the checkpoint names, at the boundary the
-        // (adjusted) index now marks.
-        let (restored, remaining) = state
-            .undo_to_turn(&id, turn_id)
+        assert!(
+            state.undo_to_turn(&id, turn_id).await.is_none(),
+            "undoing a turn whose events are gone must refuse, not restore somebody else's boundary"
+        );
+        assert!(
+            state.fork_session(&id, Some(turn_id)).await.is_none(),
+            "and forking up to it must refuse rather than silently drop the opening event"
+        );
+
+        // A checkpoint created AFTER the cap is saturated still tracks the
+        // front drops exactly: it opens one-past-the-end and moves down with
+        // every evicted event, so Undo/Fork keep truncating at its own turn.
+        state
+            .begin_turn_with_command_and_attachments(&id, "turn three", Vec::new(), None, None)
             .await
-            .expect("undo restores");
-        assert_eq!(restored, "turn one");
+            .expect("turn three starts");
+        let idx_before = {
+            let lock = state.sessions.read().await;
+            lock.get(&id).unwrap().checkpoints.last().unwrap().history_index
+        };
+        for i in 0..5 {
+            state
+                .emit_session_event(
+                    &id,
+                    HarnessEvent::SystemCommand {
+                        turn_id: 3,
+                        command: "chunk".to_string(),
+                        args: format!("late {i}"),
+                        icon: "skill".to_string(),
+                        label: format!("late chunk {i}"),
+                        timestamp: format!("late t{i}"),
+                    },
+                )
+                .await;
+        }
+        let idx_after = {
+            let lock = state.sessions.read().await;
+            lock.get(&id).unwrap().checkpoints.last().unwrap().history_index
+        };
         assert_eq!(
-            remaining.len(),
-            before.0.saturating_sub(dropped),
-            "undo must truncate to the adjusted checkpoint boundary"
+            idx_after,
+            idx_before - 5,
+            "a surviving checkpoint's index must move by exactly the events dropped"
+        );
+    }
+
+    /// A checkpoint pinned at index 0 pointed at the event the cap evicted, and
+    /// `saturating_sub` left it at 0 - "still here". Fork cuts at the NEXT
+    /// checkpoint's index, so a fork of the FIRST turn silently replayed it
+    /// without its opening event. Such a checkpoint is now dropped with the
+    /// events it named.
+    #[test]
+    fn a_checkpoint_whose_opening_event_is_evicted_is_dropped() {
+        let mut history: Vec<HarnessEvent> = (0..1005)
+            .map(|i| HarnessEvent::SystemCommand {
+                turn_id: 1,
+                command: "chunk".to_string(),
+                args: format!("{i}"),
+                icon: "skill".to_string(),
+                label: format!("chunk {i}"),
+                timestamp: format!("t{i}"),
+            })
+            .collect();
+        let mut cps = vec![
+            TurnCheckpoint {
+                turn_id: 1,
+                prompt: "first".to_string(),
+                history_index: 0,
+                llm_msg_start_idx: 0,
+                timestamp: "t1".to_string(),
+            },
+            TurnCheckpoint {
+                turn_id: 2,
+                prompt: "early".to_string(),
+                history_index: 3,
+                llm_msg_start_idx: 0,
+                timestamp: "t2".to_string(),
+            },
+            TurnCheckpoint {
+                turn_id: 3,
+                prompt: "late".to_string(),
+                history_index: 1005,
+                llm_msg_start_idx: 0,
+                timestamp: "t3".to_string(),
+            },
+        ];
+
+        cap_history_events(&mut history, &mut cps);
+
+        assert_eq!(history.len(), 999, "the log is trimmed to below the cap");
+        // Six front events went: turn 1 opened at 0, and turn 2 opened at 3, so
+        // the fourth drop took ITS opening event too. Both are unreplayable.
+        assert_eq!(
+            cps.len(),
+            1,
+            "only the checkpoint whose events survived may stay: {cps:?}"
+        );
+        assert_eq!(cps[0].turn_id, 3);
+        assert_eq!(
+            cps[0].history_index, 999,
+            "the survivor moved down by exactly the events dropped"
+        );
+    }
+
+    /// Hydration used to assign the DB's event log verbatim, so a pre-fix row
+    /// holding more than the cap loaded oversized - and `push_capped_history`,
+    /// which drops one and pushes one at the cap, then trimmed nothing net,
+    /// forever. The trim the live path uses now also runs on load.
+    #[test]
+    fn an_oversized_history_is_trimmed_below_the_cap_on_load() {
+        let mut history: Vec<HarnessEvent> = (0..1500)
+            .map(|i| HarnessEvent::SystemCommand {
+                turn_id: 4,
+                command: "chunk".to_string(),
+                args: format!("{i}"),
+                icon: "skill".to_string(),
+                label: format!("chunk {i}"),
+                timestamp: format!("t{i}"),
+            })
+            .collect();
+        let mut cps = vec![TurnCheckpoint {
+            turn_id: 4,
+            prompt: "late".to_string(),
+            history_index: 1500,
+            llm_msg_start_idx: 0,
+            timestamp: "t4".to_string(),
+        }];
+
+        cap_history_events(&mut history, &mut cps);
+
+        assert_eq!(
+            history.len(),
+            999,
+            "an oversized hydrated log must come in under the cap"
+        );
+        assert_eq!(cps.len(), 1, "a checkpoint that never saw a drop survives");
+        assert_eq!(
+            cps[0].history_index, 999,
+            "its index moved down by the events trimmed on load"
         );
     }
 
@@ -5070,6 +5344,98 @@ mod auto_skill_router_tests {
                     && c.contains("reach wave 20 with every fix verified live"))
                 .unwrap_or(false)),
             "the goal must be in the model's messages on a plain turn: {messages:?}"
+        );
+    }
+
+    /// ONE banner per conversation, not one per turn.
+    ///
+    /// The banner used to be appended afresh on every turn, so a goal that held
+    /// across turns was carried as N copies (~85 tokens each) plus stale copies
+    /// of a goal that had since changed - the exact duplicate-directive waste
+    /// the skill dedupe exists to prevent. It is now updated in place, so three
+    /// turns of the same goal still mean one banner - and the operator changing
+    /// the goal rewrites that one banner instead of leaving the old text beside
+    /// the new.
+    #[tokio::test]
+    async fn one_standing_goal_banner_per_conversation_not_one_per_turn() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        cfg.goal = "one banner only".to_string();
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_goal_dedupe".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "Dedupe".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        for prompt in ["first", "second", "third"] {
+            let (_turn, _messages, _steer) = state
+                .begin_turn_with_command(&session_id, prompt, None, None)
+                .await
+                .expect("turn starts");
+        }
+
+        let banners = {
+            let lock = state.sessions.read().await;
+            let session = lock.get(&session_id).unwrap();
+            session
+                .llm_messages
+                .iter()
+                .filter_map(|m| {
+                    m.content
+                        .as_deref()
+                        .filter(|c| c.starts_with("[STANDING GOAL]"))
+                        .map(str::to_string)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            banners.len(),
+            1,
+            "three turns of the same goal must still be one banner: {banners:?}"
+        );
+        assert!(banners[0].contains("one banner only"));
+        // The wording must tell the model the truth: `goal_control` is the
+        // OWNING conversation's tool, not a universal promise every session in
+        // this install can redeem.
+        assert!(
+            banners[0].contains("conversation that set this goal"),
+            "the banner must name who may act on the goal: {banners:?}"
+        );
+
+        // The operator changes the goal: the one banner is rewritten in place,
+        // with no stale copy of the old objective left beside it.
+        {
+            let mut live = state.config.write().await;
+            live.goal = "the new objective".to_string();
+        }
+        let (_turn, _messages, _steer) = state
+            .begin_turn_with_command(&session_id, "fourth", None, None)
+            .await
+            .expect("fourth turn");
+        let banners = {
+            let lock = state.sessions.read().await;
+            lock.get(&session_id)
+                .unwrap()
+                .llm_messages
+                .iter()
+                .filter(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("[STANDING GOAL]"))
+                })
+                .count()
+        };
+        assert_eq!(
+            banners, 1,
+            "a changed goal rewrites the banner, it does not add a second one"
         );
     }
 
