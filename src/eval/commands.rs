@@ -1,7 +1,8 @@
 //! The non-run eval commands: manifest, compare, baseline.
 //!
-//! Each returns the process exit code the CLI should use (0 unless a quality
-//! regression is the point of the command), so the CLI layer stays a parser.
+//! `compare` returns the process exit code the CLI should use (0 unless quality
+//! regressed), so the CLI layer stays a parser; `manifest` and `baseline` just
+//! print and succeed.
 
 use std::path::{Path, PathBuf};
 
