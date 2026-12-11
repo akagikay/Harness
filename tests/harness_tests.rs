@@ -2690,6 +2690,10 @@ async fn test_slash_command_system_directive_and_no_bogus_user_message() {
         .iter()
         .filter(|e| e["type"] == "SystemCommand")
         .collect();
+    // Exactly three: `/etc/hosts check` is a file path, not a skill request. The
+    // corpus-uniqueness df bonus once read the word `check` as `reviewer`'s
+    // subject matter and injected a 4th SystemCommand here, so the count pins
+    // that an ordinary verb never rides one signal over the routing gate.
     assert_eq!(sys_cmds.len(), 3, "Expected plan, review, diagnose SystemCommand events");
     assert_eq!(sys_cmds[1]["data"]["command"], "review");
     assert_eq!(sys_cmds[1]["data"]["args"], "src/lib.rs");

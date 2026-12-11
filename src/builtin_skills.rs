@@ -651,14 +651,11 @@ mod tests {
     /// below the gate. A database-tuning skill displaced the code skill it should
     /// have deferred to. The confidence gate cannot protect against this: the
     /// problem is that the WRONG skill wins, not that a weak skill fires.
-    const GENERIC_TRIGGER_WORDS: &[&str] = &[
-        // The verbs that caused it. `read` and `write` are what an ordinary
-        // coding turn is made of, so any skill claiming them competes with
-        // `code`, `codebase-analysis` and `web-research` on every message.
-        "read", "reads", "write", "writes", "fix", "fixes", "make", "makes",
-        "check", "checks", "run", "runs", "build", "builds", "update", "updates",
-        "change", "changes", "help", "use", "using", "used",
-    ];
+    ///
+    /// The list itself lives in `skill_router` as `GENERIC_TRIGGER_WORDS`, because
+    /// the router scores with it too - it withholds its corpus-uniqueness bonus
+    /// for these words, so "/etc/hosts check" cannot inject `reviewer` on one
+    /// ordinary verb. One list: asserted here, applied there.
 
     /// Skills that legitimately own the generic verbs, because they are the
     /// generalists: "fix a bug" routes to `code`, "check this diff" routes to
@@ -727,7 +724,7 @@ mod tests {
             for trigger in s.triggers {
                 for word in words_of(trigger) {
                     assert!(
-                        !GENERIC_TRIGGER_WORDS.contains(&word.as_str()),
+                        !crate::skill_router::GENERIC_TRIGGER_WORDS.contains(&word.as_str()),
                         "skill '{}' trigger {:?} contributes the generic word '{}'. A specialist
                          skill claiming an ordinary verb competes with the generalist on every
                          message - `sql-tuning` stole `read`/`write` this way and displaced the

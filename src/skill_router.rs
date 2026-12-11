@@ -86,6 +86,51 @@ const STOPWORDS: &[&str] = &[
     "youll", "youve", "ur", "pls", "would", "may", "dont", "wont", "arent", "wasnt", "got",
 ];
 
+/// Ordinary engineering words any coding turn contains, which must never ride
+/// the corpus-uniqueness bonus in [`score_skill`].
+///
+/// That bonus answers "is this word that skill's subject matter?" for a trigger
+/// claimed by exactly one skill in the corpus. A word like `check` has no such
+/// answer: `reviewer` is the only skill claiming it because nobody else bothers,
+/// and the word is in nearly every message. Charging it for that uniqueness put
+/// a bare "check" at 1.2 + 0.28 = 1.48 -> confidence 0.36, which cleared the
+/// 0.35 gate on ONE ordinary verb and injected the `reviewer` skill for
+/// "/etc/hosts check" - a file path, not a skill request.
+///
+/// The generalists - `code`, `reviewer`, `web-research` - may still claim these
+/// words as triggers, because the project WANTS "check this diff" to reach
+/// `reviewer`: the distinctive word is the second signal (`check` + `diff` =
+/// 2.4 -> 0.48) and the ordinary verb only ever contributes the first one. What
+/// is withheld is the bonus, never the trigger.
+///
+/// The single source of truth for the list (the words themselves are asserted
+/// against every skill by `builtin_skills`'s routing-policy test).
+pub const GENERIC_TRIGGER_WORDS: &[&str] = &[
+    // The verbs that caused it. `read` and `write` are what an ordinary
+    // coding turn is made of, so any skill claiming them competes with
+    // `code`, `codebase-analysis` and `web-research` on every message.
+    "read", "reads", "write", "writes", "fix", "fixes", "make", "makes",
+    "check", "checks", "run", "runs", "build", "builds", "update", "updates",
+    "change", "changes", "help", "use", "using", "used",
+];
+
+/// True when a trigger is one of [`GENERIC_TRIGGER_WORDS`].
+///
+/// Compared the way the router matches - by stem, tolerating a silent trailing
+/// `e` - so an inflected or plural claim (`checks`, `fixes`, `building`) is
+/// judged as the same ordinary word rather than slipping past as a specialist
+/// noun.
+fn is_generic_trigger(keyword: &str) -> bool {
+    let lower = keyword.to_ascii_lowercase();
+    if GENERIC_TRIGGER_WORDS.contains(&lower.as_str()) {
+        return true;
+    }
+    let stemmed = stem(&lower);
+    GENERIC_TRIGGER_WORDS
+        .iter()
+        .any(|w| stem_eq(&stem(w), &stemmed))
+}
+
 /// Routing knobs, derived from `HarnessConfig`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RouterSettings {
@@ -766,7 +811,16 @@ fn score_skill(
             // too: naming the subject ("graphql" for graphql-api) is the
             // strongest evidence there is, and the name-part path adds no score
             // of its own for the same stem (see `counted_stems`).
-            if corpus_size >= 4 && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1 {
+            //
+            // The bonus is also withheld for [`GENERIC_TRIGGER_WORDS`]: it is
+            // for unambiguous specialist nouns (kubernetes, graphql), not for the
+            // ordinary verbs every turn is made of. Claimed by one skill or
+            // not, "check" is not a skill request - "check this diff" routes
+            // because `diff` is there as the second signal.
+            if corpus_size >= 4
+                && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1
+                && !is_generic_trigger(&stemmed)
+            {
                 unique_trigger_bonus = (unique_trigger_bonus + 0.28).min(0.45);
             }
             matched.push(keyword.clone());
@@ -1441,6 +1495,53 @@ mod tests {
         );
         // And an ordinary verb routes nothing in the real built-in corpus.
         assert!(route_names("write a file", &builtin_router()).is_empty());
+    }
+
+    #[test]
+    fn sr_17_a_lone_generic_word_does_not_route_but_two_signals_do() {
+        // The corpus-uniqueness change gave the df==1 bonus to any trigger claimed
+        // by exactly one skill. `check` is claimed only by `reviewer`, so a bare
+        // "check" scored 1.2 + 0.28 = 1.48 -> confidence 0.36 and cleared the 0.35
+        // gate on ONE ordinary verb: the `/etc/hosts check` integration test saw a
+        // phantom `reviewer` SystemCommand. A generic word is not a specialist
+        // signal - `diff` is - so the bonus is withheld for it. The distinctive
+        // word plus the same ordinary one is two signals, and that still routes.
+        let skills = vec![
+            skill("reviewer", &["review", "check", "diff", "feedback", "critique"]),
+            skill("implement-code", &["implement", "refactor", "compile", "fix", "build", "run"]),
+            skill("docs-writer", &["write", "draft", "prose", "readme"]),
+            skill("file-audit", &["read", "inspect", "audit", "file"]),
+            skill("sql-tuning", &["query", "index", "rows", "sql", "plan"]),
+        ];
+        // Each of these is claimed by exactly one skill in a five-skill corpus -
+        // wide enough for uniqueness to mean something, which is exactly why the
+        // bonus alone must not carry them over the gate.
+        for word in ["check", "write", "read", "run", "build", "fix"] {
+            assert!(
+                route_skills(word, &skills, RouterSettings::default()).is_empty(),
+                "the single generic word '{word}' must not route on its own"
+            );
+        }
+        // ...and the same word with a distinctive one does.
+        assert_eq!(
+            route_names("check this diff", &skills),
+            vec!["reviewer".to_string()],
+            "check + diff is two signals: the ordinary verb contributes one, the distinctive word the other"
+        );
+        // The shipped corpus behaves the same way: a bare ordinary verb is a
+        // message, not a skill request.
+        let shipped = builtin_router();
+        for word in ["check", "write", "read", "fix", "build"] {
+            assert!(
+                route_skills(word, &shipped, RouterSettings::default()).is_empty(),
+                "'{word}' alone must not inject any built-in skill"
+            );
+        }
+        assert_eq!(
+            route_names("check this diff", &shipped),
+            vec!["reviewer".to_string()],
+            "the same ordinary word plus a distinctive one still routes"
+        );
     }
 
     #[test]
