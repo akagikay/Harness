@@ -237,7 +237,18 @@ async fn test_browser_ui_schema_sandbox_guard_and_http_check() {
     let schema = plugin.parameter_schema();
     let required = schema["required"].as_array().unwrap();
     assert!(required.iter().any(|v| v == "action"));
-    assert!(required.iter().any(|v| v == "url"));
+    // `url` is OPTIONAL in the contract: `close_session` needs no target, and
+    // every other action is enforced per-action in execute with its own
+    // message. The old contract required it here, which made close_session
+    // impossible to express.
+    assert!(
+        !required.iter().any(|v| v == "url"),
+        "url is enforced per action, not required by the schema"
+    );
+    assert!(
+        schema["properties"]["url"].is_object(),
+        "url stays an advertised property"
+    );
     let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
     for expected in ["navigate", "screenshot", "eval", "inspect_dom", "interact", "http_check"] {
         assert!(
@@ -17297,4 +17308,266 @@ async fn test_run_oneshot_deadline_exits_4() {
         String::from_utf8_lossy(&out.stderr)
     );
     let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+/// A per-subagent model/provider pick must reach the model client on every
+/// path - a single invoke, a `tasks` batch entry, and a background worker -
+/// and a specialist's stored model choice is the default for a spawn that
+/// names it.
+///
+/// The assertion is on the wire, not on the resolved label: a fake
+/// OpenAI-compatible provider records the model and bearer key of each child
+/// request, so an override that is resolved and then dropped (or crossed with
+/// another provider's credentials) fails here even when the board looks right.
+#[tokio::test]
+async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path() {
+    use deepseek_harness_rs::config::PermissionMode;
+    use tokio::sync::Mutex;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harness_fleet_models_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen.clone();
+    let fake_ai = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let seen = seen_c.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let model = body["model"].as_str().unwrap_or("").to_string();
+                    seen.lock().await.push((model, auth));
+                    let chunk = json!({
+                        "choices": [{ "delta": { "content": "done" }, "finish_reason": "stop" }]
+                    });
+                    axum::response::Response::builder()
+                        .header("Content-Type", "text/event-stream")
+                        .body(axum::body::Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            chunk
+                        )))
+                        .unwrap()
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ai_handle = tokio::spawn(async move {
+        axum::serve(listener, fake_ai).await.unwrap();
+    });
+
+    let base_url = format!("http://{}/v1", addr);
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.permissions.mode = PermissionMode::Autonomous;
+    cfg.custom_providers = vec![
+        CustomProvider {
+            id: "lean".into(),
+            name: "Lean".into(),
+            api_base: base_url.clone(),
+            api_key: "key-lean".into(),
+            default_model: "lean-model".into(),
+            is_active: true,
+            enabled: true,
+        },
+        CustomProvider {
+            id: "strong".into(),
+            name: "Strong".into(),
+            api_base: base_url.clone(),
+            api_key: "key-strong".into(),
+            default_model: "strong-model".into(),
+            is_active: false,
+            enabled: true,
+        },
+    ];
+    cfg.provider = "lean".into();
+    cfg.api_base = base_url;
+    cfg.api_key = "key-lean".into();
+    cfg.model = "lean-model".into();
+
+    let state = AppState::new(cfg.clone());
+    let session_id = "ses_fleet_models_1".to_string();
+    let (_bcast_tx, cancel_notify) = state
+        .create_session(session_id.clone(), "Fleet models".into(), "harness".into())
+        .await;
+    let swarm = state.get_or_create_swarm(&session_id).await;
+    let registry = state.get_registry_snapshot().await;
+    let ctx = SessionToolContext {
+        session_id: session_id.clone(),
+        agent_id: "coordinator".to_string(),
+        parent_id: None,
+        depth: 0,
+        max_depth: 2,
+        state: Some(state.clone()),
+        swarm: Some(swarm.clone()),
+        event_tx: None,
+        config: cfg.clone(),
+        registry: registry.clone(),
+        model: Arc::new(MockClient),
+        cancel_notify,
+        sandbox_roots: Vec::new(),
+        pending_context_evictions: None,
+    };
+
+    // 1. Single invoke: the per-call pick reaches the child.
+    registry
+        .execute_with_context(
+            "invoke_subagent",
+            json!({
+                "role": "probe",
+                "prompt": "Check the thing",
+                "wait": true,
+                "model": "lean-model",
+                "provider_id": "lean"
+            }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("single invoke with a model override should succeed");
+
+    // 2. A `tasks` batch entry: the per-item pick must beat the call default.
+    registry
+        .execute_with_context(
+            "invoke_subagent",
+            json!({
+                "wait": true,
+                "model": "lean-model",
+                "provider_id": "lean",
+                "tasks": [{
+                    "role": "builder",
+                    "prompt": "Build it",
+                    "model": "strong-model",
+                    "provider_id": "strong"
+                }]
+            }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("batch invoke with a per-task model override should succeed");
+
+    // 3. A specialist is a reusable model choice: create one, then spawn by name.
+    let created = registry
+        .execute_with_context(
+            "swarm_board",
+            json!({
+                "action": "create_specialist",
+                "specialist": "cheap",
+                "title": "Cheap",
+                "specialty": "Cheap read-only probes",
+                "read_only": true,
+                "model": "lean-model",
+                "provider_id": "lean",
+                "thinking_effort": "low"
+            }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("create_specialist with a model choice should succeed");
+    assert!(created.contains("lean-model"), "{created}");
+    let listed = registry
+        .execute_with_context(
+            "swarm_board",
+            json!({ "action": "list_specialists" }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("list_specialists");
+    assert!(listed.contains("model: lean-model") && listed.contains("effort: low"), "{listed}");
+    // An unknown effort is refused at write time, not stored and ignored.
+    assert!(registry
+        .execute_with_context(
+            "swarm_board",
+            json!({
+                "action": "create_specialist",
+                "specialist": "bad-effort",
+                "thinking_effort": "extra_high"
+            }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .is_err());
+
+    registry
+        .execute_with_context(
+            "invoke_subagent",
+            json!({
+                "role": "probe",
+                "prompt": "Cheap check",
+                "specialist": "cheap",
+                "wait": true
+            }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("a spawn that names the specialist inherits its model");
+
+    // 4. A background worker (wait defaults to false) runs the same resolution.
+    let spawned = registry
+        .execute_with_context(
+            "invoke_subagent",
+            json!({
+                "role": "bg",
+                "prompt": "Background work",
+                "model": "strong-model",
+                "provider_id": "strong"
+            }),
+            &temp_dir,
+            Some(&ctx),
+        )
+        .await
+        .expect("background spawn");
+    assert!(spawned.contains("background subagent"), "{spawned}");
+    for _ in 0..200 {
+        if swarm.active_subagent_count().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(swarm.active_subagent_count().await, 0, "background worker must finish");
+
+    let seen = seen.lock().await.clone();
+    let count = |model: &str, auth: &str| {
+        seen.iter()
+            .filter(|(m, a)| m == model && a == auth)
+            .count()
+    };
+    assert_eq!(
+        count("lean-model", "Bearer key-lean"),
+        2,
+        "single invoke + specialist spawn: {seen:?}"
+    );
+    assert_eq!(
+        count("strong-model", "Bearer key-strong"),
+        2,
+        "batch entry + background worker: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(m, a)| !(m == "lean-model" && a == "Bearer key-strong")
+            && !(m == "strong-model" && a == "Bearer key-lean")),
+        "a model must never be sent with another provider's key: {seen:?}"
+    );
+
+    // The board records the same names the client was constructed with.
+    let subs = swarm.list_subagents().await;
+    assert!(subs.iter().any(|s| s.model.as_deref() == Some("lean-model")), "{subs:?}");
+    assert!(subs.iter().any(|s| s.model.as_deref() == Some("strong-model")), "{subs:?}");
+
+    ai_handle.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
