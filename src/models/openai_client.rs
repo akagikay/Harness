@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::HarnessConfig;
@@ -11,6 +11,38 @@ use crate::engine::context::{format_attachments_as_text, ChatMessage, ToolCall, 
 use crate::engine::events::HarnessEvent;
 use super::capabilities::{infer_model_modalities, resolve_effective_reasoning, EffectiveReasoningAction};
 use super::{ModelAdapter, ModelTurnResult};
+
+/// The longest single SSE line the parser will hold before giving up.
+///
+/// A well-formed provider sends short JSON lines. This is generous enough for
+/// a huge tool-call argument blob, and small enough that a broken or hostile
+/// provider cannot OOM the process by streaming one endless line.
+const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Prefix on the error a stream read failure carries once deltas were already
+/// delivered to the transcript.
+///
+/// A retry after that point is not a retry: the next attempt re-streams the
+/// whole answer into the same bubble and the same history entry, so the
+/// operator sees the prefix two to six times. The runner checks this marker
+/// and fails the call honestly instead.
+pub(crate) const PARTIAL_STREAM_ERROR: &str = "Stream read error after partial output: ";
+
+/// Whether `err` came from a stream that failed after it had already emitted.
+pub fn is_partial_stream_error(err: &str) -> bool {
+    err.starts_with(PARTIAL_STREAM_ERROR)
+}
+
+tokio::task_local! {
+    /// The instant by which the CURRENT model call must be finished.
+    ///
+    /// Set by the runner around `stream_completion` so the client's retry
+    /// sleeps and the runner's own backoffs share ONE budget: each layer
+    /// retrying on its own multiplied into minutes on a persistent 429,
+    /// contradicting the "tens of seconds" contract. Unset means unbounded
+    /// (direct callers and tests).
+    pub static MODEL_CALL_DEADLINE_AT: Instant;
+}
 
 /// Serialize internal `ChatMessage` items to OpenAI Chat Completions JSON,
 /// emitting multimodal `content` arrays when images/video/audio are attached on supported models.
@@ -361,8 +393,11 @@ impl ModelAdapter for OpenAiClient {
             let mut full_content = String::new();
             let mut full_reasoning = String::new();
             let mut tool_calls_builder: HashMap<usize, (String, String, String)> = HashMap::new(); // index -> (id, name, args)
+            let mut tool_call_index_by_id: HashMap<String, usize> = HashMap::new();
+            let mut next_tool_call_index = 0usize;
+            let mut last_tool_call_index = 0usize;
             let mut finish_reason: Option<String> = None;
-            let mut raw_buffer: Vec<u8> = Vec::new();
+            let mut raw_buffer = SseLineBuffer::new();
             let mut is_done = false;
             let mut in_think_tag = false;
             let mut prompt_tokens = 0usize;
@@ -370,26 +405,44 @@ impl ModelAdapter for OpenAiClient {
             let mut cached_tokens = 0usize;
             let mut emitted_any = false;
             let mut retry_pre_stream = false;
+            // Set once the stream has ended and its final, newline-less
+            // remainder has been fed through the parser. Prevents the
+            // synthesized newline from being processed twice.
+            let mut flushed_tail = false;
 
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = match chunk_res {
-                    Ok(c) => c,
-                    Err(e) => {
+            loop {
+                let chunk = match stream.next().await {
+                    Some(Ok(c)) => Some(c),
+                    Some(Err(e)) => {
                         if !emitted_any && retry_attempts == 0 {
                             retry_attempts += 1;
                             retry_pre_stream = true;
                             break;
                         }
+                        if emitted_any {
+                            return Err(format!("{}{}", PARTIAL_STREAM_ERROR, e));
+                        }
                         return Err(format!("Stream read error: {}", e));
                     }
+                    None => None,
                 };
-                raw_buffer.extend_from_slice(&chunk);
+                match chunk {
+                    Some(chunk) => raw_buffer.push(&chunk),
+                    None => {
+                        // A provider may close the stream without a final
+                        // newline (and without `[DONE]`). Feed the remainder
+                        // through the SAME parser by giving it the newline it
+                        // never sent: the reduced second parser that used to
+                        // handle this dropped tool calls and leaked think tags.
+                        if flushed_tail || retry_pre_stream || is_done || raw_buffer.tail().is_empty() {
+                            break;
+                        }
+                        flushed_tail = true;
+                        raw_buffer.push(b"\n");
+                    }
+                }
 
-                let mut line_start = 0usize;
-                while let Some(rel_pos) = raw_buffer[line_start..].iter().position(|&b| b == b'\n') {
-                    let line_end = line_start + rel_pos;
-                    let line = String::from_utf8_lossy(&raw_buffer[line_start..line_end]);
-                    line_start = line_end + 1;
+                while let Some(line) = raw_buffer.next_line() {
                     let trimmed = line.trim();
 
                     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -520,7 +573,51 @@ impl ModelAdapter for OpenAiClient {
                                         if let Some(tc_array) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                                             for tc in tc_array {
                                                 emitted_any = true;
-                                                let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                                                let explicit_index = tc
+                                                    .get("index")
+                                                    .and_then(|i| i.as_u64())
+                                                    .map(|i| i as usize);
+                                                let id = tc
+                                                    .get("id")
+                                                    .and_then(|s| s.as_str())
+                                                    .filter(|s| !s.is_empty());
+                                                // `index` is what the OpenAI schema says identifies a
+                                                // parallel call, but some providers omit it. Defaulting
+                                                // it to 0 merged every parallel call into one entry and
+                                                // concatenated their arguments into invalid JSON, so
+                                                // when it is absent the id is the key: a new id gets a
+                                                // fresh slot, a repeated id continues its own call.
+                                                let idx = match explicit_index {
+                                                    Some(i) => i,
+                                                    None => match id {
+                                                        Some(id) => {
+                                                            if let Some(&i) =
+                                                                tool_call_index_by_id.get(id)
+                                                            {
+                                                                i
+                                                            } else {
+                                                                let i = next_tool_call_index;
+                                                                next_tool_call_index += 1;
+                                                                tool_call_index_by_id
+                                                                    .insert(id.to_string(), i);
+                                                                i
+                                                            }
+                                                        }
+                                                        // Neither index nor id: a fragment of the
+                                                        // call that was touched last.
+                                                        None => last_tool_call_index,
+                                                    },
+                                                };
+                                                if let Some(id) = id {
+                                                    tool_call_index_by_id
+                                                        .entry(id.to_string())
+                                                        .or_insert(idx);
+                                                }
+                                                if explicit_index.is_some() {
+                                                    next_tool_call_index =
+                                                        next_tool_call_index.max(idx + 1);
+                                                }
+                                                last_tool_call_index = idx;
                                                 let entry = tool_calls_builder.entry(idx).or_insert_with(|| (
                                                     String::new(),
                                                     String::new(),
@@ -564,80 +661,20 @@ impl ModelAdapter for OpenAiClient {
                         }
                     }
                 }
-                if line_start > 0 {
-                    raw_buffer.drain(..line_start);
+                raw_buffer.compact();
+
+                // A line that never ends is not a line: the provider is
+                // broken or hostile, and holding it would be an OOM with
+                // extra steps. Fail with a named limit instead.
+                if raw_buffer.is_overflowed() {
+                    return Err(format!(
+                        "Stream protocol error: one SSE line exceeded {} MiB without a newline; closing the stream.",
+                        MAX_SSE_LINE_BYTES / (1024 * 1024)
+                    ));
                 }
 
                 if is_done {
                     break;
-                }
-            }
-
-            if !retry_pre_stream && !is_done && !raw_buffer.is_empty() {
-                let trailing = String::from_utf8_lossy(&raw_buffer);
-                let trimmed = trailing.trim();
-                if let Some(data) = trimmed.strip_prefix("data:") {
-                    let data = data.trim_start();
-                    if data != "[DONE]" {
-                        if let Ok(val) = serde_json::from_str::<Value>(data) {
-                            if let Some(usage) = val.get("usage") {
-                                if let Some(pt) = usage
-                                    .get("prompt_tokens")
-                                    .or_else(|| usage.get("input_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                {
-                                    prompt_tokens = pt as usize;
-                                }
-                                if let Some(ct) = usage
-                                    .get("completion_tokens")
-                                    .or_else(|| usage.get("output_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                {
-                                    completion_tokens = ct as usize;
-                                }
-                                let parsed_cached = usage
-                                    .get("prompt_tokens_details")
-                                    .and_then(|d| d.get("cached_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .or_else(|| {
-                                        usage
-                                            .get("input_tokens_details")
-                                            .and_then(|d| d.get("cached_tokens"))
-                                            .and_then(|v| v.as_u64())
-                                    })
-                                    .or_else(|| {
-                                        usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64())
-                                    })
-                                    .or_else(|| {
-                                        usage.get("cache_read_input_tokens").and_then(|v| v.as_u64())
-                                    });
-                                if let Some(cached) = parsed_cached {
-                                    cached_tokens = cached_tokens.max(cached as usize);
-                                }
-                            }
-                            if let Some(first) = val
-                                .get("choices")
-                                .and_then(|c| c.as_array())
-                                .and_then(|c| c.first())
-                            {
-                                if let Some(fr) = first.get("finish_reason").and_then(|r| r.as_str()) {
-                                    finish_reason = Some(fr.to_string());
-                                }
-                                if let Some(delta) = first.get("delta") {
-                                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-                                        if !c.is_empty() {
-                                            full_content.push_str(c);
-                                            let _ = event_tx
-                                                .send(HarnessEvent::MessageDelta {
-                                                    delta: c.to_string(),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -688,6 +725,72 @@ impl ModelAdapter for OpenAiClient {
     }
 }
 
+/// Reassembles SSE lines out of network chunks.
+///
+/// Two offsets, because they answer different questions: `consumed` is the
+/// prefix that belongs to lines already handed out, and `scanned` is how far
+/// the newline search has looked. Without the second one every chunk
+/// re-scanned the whole incomplete line from byte zero - the O(n²) half of the
+/// endless-line bug; without the cap it was also an OOM.
+struct SseLineBuffer {
+    bytes: Vec<u8>,
+    consumed: usize,
+    scanned: usize,
+}
+
+impl SseLineBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            consumed: 0,
+            scanned: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    /// The next complete line, without its newline, if one is buffered.
+    fn next_line(&mut self) -> Option<String> {
+        match self.bytes[self.scanned..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                let end = self.scanned + rel;
+                let line = String::from_utf8_lossy(&self.bytes[self.consumed..end]).into_owned();
+                self.consumed = end + 1;
+                self.scanned = self.consumed;
+                Some(line)
+            }
+            None => {
+                // Remember how far the scan got: the next chunk only has to
+                // look at the bytes appended after this.
+                self.scanned = self.bytes.len();
+                None
+            }
+        }
+    }
+
+    /// Drop the lines already handed out so the buffer holds only the
+    /// incomplete tail.
+    fn compact(&mut self) {
+        if self.consumed > 0 {
+            self.bytes.drain(..self.consumed);
+            self.scanned = self.scanned.saturating_sub(self.consumed);
+            self.consumed = 0;
+        }
+    }
+
+    /// The incomplete tail - the only thing left after `compact`.
+    fn tail(&self) -> &[u8] {
+        &self.bytes[self.consumed..]
+    }
+
+    /// Whether the incomplete tail has grown past the parser's cap.
+    fn is_overflowed(&self) -> bool {
+        self.tail().len() > MAX_SSE_LINE_BYTES
+    }
+}
+
 fn is_transient_status(status_code: u16) -> bool {
     matches!(status_code, 429 | 502 | 503 | 504)
 }
@@ -707,6 +810,19 @@ fn compute_transient_retry_delay(headers: &HeaderMap, status_code: u16, attempt:
     Duration::from_millis(1200)
 }
 
+/// What is left of the current model call's deadline, if the runner set one.
+fn model_call_budget() -> Option<Duration> {
+    MODEL_CALL_DEADLINE_AT
+        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
+fn model_deadline_error() -> String {
+    "Model call deadline exceeded: the shared retry budget for this call is spent, so it is \
+     failing now instead of sleeping again."
+        .to_string()
+}
+
 async fn sleep_with_cancel(
     duration: Duration,
     event_tx: &mpsc::Sender<HarnessEvent>,
@@ -714,10 +830,22 @@ async fn sleep_with_cancel(
     if event_tx.is_closed() {
         return Err("Stream cancelled: event receiver dropped".to_string());
     }
+    // Never sleep past the model call's shared deadline: the runner and this
+    // client both retry, and each spending its own budget multiplied into
+    // minutes on a persistent 429. The wait is clamped to what is left.
+    let wait = match model_call_budget() {
+        Some(remaining) => duration.min(remaining),
+        None => duration,
+    };
+    if wait.is_zero() {
+        return Err(model_deadline_error());
+    }
     tokio::select! {
-        _ = tokio::time::sleep(duration) => {
+        _ = tokio::time::sleep(wait) => {
             if event_tx.is_closed() {
                 Err("Stream cancelled: event receiver dropped".to_string())
+            } else if model_call_budget().is_some_and(|remaining| remaining.is_zero()) {
+                Err(model_deadline_error())
             } else {
                 Ok(())
             }
@@ -894,7 +1022,14 @@ mod tests {
         let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
         let (tx, _rx) = mpsc::channel(16);
         let err = client.stream_completion(&[], &json!([]), &tx).await.unwrap_err();
-        assert!(err.starts_with("Stream read error:"), "unexpected err: {}", err);
+        assert!(err.starts_with("Stream read error"), "unexpected err: {}", err);
+        // The error is marked as post-emission so the runner does not retry it:
+        // a retry would re-stream the whole answer into the same history entry.
+        assert!(
+            is_partial_stream_error(&err),
+            "an error after emitted deltas must carry the partial marker: {}",
+            err
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1009,5 +1144,164 @@ mod tests {
         let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
         assert_eq!(result.content.as_deref(), Some("recovered"));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// The line buffer scans each byte once and refuses to grow forever.
+    ///
+    /// Both halves are the endless-line bug: re-scanning the accumulated tail
+    /// on every chunk is O(n²), and letting it grow uncapped is an OOM. The
+    /// scan offset is asserted directly because that is the property that
+    /// makes the second chunk cheap - the line content alone cannot tell the
+    /// two implementations apart.
+    #[test]
+    fn the_line_buffer_scans_incrementally_and_caps_the_tail() {
+        let mut buf = SseLineBuffer::new();
+        buf.push(b"data: first\n");
+        assert_eq!(buf.next_line().as_deref(), Some("data: first"));
+        assert_eq!(buf.next_line(), None);
+        buf.compact();
+        assert!(buf.tail().is_empty());
+
+        buf.push(b"data: par");
+        assert_eq!(buf.next_line(), None);
+        assert_eq!(
+            buf.scanned,
+            buf.bytes.len(),
+            "the failed scan must be remembered, not restarted at byte zero"
+        );
+        buf.push(b"tial\n");
+        assert_eq!(buf.next_line().as_deref(), Some("data: partial"));
+        buf.compact();
+        assert!(buf.tail().is_empty());
+
+        buf.push(&vec![b'x'; MAX_SSE_LINE_BYTES]);
+        assert!(!buf.is_overflowed(), "exactly at the cap is still a line");
+        buf.push(b"x");
+        assert!(buf.is_overflowed(), "past the cap must be an error, not an OOM");
+    }
+
+    /// The last line of a stream gets the same parser as every other line.
+    ///
+    /// A provider that closes without a final newline used to land in a
+    /// reduced second parser: no think-tag extraction (raw `</think>` leaked
+    /// into the answer), no reasoning field, and tool calls dropped entirely.
+    /// The remainder is now flushed with a synthetic newline through the one
+    /// parser.
+    #[tokio::test]
+    async fn a_trailing_line_without_a_newline_uses_the_full_parser() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Some((mut socket, _)) = accept_one(&listener).await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            // No trailing newline, no [DONE]: the stream just ends.
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a  \u{3c}think\u{3e}b\u{3c}/think\u{3e} c\",",
+                "\"tool_calls\":[{\"index\":0,\"id\":\"call_t\",\"function\":{\"name\":\"do_it\",\"arguments\":\"{\\\"k\\\":1}\"}}]}}]}"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
+        assert_eq!(
+            result.content.as_deref(),
+            Some("a   c"),
+            "think tags must be stripped on the trailing line too"
+        );
+        assert_eq!(result.reasoning_content.as_deref(), Some("b"));
+        assert_eq!(
+            result.tool_calls.len(),
+            1,
+            "the trailing line's tool call must not be dropped"
+        );
+        assert_eq!(result.tool_calls[0].function.name, "do_it");
+        assert_eq!(result.tool_calls[0].function.arguments, "{\"k\":1}");
+    }
+
+    /// Parallel tool calls are kept apart when the provider omits `index`.
+    ///
+    /// Defaulting the missing index to 0 merged every call into slot 0 and
+    /// concatenated their arguments, producing invalid JSON. The id is the
+    /// only stable key such a provider sends, so it decides the slot.
+    #[tokio::test]
+    async fn parallel_tool_calls_without_index_are_keyed_by_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Some((mut socket, _)) = accept_one(&listener).await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"beta\",\"arguments\":\"{\\\"y\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"arguments\":\"2}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
+        assert_eq!(result.tool_calls.len(), 2, "two calls, not one merged call");
+        assert_eq!(result.tool_calls[0].id, "call_a");
+        assert_eq!(result.tool_calls[0].function.name, "alpha");
+        assert_eq!(result.tool_calls[0].function.arguments, "{\"x\":1}");
+        assert_eq!(result.tool_calls[1].id, "call_b");
+        assert_eq!(result.tool_calls[1].function.name, "beta");
+        assert_eq!(result.tool_calls[1].function.arguments, "{\"y\":2}");
+    }
+
+    /// Retry sleeps share the model call's one deadline.
+    ///
+    /// The runner sets it around the call; the client clamps every wait to
+    /// what is left and fails once it is spent, instead of each layer spending
+    /// its own budget and multiplying into minutes.
+    #[tokio::test]
+    async fn the_shared_model_deadline_bounds_retry_sleeps() {
+        let (tx, _rx) = mpsc::channel(4);
+
+        let start = Instant::now();
+        let err = MODEL_CALL_DEADLINE_AT
+            .scope(
+                Instant::now() + Duration::from_millis(50),
+                sleep_with_cancel(Duration::from_secs(30), &tx),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("deadline exceeded"), "unexpected err: {}", err);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the wait must be clamped to the shared deadline, took {:?}",
+            start.elapsed()
+        );
+
+        // An already-spent budget fails without sleeping at all.
+        let err = MODEL_CALL_DEADLINE_AT
+            .scope(
+                Instant::now() - Duration::from_millis(1),
+                sleep_with_cancel(Duration::from_secs(30), &tx),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("deadline exceeded"), "unexpected err: {}", err);
     }
 }

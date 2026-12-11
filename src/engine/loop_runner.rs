@@ -12,6 +12,7 @@ use crate::config::{HarnessConfig, PermissionLevel};
 use crate::engine::context::{ChatAttachment, ChatMessage, ConversationContext};
 use crate::engine::events::HarnessEvent;
 use crate::engine::recovery;
+use crate::models::openai_client::{is_partial_stream_error, MODEL_CALL_DEADLINE_AT};
 use crate::models::ModelAdapter;
 use crate::plugins::contract::{ToolContract, ToolPermission};
 use crate::plugins::{PluginRegistry, SessionToolContext};
@@ -43,6 +44,16 @@ const TRANSIENT_BACKOFF_CAP_MS: u64 = 20_000;
 /// slot is held by the other requests the operator already has running, and
 /// those end on their own schedule rather than immediately.
 const RATE_LIMIT_BACKOFF_BASE_MS: u64 = 4_000;
+
+/// One total deadline for a single model call, shared by both retry layers.
+///
+/// The client retries transient HTTP failures on its own and the runner retries
+/// the call again, so a persistent 429 with a `Retry-After` could keep one
+/// model call alive for minutes - each layer spending its own budget and
+/// multiplying the other's. The runner scopes this deadline around the call
+/// (`MODEL_CALL_DEADLINE_AT`) and the client clamps its retry sleeps to it, so
+/// the documented "fails in tens of seconds" is enforced rather than hoped for.
+const MODEL_CALL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The permission wait. Three surfaces must agree on this number: the
 /// engine's timeout here, the web's "timed out after Ns" label, and the
@@ -100,6 +111,18 @@ fn transient_backoff_ms(attempt: usize, err: &str) -> u64 {
     // shifting by >= 64 would panic, so it is clamped rather than assumed.
     let factor = 1u64.checked_shl(n as u32).unwrap_or(u64::MAX);
     base.saturating_mul(factor).min(TRANSIENT_BACKOFF_CAP_MS)
+}
+
+/// The wait a retry may still take: the backoff, clamped to what is left of
+/// the model call's one deadline. `None` means the budget is spent and the
+/// call must fail now instead of sleeping again.
+fn retry_wait_within(backoff: Duration, deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(backoff.min(remaining))
+    }
 }
 
 /// Detect the harness's own system prompt so a resumed session can replace it
@@ -1026,8 +1049,24 @@ impl AgentLoopRunner {
             // cancellation.
             let mut model_attempt = 0usize;
             let max_model_retries = MAX_MODEL_RETRIES;
+            // One deadline for this whole model call, shared with the client's
+            // own retries through the task-local below.
+            let model_deadline = Instant::now() + MODEL_CALL_DEADLINE;
 
             let turn_result = loop {
+                if Instant::now() >= model_deadline {
+                    let msg = format!(
+                        "Model call did not complete within its {}s total retry budget.",
+                        MODEL_CALL_DEADLINE.as_secs()
+                    );
+                    let _ = event_tx
+                        .send(HarnessEvent::Error {
+                            message: msg.clone(),
+                            fatal: true,
+                        })
+                        .await;
+                    return Err(msg);
+                }
                 let stream_res = tokio::select! {
                     _ = self.cancel_notify.notified() => {
                         if self.depth == 0 {
@@ -1047,19 +1086,33 @@ impl AgentLoopRunner {
                         }).await;
                         return Ok(("(Session stopped by user)".to_string(), context.messages));
                     }
-                    res = self.model.stream_completion(&context.messages, &tools_schema, &event_tx) => res,
+                    res = MODEL_CALL_DEADLINE_AT.scope(
+                        model_deadline,
+                        self.model.stream_completion(&context.messages, &tools_schema, &event_tx),
+                    ) => res,
                 };
 
                 match stream_res {
                     Ok(res) => break res,
                     Err(err) => {
-                        if model_attempt < max_model_retries && is_transient_model_error(&err) {
+                        // A retry after deltas were already emitted is not a
+                        // retry: the next attempt re-streams the whole answer
+                        // into the same bubble and the same history entry, up
+                        // to six copies of the prefix. The client marks those
+                        // errors; fail the call honestly instead.
+                        let retry_safe = !is_partial_stream_error(&err);
+                        if model_attempt < max_model_retries
+                            && retry_safe
+                            && is_transient_model_error(&err)
+                        {
                             model_attempt += 1;
+                            let backoff = Duration::from_millis(transient_backoff_ms(model_attempt, &err));
+                            let wait = retry_wait_within(backoff, model_deadline).unwrap_or_default();
                             let _ = event_tx.send(HarnessEvent::Warning {
                                 message: format!(
                                     "Transient model stream error ({}); retrying in {:.1}s (attempt {}/{})...",
                                     err,
-                                    transient_backoff_ms(model_attempt, &err) as f64 / 1000.0,
+                                    wait.as_secs_f64(),
                                     model_attempt + 1,
                                     max_model_retries + 1
                                 ),
@@ -1083,7 +1136,7 @@ impl AgentLoopRunner {
                                     }).await;
                                     return Ok(("(Session stopped by user)".to_string(), context.messages));
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(transient_backoff_ms(model_attempt, &err))) => {}
+                                _ = tokio::time::sleep(wait) => {}
                             }
                             continue;
                         }
@@ -1122,6 +1175,22 @@ impl AgentLoopRunner {
 
             if let Some(ref c) = turn_result.content {
                 final_answer = c.clone();
+            }
+            // Emptiness belongs to THIS reply, not to the run. `final_answer`
+            // keeps the last thing the model said - which is what the
+            // completion event should carry - but a later step that says
+            // nothing must not inherit an earlier answer: that stale text made
+            // both the nudge and the empty-answer warning think this turn had
+            // answered.
+            let turn_empty = turn_result
+                .content
+                .as_deref()
+                .map_or(true, |c| c.trim().is_empty());
+            if !turn_empty {
+                // One nudge per EMPTY reply, not one per run: a turn that
+                // answered and then went silent again earns the same
+                // correction it would have earned the first time.
+                empty_answer_nudged = false;
             }
 
             // Emit live metrics (refresh OS process RSS at most once every 3s)
@@ -1259,7 +1328,7 @@ impl AgentLoopRunner {
                         }
                     }
                 }
-                if final_answer.trim().is_empty() && !empty_answer_nudged {
+                if turn_empty && !empty_answer_nudged {
                     // An empty reply is not an answer, tools or no tools. The
                     // tool-call condition this used to carry meant a reply that
                     // was empty AND ran no tools completed the turn silently:
@@ -1270,7 +1339,11 @@ impl AgentLoopRunner {
                     // whatever the tool count.
                     empty_answer_nudged = true;
                     context.messages.push(ChatMessage::user(
-                        if total_tool_calls > 0 {
+                        // This branch is a reply with NO tool calls, so the
+                        // count is the current reply's, not the run's: the
+                        // run-cumulative counter let a previous step's tools
+                        // make this nudge claim tools had run when none had.
+                        if !turn_result.tool_calls.is_empty() {
                             "You executed tool calls above but did not write a final user-facing response. Summarize the verified results concisely or complete any remaining step."
                         } else {
                             "You did not write a user-facing response. Answer the request, or state the next concrete step you are taking."
@@ -1279,7 +1352,7 @@ impl AgentLoopRunner {
                     ));
                     continue;
                 }
-                if final_answer.trim().is_empty() {
+                if turn_empty {
                     // The second empty reply still completes the turn, but
                     // never silently: an operator has to be able to tell "the
                     // model said nothing" from "the model finished", and an
@@ -2054,6 +2127,203 @@ mod transient_retry_tests {
             TRANSIENT_BACKOFF_BASE_MS
         );
     }
+
+    /// A retry may never wait past the model call's one deadline.
+    #[test]
+    fn retry_waits_are_clamped_to_the_one_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let wait = retry_wait_within(Duration::from_secs(20), deadline)
+            .expect("the budget is not spent yet");
+        assert!(
+            !wait.is_zero() && wait <= Duration::from_millis(40),
+            "a long backoff is clamped to what is left: {wait:?}"
+        );
+        // A short backoff is untouched while there is room.
+        assert_eq!(
+            retry_wait_within(Duration::from_millis(1), Instant::now() + Duration::from_secs(60)),
+            Some(Duration::from_millis(1))
+        );
+        // A spent budget refuses to wait at all.
+        assert_eq!(
+            retry_wait_within(Duration::from_secs(20), Instant::now() - Duration::from_millis(1)),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod stream_retry_tests {
+    use super::*;
+    use crate::models::openai_client::PARTIAL_STREAM_ERROR;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    /// Fails after streaming two deltas on its first call, and would answer on
+    /// a second call. The point is that the second call never happens.
+    struct FlakyStreamModel {
+        calls: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for FlakyStreamModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(messages.to_vec());
+                calls.len()
+            };
+            if attempt == 1 {
+                let _ = event_tx
+                    .send(HarnessEvent::MessageDelta { delta: "The ans".to_string() })
+                    .await;
+                let _ = event_tx
+                    .send(HarnessEvent::MessageDelta { delta: "wer is".to_string() })
+                    .await;
+                // What the client returns once deltas were delivered.
+                return Err(format!("{}connection reset by peer", PARTIAL_STREAM_ERROR));
+            }
+            let _ = event_tx
+                .send(HarnessEvent::MessageDelta { delta: "The answer is 42".to_string() })
+                .await;
+            Ok(ModelTurnResult {
+                content: Some("The answer is 42".to_string()),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 4,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Fails before emitting anything on its first call, then answers.
+    struct PreStreamFlakyModel {
+        calls: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for PreStreamFlakyModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(messages.to_vec());
+                calls.len()
+            };
+            if attempt == 1 {
+                return Err("Stream read error: connection reset before any byte".to_string());
+            }
+            Ok(ModelTurnResult {
+                content: Some("ok".to_string()),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Drive one turn through the real state + runner path, keeping the
+    /// result (a failing turn is exactly what some of these tests expect).
+    async fn drive<M>(
+        session_id: &str,
+        model: Arc<M>,
+    ) -> (Result<(String, Vec<ChatMessage>), String>, Vec<HarnessEvent>)
+    where
+        M: ModelAdapter + Send + Sync + 'static,
+    {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        state
+            .create_session_with_options(
+                session_id.to_string(),
+                "retry".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let prompt = "stream something";
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(session_id, prompt, None, None)
+            .await
+            .expect("turn starts");
+        let (tx, mut rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            session_id.to_string(),
+            prompt.to_string(),
+            cfg.clone(),
+            registry.clone(),
+            model,
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        let result = runner.run_with_messages(tx).await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (result, events)
+    }
+
+    /// A failure AFTER output was streamed is not retried.
+    ///
+    /// The retry restarts the answer from delta 0 into the same bubble and the
+    /// same coalesced history entry, so the operator sees the prefix twice (up
+    /// to six times with MAX_MODEL_RETRIES). Failing honestly keeps the
+    /// transcript at one copy.
+    #[tokio::test]
+    async fn a_stream_that_fails_after_output_is_not_restreamed() {
+        let model = Arc::new(FlakyStreamModel { calls: Mutex::new(Vec::new()) });
+        let (result, events) = drive("ses_partial_retry", model.clone()).await;
+
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "a retry after emitted deltas would duplicate the prefix in history"
+        );
+        drop(calls);
+
+        let streamed: String = events
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::MessageDelta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "The answer is", "the partial answer appears exactly once");
+
+        let err = result.expect_err("the turn fails honestly instead of re-streaming");
+        assert!(err.contains("Stream read error"), "unexpected err: {err}");
+    }
+
+    /// The pre-stream retry is preserved: before any emission, a retry is safe
+    /// and still happens.
+    #[tokio::test]
+    async fn a_stream_that_fails_before_output_is_still_retried() {
+        let model = Arc::new(PreStreamFlakyModel { calls: Mutex::new(Vec::new()) });
+        let (result, _events) = drive("ses_prestream_retry", model.clone()).await;
+
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "a failure before any emission is retried");
+        drop(calls);
+
+        let (answer, _msgs) = result.expect("the retry succeeds");
+        assert_eq!(answer, "ok");
+    }
 }
 
 #[cfg(test)]
@@ -2533,6 +2803,87 @@ mod empty_reply_tests {
                 .iter()
                 .any(|e| matches!(e, HarnessEvent::SessionCompleted { .. })),
             "the completion event must still fire: {events:?}"
+        );
+    }
+
+    /// Answers with a tool call, then replies empty, then answers. The tool
+    /// call is deliberately unparseable: it keeps the run going one more step
+    /// without executing anything, which is the shape of "a later step in the
+    /// same run goes silent after an earlier step answered".
+    struct AnswerThenEmptyThenAnswerModel {
+        calls: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for AnswerThenEmptyThenAnswerModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(messages.to_vec());
+                calls.len()
+            };
+            Ok(match attempt {
+                1 => ModelTurnResult {
+                    content: Some("done".to_string()),
+                    tool_calls: vec![crate::engine::context::ToolCall {
+                        id: "call_1".to_string(),
+                        r#type: "function".to_string(),
+                        function: crate::engine::context::ToolFunctionCall {
+                            name: "no_such_tool".to_string(),
+                            arguments: "not json".to_string(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                },
+                2 => ModelTurnResult {
+                    // Reasoning only: `content` is None, so the old check kept
+                    // the stale "done" from step 1 and skipped the nudge.
+                    content: None,
+                    reasoning_content: Some("still thinking".to_string()),
+                    finish_reason: Some("stop".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                },
+                _ => ModelTurnResult {
+                    content: Some("recovered".to_string()),
+                    finish_reason: Some("stop".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                },
+            })
+        }
+    }
+
+    /// An earlier answer in the same run must not silence a later empty reply.
+    ///
+    /// `final_answer` is run-scoped: after step 1 answered "done", step 2's
+    /// empty reply inherited it, so the nudge and the warning were both
+    /// skipped and the turn completed claiming "done" while its last reply
+    /// said nothing. Emptiness is now judged on the current reply.
+    #[tokio::test]
+    async fn a_stale_answer_does_not_defeat_the_empty_reply_nudge() {
+        let model = Arc::new(AnswerThenEmptyThenAnswerModel {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _msgs, _events) = drive_one_turn("ses_stale_answer", model.clone()).await;
+
+        let seen = model.calls.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            3,
+            "the empty step must earn a nudge even though an earlier step answered"
+        );
+        drop(seen);
+        assert_eq!(
+            answer, "recovered",
+            "the turn must recover from the empty reply, not fall back to the stale answer"
         );
     }
 }
