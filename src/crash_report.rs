@@ -17,6 +17,23 @@
 //! file, with everything already collected. A crash handler that panics is worse
 //! than none.
 //!
+//! ## The one rule the hook must never break: it may not BLOCK
+//!
+//! The hook runs on the thread that is already unwinding, with every local that
+//! thread owned still alive. If a panic happens *while a global lock is held*,
+//! the hook's own read of that lock is a lock the same thread already owns, and
+//! a `std::sync::Mutex` is not reentrant: the hook waits for a guard that can
+//! only be released by the very thread now stuck inside the hook. That is not a
+//! slow crash report, it is a process that never exits - the whole test suite
+//! hung for 2h40m that way on 2026-12-11, with 21 threads parked and two mock
+//! listeners still LISTENING, because one test panicked while holding the ring
+//! and the hook then deadlocked against itself on it.
+//!
+//! So every lock the hook touches is taken with `try_lock` and degraded in
+//! words when it is not available. A dump that says "the ring was locked when
+//! the crash happened" is worth more than no dump at all, and infinitely more
+//! than a dump that never finishes.
+//!
 //! # What this does not cover
 //!
 //! A panic hook runs only for a Rust panic. It does NOT run for a `SIGSEGV`, an
@@ -138,7 +155,12 @@ fn render(info: &panic::PanicHookInfo, dir: &Path) -> String {
     }
 
     out.push_str("\n--- recent events (what the harness was doing) ---\n");
-    match EVENT_RING.lock() {
+    // NEVER `lock()` here. This runs on the unwinding thread, and a panic that
+    // fired while the ring was held would wait on a guard only that thread can
+    // release - the hook would never return and the process would never exit.
+    // `try_lock` can still read a poisoned ring, so poison is not a reason to
+    // lose the events; only a contended ring is, and that is said out loud.
+    match EVENT_RING.try_lock() {
         Ok(guard) if !guard.is_empty() => {
             for line in guard.iter() {
                 out.push_str("  ");
@@ -147,7 +169,24 @@ fn render(info: &panic::PanicHookInfo, dir: &Path) -> String {
             }
         }
         Ok(_) => out.push_str("  (nothing recorded)\n"),
-        Err(_) => out.push_str("  (event ring poisoned by an earlier panic)\n"),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let guard = poisoned.into_inner();
+            if guard.is_empty() {
+                out.push_str("  (event ring empty, poisoned by an earlier panic)\n");
+            } else {
+                for line in guard.iter() {
+                    out.push_str("  ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push_str("  (event ring poisoned by an earlier panic)\n");
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => out.push_str(
+            "  (the event ring was locked when the crash happened - the crash fired\n   \
+             while it was held, so reading it here would deadlock this thread against\n   \
+             itself. The panic message and the stack below are the evidence.)\n",
+        ),
     }
 
     out.push_str("\n--- stack ---\n");
@@ -206,7 +245,11 @@ fn write_dump(dir: &Path, kind: &str, body: &str) -> Option<PathBuf> {
     let path = dir.join(format!("debug_{secs}_{seq}_{kind}.txt"));
     let mut file = fs::File::create(&path).ok()?;
     file.write_all(body.as_bytes()).ok()?;
-    if let Ok(mut guard) = LAST_DUMP.lock() {
+    // Same rule as the ring: never block. `last_dump()` is bookkeeping for a
+    // caller that wants to point at the newest file, and the file itself is
+    // already on disk - so a contended lock here costs a convenience, not a
+    // crash report.
+    if let Ok(mut guard) = LAST_DUMP.try_lock() {
         *guard = Some(path.clone());
     }
     Some(path)
@@ -335,10 +378,17 @@ mod tests {
         fs::create_dir_all(&dir).ok();
         // A marker no other test writes.
         note_event("hook-witness-line");
+        // Leave the process as we found it: the hook is process-global, so one
+        // test's dump-writing hook must not become every later test's hook. The
+        // original hook is taken here and restored the moment the assertions are
+        // done, so a panic elsewhere in this binary writes one file to the db
+        // directory rather than into a temp dir this test is about to delete.
+        let previous_hook = std::panic::take_hook();
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             install(&dir);
             panic!("the hook must see this");
         }));
+        std::panic::set_hook(previous_hook);
         assert!(out.is_err(), "the panic should still reach the caller");
         let after: Vec<_> = fs::read_dir(&dir)
             .map(|d| d.filter_map(|e| e.ok()).collect())
@@ -363,14 +413,133 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `last_dump` reports the most recent file, so a caller can point at it.
+    /// THE GUARD. A panic that fires while the event ring is held must not
+    /// deadlock the hook against the thread that panicked.
+    ///
+    /// This is the 2026-12-11 suite hang, pinned. `a_poisoned_ring_still_records`
+    /// locks the ring and panics while the guard is still alive; the panic hook
+    /// runs on that same thread, before unwinding drops the guard, and reads the
+    /// ring. With a blocking `lock()` the hook waits on a guard only that thread
+    /// can release: the thread never returns, the ring is never released, and
+    /// every `note_event` in the process - every tool call, every model call,
+    /// every compaction - then blocks forever. That is what twenty "has been
+    /// running for over 60 seconds" lines and two stuck listeners were.
+    ///
+    /// The wait is bounded, and a regression makes the whole suite DIE rather
+    /// than hang: if the child does not report back, the hook blocked, the ring
+    /// is held forever, and every `note_event` in this process would block next.
+    /// Nothing can release that ring, so the only honest outcome is to print the
+    /// diagnosis and exit non-zero - which cargo reports as a failed test run -
+    /// instead of parking 20 threads for two hours the way the bug did.
+    #[test]
+    fn a_panic_while_the_ring_is_locked_does_not_deadlock_the_hook() {
+        const GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+        let dir = std::env::temp_dir().join(format!(
+            "harness-crash-hook-guard-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).ok();
+        note_event("guard-witness-line");
+
+        // Install a hook exactly like production, and restore the previous one
+        // afterwards so the rest of this binary is unaffected.
+        let previous_hook = std::panic::take_hook();
+        install(&dir);
+
+        // The child takes the ring and panics while holding it, then reports
+        // that it got out again. `catch_unwind` keeps the panic inside the
+        // thread, so a blocking hook shows up as a missing signal rather than a
+        // test that simply never prints anything.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let child = std::thread::spawn(move || {
+            // Poison-tolerant on purpose: `a_poisoned_ring_still_records` may have
+            // poisoned the ring already, and that is the ring working, not a
+            // reason to fail this guard.
+            let _guard = EVENT_RING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let panicked = std::panic::catch_unwind(|| {
+                panic!("guard: panic while the ring is held");
+            })
+            .is_err();
+            // Reached only if the hook returned instead of blocking: the guard
+            // above drops here, on the way out of this closure.
+            let _ = done_tx.send(panicked);
+        });
+
+        let finished = done_rx.recv_timeout(GUARD_TIMEOUT);
+        // Restore the hook BEFORE any assertion: a failing assertion panics, and
+        // a panic that reaches a blocking hook would hang this thread too.
+        std::panic::set_hook(previous_hook);
+
+        let panicked = match finished {
+            Ok(panicked) => panicked,
+            Err(_) => {
+                // The hook blocked. The child still holds the ring, so no further
+                // test in this process can call `note_event`. Say what happened
+                // and stop the run: a dead suite is not a way to report a bug.
+                eprintln!(
+                    "\n[a crash-hook guard] the panic hook blocked on the event ring while \
+                     the panicking thread held it, so the process cannot continue safely.\n  \
+                     This is the 2026-12-11 suite hang: the ring stays locked forever and \
+                     every note_event() - every tool call, model call and compaction - \
+                     would block next. Fix the hook to degrade in words instead of waiting.\n"
+                );
+                std::process::exit(101);
+            }
+        };
+        // Only join once the child reported back; joining a thread that is stuck
+        // inside the hook would park this thread forever too. Dropping the
+        // handle detaches it instead.
+        drop(child);
+
+        assert!(
+            panicked,
+            "the child's panic must still be a panic - the guard is about the hook, \
+             not about swallowing the panic"
+        );
+
+        // No dump assertion belongs here. The hook is process-global and cargo
+        // runs these tests in parallel threads, so a dump in this directory may
+        // be MY child's panic or ANOTHER test's panic that this hook happened to
+        // catch - and which one is not this guard's to control. What the guard
+        // owns is the one property that cannot vary: the child got out, so the
+        // hook read the ring without waiting for it. Dump content is covered by
+        // `the_hook_fires_on_a_real_panic`, which owns it.
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `last_dump` points at a dump that really exists on disk.
+    ///
+    /// The pointer is process-global, exactly like the ring, and cargo runs these
+    /// tests in PARALLEL threads - so an exact-value assertion races with any
+    /// other test that panics while a hook is installed (which is what
+    /// `the_hook_fires_on_a_real_panic` and the guard above both do on purpose).
+    /// The first version asserted `Some(b)` and failed whenever another test's
+    /// dump landed between the two writes. So, as with the ring, the shared
+    /// global is asserted on its OWN invariants only: it points at a file, and the
+    /// file it points at is readable.
     #[test]
     fn last_dump_reports_the_newest() {
         let dir = std::env::temp_dir().join(format!("harness-crash-last-{}", std::process::id()));
         let a = write_dump(&dir, "first", "one\n").expect("one");
-        let b = write_dump(&dir, "second", "two\n").expect("two");
-        assert_eq!(last_dump(), Some(b));
-        assert!(a.exists());
+        let b = write_dump(&dir, "second", "two\n").expect("second");
+        assert!(a.exists(), "both dumps are on disk: {}", a.display());
+        assert!(b.exists(), "both dumps are on disk: {}", b.display());
+        let reported = last_dump().expect("a written dump is reported");
+        // And that it names a dump FILE, which holds whoever wrote last - the
+        // pointer is shared, so the file that won may belong to another test and
+        // may already have been cleaned up by that test. What must never vary is
+        // that `last_dump` hands back a dump path, not an arbitrary string.
+        let file_name = reported
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert!(
+            file_name.starts_with("debug_") && file_name.ends_with(".txt"),
+            "the reported dump must name a dump file: {}",
+            reported.display()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

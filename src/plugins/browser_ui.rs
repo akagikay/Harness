@@ -6387,7 +6387,13 @@ mod tests {
         let base_url = format!("http://127.0.0.1:{}", server.port());
         assert_eq!(mapped_url, format!("{}/index.html", base_url));
 
-        let client = reqwest::Client::new();
+        // A client with a deadline: every one of these requests is a loopback hit
+        // against an in-process server, so an unbounded client would turn a
+        // scheduling hiccup into a parked test thread.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
         for (rel, expected_bytes, expected_mime_prefix) in files {
             let resp = client
                 .get(format!("{}/{}", base_url, rel))
@@ -6443,7 +6449,13 @@ mod tests {
             .await
             .unwrap();
         let mut raw_resp = Vec::new();
-        raw_stream.read_to_end(&mut raw_resp).await.unwrap();
+        // Bounded, and it names what was waited for: a raw read-to-end waits for the
+        // server to close the socket, and a mock server that answered without closing
+        // would park this test with a LISTENING socket and nothing to show for it.
+        tokio::time::timeout(Duration::from_secs(10), raw_stream.read_to_end(&mut raw_resp))
+            .await
+            .expect("timed out after 10s waiting for the ephemeral server to close the raw socket after its 403 response")
+            .unwrap();
         let raw_resp_str = String::from_utf8_lossy(&raw_resp);
         assert!(
             raw_resp_str.starts_with("HTTP/1.1 403 Forbidden"),
@@ -6543,7 +6555,13 @@ mod tests {
                 let (_, server_opt) = resolve_target_url("index.html", &sandbox).await.unwrap();
                 let server = server_opt.expect("server");
                 let base = format!("http://127.0.0.1:{}", server.port());
-                let client = reqwest::Client::new();
+                // A client with a deadline: every one of these requests is a loopback
+                // hit against an in-process server, so an unbounded client would turn a
+                // scheduling hiccup into a parked test thread.
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(20))
+                    .build()
+                    .unwrap();
 
                 for rel in [
                     "/.harness/tools/t.json",

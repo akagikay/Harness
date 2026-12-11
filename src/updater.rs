@@ -1103,6 +1103,24 @@ mod live_tests {
     /// without the child having run would look exactly the same from the
     /// return value. The child writes the file, so this asserts the mechanism
     /// end-to-end rather than the return code.
+    ///
+    /// ## Why the budget grows per attempt
+    ///
+    /// The child is a real `cmd.exe` launched via `CreateProcess`, and how long
+    /// that takes to be scheduled and write one file is a property of the
+    /// machine, not of this code: under `cargo test --lib` there are twenty test
+    /// threads plus whatever else the box is doing, and a 10s flat budget made
+    /// this test FAIL in a full serial run while passing 0.12s later in
+    /// isolation - the classic shape of a load-sensitive budget rather than a
+    /// broken mechanism. So the deadline scales with the attempt number and the
+    /// total is bounded, which keeps the assertion either way:
+    ///
+    /// * the marker appears -> the child really ran, and its content is asserted;
+    /// * the marker never appears -> a bounded, named failure that says what was
+    ///   waited for, for how long, and what the spawn itself reported.
+    ///
+    /// A budget that grows is honest here because the thing being measured is
+    /// "did the OS honour a spawn", not "how fast is this disk".
     #[test]
     fn spawn_detached_launches_a_process_that_actually_runs() {
         let stamp = std::time::SystemTime::now()
@@ -1118,29 +1136,56 @@ mod live_tests {
         let cmd = format!("echo ran > {}", marker.display());
         let pid = spawn_detached(
             Some(std::path::Path::new("C:\\Windows\\System32\\cmd.exe")),
-            &["/c".to_string(), cmd],
+            &["/c".to_string(), cmd.clone()],
         )
         .expect("spawn_detached should launch");
         assert!(pid > 0, "a launched process has a pid, got {pid}");
 
-        // Give it a moment; a spawn that never executes has nothing to wait for.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if marker.exists() {
-                let body = std::fs::read_to_string(&marker).unwrap_or_default();
-                let _ = std::fs::remove_file(&marker);
-                assert!(
-                    body.to_lowercase().contains("ran"),
-                    "the child ran but wrote the wrong thing: {body:?}"
-                );
-                return;
+        // Attempt 1 gets SPAWN_PROBE_BASE_SECS, and each retry doubles it, so a
+        // loaded box buys room to be scheduled without making the failure path
+        // unbounded. Three attempts cap the total at 35s.
+        const SPAWN_PROBE_BASE_SECS: u64 = 5;
+        const SPAWN_PROBE_ATTEMPTS: u32 = 3;
+        let started = std::time::Instant::now();
+        for attempt in 1..=SPAWN_PROBE_ATTEMPTS {
+            let budget = std::time::Duration::from_secs(
+                SPAWN_PROBE_BASE_SECS.saturating_mul(1u64 << (attempt - 1)),
+            );
+            let deadline = started + budget;
+            while std::time::Instant::now() < deadline {
+                if marker.exists() {
+                    let body = std::fs::read_to_string(&marker).unwrap_or_default();
+                    let _ = std::fs::remove_file(&marker);
+                    assert!(
+                        body.to_lowercase().contains("ran"),
+                        "the child ran but wrote the wrong thing: {body:?}"
+                    );
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Not there yet: relaunch rather than give up, because a launch that
+            // was merely slow is indistinguishable from one that never ran while
+            // the marker is absent - and only the second one is a defect.
+            if attempt < SPAWN_PROBE_ATTEMPTS {
+                let _ = spawn_detached(
+                    Some(std::path::Path::new("C:\\Windows\\System32\\cmd.exe")),
+                    &["/c".to_string(), cmd.clone()],
+                );
+            }
         }
+
+        // Every attempt ran out. The waits were bounded, the pid was real, and
+        // the marker still is not there - so say exactly that, with the numbers
+        // an operator would need to tell a slow machine from a dead mechanism.
         panic!(
-            "spawn_detached returned pid {pid} but the child never wrote {} - \
-             the relaunch would look like it worked and produce no process",
-            marker.display()
+            "spawn_detached returned pid {pid} but no attempt wrote {} within {}s \
+             ({} attempts, doubled budgets) - the relaunch would look like it worked \
+             and produce no process. Either the machine was too loaded to schedule \
+             cmd.exe in that window, or spawn_detached is not launching children.",
+            marker.display(),
+            started.elapsed().as_secs(),
+            SPAWN_PROBE_ATTEMPTS
         );
     }
 

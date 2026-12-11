@@ -760,7 +760,34 @@ mod tests {
 
     async fn read_http_request(socket: &mut tokio::net::TcpStream) {
         let mut buf = [0u8; 4096];
-        let _ = socket.read(&mut buf).await;
+        // Bounded, and named: a mock server that waits forever on a client that
+        // never sent its request head is exactly the shape that hangs a suite
+        // with a listener still LISTENING and no test failure to show for it.
+        match tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buf)).await {
+            Ok(_) => {}
+            Err(_) => eprintln!(
+                "openai_client test server: timed out after 10s waiting for the HTTP \
+                 request head on {} - the mock server is not replying, not hanging",
+                socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "the socket".to_string())
+            ),
+        }
+    }
+
+    /// Accept one connection, bounded. The loop this feeds exits when the client
+    /// has gone quiet, instead of parking a thread on `accept()` forever.
+    async fn accept_one(listener: &TcpListener) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        match tokio::time::timeout(Duration::from_secs(30), listener.accept()).await {
+            Ok(Ok(conn)) => Some(conn),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                eprintln!(
+                    "openai_client test server: timed out after 30s waiting for a \
+                     connection on {} - no client arrived",
+                    listener.local_addr().map(|a| a.to_string()).unwrap_or_default()
+                );
+                None
+            }
+        }
     }
 
     fn test_config(base_url: String) -> HarnessConfig {
@@ -781,7 +808,7 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let Some((mut socket, _)) = accept_one(&listener).await else { break; };
                 let n = calls_srv.fetch_add(1, Ordering::SeqCst);
                 read_http_request(&mut socket).await;
                 if n == 0 {
@@ -816,7 +843,7 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let Some((mut socket, _)) = accept_one(&listener).await else { break; };
                 let n = calls_srv.fetch_add(1, Ordering::SeqCst);
                 read_http_request(&mut socket).await;
                 if n == 0 {
@@ -851,7 +878,7 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let Some((mut socket, _)) = accept_one(&listener).await else { break; };
                 calls_srv.fetch_add(1, Ordering::SeqCst);
                 read_http_request(&mut socket).await;
                 let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
@@ -880,7 +907,7 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let Some((mut socket, _)) = accept_one(&listener).await else { break; };
                 calls_srv.fetch_add(1, Ordering::SeqCst);
                 read_http_request(&mut socket).await;
                 let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
@@ -908,7 +935,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let Some((mut socket, _)) = accept_one(&listener).await else {
                 return;
             };
             read_http_request(&mut socket).await;
@@ -948,7 +975,7 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let Some((mut socket, _)) = accept_one(&listener).await else { break; };
                 let n = calls_srv.fetch_add(1, Ordering::SeqCst);
                 read_http_request(&mut socket).await;
                 if n < 2 {
