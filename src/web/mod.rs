@@ -137,6 +137,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/:id/swarm/post", post(handlers::post_session_swarm))
     .route("/api/sessions/:id/context", get(handlers::get_session_context))
         .route("/api/sessions/:id/subagents/:sub_id/stop", post(handlers::stop_subagent))
+        // One worker's sub-conversation: read-only, View capability.
+        .route(
+            "/api/sessions/:id/subagents/:sub_id",
+            get(handlers::get_subagent_conversation),
+        )
         .route("/api/artifacts/*path", get(handlers::get_artifact))
         .route("/api/workspace/tree", get(handlers::get_workspace_tree))
         .route("/api/workspace/file", get(handlers::get_workspace_file))

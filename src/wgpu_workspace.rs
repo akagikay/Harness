@@ -179,6 +179,10 @@ pub enum WsHit {
     ToggleSidebar,
     ToggleInspector,
     SwitchInspectorTab(InspectorTab),
+    /// Open the sub-conversation of the worker at this index of `subagents`.
+    OpenWorker(usize),
+    /// Leave the worker sub-conversation and return to the swarm list.
+    CloseWorker,
     OpenOverlay(OverlayKind),
     CloseOverlay,
     // (`CommandPalettePickSession` was here. It was the palette's only hit
@@ -391,6 +395,10 @@ pub enum WorkspaceCmd {
     /// "current session" lookup there would be the window reading a fact it
     /// does not own.
     LoadContextBreakdown { session_id: String },
+    /// Load one worker's sub-conversation into the Swarm tab.
+    LoadWorkerConversation { session_id: String, sub_id: String },
+    /// Post the composer's text to one worker on the swarm board.
+    PostWorkerMessage { session_id: String, sub_id: String, content: String },
     SaveAndActivateProvider {
         id: String,
         name: String,
@@ -447,6 +455,24 @@ pub struct SubagentRow {
     pub success: Option<bool>,
     pub summary: String,
     pub duration_secs: f64,
+}
+
+/// One worker's sub-conversation, opened from its row in the Swarm tab.
+///
+/// There is no room for a second full panel, so the view takes over the Swarm
+/// tab body: header, task, timeline and result, with `← Back` (or Escape)
+/// returning to the member list. While it is open the composer is the message
+/// box - Enter posts to that worker on the swarm board - unless the worker is
+/// retired, in which case the view is read-only.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerConversation {
+    pub sub_id: String,
+    /// Rows the Swarm tab paints: header, task, one line per timeline entry,
+    /// then the result block.
+    pub lines: Vec<String>,
+    pub loading: bool,
+    /// A retired worker's record is history: no message box.
+    pub read_only: bool,
 }
 
 /// One artifact this turn produced.
@@ -908,7 +934,13 @@ pub enum WorkspaceUpdate {
     },
     /// The model catalogue, grouped by provider.
     ModelCatalog(Vec<ModelGroup>),
-    /// The slash commands the manifest advertises. The same list the browser's
+    /// One worker's sub-conversation, as rows the Swarm tab paints. `sub_id`
+    /// lets the window drop an answer for a worker it no longer shows.
+    WorkerView {
+        sub_id: String,
+        lines: Vec<String>,
+        read_only: bool,
+    },    /// The slash commands the manifest advertises. The same list the browser's
     /// picker is fed from, so the two surfaces cannot drift apart on which
     /// commands exist.
     SlashOptions(Vec<SlashOption>),
@@ -1315,6 +1347,39 @@ async fn run_worker(
                         )));
                     }
                     Err(e) => emit(WorkspaceUpdate::ErrorNote(format!("Context request failed: {e}"))),
+                }
+            }
+            WorkspaceCmd::LoadWorkerConversation { session_id, sub_id } => {
+                let (lines, read_only) =
+                    fetch_worker_conversation(&client, &base, &session_id, &sub_id).await;
+                emit(WorkspaceUpdate::WorkerView { sub_id, lines, read_only });
+            }
+            WorkspaceCmd::PostWorkerMessage { session_id, sub_id, content } => {
+                let url = format!("{base}/api/sessions/{session_id}/swarm/post");
+                let sent = client
+                    .post(&url)
+                    .json(&serde_json::json!({
+                        "sender": "user",
+                        "target": sub_id,
+                        "content": content,
+                    }))
+                    .send()
+                    .await;
+                match sent {
+                    Ok(resp) if resp.status().is_success() => {
+                        // Re-read through the same path the open used, so the
+                        // posted line appears in the view it was typed into.
+                        let (lines, read_only) =
+                            fetch_worker_conversation(&client, &base, &session_id, &sub_id).await;
+                        emit(WorkspaceUpdate::WorkerView { sub_id, lines, read_only });
+                    }
+                    Ok(resp) => emit(WorkspaceUpdate::ErrorNote(format!(
+                        "Could not message @{sub_id}: HTTP {}",
+                        resp.status()
+                    ))),
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                        "Message request failed: {e}"
+                    ))),
                 }
             }
             WorkspaceCmd::SelectSession(session_id) => {
@@ -1790,6 +1855,127 @@ fn collect_tree_lines(node: &serde_json::Value, depth: usize, out: &mut Vec<Stri
     }
 }
 
+/// One worker's sub-conversation as rows the Swarm tab paints, plus whether
+/// the worker is retired (read-only). Shared by the open and the post paths so
+/// a sent message shows up in the same view it was sent from.
+async fn fetch_worker_conversation(
+    client: &reqwest::Client,
+    base: &str,
+    session_id: &str,
+    sub_id: &str,
+) -> (Vec<String>, bool) {
+    let url = format!("{base}/api/sessions/{session_id}/subagents/{sub_id}");
+    let resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                vec![empty_state_row(&format!("Could not reach the server: {e}"), None)],
+                false,
+            )
+        }
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return (
+            vec![empty_state_row(&format!("Could not load @{sub_id} (HTTP {status})."), None)],
+            false,
+        );
+    }
+    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    worker_conversation_rows(&body, sub_id)
+}
+
+/// Turn the sub-conversation JSON into the rows the Swarm tab draws.
+fn worker_conversation_rows(body: &serde_json::Value, sub_id: &str) -> (Vec<String>, bool) {
+    let info = body.get("info").cloned().unwrap_or_default();
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let read_only = info.get("retired").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut rows = Vec::new();
+    let id = {
+        let id = text(&info, "id");
+        if id.is_empty() { sub_id.to_string() } else { id }
+    };
+    rows.push(format!("@{} · {} · {}", id, text(&info, "role"), text(&info, "status")));
+    let model = text(&info, "model");
+    if !model.is_empty() {
+        rows.push(format!("Model: {model}"));
+    }
+    if !text(&info, "started_at").is_empty() {
+        rows.push(format!("Started: {}", text(&info, "started_at")));
+    }
+    if let Some(task_id) = info.get("task_id").and_then(|v| v.as_str()) {
+        rows.push(format!(
+            "Task {} [{}]: {}",
+            task_id,
+            text(&info, "task_status"),
+            text(&info, "task_title")
+        ));
+        if let Some(reason) = info.get("blocked_reason").and_then(|v| v.as_str()) {
+            rows.push(format!("  blocked: {reason}"));
+        }
+        if let Some(verifier) = info.get("verified_by").and_then(|v| v.as_str()) {
+            rows.push(format!("  verified by: {verifier}"));
+        }
+    }
+    let messages = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    rows.push(format!("Conversation ({}):", messages.len()));
+    if messages.is_empty() {
+        rows.push(empty_state_row("No messages yet.", None));
+    }
+    for m in messages.iter().take(80) {
+        let kind = text(m, "kind");
+        let label = if kind == "board" {
+            format!(
+                "{} -> {}",
+                text(m, "sender"),
+                m.get("target").and_then(|v| v.as_str()).unwrap_or("*")
+            )
+        } else {
+            text(m, "delta_kind")
+        };
+        rows.push(format!(
+            "  [{kind}] {label}: {}",
+            compact_line(&text(m, "content"), 96)
+        ));
+    }
+    if messages.len() > 80 {
+        rows.push(format!("  … and {} more", messages.len() - 80));
+    }
+    if let Some(result) = body.get("result").filter(|r| !r.is_null()) {
+        rows.push("Result:".to_string());
+        rows.push(format!("  status: {}", text(result, "status")));
+        for (key, label) in [
+            ("files_changed", "files"),
+            ("tests_run", "tests"),
+            ("blockers", "blockers"),
+        ] {
+            let items: Vec<String> = result
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if !items.is_empty() {
+                rows.push(format!("  {label}: {}", compact_line(&items.join("; "), 96)));
+            }
+        }
+        let notes = text(result, "acceptance_notes");
+        if !notes.is_empty() {
+            rows.push(format!("  acceptance: {}", compact_line(&notes, 96)));
+        }
+    }
+    // `read_only` is returned alongside the rows: the painter says the view is
+    // read-only, so the rows do not repeat it.
+    (rows, read_only)
+}
+
+
+///
 /// The marker that opens every empty-state row in the native lists.
 ///
 /// The web has exactly one face for "nothing here, and why" - `.empty-state`
@@ -2315,6 +2501,9 @@ pub struct WorkspaceApp {
     /// showed the main thread only and the operator could not see what had been
     /// delegated or whether it finished.
     pub subagents: Vec<SubagentRow>,
+    /// The worker whose sub-conversation owns the Swarm tab body, when one is
+    /// open. The composer posts to it on the swarm board.
+    pub worker_view: Option<WorkerConversation>,
     /// The shared swarm board, newest last.
     pub swarm_board: Vec<String>,
     /// Artifacts the turn produced, newest first.
@@ -2438,6 +2627,7 @@ impl WorkspaceApp {
             model_picker_scroll: 0,
             model_catalog_loading: false,
             subagents: Vec::new(),
+            worker_view: None,
             swarm_board: Vec::new(),
             artifacts: Vec::new(),
             last_browser: None,
@@ -2586,6 +2776,17 @@ impl WorkspaceApp {
                     // spinner. Leaving this set would show "Loading…" forever.
                     self.model_catalog_loading = false;
                 }
+                WorkspaceUpdate::WorkerView { sub_id, lines, read_only } => {
+                    // Only the worker on screen accepts the answer; a fetch
+                    // for one the operator already backed out of is stale.
+                    if let Some(view) = self.worker_view.as_mut() {
+                        if view.sub_id == sub_id {
+                            view.lines = lines;
+                            view.read_only = read_only;
+                            view.loading = false;
+                        }
+                    }
+                }
                 WorkspaceUpdate::ModelApplied(model) => {
                     // The server's answer, not the click. A config POST can be
                     // refused (409, another surface moved) and a pill that shows
@@ -2655,6 +2856,7 @@ impl WorkspaceApp {
                     // the Swarm tab reads these fields directly, and the replay
                     // below repopulates them if the new session has history.
                     self.subagents.clear();
+                    self.worker_view = None;
                     self.swarm_board.clear();
                     self.artifacts.clear();
                     self.last_browser = None;
@@ -3655,6 +3857,19 @@ impl WorkspaceApp {
                 // delta it is, but the content is the thing an operator can
                 // read, and a row is one line - so the kind is not prefixed.
                 let last = compact_line(&content, 90);
+                // An open sub-conversation takes the line too: it is the
+                // timeline the operator is watching, and a message that only
+                // reached the member row behind it would look dropped.
+                if let Some(view) = self.worker_view.as_mut() {
+                    if view.sub_id == subagent_id {
+                        view.lines.push(format!(
+                            "  [update] {}: {}",
+                            if status.trim().is_empty() { "progress" } else { status.as_str() },
+                            compact_line(&content, 96)
+                        ));
+                        view.loading = false;
+                    }
+                }
                 if let Some(row) = self.subagents.iter_mut().find(|s| s.id == subagent_id) {
                     if !status.trim().is_empty() {
                         row.status = status;
@@ -3714,6 +3929,19 @@ impl WorkspaceApp {
                 content,
                 timestamp,
             } => {
+                // The open worker's conversation gets the post too, before
+                // `target` is flattened for the board row.
+                if let Some(view) = self.worker_view.as_mut() {
+                    let to_view = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&view.sub_id));
+                    if view.sub_id.eq_ignore_ascii_case(&sender) || to_view {
+                        view.lines.push(format!(
+                            "  [board] {sender} -> {}: {}",
+                            target.as_deref().unwrap_or("*"),
+                            compact_line(&content, 96)
+                        ));
+                        view.loading = false;
+                    }
+                }
                 let target = target.unwrap_or_else(|| "*".to_string());
                 let line = format!(
                     "#{seq}  {sender} -> {target}  ({})\n{content}",
@@ -3900,6 +4128,26 @@ impl WorkspaceApp {
 
     pub fn submit_composer(&mut self) {
         let trimmed = self.composer.trim().to_string();
+        // While a worker's conversation is open the composer is its message
+        // box: the text goes to that worker on the swarm board, not to the
+        // session. A retired worker is read-only, so nothing is sent.
+        let reply_to = self.worker_view.as_ref().map(|v| (v.sub_id.clone(), v.read_only));
+        if let Some((sub_id, read_only)) = reply_to {
+            if trimmed.is_empty() || read_only {
+                return;
+            }
+            if let Some(sid) = self.active_session_id.clone() {
+                self.send_cmd(WorkspaceCmd::PostWorkerMessage {
+                    session_id: sid,
+                    sub_id,
+                    content: trimmed,
+                });
+            }
+            self.composer.clear();
+            self.caret = 0;
+            self.dirty = true;
+            return;
+        }
         // An attachment-only message is legal on the server - the guard in
         // `send_session_message` allows empty content with attachments - so
         // refusing to send here dropped an image the operator staged and left
@@ -3912,6 +4160,13 @@ impl WorkspaceApp {
         self.caret = 0;
         self.auto_follow = true;
         self.launch_prompt(trimmed);
+    }
+
+    /// Leave the worker sub-conversation. The composer text is kept: the
+    /// operator may have started a note, and backing out must not erase it.
+    pub fn close_worker_view(&mut self) {
+        self.worker_view = None;
+        self.dirty = true;
     }
 
     fn launch_prompt(&mut self, prompt: String) {
@@ -4484,7 +4739,11 @@ impl WorkspaceApp {
             Some(NamedKey::PageUp) => self.scroll_stream(-12),
             Some(NamedKey::PageDown) => self.scroll_stream(12),
             Some(NamedKey::Escape) => {
-                if self.session_running {
+                if self.worker_view.is_some() {
+                    // Back to the swarm list first: while a worker's view is
+                    // open Escape means "close this", not "stop the turn".
+                    self.close_worker_view();
+                } else if self.session_running {
                     if let Some(sid) = self.active_session_id.clone() {
                         self.send_cmd(WorkspaceCmd::StopSession(sid));
                     }
@@ -4639,6 +4898,32 @@ impl WorkspaceApp {
                     session_id: self.active_session_id.clone(),
                 });
             }
+            WsHit::OpenWorker(idx) => {
+                if let Some(sub) = self.subagents.get(idx).cloned() {
+                    self.inspector_open = true;
+                    self.inspector_tab = InspectorTab::Swarm;
+                    self.focus = WsFocus::Composer;
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.worker_view = Some(WorkerConversation {
+                            sub_id: sub.id.clone(),
+                            lines: vec![empty_state_row("Loading this worker's conversation…", None)],
+                            loading: true,
+                            read_only: false,
+                        });
+                        self.send_cmd(WorkspaceCmd::LoadWorkerConversation {
+                            session_id: sid,
+                            sub_id: sub.id,
+                        });
+                    } else {
+                        // No session, no conversation to load - say so in the
+                        // tab rather than opening an empty view.
+                        self.worker_view = None;
+                    }
+                }
+            }
+            // Back out of a worker's view. The same path Escape takes, so the
+            // row and the key cannot leave different state behind.
+            WsHit::CloseWorker => self.close_worker_view(),
             WsHit::OpenOverlay(kind) => {
                 self.overlay = kind;
                 if kind == OverlayKind::CommandPalette {
@@ -7526,9 +7811,16 @@ WsHit::RenameSave => {
             // Same trimmed placeholder the web composer shows, for the same
             // reason: a 14-word tutorial is a wall of text where a sentence
             // belongs, and the hint is one click away in the attach tooltip.
+            // With a worker's conversation open the composer is its message
+            // box, so the hint says who the text goes to.
+            let placeholder = match &self.worker_view {
+                Some(view) if view.read_only => format!("@{} is retired - read-only", view.sub_id),
+                Some(view) => format!("Message @{} - Enter posts to the swarm board", view.sub_id),
+                None => "Ask anything".to_string(),
+            };
             texts.push(StyledTextDraw {
                 rect: input_r,
-                text: "Ask anything".into(),
+                text: compact_line(&placeholder, 64),
                 rgb: self.theme.text_dim,
                 centred: false,
                 left_pad: 2.0,
@@ -7807,18 +8099,50 @@ WsHit::RenameSave => {
         // The rows are owned rather than borrowed because three of the four
         // sources are different types and only `Vec<String>` is what the loop
         // below consumes; formatting them here is the one place the shapes meet.
-        let swarm_rows: Vec<String> = {
+        let (swarm_rows, swarm_row_hits): (Vec<String>, Vec<Option<WsHit>>) = {
+            // The open worker's sub-conversation takes over the tab body: it
+            // is the thing the operator asked to look at, and a detail pane
+            // squeezed under the member list would show neither in full.
+            if let Some(view) = &self.worker_view {
+                let mut rows = Vec::new();
+                let mut hits = Vec::new();
+                rows.push("← Back to swarm".to_string());
+                hits.push(Some(WsHit::CloseWorker));
+                rows.push(format!("Worker @{}", view.sub_id));
+                hits.push(None);
+                if view.loading {
+                    rows.push(empty_state_row("Loading this worker's conversation…", None));
+                    hits.push(None);
+                }
+                for line in &view.lines {
+                    rows.push(line.clone());
+                    hits.push(None);
+                }
+                if view.read_only {
+                    rows.push(empty_state_row("This worker is retired - read-only.", None));
+                } else {
+                    rows.push(empty_state_row(
+                        "Type in the composer to message this worker.",
+                        Some("Enter sends to the swarm board, Esc goes back."),
+                    ));
+                }
+                hits.push(None);
+                (rows, hits)
+            } else {
             let mut rows = Vec::new();
+            let mut hits: Vec<Option<WsHit>> = Vec::new();
             if !self.subagents.is_empty() {
                 rows.push(format!("Subagents ({}):", self.subagents.len()));
-                for s in &self.subagents {
+                hits.push(None);
+                for (idx, s) in self.subagents.iter().enumerate() {
                     let mark = match s.success {
                         Some(true) => "ok",
                         Some(false) => "FAIL",
                         None => "…",
                     };
                     // role + status + mark: the three facts an operator needs
-                    // without opening anything, and nothing else.
+                    // without opening anything, and nothing else. The header row
+                    // is the button into the worker's sub-conversation.
                     rows.push(format!(
                         "  [{}] {} — {}{}",
                         mark,
@@ -7826,6 +8150,7 @@ WsHit::RenameSave => {
                         s.status,
                         if s.duration_secs > 0.0 { format!(" ({:.1}s)", s.duration_secs) } else { String::new() }
                     ));
+                    hits.push(Some(WsHit::OpenWorker(idx)));
                     // One line of what the worker is doing: its latest update
                     // when it has one, else the task it was handed. `task` was
                     // stored from the spawn event and never painted, and the
@@ -7834,14 +8159,17 @@ WsHit::RenameSave => {
                     let detail = if !s.last.trim().is_empty() { s.last.as_str() } else { s.task.as_str() };
                     if !detail.trim().is_empty() {
                         rows.push(format!("      {}", compact_line(detail, 66)));
+                        hits.push(None);
                     }
                     if !s.summary.trim().is_empty() {
                         rows.push(format!("      {}", compact_line(&s.summary, 66)));
+                        hits.push(None);
                     }
                 }
             }
             if !self.artifacts.is_empty() {
                 rows.push(format!("Artifacts ({}):", self.artifacts.len()));
+                hits.push(None);
                 for a in self.artifacts.iter().take(6) {
                     rows.push(format!(
                         "  {} [{}]{}",
@@ -7849,25 +8177,33 @@ WsHit::RenameSave => {
                         a.kind,
                         if a.path.trim().is_empty() { String::new() } else { format!(" — {}", compact_line(&a.path, 44)) }
                     ));
+                    hits.push(None);
                 }
                 if self.artifacts.len() > 6 {
                     rows.push(format!("  … and {} more", self.artifacts.len() - 6));
+                    hits.push(None);
                 }
             }
             if let Some(b) = &self.last_browser {
                 rows.push("Browser:".into());
+                hits.push(None);
                 rows.push(format!("  {}", compact_line(&b.title, 60)));
+                hits.push(None);
                 rows.push(format!("  {}", compact_line(&b.url, 60)));
+                hits.push(None);
                 if !b.dom_summary.trim().is_empty() {
                     rows.push(format!("  {}", compact_line(&b.dom_summary, 60)));
+                    hits.push(None);
                 }
                 if let Some(shot) = &b.screenshot {
                     // A URL, not a picture: this painter has no blit, so the
                     // honest thing is to name where the capture lives.
                     rows.push(format!("  shot: {}", compact_line(shot, 52)));
+                    hits.push(None);
                 }
                 if b.console_errors > 0 {
                     rows.push(format!("  {} console error(s)", b.console_errors));
+                    hits.push(None);
                 }
             }
             if self.iteration_step > 0 {
@@ -7876,6 +8212,7 @@ WsHit::RenameSave => {
                     self.iteration_step,
                     if self.iteration_max > 0 { self.iteration_max.to_string() } else { "?".into() }
                 ));
+                hits.push(None);
             }
             if rows.is_empty() {
                 // An empty tab says WHY it is empty. "Nothing here yet" with a
@@ -7887,9 +8224,14 @@ WsHit::RenameSave => {
                 } else {
                     empty_state_row("Run /swarm or spawn a subagent to see it here.", None)
                 });
+                hits.push(None);
             }
-            rows.extend(self.inspector_swarm.iter().cloned());
-            rows
+            for line in self.inspector_swarm.iter().cloned() {
+                rows.push(line);
+                hits.push(None);
+            }
+            (rows, hits)
+            }
         };
         let body_clip = Rect {
             x: area.x + 8.0,
@@ -7928,7 +8270,10 @@ WsHit::RenameSave => {
             InspectorTab::Stats => unreachable!("handled above"),
         };
         let mut ly = body_clip.y;
-        for line in lines {
+        // Hits are collected, not pushed: `lines` borrows `self` for the
+        // Files/Tools arms, and a mutable push inside the loop would fight it.
+        let mut line_hits: Vec<(Rect, WsHit)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
             if ly + 18.0 > body_clip.y + body_clip.h {
                 break;
             }
@@ -7938,8 +8283,9 @@ WsHit::RenameSave => {
             // marker `empty_state_row` writes, the dim ink, the italic and the
             // centring. One face for "nothing here, and why" on both surfaces.
             let empty_state = line.starts_with(EMPTY_STATE_MARK);
+            let line_rect = Rect { x: body_clip.x + 4.0, y: ly, w: body_clip.w - 8.0, h: 18.0 };
             texts.push(StyledTextDraw {
-                rect: Rect { x: body_clip.x + 4.0, y: ly, w: body_clip.w - 8.0, h: 18.0 },
+                rect: line_rect,
                 text: compact_line(line, 40),
                 rgb: if empty_state { self.theme.text_dim } else { self.theme.text_secondary },
                 centred: empty_state,
@@ -7952,8 +8298,14 @@ WsHit::RenameSave => {
                 wrap: false,
                 clip: Some(body_clip),
             });
+            if self.inspector_tab == InspectorTab::Swarm {
+                if let Some(Some(hit)) = swarm_row_hits.get(i) {
+                    line_hits.push((line_rect, hit.clone()));
+                }
+            }
             ly += 20.0;
         }
+        self.hits.extend(line_hits);
     }
 
     /// A token count the way the web's `formatTokenCount` reads it: 1 meganumeral
@@ -13999,4 +14351,89 @@ mod tests {
         }
     }
 
+    /// Clicking a swarm worker opens its sub-conversation: the load rides to
+    /// the worker, the answer fills the Swarm tab, the composer becomes the
+    /// message box that posts to it, and Escape goes back.
+    #[test]
+    fn clicking_a_swarm_worker_opens_its_conversation_and_the_composer_replies() {
+        let mut app = sample_app();
+        app.active_session_id = Some("ses_1".into());
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                task: "read the docs".into(),
+                parent_id: None,
+            },
+            false,
+        );
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Swarm;
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+
+        // The row is a real hit region, and clicking it opens the view.
+        let row = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::OpenWorker(0)))
+            .map(|(r, _)| *r)
+            .expect("the worker row has no hit region");
+        assert!(app.handle_click(row.x + row.w * 0.5, row.y + row.h * 0.5));
+        let view = app.worker_view.as_ref().expect("clicking a worker opens its conversation");
+        assert_eq!(view.sub_id, "sub_a");
+        assert!(view.loading);
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::LoadWorkerConversation { session_id, sub_id }
+                    if session_id == "ses_1" && sub_id == "sub_a"
+            )),
+            "the click must ask the worker for the conversation"
+        );
+
+        // The answer arrives and fills the view.
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::WorkerView {
+                sub_id: "sub_a".into(),
+                lines: vec!["@sub_a · researcher · running".into()],
+                read_only: false,
+            })
+            .expect("queue the conversation");
+        app.drain_updates();
+        assert_eq!(
+            app.worker_view.as_ref().unwrap().lines,
+            vec!["@sub_a · researcher · running"],
+            "the fetched conversation must reach the tab"
+        );
+
+        // The composer is the message box: Enter posts to THIS worker.
+        app.link = None;
+        app.composer = "keep going".into();
+        app.submit_composer();
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(
+                c,
+                WorkspaceCmd::PostWorkerMessage { session_id, sub_id, content }
+                    if session_id == "ses_1" && sub_id == "sub_a" && content == "keep going"
+            )),
+            "the composer must post to the open worker, not start a session turn"
+        );
+        assert!(app.composer.is_empty());
+
+        // A retired worker is read-only: nothing is sent.
+        app.worker_view.as_mut().unwrap().read_only = true;
+        app.composer = "hello".into();
+        app.submit_composer();
+        assert!(!app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::PostWorkerMessage { content, .. } if content == "hello"
+        )), "a retired worker must not be messaged");
+        app.composer.clear();
+
+        // Escape leaves the view and keeps the swarm list.
+        app.handle_key(None, Some(NamedKey::Escape));
+        assert!(app.worker_view.is_none(), "Escape returns to the swarm list");
+    }
 }

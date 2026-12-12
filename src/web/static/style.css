@@ -989,6 +989,11 @@ body.sidebar-is-collapsed .sidebar-expand-btn {
     border-color: color-mix(in srgb, var(--accent-amber) 50%, transparent);
 }
 
+.task-running-indicator:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+}
+
 .pulse-amber-dot {
     width: 6px;
     height: 6px;
@@ -3718,6 +3723,359 @@ a.md-url-link:hover {
 
 .swarm-retired-section.collapsed .swarm-members-retired {
     display: none;
+}
+
+/* Members: every worker row is a real button; Stop stays a sibling so a
+   button is never nested inside another button. */
+.swarm-member-row {
+    align-items: center;
+}
+
+.swarm-member-open {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    padding: 0;
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    border-radius: var(--radius-md);
+}
+
+.swarm-member-open:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+}
+
+.swarm-member-stop {
+    flex-shrink: 0;
+    align-self: center;
+}
+
+.swarm-inline-tag.task {
+    background: color-mix(in srgb, var(--accent-green) 12%, transparent);
+    color: var(--accent-green-300);
+    border: var(--border-width) solid color-mix(in srgb, var(--accent-green) 24%, transparent);
+}
+
+.swarm-tag-status.blocked,
+.swarm-tag-status.failed {
+    background: color-mix(in srgb, var(--accent-red) 18%, transparent);
+    color: var(--accent-red-300);
+}
+
+/* The task board as chips above the Members list. A chip with an owner is a
+   button into that worker's sub-conversation. */
+.swarm-task-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: var(--space-2) 16px var(--space-3);
+    border-bottom: var(--border-width) solid var(--border-subtle);
+    max-height: 96px;
+    overflow-y: auto;
+}
+
+.swarm-task-strip.hidden {
+    display: none;
+}
+
+.swarm-task-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: var(--space-1) 7px;
+    border-radius: 999px;
+    border: var(--border-width) solid var(--border-strong);
+    background: var(--hover-surface);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    cursor: pointer;
+    max-width: 100%;
+    min-width: 0;
+}
+
+.swarm-task-chip:hover {
+    border-color: var(--accent-blue);
+    color: var(--ink-white);
+}
+
+.swarm-task-chip:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
+}
+
+.swarm-task-chip.unclaimed {
+    cursor: default;
+    opacity: 0.72;
+}
+
+.swarm-task-chip-id {
+    color: var(--accent-blue-300);
+    flex-shrink: 0;
+}
+
+.swarm-task-chip-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.swarm-task-chip-owner {
+    color: var(--accent-purple);
+    flex-shrink: 0;
+}
+
+/* Worker sub-conversation panel */
+.worker-panel-card {
+    max-width: 720px;
+    width: 94%;
+}
+
+.worker-panel-head {
+    gap: var(--space-4);
+}
+
+.worker-panel-identity {
+    min-width: 0;
+}
+
+.worker-panel-avatar {
+    display: inline-flex;
+    flex-shrink: 0;
+}
+
+.worker-panel-avatar .swarm-avatar {
+    width: 30px;
+    height: 30px;
+}
+
+.worker-panel-heading {
+    min-width: 0;
+}
+
+.worker-panel-heading h3 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.worker-panel-subtitle {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.worker-panel-head-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    flex-shrink: 0;
+}
+
+.worker-panel-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-height: 0;
+    overflow: hidden;
+    padding-bottom: var(--space-3) !important;
+}
+
+.worker-panel-task {
+    border: var(--border-width) solid var(--border-card);
+    background: var(--bg-card);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+    font-size: var(--text-md);
+    color: var(--text-secondary);
+}
+
+.worker-panel-task.hidden {
+    display: none;
+}
+
+.worker-panel-section-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    margin-bottom: var(--space-2);
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.worker-panel-section-label {
+    font-weight: 700;
+    color: var(--text-muted);
+}
+
+.worker-panel-verified {
+    color: var(--accent-green-300);
+    font-family: var(--font-mono);
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.worker-panel-task-title {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-2);
+    color: var(--ink-white);
+    min-width: 0;
+}
+
+.worker-panel-blocked {
+    margin-top: var(--space-2);
+    color: var(--accent-red-300);
+    font-size: var(--text-sm);
+}
+
+.worker-panel-timeline {
+    flex: 1;
+    min-height: 180px;
+    max-height: 44vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-2);
+    border: var(--border-width) solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-base);
+}
+
+.worker-msg {
+    border-radius: 7px;
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-width) solid var(--border-subtle);
+    min-width: 0;
+}
+
+.worker-msg.board {
+    background: color-mix(in srgb, var(--accent-blue) 6%, transparent);
+    border-color: color-mix(in srgb, var(--accent-blue) 18%, transparent);
+}
+
+.worker-msg.update {
+    background: transparent;
+}
+
+.worker-msg-meta {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-3);
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    color: var(--text-muted);
+    margin-bottom: var(--space-1);
+}
+
+.worker-msg-kind {
+    color: var(--accent-blue-300);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.worker-msg.update .worker-msg-kind {
+    color: var(--accent-purple);
+}
+
+.worker-msg-status {
+    color: var(--text-dim);
+    text-transform: uppercase;
+}
+
+.worker-msg-time {
+    margin-left: auto;
+    flex-shrink: 0;
+}
+
+.worker-msg-body {
+    font-size: var(--text-md);
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.worker-msg.board .worker-msg-body {
+    color: var(--text-primary);
+}
+
+.worker-panel-truncated {
+    text-align: center;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    font-style: italic;
+}
+
+.worker-panel-result {
+    border-top: var(--border-width) solid var(--border-subtle);
+    padding-top: var(--space-3);
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+    max-height: 24vh;
+    overflow-y: auto;
+}
+
+.worker-panel-result.hidden {
+    display: none;
+}
+
+.worker-result-row {
+    display: flex;
+    gap: var(--space-3);
+    padding: var(--space-1) 0;
+    min-width: 0;
+}
+
+.worker-result-row > span {
+    flex-shrink: 0;
+    width: 74px;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.worker-result-row code {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    word-break: break-word;
+}
+
+.worker-result-row.blockers {
+    color: var(--accent-red-300);
+}
+
+.worker-panel-retired {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-style: italic;
+}
+
+.worker-panel-footer {
+    gap: var(--space-3);
+}
+
+.worker-panel-footer.hidden {
+    display: none !important;
+}
+
+.worker-panel-input {
+    flex: 1;
+    min-width: 0;
 }
 
 /* Graph View */

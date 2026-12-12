@@ -26,7 +26,9 @@ use crate::config::{
 use crate::engine::context::{format_attachments_as_text, ChatAttachment, ChatMessage};
 use crate::engine::events::HarnessEvent;
 use crate::engine::loop_runner::AgentLoopRunner;
-use crate::engine::swarm::{ArtifactRecord, JobTag, SpecialistTag, SubagentInfo, SwarmMessage};
+use crate::engine::swarm::{
+    ArtifactRecord, JobTag, SpecialistTag, SubagentInfo, SwarmMessage, Task, TaskResult,
+};
 use crate::models::{
     capabilities::{
         effective_max_context_tokens, resolve_model_capabilities, ModelCapabilities,
@@ -8498,6 +8500,10 @@ pub struct SwarmStateResponse {
     pub artifacts: Vec<ArtifactRecord>,
     pub jobs: Vec<JobTag>,
     pub specialists: Vec<SpecialistTag>,
+    /// The structured task board. The member rows chip each worker with the
+    /// task it owns, and the worker panel reads one back in full - so the
+    /// list the operator sees and the task they open are the same record.
+    pub tasks: Vec<Task>,
 }
 
 pub async fn get_session_swarm(
@@ -8509,13 +8515,14 @@ pub async fn get_session_swarm(
         .await
         .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
 
-    let (swarm_title_raw, subagents, board_messages, artifacts, jobs, specialists) = tokio::join!(
+    let (swarm_title_raw, subagents, board_messages, artifacts, jobs, specialists, tasks) = tokio::join!(
         swarm.get_title(),
         swarm.list_subagents(),
         swarm.all_messages(),
         swarm.list_artifacts(),
         swarm.list_jobs(),
-        swarm.list_specialists()
+        swarm.list_specialists(),
+        swarm.list_tasks()
     );
 
     let (sess_task, sess_status, sess_model) = {
@@ -8559,6 +8566,7 @@ pub async fn get_session_swarm(
         artifacts,
         jobs,
         specialists,
+        tasks,
     }))
 }
 
@@ -8643,6 +8651,252 @@ pub async fn stop_subagent(
             "Subagent not found".to_string(),
         )))
     }
+}
+
+// ============================================================================
+// Worker sub-conversation
+// ============================================================================
+
+/// How many timeline entries one worker sub-conversation returns. The board
+/// keeps 200 messages, and the update lines are the half that can grow
+/// without bound (a thought streams in chunks), so the merged timeline is
+/// trimmed to its newest entries rather than left to the board's cap.
+const MAX_WORKER_TIMELINE: usize = 200;
+
+/// One line of a worker's sub-conversation.
+#[derive(Serialize, Clone)]
+pub struct WorkerConversationEntry {
+    /// `"board"` for a shared-board message, `"update"` for a
+    /// `SubagentUpdate` content line.
+    pub kind: String,
+    pub seq: Option<usize>,
+    pub sender: Option<String>,
+    pub target: Option<String>,
+    pub delta_kind: Option<String>,
+    pub status: Option<String>,
+    pub content: String,
+    pub timestamp: String,
+}
+
+/// The header of a worker sub-conversation: who it is, what state it is in,
+/// and the task it owns (when the board has one).
+#[derive(Serialize)]
+pub struct WorkerConversationInfo {
+    pub id: String,
+    pub role: String,
+    pub status: String,
+    pub model: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+    pub summary: String,
+    pub parent_id: Option<String>,
+    pub job_tag: Option<String>,
+    pub specialist: Option<String>,
+    pub server_id: Option<String>,
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+    pub task_status: Option<String>,
+    pub blocked_reason: Option<String>,
+    pub verified_by: Option<String>,
+    /// True for a worker that finished and was moved out of the live
+    /// registry: its record is read-only history now.
+    pub retired: bool,
+    /// True when the timeline was trimmed to its newest entries.
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkerConversationResponse {
+    pub info: WorkerConversationInfo,
+    pub messages: Vec<WorkerConversationEntry>,
+    /// The structured result of the task the worker owns, when S7 recorded
+    /// one. `None` for a worker that never claimed a task, or one still open.
+    pub result: Option<TaskResult>,
+}
+
+/// Merge a worker's board messages with its `SubagentUpdate` lines.
+///
+/// Board messages carry a seq and updates do not, so the history walk anchors
+/// each update to the last board seq it followed; the merge then slots it in
+/// front of the first matching board message with a greater seq. That is the
+/// arrival order the operator watched, which is the only order in which a
+/// conversation reads. The newest `cap` entries win.
+fn worker_conversation_entries(
+    board: &[SwarmMessage],
+    history: &[HarnessEvent],
+    sub_id: &str,
+    cap: usize,
+) -> (Vec<WorkerConversationEntry>, bool) {
+    let is_worker = |name: &str| name.eq_ignore_ascii_case(sub_id);
+
+    // Both directions: what the worker said, and what was said to it (the
+    // assignment, a peer's answer, the operator's nudge).
+    let mut board_msgs: Vec<&SwarmMessage> = board
+        .iter()
+        .filter(|m| is_worker(&m.sender) || m.target.as_deref().is_some_and(is_worker))
+        .collect();
+    board_msgs.sort_by_key(|m| m.seq);
+
+    let mut updates: Vec<(Option<usize>, WorkerConversationEntry)> = Vec::new();
+    // The board seq the history walk has reached: `None` until the first board
+    // event, so an update that came before any board post sorts first instead
+    // of being pinned after seq 0.
+    let mut anchor: Option<usize> = None;
+    for event in history {
+        match event {
+            HarnessEvent::SwarmBoardMessage { seq, .. } => anchor = Some(*seq),
+            HarnessEvent::SubagentUpdate {
+                subagent_id,
+                status,
+                delta_kind,
+                content,
+                ..
+            } if subagent_id.eq_ignore_ascii_case(sub_id) => {
+                updates.push((
+                    anchor,
+                    WorkerConversationEntry {
+                        kind: "update".to_string(),
+                        seq: None,
+                        sender: None,
+                        target: None,
+                        delta_kind: Some(delta_kind.clone()),
+                        status: Some(status.clone()),
+                        content: content.clone(),
+                        timestamp: String::new(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let mut merged = Vec::with_capacity(board_msgs.len() + updates.len());
+    let mut next_update = 0usize;
+    for msg in board_msgs {
+        while next_update < updates.len() {
+            let goes_first = match updates[next_update].0 {
+                // No board post seen before this update: it precedes them all.
+                None => true,
+                // Otherwise it follows the post it was anchored to, and goes
+                // in front of the next one.
+                Some(seq) => seq < msg.seq,
+            };
+            if !goes_first {
+                break;
+            }
+            merged.push(updates[next_update].1.clone());
+            next_update += 1;
+        }
+        merged.push(WorkerConversationEntry {
+            kind: "board".to_string(),
+            seq: Some(msg.seq),
+            sender: Some(msg.sender.clone()),
+            target: msg.target.clone(),
+            delta_kind: None,
+            status: None,
+            content: msg.content.clone(),
+            timestamp: msg.timestamp.clone(),
+        });
+    }
+    while next_update < updates.len() {
+        merged.push(updates[next_update].1.clone());
+        next_update += 1;
+    }
+
+    let truncated = merged.len() > cap;
+    if truncated {
+        merged.drain(0..merged.len() - cap);
+    }
+    (merged, truncated)
+}
+
+/// `GET /api/sessions/:id/subagents/:sub_id` - one worker's sub-conversation.
+///
+/// Read-only (View): it returns what the worker already said and what this
+/// session's board already recorded for it, never anything from another
+/// session's board. An id that is neither live nor retired on THIS session is
+/// a 404, which is also what an id belonging to another session gets.
+pub async fn get_subagent_conversation(
+    State(state): State<AppState>,
+    Path((id, sub_id)): Path<(String, String)>,
+) -> Result<Json<WorkerConversationResponse>, ApiError> {
+    if !state.ensure_session_loaded(&id).await {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            "Session not found".to_string(),
+        )));
+    }
+    let swarm = state
+        .get_session_swarm(&id)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
+
+    let (live, finished) = tokio::join!(
+        swarm.get_subagent(&sub_id),
+        swarm.list_finished_subagents()
+    );
+    let (info, retired) = match live {
+        Some(handle) => (handle.info, false),
+        None => match finished.into_iter().find(|s| s.id == sub_id) {
+            Some(record) => (record, true),
+            None => {
+                return Err(ApiError::from((
+                    StatusCode::NOT_FOUND,
+                    format!("No subagent '{}' on this session.", sub_id),
+                )))
+            }
+        },
+    };
+
+    let (mut tasks, board) = tokio::join!(swarm.list_tasks(), swarm.all_messages());
+    // The task a worker owns: an active one first, then the most recently
+    // updated. A worker may have claimed more than one over its life.
+    tasks.retain(|t| {
+        t.claimed_by
+            .as_deref()
+            .is_some_and(|w| w.eq_ignore_ascii_case(&info.id))
+    });
+    tasks.sort_by(|a, b| {
+        b.is_active()
+            .cmp(&a.is_active())
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    let task = tasks.into_iter().next();
+
+    let history = {
+        let lock = state.sessions.read().await;
+        lock.get(&id)
+            .map(|s| s.history.clone())
+            .unwrap_or_default()
+    };
+    let (messages, truncated) =
+        worker_conversation_entries(&board, &history, &info.id, MAX_WORKER_TIMELINE);
+
+    let result = task.as_ref().and_then(|t| t.result.clone());
+    Ok(Json(WorkerConversationResponse {
+        info: WorkerConversationInfo {
+            id: info.id,
+            role: info.role,
+            status: info.status,
+            model: info.model,
+            started_at: info.created_at,
+            updated_at: info.updated_at,
+            summary: info.summary,
+            parent_id: info.parent_id,
+            job_tag: info.job_tag,
+            specialist: info.specialist,
+            server_id: info.server_id,
+            task_id: task.as_ref().map(|t| t.id.clone()),
+            task_title: task.as_ref().map(|t| t.title.clone()),
+            task_status: task.as_ref().map(|t| t.status.clone()),
+            blocked_reason: task.as_ref().and_then(|t| t.blocked_reason.clone()),
+            verified_by: task.as_ref().and_then(|t| t.verified_by.clone()),
+            retired,
+            truncated,
+        },
+        messages,
+        result,
+    }))
 }
 
 // ============================================================================
@@ -13357,5 +13611,218 @@ mod round_web_rescan_tests {
             Err(e) => assert_eq!(e.status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("a key nobody owns can never authenticate and must be refused"),
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_conversation_tests {
+    use super::*;
+    use crate::engine::swarm::{TaskDraft, TaskUpdate};
+
+    /// One session with a worker, a task it owns (with a structured result),
+    /// board traffic in both directions, and update lines in the history.
+    async fn seeded_state() -> (AppState, String) {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let sid = "ses-worker-view".to_string();
+        state
+            .create_session_with_options(
+                sid.clone(),
+                "swarm".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "running",
+            )
+            .await;
+        let swarm = state.get_or_create_swarm(&sid).await;
+        swarm
+            .register_subagent("sub_a", "researcher", "read the docs", Some("coordinator".into()))
+            .await;
+        swarm.set_subagent_model("sub_a", Some("mock/model-a".into())).await;
+        // The done-gate requires an independent, KNOWN verifier: register the
+        // one the task below names as its acceptance check.
+        swarm
+            .register_subagent("verifier", "verifier", "acceptance check", Some("coordinator".into()))
+            .await;
+
+        let task = swarm
+            .create_task(TaskDraft {
+                title: "Docs dig".to_string(),
+                deliverable: "a summary".to_string(),
+                contract: "the summary names the API".to_string(),
+                owned_files: vec!["docs/api.md".to_string()],
+                created_by: "coordinator".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("task");
+        swarm.claim_task(&task.id, "sub_a").await.expect("claim");
+        swarm
+            .update_task(
+                &task.id,
+                "sub_a",
+                false,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(TaskResult {
+                        status: "done".to_string(),
+                        files_changed: vec!["docs/api.md".to_string()],
+                        tests_run: vec!["cargo test --lib".to_string()],
+                        acceptance_notes: "the summary names the API".to_string(),
+                        ..Default::default()
+                    }),
+                    verified_by: Some("verifier".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update");
+
+        // Both directions, in order, with an update between them. Each board
+        // post is mirrored into the history exactly as the live pipeline does,
+        // because that mirror is what orders updates against posts.
+        let own = swarm
+            .post_message("sub_a", Some("coordinator".into()), "found it")
+            .await;
+        state.emit_session_event(&sid, own.to_event()).await;
+        state
+            .emit_session_event(
+                &sid,
+                HarnessEvent::SubagentUpdate {
+                    subagent_id: "sub_a".into(),
+                    role: "researcher".into(),
+                    status: "running".into(),
+                    delta_kind: "tool_start".into(),
+                    content: "Running grep".into(),
+                },
+            )
+            .await;
+        let answer = swarm
+            .post_message("coordinator", Some("sub_a".into()), "good, continue")
+            .await;
+        state.emit_session_event(&sid, answer.to_event()).await;
+        // Not this worker's conversation, and an update for a different worker.
+        let peer = swarm
+            .post_message("sub_b", Some("coordinator".into()), "other worker")
+            .await;
+        state.emit_session_event(&sid, peer.to_event()).await;
+        state
+            .emit_session_event(
+                &sid,
+                HarnessEvent::SubagentUpdate {
+                    subagent_id: "sub_b".into(),
+                    role: "writer".into(),
+                    status: "running".into(),
+                    delta_kind: "message".into(),
+                    content: "not sub_a".into(),
+                },
+            )
+            .await;
+        (state, sid)
+    }
+
+    #[tokio::test]
+    async fn the_sub_conversation_has_info_timeline_and_result() {
+        let (state, sid) = seeded_state().await;
+        let res = get_subagent_conversation(
+            axum::extract::State(state),
+            axum::extract::Path((sid, "sub_a".to_string())),
+        )
+        .await
+        .expect("the live worker resolves");
+        let body = res.0;
+
+        assert_eq!(body.info.id, "sub_a");
+        assert_eq!(body.info.role, "researcher");
+        assert_eq!(body.info.model.as_deref(), Some("mock/model-a"));
+        assert!(!body.info.started_at.is_empty(), "the header carries a start time");
+        assert_eq!(body.info.task_title.as_deref(), Some("Docs dig"));
+        assert_eq!(body.info.task_status.as_deref(), Some("done"));
+        assert_eq!(body.info.verified_by.as_deref(), Some("verifier"));
+        assert!(!body.info.retired);
+
+        let result = body.result.expect("the task result is part of the view");
+        assert_eq!(result.status, "done");
+        assert_eq!(result.files_changed, vec!["docs/api.md".to_string()]);
+
+        let contents: Vec<&str> = body.messages.iter().map(|m| m.content.as_str()).collect();
+        assert!(contents.iter().any(|c| c.contains("found it")), "the worker's own post");
+        assert!(contents.iter().any(|c| c.contains("good, continue")), "the message to it");
+        assert!(contents.iter().any(|c| c.contains("Running grep")), "its update line");
+        assert!(!contents.iter().any(|c| c.contains("other worker")), "a peer's post is not its conversation");
+        assert!(!contents.iter().any(|c| c.contains("not sub_a")), "another worker's update is not its conversation");
+
+        // Arrival order: own post, update, the answer.
+        let pos = |needle: &str| contents.iter().position(|c| c.contains(needle)).unwrap();
+        assert!(pos("found it") < pos("Running grep"), "the update came after the first post");
+        assert!(pos("Running grep") < pos("good, continue"), "the answer came after the update");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_worker_or_session_is_404() {
+        let (state, sid) = seeded_state().await;
+        let err = get_subagent_conversation(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((sid.clone(), "sub_missing".to_string())),
+        )
+        .await
+        .err()
+        .expect("an unknown worker must not resolve");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        let err = get_subagent_conversation(
+            axum::extract::State(state),
+            axum::extract::Path(("ses_nope".to_string(), "sub_a".to_string())),
+        )
+        .await
+        .err()
+        .expect("an unknown session must not resolve");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_worker_of_another_session_is_never_leaked() {
+        let (state, sid) = seeded_state().await;
+        // A second session with a worker of its own, and wording only it has.
+        let other = "ses-worker-view-2".to_string();
+        state
+            .create_session_with_options(
+                other.clone(),
+                "other swarm".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "running",
+            )
+            .await;
+        let other_swarm = state.get_or_create_swarm(&other).await;
+        other_swarm
+            .register_subagent("sub_x", "writer", "write the notes", None)
+            .await;
+        other_swarm
+            .post_message("sub_x", Some("coordinator".into()), "second session secret")
+            .await;
+
+        // From the first session, the second session's worker is a 404.
+        let err = get_subagent_conversation(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((sid.clone(), "sub_x".to_string())),
+        )
+        .await
+        .err()
+        .expect("another session's worker must not resolve");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        // And the first session's view never carries the second's words.
+        let body = get_subagent_conversation(
+            axum::extract::State(state),
+            axum::extract::Path((sid, "sub_a".to_string())),
+        )
+        .await
+        .expect("own worker")
+        .0;
+        assert!(!body.messages.iter().any(|m| m.content.contains("second session secret")));
     }
 }

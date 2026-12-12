@@ -638,7 +638,9 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
             return Some(RunAgent);
         }
         if rest.contains("/subagents/") {
-            return Some(RunAgent);
+            // Reading one worker's sub-conversation is a View; the only write
+            // under this prefix is the stop button, which stays RunAgent.
+            return Some(if read { View } else { RunAgent });
         }
         // An unnamed session sub-route is a WRITE to stored workspace history,
         // not a read. `PATCH`/`DELETE /api/sessions/:id` rename, re-project,
@@ -1366,6 +1368,13 @@ mod capability_tests {
         assert_eq!(
             post("/api/sessions/s1/subagents/sub_1/stop"),
             Some(Capability::RunAgent)
+        );
+        // Reading one worker's sub-conversation is a View - it is the same
+        // history the session's own `/history` read exposes, narrowed to one
+        // worker - while the stop button next to it stays RunAgent.
+        assert_eq!(
+            get("/api/sessions/s1/subagents/sub_1"),
+            Some(Capability::View)
         );
     }
 

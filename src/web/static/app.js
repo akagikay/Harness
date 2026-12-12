@@ -102,12 +102,28 @@ let swarmBoardMessages = [];
 let swarmBoardSeqSet = new Set();
 let sessionSwarmJobs = [];
 let sessionSwarmSpecialists = [];
+let sessionSwarmTasks = [];
 let swarmTitle = '';
 let swarmCoordinator = null;
 let activeSwarmSubtab = 'board';
 let swarmBoardFilterMode = 'all';
 let swarmRetiredCollapsed = false;
 let swarmStateSyncTimer = null;
+// The worker sub-conversation panel: which worker it is showing, what it has
+// loaded, and where focus goes when it closes. One object because every open
+// path (member row, task chip, graph node) must leave the same state behind.
+let workerPanelState = {
+    sessionId: null,
+    subId: null,
+    info: null,
+    messages: [],
+    result: null,
+    retired: false,
+    loading: false,
+    error: '',
+    restoreFocus: null,
+    restoreKey: ''
+};
 let sessionArtifacts = [];
 let browserSnapshots = [];
 let selectedSnapshotIndex = -1;
@@ -243,9 +259,24 @@ const btnToggleRetired = document.getElementById('btn-toggle-retired');
 const swarmRetiredCount = document.getElementById('swarm-retired-count');
 const swarmMembersRetired = document.getElementById('swarm-members-retired');
 const swarmGraphCanvas = document.getElementById('swarm-graph-canvas');
+const swarmTaskStrip = document.getElementById('swarm-task-strip');
 const swarmPostTarget = document.getElementById('swarm-post-target');
 const swarmPostInput = document.getElementById('swarm-post-input');
 const btnSwarmPostSend = document.getElementById('btn-swarm-post-send');
+
+// Worker sub-conversation panel
+const workerPanelModal = document.getElementById('worker-panel-modal');
+const workerPanelAvatar = document.getElementById('worker-panel-avatar');
+const workerPanelTitle = document.getElementById('worker-panel-title');
+const workerPanelSubtitle = document.getElementById('worker-panel-subtitle');
+const workerPanelStatus = document.getElementById('worker-panel-status');
+const workerPanelTask = document.getElementById('worker-panel-task');
+const workerPanelTimeline = document.getElementById('worker-panel-timeline');
+const workerPanelResult = document.getElementById('worker-panel-result');
+const workerPanelFooter = document.getElementById('worker-panel-footer');
+const workerPanelInput = document.getElementById('worker-panel-input');
+const btnWorkerPanelSend = document.getElementById('btn-worker-panel-send');
+const btnWorkerPanelClose = document.getElementById('btn-worker-panel-close');
 
 const browserTestUrl = document.getElementById('browser-test-url');
 const btnBrowserAudit = document.getElementById('btn-browser-audit');
@@ -2539,12 +2570,27 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Clicking the active task / swarm pill opens the Swarm Inspector tab.
     // The guard that used to ignore clicks on the pill's own Stop button is gone
-    // with that button: there is no stop inside the strip to step around now, so
-    // the whole strip opens the inspector.
+    // with that button: there is no stop inside the strip to step around now.
+    // When a worker is running, the strip opens THAT worker's conversation -
+    // it is the running row, and the row is where the operator saw it - and
+    // falls back to the Swarm inspector for a plain turn with no workers.
     if (taskRunningStrip) {
         taskRunningStrip.addEventListener('click', () => {
             userClosedInspector = false;
+            const running = Array.from(sessionSubagents.values())
+                .find(s => s.status === 'running' || s.status === 'waiting');
+            if (running && currentSessionId) {
+                openWorkerConversation(running.id, running);
+                return;
+            }
             openInspector('swarm');
+        });
+        // A div with a click handler is not reachable from the keyboard; the
+        // strip carries the button contract by hand.
+        taskRunningStrip.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            taskRunningStrip.click();
         });
     }
 
@@ -2876,6 +2922,37 @@ document.addEventListener('DOMContentLoaded', () => {
                 e.preventDefault();
                 postSwarmMessage();
             }
+        });
+    }
+
+    // Worker sub-conversation controls. The task chips are re-rendered on
+    // every swarm sync, so their clicks are delegated from the strip.
+    if (swarmTaskStrip) {
+        swarmTaskStrip.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-open-sub]');
+            if (!btn) return;
+            const id = btn.getAttribute('data-open-sub');
+            if (id) openWorkerConversation(id, sessionSubagents.get(id));
+        });
+    }
+    if (btnWorkerPanelClose) btnWorkerPanelClose.addEventListener('click', () => closeWorkerConversation());
+    if (workerPanelModal) {
+        // The backdrop is a close surface, like every other modal in the app;
+        // a click inside the card must not bubble out and dismiss it.
+        workerPanelModal.addEventListener('click', (e) => {
+            if (e.target === workerPanelModal) closeWorkerConversation();
+        });
+    }
+    if (btnWorkerPanelSend) btnWorkerPanelSend.addEventListener('click', sendWorkerPanelMessage);
+    if (workerPanelInput) {
+        workerPanelInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendWorkerPanelMessage();
+            }
+            // The panel is a dialog over the composer: typing here must not
+            // reach the conversation's shortcuts behind it.
+            e.stopPropagation();
         });
     }
 
@@ -4968,6 +5045,9 @@ function renderSwarmHeader() {
 }
 
 function resetInspectorState() {
+    // The worker panel belongs to the session being left; its sub-conversation
+    // would otherwise stay open over a different swarm.
+    closeWorkerConversation(false);
     // The wave reports belong to the session being left: keeping them would
     // show the next session's panel a wave it never ran.
     clearRsiReportState();
@@ -4980,6 +5060,7 @@ function resetInspectorState() {
     swarmBoardSeqSet = new Set();
     sessionSwarmJobs = [];
     sessionSwarmSpecialists = [];
+    sessionSwarmTasks = [];
     swarmTitle = '';
     swarmCoordinator = null;
     clearTimeout(swarmStateSyncTimer);
@@ -5025,6 +5106,9 @@ async function fetchSessionSwarmState(sessionId) {
         }
         if (Array.isArray(data.specialists)) {
             sessionSwarmSpecialists = data.specialists;
+        }
+        if (Array.isArray(data.tasks)) {
+            sessionSwarmTasks = data.tasks;
         }
         renderInspectorSwarmTags();
 
@@ -5155,9 +5239,28 @@ function formatElapsedSince(iso) {
     return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
+/// One worker's task, when the board records one. The task board is the
+/// authority on ownership; the member row only mirrors it.
+function memberTaskFor(member) {
+    if (!member || member.id === 'coordinator') return null;
+    const id = String(member.id || '').toLowerCase();
+    return (sessionSwarmTasks || []).find(t => String(t.claimed_by || '').toLowerCase() === id) || null;
+}
+
+/// The status class shared by task chips and the worker panel: the same four
+/// words the board uses, mapped onto the CSS classes the swarm pills already
+/// define.
+function swarmTaskStatusClass(status) {
+    const s = String(status || 'open').toLowerCase();
+    if (s === 'done') return 'done';
+    if (s === 'failed') return 'failed';
+    if (s === 'blocked') return 'blocked';
+    if (s === 'claimed' || s === 'review') return 'in_progress';
+    return 'open';
+}
+
 function buildMemberRowHtml(member, isRetired) {
     const isCoord = member.id === 'coordinator';
-    const isActive = !isCoord && (member.status === 'running' || member.status === 'waiting');
     const lastMsg = swarmBoardMessages.slice().reverse().find(m => m.sender === member.id);
     const lastSeq = member.last_seq != null ? member.last_seq : (lastMsg ? lastMsg.seq : null);
     const modelLabel = member.model || (currentConfig ? currentConfig.model : '') || '';
@@ -5170,19 +5273,25 @@ function buildMemberRowHtml(member, isRetired) {
         (lastMsg && lastMsg.content) || member.summary || member.task || (isCoord ? 'Orchestrating swarm' : ''),
         160
     );
+    const task = memberTaskFor(member);
     const tagTitles = [
         member.server_id ? `Server: ${member.server_id}` : null,
         member.job_tag ? `(job) ${member.job_tag}` : null,
-        member.specialist ? `(member ${member.specialist})` : null
+        member.specialist ? `(member ${member.specialist})` : null,
+        task ? `Task ${task.id} [${task.status}] ${task.title || ''}` : null
     ].filter(Boolean).join(' · ');
     const serverChipHtml = member.server_id
         ? `<span class="subagent-server-badge" title="Executed on ${escapeHtml(member.server_id)}">🖥 ${escapeHtml(member.server_id)}</span>`
         : '';
-    const tagsHtml = (!isRetired && (member.server_id || member.job_tag || member.specialist))
+    const taskChipHtml = task
+        ? `<span class="swarm-inline-tag task" title="${escapeHtml(`Task ${task.id} [${task.status}] ${task.title || ''}`)}"><span class="swarm-tag-status ${swarmTaskStatusClass(task.status)}">${escapeHtml(String(task.status || 'open'))}</span> ${escapeHtml(task.id)}</span>`
+        : '';
+    const tagsHtml = (!isRetired && (member.server_id || member.job_tag || member.specialist || task))
         ? `<div class="swarm-member-tags">
             ${serverChipHtml}
             ${member.job_tag ? `<span class="swarm-inline-tag job">(job) ${escapeHtml(compactPreviewText(member.job_tag, 24))}</span>` : ''}
             ${member.specialist ? `<span class="swarm-inline-tag specialist">(member ${escapeHtml(compactPreviewText(member.specialist, 24))})</span>` : ''}
+            ${taskChipHtml}
            </div>`
         : '';
     const state = swarmMemberState(member);
@@ -5199,7 +5308,6 @@ function buildMemberRowHtml(member, isRetired) {
                 <div class="swarm-member-meta">
                     <span class="swarm-state-pill ${state.cls}" title="${escapeHtml(state.label)}${elapsed ? ` for ${elapsed}` : ''}"><span class="swarm-state-dot"></span>${escapeHtml(state.label)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}</span>
                     ${metaRight ? `<span title="${escapeHtml(modelLabel)}">${escapeHtml(metaRight)}</span>` : ''}
-                    ${isActive ? `<button type="button" class="btn-danger btn-small" data-stop-sub="${escapeHtml(member.id)}">Stop</button>` : ''}
                 </div>
             </div>
             ${digest ? `<div class="swarm-member-digest" title="${escapeHtml(digest)}">${escapeHtml(digest)}</div>` : ''}
@@ -5211,24 +5319,47 @@ function buildMemberRowHtml(member, isRetired) {
 function appendSwarmMemberRow(container, member, isRetired) {
     const row = document.createElement('div');
     row.className = `swarm-member-row${isRetired ? ' retired' : ''}`;
-    row.innerHTML = buildMemberRowHtml(member, isRetired);
-    const stopBtn = row.querySelector('[data-stop-sub]');
-    if (stopBtn) {
+    // The coordinator is the hub, not a worker: it keeps the board-filter
+    // click it always had. Every real worker is a real button that opens its
+    // sub-conversation - a div with a click handler is not reachable from the
+    // keyboard, and the whole Members list was that.
+    if (member.id === 'coordinator') {
+        row.innerHTML = buildMemberRowHtml(member, isRetired);
+        row.addEventListener('click', () => {
+            if (swarmBoardSearch) swarmBoardSearch.value = `@${member.id}`;
+            switchSwarmSubtab('board');
+            renderInspectorBoard();
+        });
+        container.appendChild(row);
+        return;
+    }
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'swarm-member-open';
+    open.setAttribute('data-open-sub', member.id);
+    open.setAttribute('aria-label', `Open @${member.id}'s conversation`);
+    open.innerHTML = buildMemberRowHtml(member, isRetired);
+    open.addEventListener('click', () => openWorkerConversation(member.id, member));
+    row.appendChild(open);
+    const isActive = member.status === 'running' || member.status === 'waiting';
+    if (isActive && !isRetired) {
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'btn-danger btn-small swarm-member-stop';
+        stopBtn.setAttribute('data-stop-sub', member.id);
+        stopBtn.textContent = 'Stop';
         stopBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             stopSubagent(member.id);
         });
+        row.appendChild(stopBtn);
     }
-    row.addEventListener('click', () => {
-        if (swarmBoardSearch) swarmBoardSearch.value = `@${member.id}`;
-        switchSwarmSubtab('board');
-        renderInspectorBoard();
-    });
     container.appendChild(row);
 }
 
 function renderInspectorSwarm() {
     renderSwarmHeader();
+    renderSwarmTaskStrip();
     if (!swarmMembersActive || !swarmMembersRetired) {
         if (inspectorSubagentsList) inspectorSubagentsList.innerHTML = '';
         return;
@@ -5340,10 +5471,360 @@ async function stopSubagent(subId) {
     );
 }
 
+// ==========================================================================
+// Worker sub-conversation panel
+// ==========================================================================
+
+/// The task board as chips above the Members list. A chip with an owner is a
+/// button that opens that worker; an unclaimed one is a label, because there
+/// is nobody to open yet.
+function renderSwarmTaskStrip() {
+    if (!swarmTaskStrip) return;
+    const tasks = Array.isArray(sessionSwarmTasks) ? sessionSwarmTasks : [];
+    swarmTaskStrip.classList.toggle('hidden', tasks.length === 0);
+    if (tasks.length === 0) {
+        swarmTaskStrip.innerHTML = '';
+        return;
+    }
+    swarmTaskStrip.innerHTML = tasks.map(task => {
+        const status = String(task.status || 'open').toLowerCase();
+        const owner = task.claimed_by ? String(task.claimed_by) : '';
+        const tip = `${task.id} [${status}] ${task.title || ''}${owner ? ` - @${owner}` : ' - unclaimed'}`;
+        const inner = `
+            <span class="swarm-tag-status ${swarmTaskStatusClass(status)}">${escapeHtml(status)}</span>
+            <span class="swarm-task-chip-id">${escapeHtml(task.id)}</span>
+            <span class="swarm-task-chip-title">${escapeHtml(compactPreviewText(task.title || '', 26))}</span>
+            ${owner ? `<span class="swarm-task-chip-owner">@${escapeHtml(owner)}</span>` : ''}`;
+        return owner
+            ? `<button type="button" class="swarm-task-chip" data-open-sub="${escapeHtml(owner)}" title="${escapeHtml(tip)}">${inner}</button>`
+            : `<span class="swarm-task-chip unclaimed" title="${escapeHtml(tip)}">${inner}</span>`;
+    }).join('');
+}
+
+function workerPanelOpen() {
+    return !!(workerPanelModal && !workerPanelModal.classList.contains('hidden'));
+}
+
+/// The one state word for a worker, from its own status and the task it owns.
+/// A blocked task outranks a running handle (the worker is waiting on a peer),
+/// and a done task outranks a stale "running" left behind by a replay.
+function workerConversationState(info) {
+    const s = String((info && info.status) || '').toLowerCase();
+    const t = String((info && info.task_status) || '').toLowerCase();
+    if (t === 'blocked' || s === 'blocked') return { cls: 'queued', label: 'Blocked' };
+    if (t === 'failed' || s === 'failed' || s === 'error') return { cls: 'failed', label: 'Failed' };
+    if (t === 'done' || s === 'completed' || s === 'done') return { cls: 'done', label: 'Done' };
+    if (s === 'running') return { cls: 'running', label: 'Running' };
+    if (s === 'waiting') return { cls: 'queued', label: 'Waiting' };
+    if (s === 'stopped' || s === 'interrupted') return { cls: 'failed', label: 'Stopped' };
+    return { cls: 'idle', label: s ? s.charAt(0).toUpperCase() + s.slice(1) : 'Idle' };
+}
+
+function workerEntryLabel(entry) {
+    if (entry.kind === 'board') {
+        const from = entry.sender || '?';
+        const to = entry.target ? ` → @${entry.target}` : '';
+        return `${from}${to}`;
+    }
+    return entry.delta_kind ? String(entry.delta_kind).replace(/_/g, ' ') : 'update';
+}
+
+function trimWorkerPanelMessages() {
+    const cap = 200;
+    if (workerPanelState.messages.length <= cap) return;
+    workerPanelState.messages.splice(0, workerPanelState.messages.length - cap);
+    if (workerPanelState.info) workerPanelState.info.truncated = true;
+}
+
+function renderWorkerPanel() {
+    if (!workerPanelModal) return;
+    const info = workerPanelState.info || {};
+    const subId = workerPanelState.subId || '';
+    const panelState = workerConversationState(info);
+
+    if (workerPanelAvatar) workerPanelAvatar.innerHTML = subId ? buildSwarmAvatarHtml(subId) : '';
+    if (workerPanelTitle) workerPanelTitle.textContent = subId ? `@${subId}` : 'Worker';
+    if (workerPanelSubtitle) {
+        const parts = [
+            info.role,
+            info.model,
+            info.specialist ? `(member ${info.specialist})` : '',
+            info.job_tag ? `(job ${info.job_tag})` : '',
+            info.server_id ? `on ${info.server_id}` : ''
+        ].filter(Boolean);
+        workerPanelSubtitle.textContent = parts.join(' · ') || (workerPanelState.loading ? 'Loading…' : 'No details yet');
+    }
+    if (workerPanelStatus) {
+        const elapsed = panelState.cls === 'running' ? formatElapsedSince(info.started_at) : '';
+        workerPanelStatus.className = `swarm-state-pill ${panelState.cls}`;
+        workerPanelStatus.innerHTML = `<span class="swarm-state-dot"></span>${escapeHtml(panelState.label)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}`;
+    }
+
+    // The task it owns, with the blocked reason right where the state is.
+    if (workerPanelTask) {
+        if (!info.task_id) {
+            workerPanelTask.classList.add('hidden');
+            workerPanelTask.innerHTML = '';
+        } else {
+            const status = String(info.task_status || 'open').toLowerCase();
+            workerPanelTask.classList.remove('hidden');
+            workerPanelTask.innerHTML = `
+                <div class="worker-panel-section-head">
+                    <span class="worker-panel-section-label">Task</span>
+                    <span class="swarm-tag-status ${swarmTaskStatusClass(status)}">${escapeHtml(status)}</span>
+                    ${info.verified_by ? `<span class="worker-panel-verified">verified by @${escapeHtml(info.verified_by)}</span>` : ''}
+                </div>
+                <div class="worker-panel-task-title"><span class="swarm-task-chip-id">${escapeHtml(info.task_id)}</span> ${escapeHtml(info.task_title || '')}</div>
+                ${info.blocked_reason ? `<div class="worker-panel-blocked">Blocked: ${escapeHtml(info.blocked_reason)}</div>` : ''}`;
+        }
+    }
+
+    // The timeline: board posts and update lines in arrival order.
+    if (workerPanelTimeline) {
+        const msgs = workerPanelState.messages || [];
+        if (workerPanelState.error) {
+            workerPanelTimeline.innerHTML = `<div class="empty-state worker-panel-error">${escapeHtml(workerPanelState.error)}</div>`;
+        } else if (workerPanelState.loading && msgs.length === 0) {
+            workerPanelTimeline.innerHTML = '<div class="empty-state">Loading this worker\'s conversation…</div>';
+        } else if (msgs.length === 0) {
+            workerPanelTimeline.innerHTML = '<div class="empty-state">No messages yet. The worker has not posted or received anything.</div>';
+        } else {
+            const html = [];
+            if (workerPanelState.info && workerPanelState.info.truncated) {
+                html.push('<div class="worker-panel-truncated">Older lines were trimmed; the newest 200 are shown.</div>');
+            }
+            msgs.forEach(entry => {
+                const isBoard = entry.kind === 'board';
+                html.push(`
+                    <div class="worker-msg ${isBoard ? 'board' : 'update'}">
+                        <div class="worker-msg-meta">
+                            <span class="worker-msg-kind">${escapeHtml(workerEntryLabel(entry))}</span>
+                            ${entry.status ? `<span class="worker-msg-status">${escapeHtml(entry.status)}</span>` : ''}
+                            ${entry.timestamp ? `<span class="worker-msg-time">${escapeHtml(formatBoardTimestamp(entry.timestamp))}</span>` : ''}
+                        </div>
+                        <div class="worker-msg-body">${isBoard ? formatSwarmBoardHtml(entry.content || '') : escapeHtml(entry.content || '')}</div>
+                    </div>`);
+            });
+            workerPanelTimeline.innerHTML = html.join('');
+            workerPanelTimeline.scrollTop = workerPanelTimeline.scrollHeight;
+        }
+    }
+
+    // The result block: the structured task result when the board has one,
+    // else the failure's last error line, else a finished worker's summary.
+    if (workerPanelResult) {
+        const chunks = [];
+        const result = workerPanelState.result;
+        if (result) {
+            chunks.push(`<div class="worker-panel-section-head"><span class="worker-panel-section-label">Result</span><span class="swarm-tag-status ${swarmTaskStatusClass(result.status)}">${escapeHtml(result.status || '')}</span></div>`);
+            if (Array.isArray(result.files_changed) && result.files_changed.length) {
+                chunks.push(`<div class="worker-result-row"><span>Files</span><code>${escapeHtml(result.files_changed.join(', '))}</code></div>`);
+            }
+            if (Array.isArray(result.tests_run) && result.tests_run.length) {
+                chunks.push(`<div class="worker-result-row"><span>Tests</span><code>${escapeHtml(result.tests_run.join(' · '))}</code></div>`);
+            }
+            if (Array.isArray(result.blockers) && result.blockers.length) {
+                chunks.push(`<div class="worker-result-row blockers"><span>Blockers</span>${escapeHtml(result.blockers.join('; '))}</div>`);
+            }
+            if (result.acceptance_notes) {
+                chunks.push(`<div class="worker-result-row"><span>Acceptance</span>${escapeHtml(result.acceptance_notes)}</div>`);
+            }
+        } else if (panelState.cls === 'failed') {
+            const last = [...(workerPanelState.messages || [])].reverse()
+                .find(m => m.kind === 'update' && (m.delta_kind === 'error' || m.status === 'failed'));
+            chunks.push(`<div class="worker-panel-section-head"><span class="worker-panel-section-label">Error</span></div>
+                <div class="worker-result-row blockers">${escapeHtml((last && last.content) || info.summary || 'The worker failed without a recorded error.')}</div>`);
+        } else if (panelState.cls === 'done' && info.summary) {
+            chunks.push(`<div class="worker-panel-section-head"><span class="worker-panel-section-label">Summary</span></div>
+                <div class="worker-result-row">${escapeHtml(info.summary)}</div>`);
+        }
+        if (workerPanelState.retired) {
+            chunks.push('<div class="worker-panel-retired">This worker is retired: its record is read-only history.</div>');
+        }
+        workerPanelResult.classList.toggle('hidden', chunks.length === 0);
+        workerPanelResult.innerHTML = chunks.join('');
+    }
+
+    if (workerPanelFooter) workerPanelFooter.classList.toggle('hidden', !!workerPanelState.retired);
+    if (workerPanelInput) {
+        workerPanelInput.placeholder = subId ? `Message @${subId}...` : 'Message this worker...';
+    }
+}
+
+async function loadWorkerConversation(sessionId, subId) {
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subId)}`);
+        if (!res.ok) {
+            const detail = await serverErrorText(res, 'the server refused');
+            if (workerPanelState.sessionId === sessionId && workerPanelState.subId === subId) {
+                workerPanelState.loading = false;
+                workerPanelState.error = `Could not load @${subId} (HTTP ${res.status}): ${detail}`;
+                renderWorkerPanel();
+            }
+            return;
+        }
+        const data = await res.json();
+        // A row clicked while this fetch was in flight owns the panel now; a
+        // slow answer for the first worker must not overwrite the second.
+        if (workerPanelState.sessionId !== sessionId || workerPanelState.subId !== subId) return;
+        workerPanelState.info = Object.assign({}, workerPanelState.info, data.info || {});
+        workerPanelState.messages = Array.isArray(data.messages) ? data.messages : [];
+        workerPanelState.result = data.result || null;
+        workerPanelState.retired = !!(data.info && data.info.retired);
+        workerPanelState.loading = false;
+        workerPanelState.error = '';
+    } catch (e) {
+        if (workerPanelState.sessionId === sessionId && workerPanelState.subId === subId) {
+            workerPanelState.loading = false;
+            workerPanelState.error = 'Could not load this worker: ' + e.message;
+        }
+    }
+    renderWorkerPanel();
+}
+
+function openWorkerConversation(subId, member) {
+    if (!workerPanelModal || !currentSessionId || !subId) return;
+    const restoreFocus = workerPanelOpen() ? workerPanelState.restoreFocus : document.activeElement;
+    workerPanelState = {
+        sessionId: currentSessionId,
+        subId: String(subId),
+        info: member ? {
+            id: member.id,
+            role: member.role,
+            status: member.status,
+            model: member.model,
+            summary: member.summary,
+            started_at: member.created_at,
+            job_tag: member.job_tag,
+            specialist: member.specialist,
+            server_id: member.server_id
+        } : null,
+        messages: [],
+        result: null,
+        retired: false,
+        loading: true,
+        error: '',
+        restoreFocus,
+        restoreKey: String(subId)
+    };
+    workerPanelModal.classList.remove('hidden');
+    renderWorkerPanel();
+    loadWorkerConversation(currentSessionId, subId);
+}
+
+function closeWorkerConversation(restoreFocus = true) {
+    let target = workerPanelState.restoreFocus;
+    const key = workerPanelState.restoreKey;
+    if (workerPanelModal) workerPanelModal.classList.add('hidden');
+    workerPanelState = {
+        sessionId: null,
+        subId: null,
+        info: null,
+        messages: [],
+        result: null,
+        retired: false,
+        loading: false,
+        error: '',
+        restoreFocus: null,
+        restoreKey: ''
+    };
+    // Focus goes back where it came from - the row or chip that opened this -
+    // so closing with Escape never strands a keyboard user on the body. The
+    // swarm list re-renders on every event, so the original element may be
+    // detached by now; the key finds its replacement.
+    if (!target || !document.contains(target)) {
+        target = key
+            ? (document.querySelector(`[data-open-sub="${CSS.escape(key)}"]`)
+                || document.querySelector(`[data-graph-id="${CSS.escape(key)}"]`))
+            : null;
+    }
+    if (restoreFocus && target && typeof target.focus === 'function' && document.contains(target)) {
+        target.focus();
+    }
+}
+
+async function sendWorkerPanelMessage() {
+    const content = workerPanelInput ? workerPanelInput.value.trim() : '';
+    const sessionId = workerPanelState.sessionId;
+    const subId = workerPanelState.subId;
+    if (!content || !sessionId || !subId) return;
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/swarm/post`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sender: 'user', target: subId, content })
+        });
+        if (!res.ok) {
+            showToast(`Could not message @${subId} - ${await serverErrorText(res, 'the server refused')}`, 'error');
+            return;
+        }
+        const msg = await res.json();
+        if (workerPanelInput) workerPanelInput.value = '';
+        addSwarmBoardMessage(msg, true);
+    } catch (e) {
+        showToast('Could not message this worker: ' + e.message, 'error');
+    }
+}
+
+/// A live `SubagentUpdate` line for the open worker.
+function appendWorkerPanelUpdate(data) {
+    if (!workerPanelOpen() || !data || data.subagent_id !== workerPanelState.subId) return;
+    if (workerPanelState.info && data.status) workerPanelState.info.status = data.status;
+    const content = String(data.content || '');
+    if (!content) {
+        renderWorkerPanel();
+        return;
+    }
+    workerPanelState.messages.push({
+        kind: 'update',
+        seq: null,
+        sender: null,
+        target: null,
+        delta_kind: data.delta_kind || 'update',
+        status: data.status || '',
+        content,
+        timestamp: ''
+    });
+    trimWorkerPanelMessages();
+    renderWorkerPanel();
+}
+
+/// A live board post to or from the open worker.
+function appendWorkerPanelBoardMessage(msg) {
+    if (!workerPanelOpen() || !msg || !workerPanelState.subId) return;
+    const sub = workerPanelState.subId.toLowerCase();
+    const from = String(msg.sender || '').toLowerCase();
+    const to = String(msg.target || '').toLowerCase();
+    if (from !== sub && to !== sub) return;
+    if (workerPanelState.messages.some(m => m.kind === 'board' && m.seq === msg.seq)) return;
+    workerPanelState.messages.push({
+        kind: 'board',
+        seq: msg.seq,
+        sender: msg.sender,
+        target: msg.target || null,
+        delta_kind: null,
+        status: null,
+        content: msg.content || '',
+        timestamp: msg.timestamp || ''
+    });
+    trimWorkerPanelMessages();
+    renderWorkerPanel();
+}
+
+function updateWorkerPanelFromCompletion(data) {
+    if (!workerPanelOpen() || !data || data.subagent_id !== workerPanelState.subId) return;
+    if (workerPanelState.info) {
+        workerPanelState.info.status = data.success ? 'completed' : 'failed';
+        if (data.summary) workerPanelState.info.summary = compactPreviewText(data.summary, 140);
+    }
+    renderWorkerPanel();
+}
+
 function addSwarmBoardMessage(msg, shouldRender = true) {
     if (!msg || swarmBoardSeqSet.has(msg.seq)) return;
     swarmBoardSeqSet.add(msg.seq);
     swarmBoardMessages.push(msg);
+    appendWorkerPanelBoardMessage(msg);
     if (swarmBoardMessages.length > 200) {
         const dropped = swarmBoardMessages.shift();
         if (dropped) swarmBoardSeqSet.delete(dropped.seq);
@@ -5512,7 +5993,7 @@ function renderSwarmGraph() {
         const shortId = `@${compactPreviewText(w.id, 15)}`;
         const subLbl = compactPreviewText(w.role || w.status, 17);
         nodesSvg += `
-            <g class="swarm-graph-node" data-graph-id="${escapeHtml(w.id)}" transform="translate(${pos.x}, ${pos.y})" style="cursor:pointer;">
+            <g class="swarm-graph-node" data-graph-id="${escapeHtml(w.id)}" transform="translate(${pos.x}, ${pos.y})" tabindex="0" role="button" aria-label="Open @${escapeHtml(w.id)}'s conversation" style="cursor:pointer;">
                 <rect x="-54" y="-20" width="108" height="40" rx="9" fill="#131520" stroke="${col}" stroke-width="1.4"/>
                 <text x="0" y="-4" text-anchor="middle" fill="#f3f4f6" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">${escapeHtml(shortId)}</text>
                 <text x="0" y="9" text-anchor="middle" fill="${col}" font-size="9">${escapeHtml(subLbl)}</text>
@@ -5522,13 +6003,16 @@ function renderSwarmGraph() {
 
     swarmGraphCanvas.innerHTML = `<svg class="swarm-graph-svg" viewBox="0 0 ${width} ${height}">${edgesSvg}${nodesSvg}</svg>`;
     swarmGraphCanvas.querySelectorAll('[data-graph-id]').forEach(el => {
-        el.addEventListener('click', () => {
+        const open = () => {
             const id = el.getAttribute('data-graph-id');
-            if (id && swarmBoardSearch) {
-                swarmBoardSearch.value = `@${id}`;
-                switchSwarmSubtab('board');
-                renderInspectorBoard();
-            }
+            if (id) openWorkerConversation(id, sessionSubagents.get(id));
+        };
+        el.addEventListener('click', open);
+        // An SVG node is not a button: give it the keyboard contract by hand.
+        el.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            open();
         });
     });
 }
@@ -9104,6 +9588,8 @@ function handleGlobalKeydown(e) {
         if (toolsModal && !toolsModal.classList.contains('hidden')) toolsModal.classList.add('hidden');
         if (imageLightboxModal && !imageLightboxModal.classList.contains('hidden')) imageLightboxModal.classList.add('hidden');
         if (promptAutocompleteMenu && !promptAutocompleteMenu.classList.contains('hidden')) hideAutocompleteMenu();
+        // Through the closer, so focus goes back to the row that opened it.
+        if (workerPanelModal && !workerPanelModal.classList.contains('hidden')) closeWorkerConversation();
     }
 }
 
@@ -11577,6 +12063,7 @@ function handleSubagentUpdate(data) {
         if (sub.traces.length > 40) sub.traces.shift();
     }
 
+    appendWorkerPanelUpdate(data);
     renderInspectorSwarm();
     updateTaskRunningIndicator();
 }
@@ -11605,6 +12092,7 @@ function handleSubagentCompleted(data) {
         sub.duration_secs = data.duration_secs;
     }
 
+    updateWorkerPanelFromCompletion(data);
     renderInspectorSwarm();
     updateTaskRunningIndicator();
     scheduleSwarmStateSync();

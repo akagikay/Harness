@@ -2427,11 +2427,11 @@ mod tests {
         // of their numbers.
         let rungs: Vec<String> = RadiusStyle::Soft.rungs().iter().map(|n| format!("{n}px")).collect();
         const CENSUS: [(&str, usize); 14] = [
+            ("999px", 41),
             ("8px", 39),
-            ("999px", 40),
             ("4px", 34),
             ("5px", 31),
-            ("7px", 20),
+            ("7px", 21),
             ("50%", 13),
             ("3px", 12),
             ("12px", 9),
@@ -2565,7 +2565,7 @@ mod tests {
             one_px, 261,
             "a border literal moved - migrate it onto --border-width or update the count"
         );
-        assert_eq!(token_borders, 11, "a --border-width border was removed");
+        assert_eq!(token_borders, 18, "a --border-width border was removed");
         assert_eq!(
             literal_shadows, 31,
             "a box-shadow literal moved - migrate it onto --shadow-* or update the count"
@@ -2911,49 +2911,23 @@ mod tests {
         /// Every length literal on a scaled property that is NOT a rung, and
         /// how many sites use it, as the scale wave left it.
         const CENSUS: [(&str, usize); 66] = [
-            // ---- spacing literals with no rung yet ----
             ("-4px", 1),
-            ("1px", 49),
-            ("3px", 35),
-            ("5px", 59),
-            ("7px", 58),
-            ("9px", 28),
-            ("11px", 13),
-            ("13px", 6),
-            ("14px", 34),
-            ("15px", 5),
-            ("16px", 18),
-            ("18px", 4),
-            ("20px", 7),
-            ("22px", 2),
-            ("24px", 2),
-            ("26px", 1),
-            ("28px", 1),
-            ("30px", 1),
-            ("32px", 1),
-            ("34px", 1),
-            ("38px", 1),
-            ("40px", 1),
-            ("56px", 1),
-            ("190px", 1),
-            // ---- type literals with no rung yet ----
-            ("0.5rem", 1),
             ("0.55rem", 1),
-            ("0.6rem", 1),
+            ("0.5rem", 1),
             ("0.62rem", 2),
             ("0.63rem", 3),
             ("0.64rem", 3),
-            ("0.65rem", 20),
+            ("0.65rem", 22),
             ("0.66rem", 16),
             ("0.67rem", 13),
             ("0.69rem", 12),
-            ("0.7rem", 23),
+            ("0.6rem", 1),
             ("0.71rem", 12),
             ("0.73rem", 14),
             ("0.76rem", 19),
             ("0.77rem", 5),
             ("0.79rem", 4),
-            ("0.8rem", 19),
+            ("0.7rem", 23),
             ("0.80rem", 1),
             ("0.81rem", 4),
             ("0.82rem", 15),
@@ -2963,22 +2937,46 @@ mod tests {
             ("0.86rem", 5),
             ("0.87rem", 1),
             ("0.88rem", 1),
-            ("0.9rem", 5),
+            ("0.8rem", 19),
             ("0.92rem", 1),
             ("0.93rem", 2),
             ("0.94rem", 1),
             ("0.95rem", 3),
             ("0.96rem", 1),
             ("0.98rem", 1),
-            ("1.0rem", 1),
-            ("1rem", 5),
+            ("0.9rem", 5),
             ("1.02rem", 2),
             ("1.05rem", 3),
-            ("1.1rem", 2),
+            ("1.0rem", 1),
             ("1.12rem", 1),
             ("1.15rem", 1),
+            ("1.1rem", 2),
             ("1.28rem", 1),
             ("1.4rem", 1),
+            ("11px", 14),
+            ("13px", 6),
+            ("14px", 34),
+            ("15px", 5),
+            ("16px", 19),
+            ("18px", 4),
+            ("190px", 1),
+            ("1px", 49),
+            ("1rem", 5),
+            ("20px", 7),
+            ("22px", 2),
+            ("24px", 2),
+            ("26px", 1),
+            ("28px", 1),
+            ("30px", 1),
+            ("32px", 1),
+            ("34px", 1),
+            ("38px", 1),
+            ("3px", 35),
+            ("40px", 1),
+            ("56px", 1),
+            ("5px", 60),
+            ("7px", 59),
+            ("9px", 28),
         ];
 
         /// The properties whose lengths are on the scale: every padding, margin
@@ -3503,5 +3501,75 @@ mod tests {
         );
         let args = rule_block(css, ".permission-args-pre {");
         assert!(args.contains("max-height"), "the args block is unbounded");
+    }
+
+    /// A worker is openable from every place it appears, and the panel it
+    /// opens carries the whole conversation: header, task, timeline, result
+    /// and one message box that posts to that worker.
+    #[test]
+    fn the_worker_conversation_is_reachable_and_complete() {
+        let js = include_str!("web/static/app.js");
+        let html = include_str!("web/static/index.html");
+        let css = include_str!("web/static/style.css");
+
+        // Every member row is a real button, and it opens the worker.
+        let rows = js_function(js, "appendSwarmMemberRow");
+        assert!(
+            rows.contains("document.createElement('button')"),
+            "member rows are still divs with a click handler"
+        );
+        assert!(rows.contains("openWorkerConversation("), "a member row does not open the conversation");
+
+        // Graph nodes carry the keyboard contract too.
+        assert!(js.contains("tabindex=\"0\" role=\"button\""), "graph nodes are not keyboard reachable");
+
+        // Opening hits the endpoint for that worker.
+        let open = js_function(js, "openWorkerConversation");
+        assert!(open.contains("loadWorkerConversation("), "opening does not load the conversation");
+        let load = js_function(js, "loadWorkerConversation");
+        assert!(load.contains("/subagents/"), "the panel does not read the worker endpoint");
+
+        // Closing hands focus back.
+        let close = js_function(js, "closeWorkerConversation");
+        assert!(close.contains("target.focus()"), "closing does not return focus");
+
+        // The state ladder covers the required states.
+        let state = js_function(js, "workerConversationState");
+        for word in ["Blocked", "Failed", "Done", "Running"] {
+            assert!(state.contains(word), "the worker states have no {word}");
+        }
+
+        // The message box posts to the worker, not to the whole board.
+        let send = js_function(js, "sendWorkerPanelMessage");
+        assert!(send.contains("/swarm/post"), "the message box does not post to the board");
+        assert!(send.contains("target: subId"), "the message is not addressed to the worker");
+
+        // Live: both event paths append while it is open.
+        let update = js_function(js, "handleSubagentUpdate");
+        assert!(update.contains("appendWorkerPanelUpdate("), "updates do not reach the open panel");
+        let board = js_function(js, "addSwarmBoardMessage");
+        assert!(board.contains("appendWorkerPanelBoardMessage("), "board posts do not reach the open panel");
+
+        // The markup exists, with every id the JS binds.
+        for id in [
+            "worker-panel-modal",
+            "worker-panel-title",
+            "worker-panel-subtitle",
+            "worker-panel-status",
+            "worker-panel-task",
+            "worker-panel-timeline",
+            "worker-panel-result",
+            "worker-panel-footer",
+            "worker-panel-input",
+            "btn-worker-panel-send",
+            "btn-worker-panel-close",
+            "swarm-task-strip",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "index.html has no #{id}");
+        }
+
+        // The panel is styled from the token scale, and its timeline scrolls.
+        assert!(rule_block(css, ".swarm-member-open {").contains("background: none"));
+        assert!(rule_block(css, ".worker-panel-timeline {").contains("overflow-y: auto"));
     }
 }

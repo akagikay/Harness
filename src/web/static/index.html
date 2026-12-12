@@ -180,7 +180,7 @@
                     <!-- Pending approval: the agent is paused until answered -->
                     <button type="button" class="permission-badge hidden" id="permission-badge" title="The agent is paused waiting for your approval"></button>
                     <!-- Active Task / Swarm Pill -->
-                    <div class="task-running-indicator hidden" id="task-running-strip" title="Active session and swarm agents">
+                    <div class="task-running-indicator hidden" id="task-running-strip" title="Active session and swarm agents" tabindex="0" role="button" aria-label="Open the running worker's conversation">
                         <span class="pulse-amber-dot"></span>
                         <span id="task-running-label">1 task running</span>
                         <!-- The Stop button that used to sit here as well as in the composer is gone:
@@ -522,6 +522,11 @@
                                         <input type="text" id="swarm-members-search" class="swarm-search-input" placeholder="Search members" autocomplete="off">
                                     </div>
                                 </div>
+
+                                <!-- The task board as chips: every task names its
+                                     owner, and a chip with an owner opens that
+                                     worker's sub-conversation. -->
+                                <div class="swarm-task-strip hidden" id="swarm-task-strip"></div>
 
                                 <div class="swarm-members-scroll">
                                     <div class="swarm-members-active" id="swarm-members-active"></div>
@@ -2645,6 +2650,38 @@
             <div class="modal-footer">
                 <button type="button" class="btn-secondary" id="btn-ui-dialog-cancel">Cancel</button>
                 <button type="button" class="btn-primary" id="btn-ui-dialog-confirm">Confirm</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- WORKER SUB-CONVERSATION: opened from any Swarm worker appearance
+         (member row, task chip, graph node). Read-only when the worker is
+         retired; otherwise the message box posts to it on the swarm board. -->
+    <div id="worker-panel-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="worker-panel-title">
+        <div class="modal-card worker-panel-card">
+            <div class="modal-header worker-panel-head">
+                <div class="modal-title worker-panel-identity">
+                    <div class="worker-panel-avatar" id="worker-panel-avatar" aria-hidden="true"></div>
+                    <div class="worker-panel-heading">
+                        <h3 id="worker-panel-title">Worker</h3>
+                        <div class="worker-panel-subtitle" id="worker-panel-subtitle">No worker selected</div>
+                    </div>
+                </div>
+                <div class="worker-panel-head-meta">
+                    <span class="swarm-state-pill idle" id="worker-panel-status"><span class="swarm-state-dot"></span>Idle</span>
+                    <button type="button" class="btn-ghost" id="btn-worker-panel-close" aria-label="Close worker conversation">✕</button>
+                </div>
+            </div>
+            <div class="modal-body worker-panel-body">
+                <div class="worker-panel-task hidden" id="worker-panel-task"></div>
+                <div class="worker-panel-timeline" id="worker-panel-timeline" aria-live="polite">
+                    <div class="empty-state">Open a worker from the Members list.</div>
+                </div>
+                <div class="worker-panel-result hidden" id="worker-panel-result"></div>
+            </div>
+            <div class="modal-footer worker-panel-footer" id="worker-panel-footer">
+                <input type="text" class="form-input worker-panel-input" id="worker-panel-input" placeholder="Message this worker..." autocomplete="off">
+                <button type="button" class="btn-primary btn-small" id="btn-worker-panel-send">Send</button>
             </div>
         </div>
     </div>
