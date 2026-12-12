@@ -88,10 +88,11 @@ pub struct StallScan {
 #[derive(Debug, Clone)]
 struct Flagged {
     last_progress_at: DateTime<Local>,
-    /// `idle / STALL_AFTER_SECS` when it was flagged: the threshold window.
-    /// The passes inside a window stay silent; another full threshold with no
-    /// progress opens the next window and flags again.
-    window: u64,
+    /// How idle the worker was when it was last reported. The next report
+    /// waits for another full threshold on top of this. An absolute
+    /// `idle / STALL_AFTER_SECS` window would instead re-report a worker first
+    /// flagged at 29m59s one second later, when the idle window rolls over.
+    reported_idle_secs: u64,
 }
 
 /// Remembers which workers are already flagged, so one stall is one message.
@@ -145,22 +146,24 @@ impl StallTracker {
             if idle_secs < STALL_AFTER_SECS {
                 continue;
             }
-            let window = idle_secs / STALL_AFTER_SECS;
             let key = (worker.board_id.clone(), worker.subagent_id.clone());
             let report = match self.flagged.get_mut(&key) {
-                // Already flagged in this window: stay quiet.
-                Some(flag) if window <= flag.window => false,
-                // A full new window passed with no progress: flag again.
                 Some(flag) => {
-                    flag.window = window;
-                    true
+                    if idle_secs < flag.reported_idle_secs.saturating_add(STALL_AFTER_SECS) {
+                        // A full threshold has not passed since the last report.
+                        false
+                    } else {
+                        // A full new threshold passed with no progress: flag again.
+                        flag.reported_idle_secs = idle_secs;
+                        true
+                    }
                 }
                 None => {
                     self.flagged.insert(
                         key,
                         Flagged {
                             last_progress_at: worker.last_progress_at,
-                            window,
+                            reported_idle_secs: idle_secs,
                         },
                     );
                     true
@@ -216,6 +219,20 @@ fn parse_progress(at: &str) -> Option<DateTime<Local>> {
         .map(|t| t.with_timezone(&Local))
 }
 
+/// Last progress from a handle's two stamps.
+///
+/// `updated_at` is the real stamp; an empty one is an old persisted handle
+/// that predates it, so `created_at` is the best it has. Garbage returns
+/// `None`, and the caller treats that as "just moved": a corrupt stamp is
+/// never evidence of a stall.
+fn progress_stamp(updated_at: &str, created_at: &str) -> Option<DateTime<Local>> {
+    match parse_progress(updated_at) {
+        Some(at) => Some(at),
+        None if updated_at.trim().is_empty() => parse_progress(created_at),
+        None => None,
+    }
+}
+
 /// Snapshot of the `running`/`waiting` workers on every live board.
 pub async fn collect_active_workers(state: &AppState) -> Vec<WorkerProgress> {
     let mut workers = Vec::new();
@@ -227,9 +244,8 @@ pub async fn collect_active_workers(state: &AppState) -> Vec<WorkerProgress> {
             // An unparseable stamp means "assume it just moved": never accuse a
             // worker over garbage, the same stance `elapsed_ms` takes in
             // automation_runner.
-            let last_progress_at = parse_progress(&info.updated_at)
-                .or_else(|| parse_progress(&info.created_at))
-                .unwrap_or_else(Local::now);
+            let last_progress_at =
+                progress_stamp(&info.updated_at, &info.created_at).unwrap_or_else(Local::now);
             workers.push(WorkerProgress {
                 board_id: board_id.clone(),
                 subagent_id: info.id,
@@ -322,18 +338,23 @@ async fn model_summary(config: &HarnessConfig, suspects: &[Suspect]) -> Option<S
         return None;
     }
     let run_config = config.with_model_override(model, None, None);
+    let limit = Duration::from_secs(STALL_SUMMARY_TIMEOUT_SECS);
     if run_config.mock_mode {
-        summarize_with(&MockClient, suspects).await
+        summarize_with(&MockClient, suspects, limit).await
     } else {
-        summarize_with(&OpenAiClient::new(run_config), suspects).await
+        summarize_with(&OpenAiClient::new(run_config), suspects, limit).await
     }
 }
 
 /// Run one tiny completion and keep only its first line.
 ///
-/// The whole call is bounded by [`STALL_SUMMARY_TIMEOUT_SECS`]; a timeout, a
-/// provider error or an empty answer is simply no summary.
-async fn summarize_with(adapter: &dyn ModelAdapter, suspects: &[Suspect]) -> Option<String> {
+/// The call is bounded by `limit`; a timeout, a provider error or an empty
+/// answer is simply no summary.
+async fn summarize_with(
+    adapter: &dyn ModelAdapter,
+    suspects: &[Suspect],
+    limit: Duration,
+) -> Option<String> {
     let lines: Vec<String> = suspects
         .iter()
         .map(|s| {
@@ -351,15 +372,19 @@ async fn summarize_with(adapter: &dyn ModelAdapter, suspects: &[Suspect]) -> Opt
         ChatMessage::user(lines.join("\n")),
     ];
     let (tx, mut rx) = mpsc::channel(32);
-    // Drain the stream: the client awaits its sends, so an undrained channel
-    // would stall the very call this is meant to bound.
+    // Drain the stream while the call runs: the client awaits its sends, so an
+    // undrained channel would stall the very call this is meant to bound.
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let bounded = tokio::time::timeout(
-        Duration::from_secs(STALL_SUMMARY_TIMEOUT_SECS),
+        limit,
         adapter.stream_completion(&messages, &serde_json::json!([]), &tx),
     )
     .await;
     drop(tx);
+    // After the call there is nothing left to drain, and an adapter that leaked
+    // a sender clone would otherwise keep this task - and with it the whole
+    // monitor - blocked forever. Abort instead of awaiting without a bound.
+    drain.abort();
     let _ = drain.await;
 
     match bounded {
@@ -376,6 +401,14 @@ async fn summarize_with(adapter: &dyn ModelAdapter, suspects: &[Suspect]) -> Opt
     }
 }
 
+/// The monitor's ticker: one wake per [`STALL_CHECK_INTERVAL_SECS`], and a slow
+/// pass skips the ticks it missed instead of catching up in a burst.
+fn check_interval() -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(Duration::from_secs(STALL_CHECK_INTERVAL_SECS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
+}
+
 /// Start the monitor on the server's runtime.
 ///
 /// The task belongs to the runtime that serves the app: when the server shuts
@@ -387,8 +420,7 @@ async fn summarize_with(adapter: &dyn ModelAdapter, suspects: &[Suspect]) -> Opt
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tracker = StallTracker::default();
-        let mut ticker = tokio::time::interval(Duration::from_secs(STALL_CHECK_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticker = check_interval();
         // The first tick is immediate; a fresh server has no swarm yet, and the
         // cadence asked for is five minutes, so wait one interval first.
         ticker.tick().await;
@@ -506,6 +538,29 @@ mod tests {
     }
 
     #[test]
+    fn a_late_first_report_does_not_reflag_a_second_later() {
+        let now = fixed_now();
+        let mut tracker = StallTracker::default();
+        // First pass lands one second before the absolute 30-minute window.
+        let workers = vec![worker("ses_a", "sub_1", at(29 * 60 + 59, now))];
+        assert_eq!(tracker.scan(&workers, now).suspected.len(), 1);
+
+        // One second later the absolute window rolls over, but no full
+        // threshold has passed since the report.
+        assert!(
+            tracker
+                .scan(&workers, now + chrono::Duration::seconds(1))
+                .suspected
+                .is_empty(),
+            "one stall is one report per threshold, not per absolute window"
+        );
+
+        // A full threshold after the report opens the next one.
+        let next = tracker.scan(&workers, now + chrono::Duration::seconds(15 * 60));
+        assert_eq!(next.suspected.len(), 1);
+    }
+
+    #[test]
     fn a_healthy_swarm_is_not_flagged() {
         let now = fixed_now();
         let mut tracker = StallTracker::default();
@@ -557,6 +612,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_board_reachable_from_both_maps_is_scanned_once() {
+        let board_id = "ses_stall_dedupe";
+        let (state, board) = state_with_worker(board_id).await;
+        // The session map and the board map hold the same board; a second
+        // alias under a run id must not turn one worker into two.
+        state
+            .swarm_boards
+            .write()
+            .await
+            .insert("run_alias".to_string(), board.clone());
+
+        let boards = live_boards(&state).await;
+        assert_eq!(boards.len(), 1, "one board, one entry");
+        assert_eq!(boards[0].0, board_id, "the session id wins: a Warning needs it");
+
+        let workers = collect_active_workers(&state).await;
+        assert_eq!(workers.len(), 1, "one worker, not one per board key");
+        assert_eq!(workers[0].board_id, board_id);
+    }
+
+    #[tokio::test]
+    async fn the_check_wakes_every_five_minutes_and_skips_missed_ticks() {
+        let ticker = check_interval();
+        assert_eq!(
+            ticker.period(),
+            Duration::from_secs(5 * 60),
+            "the directive's */5 cadence"
+        );
+        assert_eq!(
+            ticker.missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Skip,
+            "a slow pass skips, it does not burst"
+        );
+    }
+
+    #[tokio::test]
     async fn one_pass_flags_a_stalled_handle_once_and_clears_it_on_progress() {
         let board_id = "ses_stall_pass";
         let (state, board) = state_with_worker(board_id).await;
@@ -570,8 +661,14 @@ mod tests {
         let messages = board.all_messages().await;
         assert_eq!(messages.len(), 1, "exactly one board message for one stall");
         assert_eq!(messages[0].sender, "stall_monitor");
+        // Compare against the idle the scan reported, not a literal "16m":
+        // registration and `now` are a few milliseconds apart, and on a loaded
+        // machine that can tip the truncated seconds past 960.
+        let expected_idle = crate::automation::humanize_secs(first.suspected[0].idle_secs);
         assert!(
-            messages[0].content.contains("stall suspected: sub_1 (verifier) idle 16m"),
+            messages[0]
+                .content
+                .contains(&format!("stall suspected: sub_1 (verifier) idle {expected_idle}")),
             "unexpected message: {}",
             messages[0].content
         );
@@ -627,16 +724,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_optional_summary_is_one_line_and_only_with_a_model() {
-        let suspects = vec![Suspect {
+    fn suspect() -> Suspect {
+        Suspect {
             board_id: "ses_a".to_string(),
             subagent_id: "sub_1".to_string(),
             role: "verifier".to_string(),
             idle_secs: 16 * 60,
-        }];
+        }
+    }
 
-        let line = summarize_with(&OneLineModel, &suspects)
+    #[tokio::test]
+    async fn the_optional_summary_is_one_line_and_only_with_a_model() {
+        let suspects = vec![suspect()];
+
+        let line = summarize_with(&OneLineModel, &suspects, Duration::from_secs(30))
             .await
             .expect("a summary");
         assert_eq!(line, "sub_1 looks wedged in a tool call", "only the first line is kept");
@@ -645,5 +746,139 @@ mod tests {
         let mut cfg = HarnessConfig::default();
         cfg.stall_monitor_model.clear();
         assert!(model_summary(&cfg, &suspects).await.is_none());
+    }
+
+    /// A model that never answers: only the timeout can end the call.
+    struct SilentModel;
+
+    #[async_trait::async_trait]
+    impl ModelAdapter for SilentModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            std::future::pending::<()>().await;
+            unreachable!("pending never resolves")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_never_answers_is_abandoned() {
+        // The outer timeout is the test's own guard: with the inner bound
+        // missing this would hang the suite, so fail at five seconds instead.
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(5),
+            summarize_with(&SilentModel, &[suspect()], Duration::from_millis(50)),
+        )
+        .await;
+        assert!(matches!(bounded, Ok(None)), "a timed-out call is no summary: {bounded:?}");
+    }
+
+    /// A model with one canned outcome: an error, or this content.
+    struct CannedModel {
+        content: Option<String>,
+        error: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelAdapter for CannedModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            if self.error {
+                return Err("provider down".to_string());
+            }
+            Ok(ModelTurnResult {
+                content: self.content.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_error_or_empty_answer_is_no_summary() {
+        let suspects = vec![suspect()];
+        let limit = Duration::from_secs(1);
+        for (model, why) in [
+            (
+                CannedModel { content: None, error: true },
+                "a provider error",
+            ),
+            (
+                CannedModel { content: Some("   \n\t ".to_string()), error: false },
+                "blank content",
+            ),
+            (CannedModel { content: None, error: false }, "no content"),
+        ] {
+            assert!(
+                summarize_with(&model, &suspects, limit).await.is_none(),
+                "{why} must yield no summary"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chatty_summary_is_capped_to_one_short_line() {
+        let long = format!("first line {}\nsecond line", "x".repeat(STALL_SUMMARY_MAX_CHARS));
+        let line = summarize_with(
+            &CannedModel { content: Some(long), error: false },
+            &[suspect()],
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("a summary");
+        assert_eq!(line.chars().count(), STALL_SUMMARY_MAX_CHARS);
+        assert!(line.starts_with("first line "));
+    }
+
+    /// A model that leaves a task holding a sender clone behind.
+    struct LeakySenderModel;
+
+    #[async_trait::async_trait]
+    impl ModelAdapter for LeakySenderModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let held = event_tx.clone();
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            });
+            Ok(ModelTurnResult {
+                content: Some("still summarised".to_string()),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leaked_sender_cannot_hold_the_monitor_hostage() {
+        let line = tokio::time::timeout(
+            Duration::from_secs(2),
+            summarize_with(&LeakySenderModel, &[suspect()], Duration::from_secs(30)),
+        )
+        .await
+        .expect("the drain wait is bounded once the call is over")
+        .expect("the answer is still kept");
+        assert_eq!(line, "still summarised");
+    }
+
+    #[test]
+    fn a_corrupt_progress_stamp_is_never_a_stall() {
+        let good = "2026-12-12T12:00:00+01:00";
+        assert_eq!(progress_stamp(good, "garbage"), parse_progress(good));
+        // An old persisted handle predates updated_at: created_at is all it has.
+        assert_eq!(progress_stamp("", good), parse_progress(good));
+        // Garbage on the real stamp is no evidence, even when created_at parses.
+        assert_eq!(progress_stamp("not a time", good), None);
+        assert_eq!(progress_stamp("", "also garbage"), None);
     }
 }
