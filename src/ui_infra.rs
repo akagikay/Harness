@@ -2707,7 +2707,7 @@ mod tests {
             ("11px", 13),
             ("13px", 5),
             ("14px", 31),
-            ("15px", 6),
+            ("15px", 5),
             ("16px", 12),
             ("18px", 3),
             ("20px", 7),
@@ -2746,7 +2746,7 @@ mod tests {
             ("0.82rem", 14),
             ("0.83rem", 4),
             ("0.84rem", 6),
-            ("0.85rem", 4),
+            ("0.85rem", 3),
             ("0.86rem", 3),
             ("0.92rem", 1),
             ("0.93rem", 1),
@@ -3169,5 +3169,110 @@ mod tests {
         let rule = rule_block(css, ".btn-danger {");
         assert!(rule.contains("background: var(--accent-red)"), "danger is not a solid accent fill");
         assert!(rule.contains("color: var(--ink-on-accent)"), "danger does not take the fill ink");
+    }
+
+    /// The approval ask is DOCKED above the composer, not buried in the
+    /// transcript, and every contract the old in-stream card carried still
+    /// holds: one card per prompt id, an alert role, the pending badge, the
+    /// three action families, and a plain transcript record of the outcome
+    /// instead of the card itself.
+    #[test]
+    fn the_permission_request_is_docked_above_the_composer() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+
+        // The dock sits inside the composer dock, before the prompt card: it is
+        // between the transcript and the input, not floating somewhere else.
+        let dock = html
+            .find("id=\"permission-dock\"")
+            .expect("index.html has no permission dock");
+        let prompt_card = html
+            .find("id=\"prompt-card\"")
+            .expect("index.html has no prompt card");
+        assert!(dock < prompt_card, "the permission dock must sit above the composer");
+        assert!(
+            html[..dock].rfind("class=\"prompt-dock-container\"").is_some(),
+            "the dock must live in the floating prompt dock, or it is not the composer's neighbour"
+        );
+
+        let render = js_function(js, "renderPermissionPrompt");
+        assert!(
+            render.contains("permissionDockCards.prepend(card)"),
+            "a new ask must stack newest-first in the dock"
+        );
+        assert!(
+            !render.contains("streamContainer.appendChild(card)"),
+            "the ask must not be appended to the transcript"
+        );
+        // One card per prompt id still reconciles through the DOM id.
+        assert!(
+            render.contains("document.getElementById(`perm-${permId}`)"),
+            "the prompt-id reconciliation is gone - a replayed ask could duplicate"
+        );
+        // The announced alert and the pending marker the badge jumps to.
+        assert!(render.contains("setAttribute('role', 'alert')"), "the ask is no longer announced");
+        assert!(
+            render.contains("setAttribute('data-pending', '1')"),
+            "the pending marker is gone"
+        );
+        assert!(
+            render.contains("markPendingPermission(permId, tool)"),
+            "the pending badge is no longer re-armed"
+        );
+        for family in ["btn-danger", "btn-primary", "btn-secondary"] {
+            assert!(render.contains(family), "the ask lost its {family} action");
+        }
+        assert!(
+            render.contains("data-perm-always=\"1\""),
+            "the always-allow action is gone"
+        );
+
+        // The decision still POSTs and the timeout label still names the
+        // engine's wait, from the one constant the page was configured with.
+        assert!(
+            js.contains("/api/permissions/${permId}/decision"),
+            "the decision POST is gone"
+        );
+        let decision = js_function(js, "updatePermissionPromptDecision");
+        assert!(
+            decision.contains("clearPendingPermission(permId)"),
+            "answering must clear the pending count"
+        );
+        assert!(
+            decision.contains("recordPermissionOutcome("),
+            "the outcome must reach the transcript"
+        );
+        let record = js_function(js, "recordPermissionOutcome");
+        assert!(
+            record.contains("permissionTimeoutSecs"),
+            "the timeout label must name the engine's wait, not a hardcoded number"
+        );
+
+        // Escape collapses an open args block at most - it can never remove
+        // the ask, because the agent is blocked until someone decides.
+        let at = js
+            .find("const dock = ev.target.closest?.('#permission-dock');")
+            .expect("the dock has no Escape guard");
+        let guard = &js[at..(at + 420).min(js.len())];
+        assert!(
+            guard.contains("permission-args[open]"),
+            "Escape no longer collapses the args block"
+        );
+        assert!(
+            !guard.contains("permission-card"),
+            "Escape must never dismiss an unanswered request"
+        );
+
+        // The stylesheet bounds the dock and the args so neither can cover
+        // the composer it sits on.
+        let dock_rule = rule_block(css, ".permission-dock {");
+        assert!(dock_rule.contains("max-height"), "the dock is unbounded");
+        assert!(
+            dock_rule.contains("overflow-y: auto"),
+            "the dock cannot scroll itself, so it would grow over the composer"
+        );
+        let args = rule_block(css, ".permission-args-pre {");
+        assert!(args.contains("max-height"), "the args block is unbounded");
     }
 }

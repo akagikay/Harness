@@ -5183,6 +5183,11 @@ WsHit::RenameSave => {
         }
         let composer_h = self.compute_composer_height(center_w);
         let composer_y = (h - composer_h - 14.0).max(body_y + 48.0);
+        // Which pending approvals the dock will paint this frame, newest first.
+        // Computed before the stream because the stream skips exactly these and
+        // keeps any overflow - an ask must stay reachable even when the dock is
+        // full.
+        let docked_perms = self.docked_permissions(composer_y);
         let stream_rect = Rect {
             x: shell_x,
             y: body_y,
@@ -5204,7 +5209,7 @@ WsHit::RenameSave => {
         if self.items.is_empty() {
             self.paint_welcome_canvas(painter, &mut texts, stream_rect, &is_hovered);
         } else {
-            self.paint_stream_canvas(painter, &mut texts, stream_rect, &is_hovered);
+            self.paint_stream_canvas(painter, &mut texts, stream_rect, &is_hovered, &docked_perms);
         }
 
         // The queued-prompt tray. The native window used to send `mode: "queue"` blind -
@@ -5228,8 +5233,21 @@ WsHit::RenameSave => {
         // unclickable - a control that drew and did nothing, the exact class of
         // bug the WsHit comment warns about. Nothing is covered by the change:
         // the tray sits ABOVE the dock, so the two rects do not overlap.
+        //
+        // Pending approvals are docked directly above the composer first, and
+        // the queue tray grows from the dock's top edge: both asks stay in
+        // view while the agent is blocked, and neither ever covers the input.
+        let permission_top = self.paint_permission_dock(
+            painter,
+            &mut texts,
+            shell_x,
+            center_w,
+            composer_y,
+            &docked_perms,
+            &is_hovered,
+        );
         if !self.queue.is_empty() {
-            self.paint_queue_tray(painter, &mut texts, shell_x, center_w, composer_y, &is_hovered);
+            self.paint_queue_tray(painter, &mut texts, shell_x, center_w, permission_top, &is_hovered);
         }
 
         if show_inspector {
@@ -6178,6 +6196,7 @@ WsHit::RenameSave => {
         texts: &mut Vec<StyledTextDraw>,
         area: Rect,
         is_hovered: &impl Fn(&WsHit) -> bool,
+        docked_perms: &[(String, String, String)],
     ) {
         let col_w = (area.w - 36.0).min(L.stream_max_w).max(240.0);
         let col_x = area.x + (area.w - col_w) * 0.5;
@@ -6195,6 +6214,18 @@ WsHit::RenameSave => {
         // Measure only snapshot items (avoid holding mutable borrow across item loop)
         for idx in 0..self.items.len() {
             let item = self.items[idx].clone();
+            // A pending approval is painted in the dock above the composer
+            // (paint_permission_dock), not as a transcript row: leaving it here
+            // is what let a long turn scroll the ask - and its buttons - out of
+            // sight while the agent was blocked on it. A decided one stays: it
+            // is the transcript's record of what happened. Only the ids the
+            // dock actually paints are skipped; any overflow stays here so no
+            // request is ever unreachable.
+            if let TranscriptItem::Permission { perm_id, decided: None, .. } = &item {
+                if docked_perms.iter().any(|(id, ..)| id == perm_id) {
+                    continue;
+                }
+            }
             let (card_h, md_blocks) = match &item {
                 TranscriptItem::User { text, attachments, .. } => {
                     // A chip row is 22px, below the message text. An
@@ -6858,17 +6889,196 @@ WsHit::RenameSave => {
         56.0 + (lines as f32) * 20.0 + slash_h + attach_h
     }
 
-    /// The queued-prompt tray: what is waiting, and in what order.
+    /// The pending approvals the dock will paint this frame, newest first: up
+    /// to two, or one when the viewport cannot hold two above the composer.
+    /// The stream skips exactly these ids and keeps any overflow, so an ask is
+    /// never unreachable just because the dock is full.
+    fn docked_permissions(&self, composer_y: f32) -> Vec<(String, String, String)> {
+        let room_for_two = composer_y - 6.0 >= 20.0 + 2.0 * 58.0 + 6.0 + 12.0;
+        let max = if room_for_two { 2 } else { 1 };
+        self.items
+            .iter()
+            .rev()
+            .filter_map(|item| match item {
+                TranscriptItem::Permission {
+                    perm_id,
+                    tool,
+                    description,
+                    decided: None,
+                    ..
+                } => Some((perm_id.clone(), tool.clone(), description.clone())),
+                _ => None,
+            })
+            .take(max)
+            .collect()
+    }
+
+    /// Pending approvals, docked directly above the composer.
     ///
-    /// Sits directly above the composer, which is where a person looks when they
-    /// wonder why their prompt did not run yet.
-    fn paint_queue_tray(
+    /// The ask used to be one more card in the transcript: while the agent was
+    /// BLOCKED on it, a long turn's output could scroll it out of view and the
+    /// buttons that unblock the run had to be hunted for. The dock keeps the
+    /// request where the operator is already looking - the same place the
+    /// queued tray grows from - newest first, with a count, and each card
+    /// carries its own three decisions. Returns the y the stack grew from so
+    /// the queue tray can sit above it (the composer's own y when there is
+    /// nothing pending).
+    fn paint_permission_dock(
         &mut self,
         painter: &mut Painter,
         texts: &mut Vec<StyledTextDraw>,
         shell_x: f32,
         center_w: f32,
         composer_y: f32,
+        pending: &[(String, String, String)],
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) -> f32 {
+        if pending.is_empty() {
+            return composer_y;
+        }
+        let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
+        let dock_x = shell_x + (center_w - dock_w) * 0.5;
+        let card_h = 58.0;
+        let header_h = 20.0;
+        let shown = pending.len();
+        let dock_h = header_h + shown as f32 * card_h + (shown.saturating_sub(1)) as f32 * 6.0 + 12.0;
+        let dock_y = (composer_y - dock_h - 6.0).max(0.0);
+        let dock = Rect { x: dock_x, y: dock_y, w: dock_w, h: dock_h };
+        painter.fill_round_rect_rgba_pub(
+            dock,
+            L.radius_md,
+            ThemeTokens::rgba(self.theme.bg_elevated, 242),
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(
+            dock,
+            L.radius_md,
+            ThemeTokens::rgba(self.theme.accent_amber, 120),
+            None,
+        );
+        let head = if pending.len() == 1 {
+            format!("Waiting for approval: {}", pending[0].1)
+        } else {
+            format!("Waiting for approval ({} requests)", pending.len())
+        };
+        texts.push(StyledTextDraw {
+            rect: Rect { x: dock_x + 10.0, y: dock_y + 4.0, w: dock_w - 20.0, h: 16.0 },
+            text: head,
+            rgb: self.theme.accent_amber,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 11.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+
+        let mut y = dock_y + header_h;
+        for (perm_id, tool, description) in pending.iter().cloned() {
+            let card = Rect { x: dock_x + 6.0, y, w: dock_w - 12.0, h: card_h };
+            painter.fill_round_rect_rgba_pub(
+                card,
+                L.radius_sm,
+                ThemeTokens::rgba(self.theme.accent_amber, 20),
+                None,
+            );
+            painter.stroke_round_rect_rgba_pub(
+                card,
+                L.radius_sm,
+                ThemeTokens::rgba(self.theme.accent_amber, 110),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: Rect { x: card.x + 8.0, y: card.y + 4.0, w: card.w - 16.0, h: 16.0 },
+                text: format!("Approval required: {tool}"),
+                rgb: self.theme.accent_amber,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            texts.push(StyledTextDraw {
+                rect: Rect { x: card.x + 8.0, y: card.y + 21.0, w: card.w - 16.0, h: 14.0 },
+                text: compact_line(&description, 140),
+                rgb: self.theme.text_secondary,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            let by = card.y + card_h - 27.0;
+            let a_r = Rect { x: card.x + 8.0, y: by, w: 76.0, h: 21.0 };
+            let aa_r = Rect { x: a_r.x + 84.0, y: by, w: 100.0, h: 21.0 };
+            let d_r = Rect { x: aa_r.x + 108.0, y: by, w: 64.0, h: 21.0 };
+            for (r, lbl, c, hit) in [
+                (
+                    a_r,
+                    "Approve",
+                    self.theme.accent_green,
+                    WsHit::PermApprove { perm_id: perm_id.clone(), always: false },
+                ),
+                (
+                    aa_r,
+                    "Always Allow",
+                    self.theme.accent_blue,
+                    WsHit::PermApprove { perm_id: perm_id.clone(), always: true },
+                ),
+                (d_r, "Deny", self.theme.accent_red, WsHit::PermDeny(perm_id.clone())),
+            ] {
+                let hovered = is_hovered(&hit);
+                painter.fill_round_rect_rgba_pub(
+                    r,
+                    6.0,
+                    ThemeTokens::rgba(c, if hovered { 58 } else { 38 }),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 150), None);
+                texts.push(StyledTextDraw {
+                    rect: r,
+                    text: lbl.into(),
+                    rgb: c,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((r, hit));
+            }
+            y += card_h + 6.0;
+        }
+        dock_y
+    }
+
+    /// The queued-prompt tray: what is waiting, and in what order.
+    ///
+    /// Sits directly above the composer (or above the permission dock, when
+    /// one is showing), which is where a person looks when they wonder why
+    /// their prompt did not run yet.
+    fn paint_queue_tray(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        shell_x: f32,
+        center_w: f32,
+        bottom_y: f32,
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) {
         if self.queue.is_empty() {
@@ -6878,8 +7088,11 @@ WsHit::RenameSave => {
         let dock_x = shell_x + (center_w - dock_w) * 0.5;
         let row_h = 22.0;
         let tray_h = row_h * self.queue.len().min(3) as f32 + 8.0;
-        // Grow upward from the composer so it never covers the stream's tail.
-        let tray_y = (composer_y - tray_h - 6.0).max(120.0);
+        // Grow upward from `bottom_y` so it never covers what sits below it:
+        // the composer, or the permission dock when one is showing. The floor
+        // is the window's own top rather than a fixed 120 so a short viewport
+        // cannot clamp the tray DOWN into the dock.
+        let tray_y = (bottom_y - tray_h - 6.0).max(0.0);
         let tray = Rect { x: dock_x, y: tray_y, w: dock_w, h: tray_h };
         painter.fill_round_rect_rgba_pub(
             tray,
@@ -10345,6 +10558,76 @@ mod tests {
                     tray.y + tray.h,
                     tray.h,
                     composer.y
+                );
+            }
+        }
+    }
+
+    /// The approval dock follows the same rule as the queue tray: the ask is
+    /// painted above the composer, never in the transcript it would scroll
+    /// away from, and never over the input it exists to unblock. Two pending
+    /// asks stack newest-first and stay independently answerable.
+    #[test]
+    fn a_pending_permission_is_docked_above_the_composer() {
+        for (w, h) in [(420u32, 320u32), (620, 420), (1280, 800)] {
+            let mut app = sample_app();
+            app.inspector_open = false;
+            app.items.clear();
+            app.items.push(TranscriptItem::Assistant {
+                turn_id: Some(1),
+                text: "before the ask".into(),
+            });
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+            let stream_before = app.last_max_stream_scroll;
+
+            for (id, tool) in [("p1", "bash"), ("p2", "edit_file")] {
+                app.items.push(TranscriptItem::Permission {
+                    perm_id: id.into(),
+                    tool: tool.into(),
+                    description: "run cargo test".into(),
+                    decided: None,
+                    always_allow: false,
+                    reason: None,
+                });
+            }
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+
+            // Not a transcript row: a docked ask must not grow the stream.
+            assert_eq!(
+                app.last_max_stream_scroll, stream_before,
+                "at {w}x{h} a pending ask took a row in the transcript"
+            );
+            let rect_of = |id: &str| {
+                app.hits
+                    .iter()
+                    .find(|(_, hit)| matches!(hit, WsHit::PermApprove { perm_id, always: false } if perm_id == id))
+                    .map(|(r, _)| *r)
+            };
+            // Both asks are independently answerable from the dock...
+            for id in ["p1", "p2"] {
+                let r = rect_of(id).unwrap_or_else(|| panic!("at {w}x{h} {id} has no Approve in the dock"));
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w as f32 && r.y + r.h <= h as f32,
+                    "at {w}x{h} the {id} action escapes the window: {r:?}"
+                );
+            }
+            // ...newest first...
+            if let (Some(newest), Some(oldest)) = (rect_of("p2"), rect_of("p1")) {
+                assert!(newest.y < oldest.y, "at {w}x{h} the newest ask is not first");
+            }
+            // ...and the dock stays above the composer.
+            let composer = app
+                .hits
+                .iter()
+                .find(|(_, hit)| matches!(hit, WsHit::ComposerBox))
+                .map(|(r, _)| *r)
+                .expect("the composer is hit-testable");
+            if let Some(oldest) = rect_of("p1") {
+                assert!(
+                    oldest.y + oldest.h <= composer.y + 0.5,
+                    "at {w}x{h} the permission dock overlaps the composer"
                 );
             }
         }

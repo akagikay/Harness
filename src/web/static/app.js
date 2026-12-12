@@ -140,6 +140,10 @@ const btnSubmit = document.getElementById('btn-submit');
 const currentTaskBreadcrumb = document.getElementById('current-task-breadcrumb');
 const btnRenameSession = document.getElementById('btn-rename-session');
 const queuedPromptsTray = document.getElementById('queued-prompts-tray');
+// The permission dock: where a blocked agent's approval request lives now.
+const permissionDock = document.getElementById('permission-dock');
+const permissionDockCards = document.getElementById('permission-dock-cards');
+const permissionDockCount = document.getElementById('permission-dock-count');
 const settingsSendMode = document.getElementById('settings-send-mode');
 // The theme catalog is fetched from /api/themes (single source of truth for
 // both the picker and the live preview), so there is no hand-maintained list
@@ -7748,6 +7752,10 @@ function startNewConversation(knowledgeMode = false) {
     renderProjectsList();
     streamContainer.innerHTML = '';
     reasoningBlocksDrawn.clear();
+    // A fresh conversation has no pending approval of its own: the dock goes
+    // with the transcript it belonged to (the machine-wide badge is refreshed
+    // below).
+    resetPermissionDock();
     // No conversation: no ledger. Leaving the previous one's totals on the
     // panel is how one chat's numbers read as another's.
     resetTurnStats(null);
@@ -9826,6 +9834,9 @@ function finalizeOrphanedStreamStates(outcome = 'stopped') {
 
 function replayHistoryEvents(events) {
     streamContainer.innerHTML = '';
+    // The dock is part of the same view: a card replayed for the previous
+    // session must not outlive the transcript it was raised against.
+    resetPermissionDock();
     // The row belonged to the DOM just wiped - its ticker would keep running
     // against nothing. A running session rebuilds it from the replay below.
     clearProgressIndicator();
@@ -10166,7 +10177,10 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
 
         case 'PermissionRequested':
-            renderPermissionPrompt(data.perm_id, data.tool, data.description, data.args);
+            renderPermissionPrompt(data.perm_id, data.tool, data.description, data.args, isReplay);
+            // `isReplay` goes through: a replayed card must reconcile against
+            // what the server says is still waiting, or a reload after the turn
+            // ended would re-arm buttons that 404.
             if (!isReplay) setProgressState('approval');
             break;
 
@@ -11654,6 +11668,12 @@ function handleArtifactCreated(data, isReplay) {
 }
 
 // Permission Card
+// The request is DOCKED above the composer, not appended to the transcript.
+// The agent is paused until a human answers, so the ask belongs where the
+// operator is about to type; in the stream it scrolled away under the turn's
+// own output and the buttons that unblock the run had to be hunted for. The
+// card is still one per prompt id and still an alert - only its home moved.
+// The transcript keeps a plain record line of every outcome instead.
 function renderPermissionPrompt(permId, tool, description, args, isReplay = false) {
     // One card per prompt id, ALWAYS. The replay path used to fall through and
     // build a second element with the same DOM id, so the decision handler's
@@ -11674,35 +11694,42 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
     const card = document.createElement('div');
     card.id = `perm-${permId}`;
     card.className = 'permission-card';
+    card.dataset.tool = tool || '';
+    card.dataset.description = description || '';
     // The agent is BLOCKED until a human answers this. It must be impossible to
-    // miss: announced to screen readers, and scrolled into view even when the
-    // reader has auto-scroll turned off to read earlier output.
+    // miss: announced to screen readers, and the dock keeps it on screen even
+    // when the reader has scrolled the transcript back to read earlier output.
     card.setAttribute('role', 'alert');
     card.setAttribute('aria-live', 'assertive');
     // Explicit "still waiting" marker: the badge's click handler only jumps to
     // cards that still carry it, and it is removed the moment it is answered.
     card.setAttribute('data-pending', '1');
+    markPendingPermission(permId, tool);
+    const argsJson = JSON.stringify(args && typeof args === 'object' ? args : {}, null, 2);
+    const hasArgs = argsJson && argsJson !== '{}';
     card.innerHTML = `
         <div class="permission-card-head">
             <span class="perm-shield-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-            <span>Waiting for your approval — the agent is paused (${escapeHtml(tool || 'tool')})</span>
+            <span class="permission-card-tool">${escapeHtml(tool || 'tool')}</span>
+            <span class="permission-card-pause">the agent is paused</span>
         </div>
         <div class="permission-card-desc">${escapeHtml(description)}</div>
+        ${hasArgs ? `
+        <details class="permission-args">
+            <summary class="permission-args-summary">Arguments <span class="permission-args-size">${escapeHtml(formatBytes(argsJson.length))}</span></summary>
+            <pre class="permission-args-pre">${escapeHtml(argsJson)}</pre>
+        </details>` : ''}
         <div class="permission-card-actions">
-            <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0">Deny</button>
-            <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1">Approve</button>
-            <button class="btn-secondary btn-small" data-perm-id="${permId}" data-perm-approved="1" data-perm-always="1">Approve & always allow</button>
+            <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0" title="Deny this call">Deny</button>
+            <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1" title="Approve this one call">Approve</button>
+            <button class="btn-secondary btn-small" data-perm-id="${permId}" data-perm-approved="1" data-perm-always="1" title="Approve this and stop asking for this tool">Approve & always allow</button>
         </div>
     `;
-    streamContainer.appendChild(card);
-    // Force it on screen regardless of the reader's scroll position.
-    const smoothOK = document.body.dataset.motion !== 'reduced' && document.body.dataset.motion !== 'disabled';
-    try {
-        card.scrollIntoView({ behavior: smoothOK ? 'smooth' : 'auto', block: 'center' });
-    } catch (_) {
-        card.scrollIntoView();
-    }
-    markPendingPermission(permId, tool);
+    // Newest first, so a second worker's prompt never pushes the first out of
+    // sight, and each card keeps its own perm id - answering one answers one.
+    if (permissionDockCards) permissionDockCards.prepend(card);
+    if (permissionDock) permissionDock.scrollTop = 0; // the newest ask is on top
+    syncPermissionDock();
     if (isReplay) reconcileReplayedPermission(card, permId, tool);
     return card;
 }
@@ -11710,7 +11737,7 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
 /// A replayed prompt must not look live if the agent is no longer waiting: the
 /// waiter lives in server memory, so a reload after the turn ended (or a restart)
 /// would otherwise show buttons that return 404 - a user-blaming dead end. Ask the
-/// server which prompts are actually outstanding and mark the rest honestly.
+/// server which prompts are actually outstanding and retire the rest honestly.
 async function reconcileReplayedPermission(card, permId, tool) {
     let live = [];
     try {
@@ -11727,18 +11754,67 @@ async function reconcileReplayedPermission(card, permId, tool) {
     }
     const stillWaiting = live.some(p => p.perm_id === permId);
     if (stillWaiting) return;
+    // It may have been answered while the request was in flight: the card is
+    // gone and its outcome is already recorded, so do not print a second line.
+    if (document.getElementById(`perm-${permId}`) !== card) return;
     card.removeAttribute('data-pending');
     card.removeAttribute('role');
     card.setAttribute('aria-live', 'off');
     card.setAttribute('data-decided', '1');
-    const head = card.querySelector('.permission-card-head span:last-child');
-    if (head) head.textContent = `This approval is no longer pending (${tool || 'tool'})`;
-    const actions = card.querySelector('.permission-card-actions');
-    if (actions) {
-        actions.innerHTML =
-            '<span style="font-size: 0.78rem; color: var(--text-dim);">The agent moved on - no decision is needed.</span>';
-    }
+    recordPermissionOutcome(card, permId, false, false, 'reconciled');
+    card.remove();
+    syncPermissionDock();
     clearPendingPermission(permId);
+}
+
+/// The transcript's plain record of what happened to an approval. The card
+/// leaves the dock, but the conversation keeps the decision - in order, and
+/// exactly once: the line is written only while the card still exists, so the
+/// SSE event and the POST response cannot both print it.
+function recordPermissionOutcome(card, permId, approved, alwaysAllow, reason) {
+    if (!streamContainer || !card) return;
+    const tool = card.dataset.tool || 'tool';
+    const label = approved
+        ? (alwaysAllow ? 'Approved - always allowed' : 'Approved')
+        : (reason === 'timeout'
+            ? `Not answered - timed out after ${permissionTimeoutSecs}s`
+            : (reason === 'stopped'
+                ? 'Cancelled - the turn was stopped'
+                : (reason === 'reconciled' ? 'No longer pending' : 'Denied')));
+    const tone = approved
+        ? 'is-approved'
+        : (reason === 'timeout' || reason === 'stopped' || reason === 'reconciled' ? 'is-neutral' : 'is-denied');
+    const line = document.createElement('div');
+    line.className = `permission-record ${tone}`;
+    line.dataset.permId = permId;
+    if (card.dataset.description) line.title = card.dataset.description;
+    line.innerHTML = `
+        <span class="permission-record-verdict">${escapeHtml(label)}</span>
+        <span class="permission-record-tool">${escapeHtml(tool)}</span>
+    `;
+    streamContainer.appendChild(line);
+    scrollToBottom();
+}
+
+/// Keep the dock's visibility and its count in step with the cards it holds.
+/// The dock is the only home of a pending request now, so "no cards" is the
+/// one condition that hides it.
+function syncPermissionDock() {
+    if (!permissionDock) return;
+    const n = permissionDockCards ? permissionDockCards.children.length : 0;
+    permissionDock.classList.toggle('hidden', n === 0);
+    if (permissionDockCount) {
+        permissionDockCount.textContent = String(n);
+        permissionDockCount.classList.toggle('hidden', n === 0);
+        permissionDockCount.title = n === 1 ? '1 approval waiting' : `${n} approvals waiting`;
+    }
+}
+
+/// Empty the dock. Called wherever the transcript is torn down - the cards
+/// belonged to that view - and when a terminal event ends every pending turn.
+function resetPermissionDock() {
+    if (permissionDockCards) permissionDockCards.innerHTML = '';
+    syncPermissionDock();
 }
 
 /// Track how many approvals are outstanding, and reflect them in the document
@@ -11758,6 +11834,9 @@ function clearPendingPermission(permId) {
 function clearAllPendingPermissions() {
     __pendingPerms.clear();
     syncPermissionBadge();
+    // The cards go with the set: an approval the turn abandoned must not keep
+    // sitting in the dock with live-looking buttons.
+    resetPermissionDock();
     // The badge is machine-wide truth, not a per-view list: zeroing the local set
     // alone would report "nothing awaiting approval" for up to 15s while another
     // session's prompt was still blocking its agent - the poller would re-seed it
@@ -11838,26 +11917,13 @@ window.decidePermission = async function(permId, approved, alwaysAllow = false) 
 function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, reason = null) {
     clearPendingPermission(permId);
     const card = document.getElementById(`perm-${permId}`);
-    if (card) {
-        const actions = card.querySelector('.permission-card-actions');
-        if (actions) {
-            // A timeout or a Stop is NOT a denial. Label it the way it happened.
-            const label = approved
-                ? (alwaysAllow ? 'Approved - always allowed' : 'Approved')
-                : (reason === 'timeout'
-                    ? `Not answered - timed out after ${permissionTimeoutSecs}s`
-                    : (reason === 'stopped' ? 'Cancelled - the turn was stopped' : 'Denied'));
-            actions.innerHTML = `
-                <span style="font-size: 0.8rem; font-weight: 600; color: ${approved ? 'var(--accent-green)' : 'var(--accent-red)'};">
-                    ${approved ? '✓' : '✕'} ${label}
-                </span>
-            `;
-        }
-        card.removeAttribute('role');
-        card.removeAttribute('data-pending');
-        card.setAttribute('aria-live', 'off');
-        card.setAttribute('data-decided', '1');
-    }
+    // No card: this outcome is already in the transcript (the SSE event can
+    // arrive after the POST response did, or a replay can repeat it). Writing
+    // it again would print the same decision twice.
+    if (!card) return;
+    recordPermissionOutcome(card, permId, approved, alwaysAllow, reason);
+    card.remove();
+    syncPermissionDock();
 }
 
 /// End-of-turn marker for a turn that FAILED.
@@ -18842,6 +18908,18 @@ window.addEventListener('blur', closeBrowserContextMenu);
 // per-element and cannot carry markup, so this is not a weaker wiring - it is
 // the same call with the payload out of the HTML.
 // ==========================================================================
+// Escape can never dismiss an unanswered approval: the agent is blocked until
+// someone decides, so the only way out of the dock is a decision (or the server
+// retiring the prompt). It may collapse an expanded args block, nothing more.
+document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    const dock = ev.target.closest?.('#permission-dock');
+    if (!dock) return;
+    const open = dock.querySelectorAll('.permission-args[open]');
+    if (open.length === 0) return;
+    open.forEach(d => d.removeAttribute('open'));
+    ev.preventDefault();
+});
 document.addEventListener('click', (ev) => {
     const permBtn = ev.target.closest?.('[data-perm-id]');
     if (permBtn) {

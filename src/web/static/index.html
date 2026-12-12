@@ -260,6 +260,18 @@
                     <!-- FLOATING PROMPT DOCK -->
                     <div class="prompt-dock-container">
                         <div id="queued-prompts-tray" class="queued-prompts-tray hidden" aria-label="Queued Prompts"></div>
+                        <!-- Approval requests dock HERE, directly above the composer: the
+                             agent is paused until one is answered, so the ask must sit where
+                             the operator is about to type instead of scrolling away in the
+                             transcript. Cards stack newest-first; each is independently
+                             answerable and stays until it is decided. -->
+                        <div id="permission-dock" class="permission-dock hidden" role="region" aria-label="Pending approvals">
+                            <div class="permission-dock-head">
+                                <span class="permission-dock-title">Waiting for approval</span>
+                                <span class="permission-dock-count hidden" id="permission-dock-count"></span>
+                            </div>
+                            <div class="permission-dock-cards" id="permission-dock-cards"></div>
+                        </div>
                         <div class="prompt-card" id="prompt-card">
                             <div id="composer-slash-row" class="composer-slash-row hidden">
                                 <div id="composer-slash-chip" class="composer-slash-chip">

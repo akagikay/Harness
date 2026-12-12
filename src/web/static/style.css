@@ -2603,20 +2603,39 @@ a.md-url-link:hover {
     border: 1px solid color-mix(in srgb, var(--accent-amber) 35%, transparent);
     border-left: 4px solid var(--accent-amber);
     border-radius: var(--radius-md);
-    padding: var(--space-6) 15px;
-    margin: var(--space-3) 0;
+    padding: var(--space-5) var(--space-6);
+    margin: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-5);
+    gap: var(--space-4);
+    /* Stacked cards are measured by the dock, not squeezed by it. */
+    flex-shrink: 0;
+    min-width: 0;
 }
 
 .permission-card-head {
     display: flex;
     align-items: center;
     gap: var(--space-4);
-    font-size: 0.85rem;
+    font-size: var(--text-lg);
     font-weight: 600;
     color: var(--accent-amber-400);
+    min-width: 0;
+}
+
+.permission-card-tool {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.permission-card-pause {
+    font-size: var(--text-xs);
+    font-weight: 400;
+    color: var(--text-muted);
+    white-space: nowrap;
 }
 
 .permission-card-desc {
@@ -2632,10 +2651,91 @@ a.md-url-link:hover {
     overflow-x: auto;
 }
 
+/* The arguments are one disclosure: collapsed by default, and bounded even
+   when opened so a huge tool payload cannot push the buttons off screen. */
+.permission-args {
+    min-width: 0;
+}
+
+.permission-args-summary {
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-3);
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-dim);
+    user-select: none;
+}
+
+.permission-args-summary:hover {
+    color: var(--text-secondary);
+}
+
+.permission-args-size {
+    font-family: var(--font-mono);
+    font-weight: 400;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+}
+
+.permission-args-pre {
+    margin: var(--space-3) 0 0;
+    max-height: 132px;
+    overflow: auto;
+    padding: var(--space-4);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--surface-5) 70%, transparent);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: var(--text-md);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
 .permission-card-actions {
     display: flex;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: var(--space-4);
+}
+
+/* The transcript's plain record of an approval outcome - the card's one-line
+   replacement once it leaves the dock. */
+.permission-record {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-3);
+    min-width: 0;
+    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+}
+
+.permission-record-verdict {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.permission-record.is-approved .permission-record-verdict {
+    color: var(--accent-green);
+}
+
+.permission-record.is-denied .permission-record-verdict {
+    color: var(--accent-red);
+}
+
+.permission-record.is-neutral .permission-record-verdict {
+    color: var(--text-muted);
+}
+
+.permission-record-tool {
+    font-family: var(--font-mono);
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* ==========================================================================
@@ -4048,6 +4148,63 @@ a.md-url-link:hover {
     padding: 0 20px;
     z-index: 15;
     min-width: 0;
+}
+
+/* The permission dock: a blocked agent's request sits directly above the
+   composer, where the operator is already looking, instead of in the
+   transcript it would scroll away from. It grows upward with the composer,
+   stacks newest-first, and scrolls itself before it could ever reach the
+   input below it. */
+.permission-dock {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+    max-height: min(42vh, 460px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}
+
+.permission-dock.hidden {
+    display: none;
+}
+
+.permission-dock-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: 0 var(--space-2);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+}
+
+.permission-dock-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 var(--space-2);
+    border-radius: var(--radius-lg);
+    background: color-mix(in srgb, var(--accent-amber) 18%, transparent);
+    color: var(--accent-amber-200);
+    font-size: var(--text-xs);
+    font-weight: 700;
+    letter-spacing: 0;
+}
+
+.permission-dock-count.hidden {
+    display: none;
+}
+
+.permission-dock-cards {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
 }
 
 .prompt-card {
@@ -5463,6 +5620,20 @@ select.form-input {
     .prompt-dock-container {
         padding: 0 var(--space-6);
         bottom: 12px;
+    }
+    /* Narrower viewport, same rule: the dock may use the width it has, but it
+       caps its own height so the composer is never pushed or covered. */
+    .permission-dock {
+        max-height: min(34vh, 360px);
+    }
+    .permission-card {
+        padding: var(--space-4) var(--space-5);
+    }
+    .permission-card-actions {
+        justify-content: stretch;
+    }
+    .permission-card-actions .btn-small {
+        flex: 1 1 auto;
     }
     .form-grid {
         grid-template-columns: 1fr;
