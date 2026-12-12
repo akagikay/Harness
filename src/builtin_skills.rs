@@ -111,17 +111,17 @@ Synthesize current or external facts with primary citations. Check workspace fil
         name: "browser-ui-audit",
         description: "Verify live web apps/UIs in Chromium: snapshots, interactions, console/network errors, screenshots.",
         triggers: &[
-            "browser", "browsing", "browser_ui", "page", "screenshot", "frontend",
-            "layout", "css", "html", "render", "click", "form", "console", "dom",
-            "responsive",
+            "browser", "browsing", "browser_ui", "screenshot", "frontend",
+            "css", "html", "click", "form", "console error", "dom",
+            "responsive layout", "viewport",
         ],
         content: r#"# Browser UI Audit
 Verify rendered UI behavior against a live server using Chromium `browser_ui` (never claim DOM/UI verification from regex or static `node -e`).
 
 ## Procedure
 1. **Fast reachability.** `browser_ui{action:"http_check", url, assert_status, assert_text}` confirms server response without launching Chromium.
-2. **Inspect layout.** `browser_ui{action:"navigate", url}` -> `snapshot` for `ref_id` handles (prefer `ref_id` over brittle CSS selectors) -> `debug_audit` for console errors, failed requests, and overflow (`inspect_dom`/`storage` when needed).
-3. **Exercise controls.** `browser_ui{action:"interact", url, steps:[{interaction:"click", ref_id}, {interaction:"fill", ref_id, value:"..."}, {interaction:"press_key", key:"Enter"}, {interaction:"assert_text", selector, text}]}`; re-snapshot after navigation.
+2. **Inspect layout.** `browser_ui{action:"navigate", url}` -> `browser_ui{action:"snapshot", url}` for `ref_id` handles (prefer `ref_id` over brittle CSS selectors) -> `browser_ui{action:"debug_audit", url}` for console errors, failed requests, and overflow (`browser_ui{action:"inspect_dom", url, selector}`/`browser_ui{action:"storage", url, storage_op}` when needed).
+3. **Exercise controls.** `browser_ui{action:"interact", url, steps:[{interaction:"click", ref_id}, {interaction:"fill", ref_id, value:"..."}, {interaction:"press_key", key:"Enter"}, {interaction:"assert_text", selector, value:"..."}]}`; re-snapshot after navigation.
 4. **Capture & re-verify.** `browser_ui{action:"screenshot", url, screenshot_name, full_page}` saves to workspace (`send_image` to show user). Re-run failed actions after edits; adjust `timeout_secs` (<=90) for slow loads. If no browser binary is installed, fall back to `http_check` and disclose it.
 
 ## Tools
@@ -132,17 +132,17 @@ Verify rendered UI behavior against a live server using Chromium `browser_ui` (n
         name: "swarm-review",
         description: "Run independent read-only subagent reviewers in parallel and reconcile verified findings.",
         triggers: &[
-            "swarm", "parallel review", "multi-agent", "fan out", "second opinion", "cross-check",
+            "swarm", "parallel review", "multi-agent", "second opinion", "cross-check",
             "consensus", "verify independently", "multiple perspectives", "reviewers",
         ],
         content: r#"# Swarm Review
 Independent read-only multi-lens verification for high-risk edits, security audits, or competing hypotheses. Delegating *work* belongs to `/orchestrator`; this skill coordinates read-only scrutiny.
 
 ## Procedure
-1. **Frame swarm.** `swarm_board{action:"set_title", title:"..."}` -> `create_job` + `create_specialist{read_only:true}` so workers have clear roles.
+1. **Frame swarm.** `swarm_board{action:"set_title", title:"..."}` -> `swarm_board{action:"create_job", job_tag:"...", title:"..."}` + `swarm_board{action:"create_specialist", specialist:"...", specialty:"...", read_only:true}` so workers have clear roles.
 2. **Fan out batch.** `invoke_subagent` with `tasks:[{role, prompt, read_only:true, job_tag, specialist}]` (max 8; lenses: correctness, security, contracts, perf, tests). Pass exact files/scope and output schema; leave `wait:false`.
-3. **Zero-CPU sync & peer notes.** Workers can inspect `swarm_board{action:"list_agents"}` and coordinate via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>"}`. Wait cleanly via `swarm_board{action:"wait", since:<seq>, wait_all:true, timeout_secs}` (never spin-poll `status`).
-4. **Cross-verify.** Confirm every reported `file:line` issue directly via `read_file` / `grep_search` before reporting; mark `complete_job` and present ranked findings + unresolved dissent.
+3. **Zero-CPU sync & peer notes.** Workers can inspect `swarm_board{action:"list_agents"}` and coordinate via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`. Wait cleanly via `swarm_board{action:"wait", since:<seq>, wait_all:true, timeout_secs}` (never spin-poll `status`).
+4. **Cross-verify.** Confirm every reported `file:line` issue directly via `read_file` / `grep_search` before reporting; mark `swarm_board{action:"complete_job", job_tag}` and present ranked findings + unresolved dissent.
 
 ## Tools
 `invoke_subagent`, `swarm_board`, `read_file`, `grep_search`, `list_dir`."#,
@@ -153,7 +153,7 @@ Independent read-only multi-lens verification for high-risk edits, security audi
         description: "Decompose complex work across parallel subagents, coordinate via swarm board, and verify integration.",
         triggers: &[
             "orchestrate", "decompose", "delegate", "parallelize", "split", "coordinate", "subagent",
-            "break down", "assign", "specialists", "big task",
+            "assign", "specialists", "big task",
         ],
         content: r#"# Orchestrator
 Coordinate multi-part tasks via specialized background subagents. Independent *verification* is `/swarm-review`; recursive project improvement loops are `/rsi`.
@@ -161,8 +161,8 @@ Coordinate multi-part tasks via specialized background subagents. Independent *v
 ## Procedure
 1. **Partition ownership.** Split work into disjoint slices (no two writers editing the same file) with explicit acceptance checks and `job_tag` IDs.
 2. **Spawn focused workers.** Call `invoke_subagent` (single or `tasks` batch <=8) with self-contained prompts, exact file paths, `job_tag`, `specialist`, and `read_only:true` for investigators. Prefer background (`wait:false`).
-3. **Board coordination.** Register context via `swarm_board{action:"set_title"|"create_job"|"create_specialist"}`. Workers and peers communicate directly via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>"}`. Sleep zero-CPU using `swarm_board{action:"wait", since:<seq>, wait_all:true}`.
-4. **Integrate & prove.** Inspect actual file changes (`read_file`), run `cargo test` / builds via `bash`, complete jobs via `complete_job`, and trim heavy stale reads with `undo_read`. Never trust unverified worker summaries.
+3. **Board coordination.** Register context via `swarm_board{action:"set_title"|"create_job"|"create_specialist"}`. Workers and peers communicate directly via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`. Sleep zero-CPU using `swarm_board{action:"wait", since:<seq>, wait_all:true}`.
+4. **Integrate & prove.** Inspect actual file changes (`read_file`), run `cargo test` / builds via `bash`, complete jobs via `swarm_board{action:"complete_job", job_tag}`, and trim heavy stale reads with `undo_read`. Never trust unverified worker summaries.
 
 ## Tools
 `invoke_subagent`, `swarm_board`, `create_artifact`, `read_file`, `undo_read`, `bash`."#,
@@ -184,10 +184,10 @@ Coordinate multi-part tasks via specialized background subagents. Independent *v
 1. **Baseline before the wave.** Cite the current baseline. If none exists, create one first: record `harness-cli eval manifest`, run the yardstick once, then `harness-cli eval baseline --name rsi-wave-<n>`. The baseline file is the before number, never a memory of one.
 2. **Select ONE high-value lens.** Choose from: architecture, code quality, speed & performance, database & I/O, UI/UX & WGPU parity, security, test coverage, or capability gaps. State lens choice in 1 sentence.
 3. **Parallel Swarm Survey.** Initialize `swarm_board{action:"set_title"|"create_job"}` and fan out `read_only:true` scouts (`invoke_subagent`) across disjoint subsystems to gather exact `file:line` defects and baseline metrics. Sleep zero-CPU via `swarm_board{action:"wait", wait_all:true}`.
-4. **Propose -> probe -> verify.** Assign disjoint file edits (or execute the tightest 2-3 root-cause fixes cleanly). Probe each proposal against the yardstick and verify it before keeping it. Instruct workers to report blockers/findings to `coordinator` or peers via `swarm_board{action:"send_message"}`. Keep context trim with `undo_read`.
-5. **Build-verify-critic-fix.** If the harness itself fails to run (compile error, eval command error), fixing the harness is the wave's first job - the RSI loop cannot measure anything with a broken yardstick. Then prove every fix live (server/UI/binary) AND run `cargo test` via `bash`. Remove temporary scratch files (`git status` clean outside intentional changes). Mark jobs `complete_job`.
+4. **Propose -> probe -> verify.** Assign disjoint file edits (or execute the tightest 2-3 root-cause fixes cleanly). Probe each proposal against the yardstick and verify it before keeping it. Instruct workers to report blockers/findings to `coordinator` or peers via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`. Keep context trim with `undo_read`.
+5. **Build-verify-critic-fix.** If the harness itself fails to run (compile error, eval command error), fixing the harness is the wave's first job - the RSI loop cannot measure anything with a broken yardstick. Then prove every fix live (server/UI/binary) AND run `cargo test` via `bash`. Remove temporary scratch files (`git status` clean outside intentional changes). Mark jobs done via `swarm_board{action:"complete_job", job_tag}`.
 6. **Measure after.** The wave is not done until `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` has run.
-7. **Gate the verdict.** A wave whose verdict is "quality down" is REVERTED, not kept. A wave that is "faster at equal quality" is adopted and the baseline advances (`harness-cli eval baseline --name rsi-wave-<n+1>` - an existing baseline is refused without `--force`, so never overwrite the evidence). "mixed" or "slower" is kept only if the quality delta pays for the time, and the report says why. A "refused" comparison (exit 2: too few repeats, a changed task set, or a missing baseline) measures NOTHING: fix the yardstick (re-record the baseline with `--force` only when the harness really changed) and rerun - never treat it as a pass.
+7. **Gate the verdict.** A wave whose verdict is "quality down" is REVERTED, not kept. A wave that is "faster at equal quality" is adopted and the baseline advances (`harness-cli eval baseline --name rsi-wave-<n+1>` - an existing baseline is refused without `--force`, so never overwrite the evidence). "mixed" or "slower" is kept only if the quality delta pays for the time, and the report says why. A "refused" comparison (exit 2: too few repeats or a changed task set) measures NOTHING: fix the yardstick (re-record the baseline with `--force` only when the harness really changed) and rerun - never treat it as a pass; a missing baseline is an error, not a verdict.
 8. **Required Metric Block.** End EVERY wave with exact measured numbers (never fabricated), including the eval verdict line and its deltas:
 ```rsi-report
 {"wave":<n>,"lens":"<lens>","metric":{"name":"<measured>","before":<num|null>,"after":<num|null>,"unit":"<unit>"},"eval":{"baseline":"rsi-wave-<n>","verdict":"<line>","pass_delta":<n>,"seconds_delta":<n>,"tokens_delta":<n>,"cost_delta_usd":<n>},"fixes":<n>,"tests_green":<n>,"verified_live":true|false}
@@ -212,7 +212,7 @@ Read-only system and workspace health inventory ending in a structured findings 
 2. **Workspace scan.** `list_dir{path:"."}` + targeted `grep_search` for `.harness/`, database files, stale build outputs, and project roots.
 3. **Registry & schedules.** Inspect `manage_tools{action:"list"}` (custom tools + tiers) and `manage_automations{action:"list"}` (triggers + targets), noting redundant/broken definitions.
 4. **Access posture.** Review active permission mode (`read_only`/`safe`/`auto`/`autonomous`/`yolo`) and tool overrides (`bash`, `write_file`, `edit_file`, `web_*`), flagging unsafe wildcards.
-5. **Deliver report.** Write findings table (Area, Evidence `file:line`/tool, Severity, Minimal Fix) via `create_artifact{title, kind:"report"}`, distinguishing verified facts from inference.
+5. **Deliver report.** Write findings table (Area, Evidence `file:line`/tool, Severity, Minimal Fix) via `create_artifact{title, kind:"report", content}`, distinguishing verified facts from inference.
 
 ## Tools
 `sys_info`, `list_dir`, `read_file`, `grep_search`, `manage_tools`, `manage_automations`, `create_artifact`."#,
@@ -242,7 +242,7 @@ Create and test persisted background automations safely via `manage_automations`
         name: "skill-authoring",
         description: "Author or /condense a compact, high-signal skill with clean triggers and real verification.",
         triggers: &[
-            "skill", "author a skill", "create a skill", "new skill", "template", "playbook",
+            "skill", "author a skill", "create a skill", "skill template", "playbook",
             "runbook", "sop", "codify", "distill", "instructions", "condense", "reusable",
         ],
         content: r#"# Skill Authoring
@@ -335,7 +335,7 @@ Use `github_link{kind, path, line, end_line, branch, number}` (`repo` | `file` |
         description: "Optimize slow queries/DB I/O with EXPLAIN QUERY PLAN and measured before/after read/write counts.",
         triggers: &[
             "sql", "query", "database", "sqlite", "postgres", "mysql",
-            "table scan", "missing index", "query plan", "db tuning",
+            "table scan", "missing index", "query plan", "database tuning",
             "n+1 query", "slow query", "rows returned",
         ],
         content: r#"# SQL Tuning
@@ -356,7 +356,7 @@ Improve database latency, scans, or write amplification with measured evidence. 
         description: "Iterative performance optimization: capture baseline, isolate one change, re-measure, keep or revert.",
         triggers: &[
             "benchmark", "measure", "profile", "optimize", "faster", "latency", "throughput",
-            "regression guard", "no regression", "tuning loop", "isolate the change",
+            "regression guard", "tuning loop", "isolate the change",
             "memory usage", "cpu usage",
         ],
         content: r#"# Benchmark Loop
@@ -380,7 +380,7 @@ Mixing debug/release builds, skipping correctness gates, keeping noise deltas.
         description: "Verify RBAC, permission modes, and escalation paths against deny-by-default invariants.",
         triggers: &[
             "permissions", "access levels", "roles", "rbac", "authorization",
-            "least privilege", "privilege escalation", "deny by default",
+            "privilege escalation", "deny by default",
             "sandbox escape", "security audit", "permission model", "capability",
             "unauthorized", "account access",
         ],
@@ -401,15 +401,15 @@ Prove effective access decisions end-to-end across roles, tools, and routes agai
         name: "web-ui-perf",
         description: "Profile Web UI heap, DOM nodes, requests, polling intervals, and long tasks live in browser.",
         triggers: &[
-            "web ui performance", "memory leak", "heap growth", "rss memory",
-            "request count", "polling interval", "long task", "dom node count",
-            "resource usage", "profile the web ui", "cpu usage", "jank",
+            "web ui performance", "memory leak", "heap size", "heap growth",
+            "request count", "polling interval", "main thread", "dom node count",
+            "resource usage", "profile the web ui", "jank",
         ],
         content: r#"# Web UI Performance
 Measure and reduce live Web UI memory, CPU, DOM count, and request chatter in Chromium (`browser_ui`).
 
 ## Procedure
-1. **Baseline live.** Open target view and record `performance.memory.usedJSHeapSize`, `document.querySelectorAll('*').length`, and `performance.getEntriesByType('resource').length` via `browser_ui{action:"eval"}`.
+1. **Baseline live.** Open target view and record `performance.memory.usedJSHeapSize`, `document.querySelectorAll('*').length`, and `performance.getEntriesByType('resource').length` via `browser_ui{action:"eval", url, expression}`.
 2. **Hunt background timers & leaks.** `grep_search{pattern:"setInterval|setTimeout|requestAnimationFrame"}` for un-cleared intervals; repeat key flows to check monotonic DOM/heap growth or >50ms long tasks.
 3. **Eliminate redundant work.** Debounce bursts, abort stale fetches, skip unchanged DOM updates, and unsubscribe closed streams.
 4. **Re-measure & verify.** Compare before/after identically and re-run `browser_ui` `interact` + `debug_audit` to prove no functional regression. Fall back to static code audit (labeled inferred) if no browser exists.
@@ -556,18 +556,29 @@ mod tests {
         let names: Vec<&str> = super::BUILTIN_SKILLS.iter().map(|s| s.name).collect();
         for required in [
             "code",
+            "codebase-analysis",
             "reviewer",
             "web-research",
             "browser-ui-audit",
             "swarm-review",
+            "orchestrator",
             "rsi",
+            "workspace-audit",
+            "automation-authoring",
             "skill-authoring",
+            "modify-harness",
+            "theme-authoring",
             "visual-delivery",
             "sql-tuning",
             "benchmark-loop",
             "permissions-audit",
             "web-ui-perf",
-            "theme-authoring",
+            "security-remediation",
+            "doc-reconciliation",
+            "debugging",
+            "qa-suite",
+            "git-workflow",
+            "data-analysis",
         ] {
             assert!(names.contains(&required), "missing built-in skill {required}");
         }
@@ -745,38 +756,65 @@ mod tests {
         }
     }
 
+    /// A phrase trigger must be able to reach [`PhraseMatch::Full`].
+    ///
+    /// `phrase_match` grades a phrase with a single attestable word `Partial`
+    /// forever - a hint, never a trigger hit - so a phrase whose second word is
+    /// a stopword (`fan out`, `break down`, `no regression`) or too short
+    /// (`db tuning`) reads as coverage while adding none. The router's own copy
+    /// review fixed `look up`/`show me` for this exact reason; this pins the
+    /// same rule for every shipped phrase.
     #[test]
-    fn no_specialist_trigger_expands_to_a_generic_word() {
-        // Walk the expansion the router actually performs, so the test checks
-        // the same words the router would match on - not the phrases as typed.
-        let words_of = |phrase: &str| -> Vec<String> {
-            let mut out = vec![phrase.to_ascii_lowercase()];
-            for w in phrase.split_whitespace() {
-                if w.len() >= crate::skill_router::MIN_KEYWORD_LEN {
-                    out.push(w.to_ascii_lowercase());
+    fn every_phrase_trigger_can_reach_a_full_match() {
+        for s in super::BUILTIN_SKILLS {
+            for trigger in s.triggers {
+                if trigger.split_whitespace().count() < 2 {
+                    continue;
                 }
+                let stems = crate::skill_router::analyze_message(trigger).stems;
+                assert!(
+                    stems.len() >= 2,
+                    "{}: phrase {:?} attests only {:?}, so it can only ever grade Partial",
+                    s.name,
+                    trigger,
+                    stems
+                );
             }
-            let _ = out.pop(); // the whole-phrase entry never matches anything
-            out
+        }
+    }
+
+    #[test]
+    fn no_specialist_trigger_is_a_generic_word() {
+        // A phrase is graded as a phrase and never split into its words
+        // (`expand_keywords` keeps it whole), so only a single-word trigger can
+        // compete with a generalist word-for-word - which is exactly the
+        // `sql-tuning` stole `read`/`write` failure this test is named for.
+        // The old version walked the pre-phrase expansion, so it skipped every
+        // single-word trigger (it popped the only word off) and would have
+        // flagged phrases the router no longer splits.
+        let same_word = |a: &str, b: &str| {
+            let (a, b) = (crate::skill_router::stem(a), crate::skill_router::stem(b));
+            a == b || a.strip_suffix('e') == Some(b.as_str()) || b.strip_suffix('e') == Some(a.as_str())
         };
         for s in super::BUILTIN_SKILLS {
             if GENERALIST_SKILLS.contains(&s.name) {
                 continue;
             }
             for trigger in s.triggers {
-                for word in words_of(trigger) {
-                    assert!(
-                        !crate::skill_router::GENERIC_TRIGGER_WORDS.contains(&word.as_str()),
-                        "skill '{}' trigger {:?} contributes the generic word '{}'. A specialist
-                         skill claiming an ordinary verb competes with the generalist on every
-                         message - `sql-tuning` stole `read`/`write` this way and displaced the
-                         `code` skill on a turn that had no database in it. Use a more specific
-                         phrase.",
-                        s.name,
-                        trigger,
-                        word
-                    );
+                if trigger.split_whitespace().count() > 1 {
+                    continue;
                 }
+                assert!(
+                    !crate::skill_router::GENERIC_TRIGGER_WORDS
+                        .iter()
+                        .any(|g| same_word(*g, *trigger)),
+                    "skill '{}' trigger {:?} is an ordinary engineering word. A specialist skill \
+                     claiming one competes with the generalist on every message - `sql-tuning` \
+                     stole `read`/`write` this way and displaced the `code` skill on a turn that \
+                     had no database in it. Use a more specific phrase.",
+                    s.name,
+                    trigger
+                );
             }
         }
     }
@@ -817,7 +855,37 @@ mod tests {
         );
     }
 
-    /// A number in a body is a claim about the code, so it has to be true.
+    /// The `assert_text` step has the same shape as `fill`: the expected text
+    /// is the PAYLOAD (`value`), while `text` is the element locator. An
+    /// `assert_text` step written with `text` is refused by `validate_step`
+    /// ("Interaction 'assert_text' requires 'value'") - the example taught a
+    /// call the tool rejects. 2026-12-12 copy review, browser-ui-audit.
+    #[test]
+    fn browser_ui_audit_asserts_text_through_value() {
+        let audit = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "browser-ui-audit")
+            .expect("skill present");
+        let start = audit
+            .content
+            .find("interaction:\"assert_text\"")
+            .expect("the body documents an assert_text step");
+        let end = audit.content[start..]
+            .find('}')
+            .map(|o| start + o)
+            .expect("the step closes");
+        let step = &audit.content[start..=end];
+        assert!(
+            step.contains("value:"),
+            "an assert_text step must carry the expected text as `value`: {step}"
+        );
+        assert!(
+            !step.contains("text:"),
+            "`text` is where browser_ui looks for the TARGET, not the expected text: {step}"
+        );
+    }
+
+
     ///
     /// The theme body promised "25 colors"; `ThemeTokens` (src/ui_infra.rs)
     /// carries 23 fields, and the body's own required-key list right below the
@@ -979,6 +1047,11 @@ mod tests {
                 "{}: keep the description to one sentence",
                 s.name
             );
+            assert!(
+                s.description.ends_with('.'),
+                "{}: the one sentence must end with a period",
+                s.name
+            );
         }
     }
 
@@ -1009,6 +1082,179 @@ mod tests {
                     || chunk.starts_with("POST")
                     || chunk.starts_with("GET"));
             assert!(any, "{} must cite at least one real tool or API call", s.name);
+        }
+    }
+
+    /// The built-in tool names a body may document. Mirrors the registry in
+    /// `plugins::mod`; `github_link` is registered there but absent from its
+    /// `BUILTIN_TOOL_NAMES` constant (reported cross-module), so it is listed
+    /// explicitly instead of derived from that constant.
+    const REAL_TOOL_NAMES: &[&str] = &[
+        "bash",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "grep_search",
+        "sys_info",
+        "web_search",
+        "web_fetch",
+        "browser_ui",
+        "invoke_subagent",
+        "swarm_board",
+        "create_artifact",
+        "manage_tools",
+        "undo_read",
+        "goal_control",
+        "create_skill",
+        "manage_automations",
+        "request_path_access",
+        "send_image",
+        "github_link",
+    ];
+
+    /// Every backticked `name{...}` example must name a tool that exists.
+    ///
+    /// A body that teaches `complete_job{...}` teaches a call the model cannot
+    /// make - the action lives under `swarm_board{action:"complete_job"}`.
+    #[test]
+    fn every_documented_tool_call_is_a_real_tool() {
+        for s in super::BUILTIN_SKILLS {
+            for chunk in s.content.split('`') {
+                let Some((head, _)) = chunk.split_once('{') else {
+                    continue;
+                };
+                let head = head.trim();
+                if head.is_empty()
+                    || !head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                assert!(
+                    REAL_TOOL_NAMES.contains(&head) || head.starts_with("mcp_"),
+                    "{} documents `{head}{{...}}`, but no tool is named {head:?}",
+                    s.name
+                );
+            }
+        }
+    }
+
+    /// Board actions are `swarm_board` actions, never tools of their own.
+    ///
+    /// `complete_job` reads like a tool name, and three bodies taught it bare;
+    /// a model following them calls a tool that does not exist.
+    #[test]
+    fn board_actions_are_not_written_as_bare_tools() {
+        for s in super::BUILTIN_SKILLS {
+            for action in [
+                "complete_job",
+                "create_job",
+                "create_specialist",
+                "assign_job",
+                "send_message",
+                "set_title",
+            ] {
+                assert!(
+                    !s.content.contains(&format!("`{action}`")),
+                    "{} documents `{action}` as a tool; write `swarm_board{{action:\"{action}\"}}`",
+                    s.name
+                );
+            }
+        }
+    }
+
+    /// A missing baseline is a CLI error (exit 1), not a "refused" verdict
+    /// (exit 2): `resolve_run_path` fails before `compare` ever runs.
+    #[test]
+    fn rsi_does_not_call_a_missing_baseline_a_refused_verdict() {
+        let rsi = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "rsi")
+            .expect("skill present");
+        let start = rsi
+            .content
+            .find("A \"refused\" comparison")
+            .expect("the refused case is documented");
+        let end = rsi.content[start..]
+            .find(')')
+            .map(|o| start + o)
+            .expect("the exit-code clause closes");
+        assert!(
+            !rsi.content[start..=end].contains("missing baseline"),
+            "a missing baseline resolves to an error, not a refused comparison: {}",
+            &rsi.content[start..=end]
+        );
+    }
+
+    /// `create_artifact` requires `title` AND `content`; an example missing one
+    /// is refused by the tool it is teaching.
+    #[test]
+    fn artifact_examples_pass_required_fields() {
+        for s in super::BUILTIN_SKILLS {
+            for chunk in s.content.split('`') {
+                if !chunk.starts_with("create_artifact{") {
+                    continue;
+                }
+                assert!(chunk.contains("title"), "{}: artifact example needs title: {chunk}", s.name);
+                assert!(chunk.contains("content"), "{}: artifact example needs content: {chunk}", s.name);
+            }
+        }
+    }
+
+    /// `browser_ui` requires `url` for every action except `close_session`.
+    #[test]
+    fn browser_ui_examples_carry_a_url() {
+        for s in super::BUILTIN_SKILLS {
+            for chunk in s.content.split('`') {
+                if chunk.starts_with("browser_ui{") {
+                    assert!(
+                        chunk.contains("url"),
+                        "{}: browser_ui example omits the required url: {chunk}",
+                        s.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// Tightening a trigger must not leave ordinary prose routing a specialist.
+    ///
+    /// `layout`, `render`, `page` and `responsive` were each claimed by
+    /// `browser-ui-audit` alone, so one ordinary word plus the corpus-uniqueness
+    /// bonus cleared the gate ("layout the quarterly report" injected a browser
+    /// skill). `template` did the same for `skill-authoring`.
+    #[test]
+    fn ordinary_prose_does_not_route_a_specialist() {
+        use crate::skill_router::{route_skills, RoutableSkill, RouterSettings};
+        let skills: Vec<RoutableSkill> = super::BUILTIN_SKILLS
+            .iter()
+            .map(RoutableSkill::from_builtin)
+            .collect();
+        let route = |msg: &str| -> Vec<String> {
+            route_skills(msg, &skills, RouterSettings::default())
+                .into_iter()
+                .map(|m| m.name)
+                .collect()
+        };
+        for (msg, wrong) in [
+            ("layout the quarterly report", "browser-ui-audit"),
+            ("render the invoice template to pdf", "browser-ui-audit"),
+            ("render the invoice template to pdf", "skill-authoring"),
+            ("page through the results", "browser-ui-audit"),
+            ("responsive to feedback", "browser-ui-audit"),
+        ] {
+            let routed = route(msg);
+            assert!(
+                !routed.iter().any(|n| n == wrong),
+                "'{msg}' must not route to {wrong}: {routed:?}"
+            );
+        }
+        // ...while the skill's real subject still routes it.
+        for msg in ["click the button", "the browser console shows an error on the page"] {
+            assert!(
+                route(msg).iter().any(|n| n == "browser-ui-audit"),
+                "'{msg}' must still reach browser-ui-audit"
+            );
         }
     }
 }
