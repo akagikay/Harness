@@ -237,7 +237,8 @@ pub fn cross_origin_state_change(req: &Request<Body>) -> Option<String> {
     // `Sec-Fetch-Site` is authoritative when present, but ONLY `same-origin` is
     // acceptable. `same-site` is NOT: for a localhost app, every other localhost
     // port is same-site (ports are not part of a site), so accepting `same-site`
-    // let a page on `http://127.0.0.1:9999` flip `POST /api/security/
+    // let a page on `http://127.0.0.1:9999` flip `POST /api/security/permissions`
+    // to `yolo`.
 
     if let Some(site) = headers
         .get("sec-fetch-site")
@@ -497,6 +498,13 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         // itself a privileged read.
         "/api/audit" => Some(ManageAccounts),
         "/api/onboarding" => Some(View),
+        // Completing the wizard writes the one-way server-owned flag. The
+        // deny-by-default fallback already says ManageSettings for a write;
+        // named here so a later fallback change cannot silently reopen it.
+        "/api/onboarding/complete" => Some(ManageSettings),
+        // The per-run and install-wide cost rollups are read-only observations
+        // of the agent, like `/api/metrics`.
+        "/api/cost" => Some(View),
         "/api/ui/tokens" => Some(View),
         "/api/server/info" => Some(View),
         "/api/server/runs" if read => Some(View),
@@ -553,6 +561,9 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/security/permissions" => Some(ManageSettings),
         "/api/security/update-pin" => Some(ManageSettings),
         "/api/security/token" => Some(ManageSettings),
+        // Toggling the uncontained shell is a settings-level act; the explicit
+        // arm is what keeps it so if the catch-all ever changes.
+        "/api/security/privileged-shell" => Some(ManageSettings),
         "/api/db/optimize" => Some(ManageSettings),
         "/api/update/check" => Some(ManageSettings),
         "/api/update/status" => Some(View),
@@ -590,6 +601,7 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
         "/api/artifacts" => Some(View),
         "/api/workspace/tree" => Some(View),
         "/api/workspace/file" => Some(View),
+        "/api/workspace/github-link" => Some(View),
         "/api/link/preview" => Some(View),
         "/api/filesystem/browse" => Some(View),
         "/api/filesystem/mkdir" => Some(ManageWorkspace),
@@ -655,12 +667,17 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     if path.starts_with("/api/permissions/") {
         return Some(DecidePermissions);
     }
+    // Reading an automation's logs is the same act as reading the global log
+    // list (named at `View` above), so the per-id read must not be stricter: a
+    // stricter route that the looser one shadows is false assurance, not a
+    // boundary. Mutating one automation stays operator-level.
     if path.starts_with("/api/automations/") {
-        return if read {
-            Some(ManageAutomations)
-        } else {
-            Some(ManageAutomations)
-        };
+        return Some(if read { View } else { ManageAutomations });
+    }
+    // The route is `/api/artifacts/*path`, so the exact arm above never sees a
+    // real request; this prefix is the one that decides.
+    if path.starts_with("/api/artifacts/") {
+        return Some(View);
     }
     if path.starts_with("/api/projects/") {
         return Some(ManageProjects);
@@ -1412,6 +1429,45 @@ mod capability_tests {
         assert!(!Principal::Anonymous.can(Capability::RunAgent));
         assert_eq!(Principal::Anonymous.label(), "anonymous");
         assert!(Principal::Anonymous.account_id().is_none());
+    }
+
+    /// The same log data must not be one capability through one URL and a
+    /// stricter one through another: a viewer could always read any
+    /// automation's logs through `/api/automation/logs?automation_id=`, so the
+    /// per-id route's operator gate was false assurance.
+    #[test]
+    fn automation_log_reads_share_one_capability() {
+        assert_eq!(get("/api/automation/logs"), Some(Capability::View));
+        assert_eq!(get("/api/automations/a1/logs"), Some(Capability::View));
+        // Everything that changes an automation stays operator-level.
+        assert_eq!(post("/api/automations/a1/run"), Some(Capability::ManageAutomations));
+        assert_eq!(post("/api/automations/a1/stop"), Some(Capability::ManageAutomations));
+        assert_eq!(
+            route_capability(&axum::http::Method::PATCH, "/api/automations/a1"),
+            Some(Capability::ManageAutomations)
+        );
+        assert_eq!(
+            route_capability(&axum::http::Method::DELETE, "/api/automations/a1"),
+            Some(Capability::ManageAutomations)
+        );
+    }
+
+    /// Routes that used to be decided only by the deny-by-default fallback are
+    /// now named, so a later fallback change cannot move them silently.
+    #[test]
+    fn every_mounted_route_names_a_capability() {
+        assert_eq!(get("/api/artifacts/shot.png"), Some(Capability::View));
+        assert_eq!(get("/api/workspace/github-link"), Some(Capability::View));
+        assert_eq!(get("/api/cost"), Some(Capability::View));
+        assert_eq!(get("/api/sessions/s1/cost"), Some(Capability::View));
+        assert_eq!(
+            post("/api/security/privileged-shell"),
+            Some(Capability::ManageSettings)
+        );
+        assert_eq!(
+            post("/api/onboarding/complete"),
+            Some(Capability::ManageSettings)
+        );
     }
 }
 

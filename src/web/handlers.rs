@@ -938,6 +938,29 @@ fn turn_account_id(
         .map(str::to_string)
 }
 
+/// Deliver a turn's terminal failure to the live stream and the stored history.
+///
+/// The turn's event channel is NOT a delivery path here: by the time a turn
+/// fails, its drain loop has already ended, so anything sent into that mpsc is
+/// never read. That is exactly what used to happen - the `Error` the UI needs to
+/// leave its optimistic running state was sent to the dead channel and dropped.
+/// This writes through the same session sink every other event uses, and flips
+/// the status LAST so the stream's terminal poll cannot close before the error
+/// has been broadcast.
+async fn finish_turn_failed(state: &AppState, session_id: &str, status: &str, message: String) {
+    state
+        .emit_session_event(
+            session_id,
+            HarnessEvent::Error {
+                message,
+                fatal: true,
+            },
+        )
+        .await;
+    state.update_session_status(session_id, status).await;
+    state.flush_session_record(session_id).await;
+}
+
 /// Spawn a unified background turn runner that executes `AgentLoopRunner::run_with_messages`,
 /// persists conversation messages, and auto-drains queued prompts sequentially.
 #[allow(clippy::too_many_arguments)]
@@ -1133,10 +1156,6 @@ pub fn spawn_session_turn(
             }).cloned();
 
             let (event_tx, mut event_rx) = mpsc::channel::<HarnessEvent>(100);
-            // Clones for the terminal-event paths: the originals move into the
-            // spawned task below, so the drain loop and the terminal `Error`
-            // emitters cannot own them.
-            let event_tx_terminal = event_tx.clone();
             // Snapshots of the conversation taken after every model round-trip.
             // They make a mid-turn failure (stream error, cancellation, panic)
             // survivable: the next turn keeps the tool calls and answers that
@@ -1443,14 +1462,7 @@ pub fn spawn_session_turn(
                         state
                             .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "failed")
                             .await;
-                        state.update_session_status(&session_id, "failed").await;
-                        state.flush_session_record(&session_id).await;
-                        let _ = event_tx_terminal
-                            .send(HarnessEvent::Error {
-                                message: run_err,
-                                fatal: true,
-                            })
-                            .await;
+                        finish_turn_failed(&state, &session_id, "failed", run_err).await;
                         // Auto-continue (opt-in): schedule the same resume the
                         // Continue button performs, after an exponential delay.
                         maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
@@ -1469,14 +1481,13 @@ pub fn spawn_session_turn(
                         state
                             .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "failed")
                             .await;
-                        state.update_session_status(&session_id, "panic").await;
-                        state.flush_session_record(&session_id).await;
-                        let _ = event_tx_terminal
-                            .send(HarnessEvent::Error {
-                                message: format!("Agent turn task failed: {join_err}"),
-                                fatal: true,
-                            })
-                            .await;
+                        finish_turn_failed(
+                            &state,
+                            &session_id,
+                            "panic",
+                            format!("Agent turn task failed: {join_err}"),
+                        )
+                        .await;
                         maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
                     } else {
                         state
@@ -1766,7 +1777,7 @@ pub async fn create_session(
     // Only open a turn when there is something to run: beginning one used to record
     // an empty `UserMessage` and consume a turn id even for "New Project Chat".
     let (_, prior_messages, steer_inbox) = if has_work {
-        state
+        match state
             .begin_turn_with_command_and_attachments(
                 &session_id,
                 &prompt,
@@ -1775,7 +1786,18 @@ pub async fn create_session(
                 slash_args.as_deref(),
             )
             .await
-            .expect("newly created session must exist")
+        {
+            Some(turn) => turn,
+            // The session was deleted by another request between its creation
+            // and the turn start. Answer like a deleted session instead of
+            // panicking the connection task.
+            None => {
+                return Err(json_api_error(
+                    StatusCode::CONFLICT,
+                    "The session was removed while starting its first turn.".to_string(),
+                ))
+            }
+        }
     } else {
         (0, Vec::new(), Arc::new(TokioMutex::new(VecDeque::new())))
     };
@@ -5635,9 +5657,13 @@ async fn fetch_models_for_provider(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        // Cap the body read and redact: upstream error bodies can embed keys/HTML.
-        let body = resp.text().await.unwrap_or_default();
-        let body = body.chars().take(2048).collect::<String>();
+        // Cap the body read and redact: upstream error bodies can embed keys/HTML
+        // - and can be arbitrarily large, so reading them whole (as `text()` did)
+        // is a memory hazard the cap below only appeared to close.
+        let body = crate::plugins::web_fetch::read_body_capped(resp, 2048)
+            .await
+            .map(|(b, _)| b)
+            .unwrap_or_default();
         // Map upstream auth failures to 502: returning the provider's 401 would be
         // indistinguishable from the harness's own auth failure, which made the UI
         // prompt for a harness token whenever a provider key was rejected.
@@ -6615,6 +6641,21 @@ pub async fn send_session_message(
             "Message content, attachments, or slash command cannot be empty".to_string(),)));
     }
 
+    // The same application cap `create_session` enforces. The transport limit is
+    // 32MB for attachments, so without this a multi-megabyte prompt was stored,
+    // sent to the model, and failed there as a raw context-length error - while
+    // staying in the DB forever.
+    let prompt_len = prompt.chars().count();
+    if prompt_len > MAX_TASK_CHARS {
+        return Err(ApiError::from((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Prompt is too large: {prompt_len} characters (limit {MAX_TASK_CHARS}). \
+                 Split it into smaller tasks or attach a file."
+            ),
+        )));
+    }
+
     let use_mock = payload.mock.unwrap_or(conf.mock_mode);
 
     // The `/goal` write happens BEFORE the gate, and only here.
@@ -7128,7 +7169,7 @@ pub struct CreateIdleConversationRequest {
 pub async fn create_idle_conversation(
     State(state): State<AppState>,
     Json(payload): Json<CreateIdleConversationRequest>,
-) -> Json<SessionSummary> {
+) -> Result<Json<SessionSummary>, ApiError> {
     // Unique per allocation: concurrent creators must not share a millisecond id.
     let session_id = crate::state::unique_session_id(&state).await;
     let title = payload
@@ -7191,8 +7232,15 @@ pub async fn create_idle_conversation(
     }
 
     let lock = state.sessions.read().await;
-    let s = lock.get(&session_id).expect("idle session created");
-    Json(SessionSummary {
+    // The session can be deleted by another request between the insert above
+    // and this read; that is a 409, not a panic that kills the connection.
+    let Some(s) = lock.get(&session_id) else {
+        return Err(ApiError::from((
+            StatusCode::CONFLICT,
+            "The conversation was removed while it was being created.".to_string(),
+        )));
+    };
+    Ok(Json(SessionSummary {
         id: s.id.clone(),
         project_id: s.project_id.clone(),
         created_at: s.created_at.clone(),
@@ -7206,7 +7254,7 @@ pub async fn create_idle_conversation(
         orchestrator_mode: s.orchestrator_mode,
         discord_webhook_url: redacted_webhook(&s.discord_webhook_url),
         knowledge_only: crate::config::is_knowledge_only_project(&s.project_id),
-    })
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -7880,7 +7928,15 @@ pub fn async_stream_unfold_run(
                     let json_data = serde_json::to_string(&evt).unwrap_or_default();
                     return Some((Ok(Event::default().data(json_data)), st));
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(missed))) => {
+                    // A slow subscriber is not a reason to lie. The broadcast
+                    // dropped `missed` events; silently continuing lost deltas
+                    // with no indicator on the client. Tell it, then keep
+                    // draining from the oldest event still retained.
+                    let json_data =
+                        serde_json::to_string(&lagged_run_stream_event(missed)).unwrap_or_default();
+                    return Some((Ok(Event::default().data(json_data)), st));
+                }
                 // No event within the poll window: keep waiting, UNLESS the run
                 // has already reached a terminal status. That second half is the
                 // normal path - a finished run keeps its handle (and therefore its
@@ -7915,6 +7971,23 @@ pub fn async_stream_unfold_run(
             }
         }
     })
+}
+
+/// What a lagged run-stream subscriber is sent instead of a silent gap.
+///
+/// The session stream answers `Lagged` with a synthetic `StreamResync`, but the
+/// client of THIS stream (`remote.rs`) only forwards names it can parse as a
+/// `HarnessEvent` - `StreamResync` is not one, so copying that shape here would
+/// fix the drop on paper and still leave the user uninformed. A `Warning` is a
+/// real `HarnessEvent` the UI renders, and the run's event history is replayed
+/// to a reconnecting client, so the message names that as the remedy.
+fn lagged_run_stream_event(missed: u64) -> HarnessEvent {
+    HarnessEvent::Warning {
+        message: format!(
+            "The run event stream fell behind and {missed} event(s) were dropped. \
+             Reconnect to this run's event stream to replay its history."
+        ),
+    }
 }
 
 /// The terminal payload of a remote run, if it has finished.
@@ -7972,6 +8045,14 @@ pub async fn steer_server_run(
         let h = runs
             .get(&run_id)
             .ok_or((StatusCode::NOT_FOUND, "Run not found".to_string()))?;
+        // A finished run has no reader left for its inbox, so answering
+        // "steered" would be a success that did nothing. Refuse instead.
+        if h.status != "running" {
+            return Err(ApiError::from((
+                StatusCode::CONFLICT,
+                format!("Run '{}' has already finished ({}).", run_id, h.status),
+            )));
+        }
         h.steer_inbox.clone()
     };
     inbox.lock().await.push_back(payload.content);
@@ -8253,7 +8334,12 @@ pub async fn browse_filesystem(
     let parent_path = std::path::Path::new(&current_path_str)
         .parent()
         .map(normalize_display_path)
-        .filter(|p| !p.is_empty() && p != &current_path_str);
+        .filter(|p| !p.is_empty() && p != &current_path_str)
+        // Only offer an "up" the caller may actually open. The parent of a
+        // granted root is outside the workspace, and clicking it answered 403
+        // after the picker had advertised it - the same "shows what it refuses"
+        // defect the favourites above were rewritten for.
+        .filter(|p| roots.iter().any(|r| std::path::Path::new(p).starts_with(r)));
 
     let mut entries = Vec::new();
     match tokio::fs::read_dir(&current_path_str).await {
@@ -10192,24 +10278,34 @@ pub async fn update_permissions(
         }
     };
 
+    // Every field is PARSED before any is applied. Applying as it went left a
+    // rejected request half-applied in memory: `{mode:"yolo", bash_policy:
+    // "bogus"}` answered 400 with the mode already widened, and the widened
+    // value was then persisted by whatever wrote the config next.
+    let parsed_mode = parse_mode(payload.mode.clone())?;
+    let parsed_bash = parse_policy(payload.bash_policy.clone())?;
+    let parsed_write = parse_policy(payload.file_write_policy.clone())?;
+    let parsed_read = parse_policy(payload.file_read_policy.clone())?;
+    let parsed_web = parse_policy(payload.web_policy.clone())?;
+
     // The mode and the four group policies, exactly as before the per-tool rules
     // were added: all of them are optional, and an absent one is left alone
     // rather than reset to its default.
     {
         let mut conf = state.config.write().await;
-        if let Some(mode) = parse_mode(payload.mode.clone())? {
+        if let Some(mode) = parsed_mode {
             conf.permissions.mode = mode;
         }
-        if let Some(policy) = parse_policy(payload.bash_policy.clone())? {
+        if let Some(policy) = parsed_bash {
             conf.permissions.bash_policy = policy;
         }
-        if let Some(policy) = parse_policy(payload.file_write_policy.clone())? {
+        if let Some(policy) = parsed_write {
             conf.permissions.file_write_policy = policy;
         }
-        if let Some(policy) = parse_policy(payload.file_read_policy.clone())? {
+        if let Some(policy) = parsed_read {
             conf.permissions.file_read_policy = policy;
         }
-        if let Some(policy) = parse_policy(payload.web_policy.clone())? {
+        if let Some(policy) = parsed_web {
             conf.permissions.web_policy = policy;
         }
     }
@@ -10226,7 +10322,10 @@ pub async fn update_permissions(
     // to edit the config by hand to undo it.
     let mut rules_applied: Vec<(String, String)> = Vec::new();
     if let Some(rules) = payload.tool_rules.take() {
-        let mut conf = state.config.write().await;
+        // Validate the whole patch first, for the same reason as the group
+        // policies above: one bad entry used to leave every entry before it
+        // applied (HashMap order, so which ones was arbitrary) with no persist.
+        let mut planned: Vec<(String, Option<PermissionLevel>)> = Vec::new();
         for (tool, raw_level) in rules {
             let tool = tool.trim().to_string();
             if tool.is_empty() {
@@ -10258,14 +10357,22 @@ pub async fn update_permissions(
                 || cleaned.eq_ignore_ascii_case("global")
                 || cleaned.eq_ignore_ascii_case("auto")
             {
-                conf.permissions.rules.remove(&tool);
-                rules_applied.push((tool, "mode".to_string()));
-            } else {
-                let Some(level) = parse_policy(Some(raw_level.clone()))? else {
-                    continue;
-                };
-                conf.permissions.rules.insert(tool.clone(), level);
-                rules_applied.push((tool, level.as_str().to_string()));
+                planned.push((tool, None));
+            } else if let Some(level) = parse_policy(Some(raw_level.clone()))? {
+                planned.push((tool, Some(level)));
+            }
+        }
+        let mut conf = state.config.write().await;
+        for (tool, level) in planned {
+            match level {
+                None => {
+                    conf.permissions.rules.remove(&tool);
+                    rules_applied.push((tool, "mode".to_string()));
+                }
+                Some(level) => {
+                    conf.permissions.rules.insert(tool.clone(), level);
+                    rules_applied.push((tool, level.as_str().to_string()));
+                }
             }
         }
         drop(conf);
@@ -10648,8 +10755,13 @@ pub async fn auth_owner(
     // letting it be redeemed from anywhere would leave the door open to anyone
     // who ever saw it on a screen. Telling a remote caller "not you, remote"
     // would turn this endpoint into an oracle for the peer rule.
+    //
+    // This refusal deliberately does NOT touch the throttle. A remote caller
+    // can never redeem a code, so counting their attempts buys no protection -
+    // and the throttle is global, so counting them would let an unauthenticated
+    // remote flood keep the LOCAL owner locked out of their own recovery door
+    // forever, one request inside each lockout window.
     if !request_is_loopback(peer) {
-        owner_throttle::record_failure(OWNER_THROTTLE_KEY);
         return Err(ApiError::from((StatusCode::UNAUTHORIZED, GENERIC.to_string())));
     }
 
@@ -11886,8 +11998,17 @@ pub async fn create_api_key(
             "A key must hold at least one capability.".to_string())));
     }
     let ttl = payload.expires_in_secs.filter(|s| *s > 0);
+    // A key belongs to an account; without one it could never authenticate
+    // (`find_account_by_api_key` joins the owner), so minting it would hand the
+    // caller a dead credential and store an orphan row. LocalTrusted on a
+    // no-account install reaches here with no account id.
+    let Some(owner_id) = principal.account_id() else {
+        return Err(ApiError::from((StatusCode::BAD_REQUEST,
+            "API keys belong to an account, and this install has none. Create an account first."
+                .to_string())));
+    };
     let (record, raw_key) = db
-        .create_api_key(principal.account_id().unwrap_or_default(), &name, &scopes, ttl)
+        .create_api_key(owner_id, &name, &scopes, ttl)
         .map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
     audit(&state, &principal.label(), "api_key_created", &record.name,
         &format!("scopes={}", scopes.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(",")));
@@ -12534,81 +12655,66 @@ fn slugify_automation_name(name: &str) -> String {
         .to_string()
 }
 
+/// Pick the id a save will use when the caller did not name one.
+///
+/// Readable (a slug of the name) AND unique: two automations whose names
+/// slugify the same ("Dup"/"DUP") used to share an id, so the second save
+/// silently replaced the first. The uniqueness pass used to live in a block
+/// that could never run - the slug was assigned before it - so this one
+/// function is the whole rule.
+fn unique_automation_id<'a>(name: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
+    let slug = slugify_automation_name(name);
+    let base = if slug.is_empty() {
+        format!("auto-{}", chrono::Utc::now().timestamp_millis())
+    } else {
+        format!("auto-{slug}")
+    };
+    let taken: std::collections::HashSet<&str> = existing.into_iter().collect();
+    if !taken.contains(base.as_str()) {
+        return base;
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base}-{n}");
+        if !taken.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", chrono::Utc::now().timestamp_millis())
+}
+
 pub async fn save_automation(
     State(state): State<AppState>,
     Json(mut automation): Json<crate::automation::Automation>,
 ) -> Result<Json<crate::automation::Automation>, (StatusCode, Json<serde_json::Value>)> {
     automation.name = automation.name.trim().to_string();
     automation.prompt = automation.prompt.trim().to_string();
-    if automation.id.trim().is_empty() {
-        automation.id = format!(
-            "auto-{}",
-            automation
-                .name
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_string()
-        );
-        if automation.id == "auto-" {
-            automation.id = format!("auto-{}", chrono::Utc::now().timestamp_millis());
-        }
-    }
-    if automation.id.trim().is_empty() {
-        // Derive a readable id from the name, then make it unique: two
-        // automations whose names slugify the same ("Dup"/"DUP") used to share
-        // an id and the second save silently replaced the first.
-        let slug = slugify_automation_name(&automation.name);
-        let base = if slug.is_empty() {
-            format!("auto-{}", chrono::Utc::now().timestamp_millis())
-        } else {
-            format!("auto-{slug}")
-        };
-        let taken = {
-            let conf = state.config.read().await;
-            conf.automations.iter().any(|a| a.id == base)
-        };
-        automation.id = if taken {
-            // Keep it readable AND unique.
-            let mut n = 2;
-            loop {
-                let candidate = format!("{base}-{n}");
-                let clash = {
-                    let conf = state.config.read().await;
-                    conf.automations.iter().any(|a| a.id == candidate)
-                };
-                if !clash {
-                    break candidate;
-                }
-                n += 1;
-                if n > 999 {
-                    break format!("{base}-{}", chrono::Utc::now().timestamp_millis());
-                }
-            }
-        } else {
-            base
-        };
-    }
     if automation.created_at.trim().is_empty() {
         automation.created_at = chrono::Local::now().to_rfc3339();
     }
+    let mut conf = state.config.write().await;
+    // The id is chosen under the SAME lock that stores it, so two concurrent
+    // saves of same-named automations cannot both pick `auto-dup`.
+    if automation.id.trim().is_empty() {
+        automation.id = unique_automation_id(
+            &automation.name,
+            conf.automations.iter().map(|a| a.id.as_str()),
+        );
+    }
+    // Validate before mutating: a rejected body must leave the stored list
+    // exactly as it was.
     crate::automation::validate(&automation)
         .map_err(|e| json_api_error(StatusCode::BAD_REQUEST, e))?;
 
-    {
-        let mut conf = state.config.write().await;
-        if let Some(existing) = conf.automations.iter_mut().find(|a| a.id == automation.id) {
-            let last_run = existing.last_run_at.clone();
-            let run_count = existing.run_count;
-            *existing = automation.clone();
-            existing.last_run_at = last_run;
-            existing.run_count = run_count;
-        } else {
-            conf.automations.push(automation.clone());
-        }
+    if let Some(existing) = conf.automations.iter_mut().find(|a| a.id == automation.id) {
+        let last_run = existing.last_run_at.clone();
+        let run_count = existing.run_count;
+        *existing = automation.clone();
+        existing.last_run_at = last_run;
+        existing.run_count = run_count;
+    } else {
+        conf.automations.push(automation.clone());
     }
+    drop(conf);
     state.bump_config_revision().await;
     state.persist_config().await;
     Ok(Json(automation))
@@ -12701,23 +12807,16 @@ pub async fn update_automation_handler(
                 format!("Automation '{id}' not found"),
             ));
         };
-        existing.apply_edit(&edit);
-        existing.clone()
-    };
-    crate::automation::validate(&updated)
-        .map_err(|e| json_api_error(StatusCode::BAD_REQUEST, e))?;
-
-    // Re-validate inside the lock: a concurrent writer may have changed the base.
-    {
-        let conf = state.config.read().await;
-        let stored = conf
-            .automations
-            .iter()
-            .find(|a| a.id == id)
-            .ok_or_else(|| json_api_error(StatusCode::NOT_FOUND, format!("Automation '{id}' not found")))?;
-        crate::automation::validate(stored)
+        // Apply to a COPY and validate it before storing: validating after the
+        // in-place edit left an invalid automation in memory on a 400 (the disk
+        // copy was fine, so the two disagreed until restart).
+        let mut candidate = existing.clone();
+        candidate.apply_edit(&edit);
+        crate::automation::validate(&candidate)
             .map_err(|e| json_api_error(StatusCode::BAD_REQUEST, e))?;
-    }
+        *existing = candidate.clone();
+        candidate
+    };
 
     state.reload_plugins().await;
     state.bump_config_revision().await;
@@ -12966,4 +13065,297 @@ pub async fn delete_path(
     result
         .map_err(|e| json_api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Delete failed: {e}")))?;
     Ok(Json(serde_json::json!({ "status": "deleted", "path": raw })))
+}
+
+#[cfg(test)]
+mod round_web_rescan_tests {
+    use super::*;
+
+    // ----- SSE lag: a dropped event must be reported, not swallowed -----
+
+    #[test]
+    fn a_lagged_run_stream_reports_the_gap_as_a_warning() {
+        match lagged_run_stream_event(7) {
+            HarnessEvent::Warning { message } => {
+                assert!(message.contains('7'), "the count must be named: {message}");
+                assert!(message.to_lowercase().contains("dropped"), "{message}");
+                assert!(
+                    message.to_lowercase().contains("reconnect"),
+                    "the client needs to be told the remedy: {message}"
+                );
+            }
+            other => panic!("the client renders Warning; got {other:?}"),
+        }
+    }
+
+    // ----- A failed turn's terminal Error must reach the live stream -----
+
+    #[tokio::test]
+    async fn a_failed_turn_delivers_its_error_to_the_stream_and_history() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let sid = "ses-terminal-error".to_string();
+        let (tx, _) = state
+            .create_session_with_options(
+                sid.clone(),
+                "terminal".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "running",
+            )
+            .await;
+        let mut rx = tx.subscribe();
+
+        finish_turn_failed(&state, &sid, "failed", "provider exploded".to_string()).await;
+
+        // The bug: the Error was sent into the turn's mpsc after its drain loop
+        // had ended, so no subscriber ever saw it. It must arrive on the same
+        // broadcast every other event uses.
+        match rx.recv().await.expect("the live stream must receive the terminal error") {
+            HarnessEvent::Error { message, fatal } => {
+                assert_eq!(message, "provider exploded");
+                assert!(fatal);
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        let lock = state.sessions.read().await;
+        let session = lock.get(&sid).expect("session");
+        assert_eq!(session.status, "failed");
+        assert!(
+            matches!(session.history.last(), Some(HarnessEvent::Error { .. })),
+            "the error must also be in the replay history"
+        );
+    }
+
+    // ----- Automation ids and edits -----
+
+    #[test]
+    fn duplicate_automation_names_get_distinct_ids() {
+        let first = unique_automation_id("Dup", std::iter::empty());
+        assert_eq!(first, "auto-dup");
+        let second = unique_automation_id("DUP", [first.as_str()].into_iter());
+        assert_eq!(second, "auto-dup-2", "the second save must not replace the first");
+        let third =
+            unique_automation_id("dup", [first.as_str(), second.as_str()].into_iter());
+        assert_eq!(third, "auto-dup-3");
+        // A name with nothing slug-able still gets a usable id.
+        assert!(unique_automation_id("***", std::iter::empty()).starts_with("auto-"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_automation_edit_leaves_the_stored_one_untouched() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        {
+            let mut conf = state.config.write().await;
+            conf.automations.push(crate::automation::Automation {
+                id: "bad".to_string(),
+                name: "Bad".to_string(),
+                prompt: "p".to_string(),
+                // Invalid, as a hand-edited or legacy config can be.
+                trigger: crate::automation::AutomationTrigger::Cron {
+                    expr: "* * *".to_string(),
+                },
+                ..Default::default()
+            });
+        }
+        let res = update_automation_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("bad".to_string()),
+            Json(serde_json::json!({ "name": "Renamed" })),
+        )
+        .await;
+        assert!(res.is_err(), "an edit that leaves the automation invalid must be refused");
+        let conf = state.config.read().await;
+        assert_eq!(
+            conf.automations[0].name, "Bad",
+            "a refused edit must not be half-applied to the in-memory config"
+        );
+    }
+
+    // ----- Permission policy: a rejected save must change nothing -----
+
+    #[tokio::test]
+    async fn a_rejected_permission_save_changes_nothing() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let (before_mode, before_bash) = {
+            let conf = state.config.read().await;
+            (conf.permissions.mode, conf.permissions.bash_policy)
+        };
+        let res = update_permissions(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(UpdatePermissionsRequest {
+                mode: Some("yolo".to_string()),
+                bash_policy: Some("not-a-level".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        match res {
+            Err(e) => assert_eq!(e.status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("an unknown policy must be refused"),
+        }
+        let conf = state.config.read().await;
+        assert_eq!(
+            conf.permissions.mode, before_mode,
+            "the mode was applied before the later field failed to parse"
+        );
+        assert_eq!(conf.permissions.bash_policy, before_bash);
+    }
+
+    // ----- Owner door: remote attempts must not burn the local throttle -----
+
+    #[tokio::test]
+    async fn a_remote_owner_attempt_cannot_lock_the_local_door() {
+        let db = crate::db::HarnessDb::open_in_memory().expect("in-memory db");
+        let mut state = AppState::new(crate::config::HarnessConfig::default());
+        state.db = Some(db);
+        owner_throttle::record_success(OWNER_THROTTLE_KEY);
+        let remote = Some(ConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 7], 5000))));
+        for _ in 0..(owner_throttle::MAX_FAILURES + 2) {
+            let res = auth_owner(
+                axum::extract::State(state.clone()),
+                remote.clone(),
+                Json(OwnerCodeRequest {
+                    code: "123456789012345678901234".to_string(),
+                }),
+            )
+            .await;
+            assert!(res.is_err(), "a remote caller can never redeem a code");
+        }
+        assert_eq!(
+            owner_throttle::check(OWNER_THROTTLE_KEY),
+            0,
+            "an unauthenticated remote caller must not be able to lock the owner out"
+        );
+    }
+
+    // ----- A steered finished run is a conflict, not a fake success -----
+
+    #[tokio::test]
+    async fn steering_a_finished_run_is_a_conflict() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let (tx, _) = broadcast::channel(8);
+        {
+            let mut runs = state.server_runs.write().await;
+            runs.insert(
+                "run-done".to_string(),
+                crate::state::ServerRunHandle {
+                    run_id: "run-done".to_string(),
+                    session_id: "s".to_string(),
+                    status: "completed".to_string(),
+                    cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                    steer_inbox: Arc::new(TokioMutex::new(VecDeque::new())),
+                    event_tx: tx,
+                    history: Vec::new(),
+                    history_bytes: 0,
+                    updated_messages: None,
+                    final_answer: None,
+                    error: None,
+                    finished_at: None,
+                },
+            );
+        }
+        let res = steer_server_run(
+            axum::extract::State(state),
+            axum::extract::Path("run-done".to_string()),
+            Json(SteerServerRunRequest {
+                content: "keep going".to_string(),
+            }),
+        )
+        .await;
+        match res {
+            Err(e) => assert_eq!(e.status, StatusCode::CONFLICT),
+            Ok(_) => panic!("steering a finished run must not answer success"),
+        }
+    }
+
+    // ----- The folder picker must not advertise an "up" it would refuse -----
+
+    #[tokio::test]
+    async fn the_folder_picker_does_not_offer_a_parent_outside_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("harness-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut cfg = crate::config::HarnessConfig::default();
+        cfg.sandbox_root = dir.clone();
+        let state = AppState::new(cfg);
+        let res = browse_filesystem(
+            axum::extract::State(state),
+            axum::extract::Query(BrowseQuery {
+                path: Some(dir.display().to_string()),
+                strict: Some(true),
+            }),
+        )
+        .await
+        .expect("the sandbox root is listable");
+        assert!(
+            res.0.parent_path.is_none(),
+            "the parent of the sandbox is outside the workspace and must not be offered: {:?}",
+            res.0.parent_path
+        );
+    }
+
+    // ----- The composer path enforces the same prompt cap as creation -----
+
+    #[tokio::test]
+    async fn the_composer_refuses_a_prompt_over_the_application_limit() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let sid = "ses-too-big".to_string();
+        state
+            .create_session_with_options(
+                sid.clone(),
+                "big".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let res = send_session_message(
+            axum::extract::State(state),
+            axum::extract::Path(sid),
+            axum::http::HeaderMap::new(),
+            None,
+            Json(SendMessageRequest {
+                content: "x".repeat(MAX_TASK_CHARS + 1),
+                attachments: Vec::new(),
+                mode: None,
+                mock: None,
+                slash_command: None,
+                slash_args: None,
+            }),
+        )
+        .await;
+        match res {
+            Err(e) => assert_eq!(e.status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("an oversized prompt must be refused before a turn starts"),
+        }
+    }
+
+    // ----- A key with no owner would be dead on arrival -----
+
+    #[tokio::test]
+    async fn an_accountless_caller_cannot_mint_an_orphan_key() {
+        let db = crate::db::HarnessDb::open_in_memory().expect("in-memory db");
+        let mut state = AppState::new(crate::config::HarnessConfig::default());
+        state.db = Some(db);
+        let res = create_api_key(
+            axum::extract::State(state),
+            axum::http::HeaderMap::new(),
+            Some(axum::Extension(crate::accounts::Principal::LocalTrusted)),
+            Json(CreateApiKeyRequest {
+                name: "orphan".to_string(),
+                capabilities: vec!["view".to_string()],
+                expires_in_secs: None,
+            }),
+        )
+        .await;
+        match res {
+            Err(e) => assert_eq!(e.status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("a key nobody owns can never authenticate and must be refused"),
+        }
+    }
 }
