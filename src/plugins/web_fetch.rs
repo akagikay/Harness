@@ -48,10 +48,17 @@ pub(crate) fn host_is_internal(host: &str) -> bool {
                     || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 0x40)
             }
             std::net::IpAddr::V6(v6) => {
+                // An IPv4-mapped address ([::ffff:127.0.0.1]) is that IPv4
+                // address to the OS, but the v6 predicates below say nothing
+                // about it (is_loopback() is false for a mapped loopback), so
+                // judge it as the v4 address it reaches.
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return host_is_internal(&v4.to_string());
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
-                    || (v6.segments()[0] == 0xfe80) // link-local
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
             }
         };
     }
@@ -407,6 +414,30 @@ mod harness_tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn ipv4_mapped_and_link_local_ipv6_addresses_are_internal() {
+        // The v6 predicates alone do not see these: a mapped loopback is not
+        // is_loopback(), and fe90:: is inside fe80::/10 but not == fe80.
+        for internal in [
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:10.0.0.5]/",
+            "http://[fe90::1]/",
+        ] {
+            let err = validate_fetch_url(internal)
+                .expect_err(&format!("'{}' must be refused as internal", internal));
+            assert!(
+                err.contains("Refusing to fetch"),
+                "'{}' must be refused as internal, got: {}",
+                internal,
+                err
+            );
+        }
+        // A mapped PUBLIC address is still public: the fix widens the checked
+        // range, not the refusal.
+        assert!(validate_fetch_url("http://[::ffff:93.184.216.34]/").is_ok());
     }
 
     #[test]

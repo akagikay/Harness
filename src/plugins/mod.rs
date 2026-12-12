@@ -49,6 +49,7 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "create_skill",
     "manage_automations",
     "request_path_access",
+    "github_link",
     "send_image",
 ];
 
@@ -740,6 +741,30 @@ impl ToolPlugin for ProbeTool {
     fn registry() -> PluginRegistry {
         let cfg = crate::config::HarnessConfig::default();
         PluginRegistry::new(&cfg)
+    }
+
+    /// Every tool the default registry registers must be a KNOWN builtin name.
+    ///
+    /// `is_builtin_tool_name` reads a static list and is what protects a builtin
+    /// from being overwritten or deleted as a custom tool, and what accepts a
+    /// permission rule for it. `github_link` was registered while missing from
+    /// that list, so a permission rule naming it was refused as "not a known
+    /// tool name". Deriving the check from the registry means a newly registered
+    /// tool cannot be forgotten again.
+    #[test]
+    fn every_registered_default_tool_is_a_known_builtin_name() {
+        for privileged in [false, true] {
+            let mut cfg = crate::config::HarnessConfig::default();
+            cfg.allow_privileged_shell = privileged;
+            let registry = PluginRegistry::new(&cfg);
+            for (name, _) in registry.list_tools() {
+                assert!(
+                    is_builtin_tool_name(&name),
+                    "tool '{}' is registered by default but is not in BUILTIN_TOOL_NAMES",
+                    name
+                );
+            }
+        }
     }
 
     #[test]

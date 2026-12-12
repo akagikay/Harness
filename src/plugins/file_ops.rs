@@ -323,6 +323,16 @@ impl ToolPlugin for ReadFilePlugin {
         if start >= total_lines {
             return Ok(format!("(Empty: start_line {} exceeds total file lines {})", start + 1, total_lines));
         }
+        // A reversed range is a model mistake, not a slice: `lines[start..end]`
+        // with end < start panics, and a panic in one tool call used to take the
+        // whole session down. Report it like the out-of-range case above.
+        if end < start {
+            return Ok(format!(
+                "(Empty: end_line {} is before start_line {})",
+                end_line.unwrap_or(total_lines),
+                start + 1
+            ));
+        }
 
         let mut output = String::with_capacity(content.len());
         for (idx, line) in lines[start..end].iter().enumerate() {
@@ -480,7 +490,8 @@ impl ToolPlugin for EditFilePlugin {
                 ToolFieldSpec::optional_string(
                     "target",
                     "The exact character sequence to replace (when not using `edits`).",
-                ),
+                )
+                .non_empty(),
                 ToolFieldSpec::optional_string(
                     "replacement",
                     "The text to replace target with (when not using `edits`).",
@@ -547,8 +558,13 @@ impl ToolPlugin for EditFilePlugin {
                 edit_pairs.push((t, r));
             }
         } else {
+            // An EMPTY target is not a no-op: str::matches("") counts every
+            // boundary and str::replace("") splices the replacement between
+            // every character, silently rewriting the whole file. The `edits`
+            // array already refuses an empty target; this path must agree.
             let target = args.get("target")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing required parameter 'target'".to_string())?;
             let replacement = args.get("replacement")
                 .and_then(|v| v.as_str())
@@ -958,6 +974,61 @@ mod harness_tests {
         // The sandbox root itself remains addressable (list_dir default).
         let root = resolve_sandboxed_path(&sandbox, ".").unwrap();
         assert_eq!(root, lexically_normalize(&sandbox));
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[tokio::test]
+    async fn read_file_reports_a_reversed_line_range_instead_of_panicking() {
+        let sandbox = unique_sandbox("readrange");
+        std::fs::write(sandbox.join("five.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let plugin = ReadFilePlugin;
+
+        // start_line past end_line used to reach `lines[start..end]` and panic.
+        let out = plugin
+            .execute(
+                serde_json::json!({ "path": "five.txt", "start_line": 4, "end_line": 2 }),
+                &sandbox,
+            )
+            .await
+            .expect("a reversed range must be reported, not abort the session");
+        assert!(out.contains("end_line"), "unexpected output: {out}");
+        assert!(out.contains("start_line"), "unexpected output: {out}");
+
+        // A normal range still reads, so the guard did not break slicing.
+        let out = plugin
+            .execute(
+                serde_json::json!({ "path": "five.txt", "start_line": 2, "end_line": 3 }),
+                &sandbox,
+            )
+            .await
+            .expect("a normal range still reads");
+        assert!(out.contains("2 | two"), "unexpected output: {out}");
+        assert!(out.contains("3 | three"), "unexpected output: {out}");
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[tokio::test]
+    async fn edit_file_refuses_an_empty_target() {
+        let sandbox = unique_sandbox("empty-target");
+        let file = sandbox.join("t.txt");
+        std::fs::write(&file, "abc").unwrap();
+
+        // An empty target is not a no-op: replace("") rewrites the whole file.
+        let err = EditFilePlugin
+            .execute(
+                serde_json::json!({ "path": "t.txt", "target": "", "replacement": "X" }),
+                &sandbox,
+            )
+            .await
+            .expect_err("an empty target must be refused");
+        assert!(err.contains("target"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "abc",
+            "the file must be untouched by the refused edit"
+        );
 
         let _ = std::fs::remove_dir_all(&sandbox);
     }

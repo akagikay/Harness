@@ -508,10 +508,16 @@ impl ToolPlugin for ManageAutomationsPlugin {
                     let Some(existing) = conf.automations.iter_mut().find(|a| a.id == id) else {
                         return Err(format!("Automation '{id}' not found."));
                     };
-                    existing.apply_edit(&edit);
-                    existing.clone()
+                    // Validate the EDITED copy before installing it. Applying
+                    // first and validating after left a refused edit live in
+                    // memory (only the persisted file stayed consistent), so
+                    // the next persist would have written the invalid state.
+                    let mut candidate = existing.clone();
+                    candidate.apply_edit(&edit);
+                    crate::automation::validate(&candidate)?;
+                    *existing = candidate.clone();
+                    candidate
                 };
-                crate::automation::validate(&updated)?;
                 state.bump_config_revision().await;
                 state.persist_config().await;
                 Ok(json!({
@@ -646,5 +652,72 @@ mod tests {
     #[test]
     fn slugify_names() {
         assert_eq!(slugify("GitHub Repo Watcher"), "github-repo-watcher");
+    }
+
+    /// A refused edit must not be left applied in memory.
+    ///
+    /// `update` used to `apply_edit` on the live entry and validate the result
+    /// afterwards: when validation failed the tool returned an error, but the
+    /// in-memory automation had already changed (only the persisted file still
+    /// held the old state), so the next persist would have written it out.
+    #[tokio::test]
+    async fn a_refused_edit_does_not_mutate_the_live_config() {
+        let state = crate::state::AppState::new(crate::config::HarnessConfig::default());
+        // Invalid as it stands (empty name), so an otherwise valid edit cannot
+        // make validate() succeed.
+        state
+            .config
+            .write()
+            .await
+            .automations
+            .push(crate::automation::Automation {
+                id: "bad".to_string(),
+                name: String::new(),
+                prompt: "do the thing".to_string(),
+                ..Default::default()
+            });
+
+        let ctx = SessionToolContext {
+            session_id: "ses-test".into(),
+            agent_id: "harness".into(),
+            parent_id: None,
+            depth: 0,
+            max_depth: 1,
+            state: Some(state.clone()),
+            swarm: None,
+            event_tx: None,
+            config: crate::config::HarnessConfig::default(),
+            registry: crate::plugins::PluginRegistry::new(&crate::config::HarnessConfig::default()),
+            sandbox_roots: Vec::new(),
+            model: std::sync::Arc::new(crate::models::mock_client::MockClient),
+            cancel_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            pending_context_evictions: None,
+        };
+
+        let err = ManageAutomationsPlugin
+            .execute_with_context(
+                json!({
+                    "action": "update",
+                    "id": "bad",
+                    "script": { "command": "echo from-the-refused-edit" }
+                }),
+                Path::new("."),
+                Some(&ctx),
+            )
+            .await
+            .expect_err("an automation with an empty name must not validate");
+        assert!(err.contains("name"), "unexpected error: {err}");
+
+        let conf = state.config.read().await;
+        let saved = conf
+            .automations
+            .iter()
+            .find(|a| a.id == "bad")
+            .expect("the automation still exists");
+        assert!(
+            saved.script.is_none(),
+            "the refused edit was left applied in memory: {:?}",
+            saved.script
+        );
     }
 }

@@ -40,16 +40,15 @@ const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_PARKED_SESSIONS: usize = 4;
 
 /// Hidden harness-internal directories that must never be exposed by the
-/// ephemeral workspace server, plus any path whose first segment starts with a
-/// leading dot (dotfile/dot-directory such as `.git`, `.harness`,
-/// `.harness_artifacts`).
+/// ephemeral workspace server: any path with a leading-dot component
+/// (dotfile/dot-directory such as `.git`, `.harness`, `.harness_artifacts`).
+///
+/// EVERY component is checked, not only the first: the server is scoped to the
+/// whole workspace, so `vendor/repo/.git/config` or `dist/.env` is as internal
+/// as one at the root - a first-segment-only check served both.
 fn is_hidden_harness_path(rel: &Path) -> bool {
-    let Some(first) = rel.components().next() else {
-        return false;
-    };
-    let first = first.as_os_str().to_string_lossy();
-    let lower = first.to_ascii_lowercase();
-    lower.starts_with(".harness") || first.starts_with('.')
+    rel.components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
 }
 
 /// True when appending a WebSocket payload of `next` bytes to a reassembly
@@ -2042,6 +2041,14 @@ impl<T> SessionRegistry<T> {
         }
     }
 
+    /// Releases a checked-out id after a call that FAILED between `take` and
+    /// `put`. Without this the id stayed in `busy` forever: the browser was
+    /// closed, but every later call under that session_id was refused with
+    /// "already in use by another call".
+    fn release(&mut self, id: &str) {
+        self.busy.remove(id);
+    }
+
     fn drain_retired(&mut self) -> Vec<Parked<T>> {
         std::mem::take(&mut self.retired)
     }
@@ -2110,6 +2117,19 @@ fn settle_session<T>(
             .push(Parked::new(item, now, sandbox_root.to_path_buf()));
     }
     registry.drain_retired()
+}
+
+/// What a parked session records as "where it is": the URL the PAGE actually
+/// reported, not the one the call asked for. A workflow step can click a link
+/// while the call's own URL stays the same, so recording the requested URL made
+/// the next call skip navigation and act on the wrong page.
+fn parked_last_url(summary: &Value, fallback: &str) -> String {
+    summary
+        .get("final_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Closes everything the registry retired (expired, evicted, or foreign-root).
@@ -2298,9 +2318,18 @@ async fn execute_browser_action(
             target.url_on(port)
         }
         None => {
-            let (resolved, server) = resolve_target_url(url, sandbox).await?;
-            fresh_server = server;
-            resolved
+            if parking {
+                // Already validated before the session was checked out: a
+                // remote URL passes through unchanged, and a local one would
+                // have produced Some(workspace_target). Resolving again here
+                // could only re-read the filesystem - and the `?` on that
+                // second read leaked the checked-out session as "busy" forever.
+                url.to_string()
+            } else {
+                let (resolved, server) = resolve_target_url(url, sandbox).await?;
+                fresh_server = server;
+                resolved
+            }
         }
     };
 
@@ -2368,7 +2397,7 @@ async fn execute_browser_action(
                     let entry = ParkedBrowser {
                         browser,
                         workspace_server: parked_server.take().or_else(|| fresh_server.take()),
-                        last_url: effective_url.clone(),
+                        last_url: parked_last_url(&summary_json, &effective_url),
                     };
                     let retired = {
                         let mut registry = lock_parked_registry();
@@ -2398,6 +2427,16 @@ async fn execute_browser_action(
         Err(cdp_err) => {
             if let Some(browser) = session_slot.take() {
                 browser.close().await;
+            }
+            // The call may have checked a parked session out before failing;
+            // release it so the id is usable again, and close anything retired.
+            if let Some(id) = session_id.as_deref() {
+                let retired = {
+                    let mut registry = lock_parked_registry();
+                    registry.release(id);
+                    registry.drain_retired()
+                };
+                close_retired(retired).await;
             }
             if cdp_err.contains("timed out after") || parking {
                 return Err(cdp_err);
@@ -6045,8 +6084,9 @@ async fn execute_no_browser_fallback(
         .map_err(|e| format!("No browser installed and HTTP fallback failed for '{}': {}", url, e))?;
 
     let final_url = res.url().to_string();
-    let html = res
-        .text()
+    // Same 8 MB cap as every other response reader here: a hostile or runaway
+    // page must not buffer unbounded just because no browser was installed.
+    let (html, _truncated) = read_body_bounded(res, MAX_HTTP_BODY_BYTES)
         .await
         .map_err(|e| format!("Failed reading HTTP body from '{}': {}", url, e))?;
 
@@ -7019,6 +7059,12 @@ mod tests {
             ".git/config",
             ".gitignore",
             ".env",
+            // Nested dot-paths are harness-internal state too: the server is
+            // scoped to the whole workspace, and these used to be served
+            // because only the FIRST segment was inspected.
+            "vendor/repo/.git/config",
+            "dist/.env",
+            "sub/.harness/settings.json",
         ] {
             let rel = Path::new(denied);
             assert!(
@@ -7078,6 +7124,20 @@ mod tests {
                 tokio::fs::write(sandbox.join(".harness_artifacts").join("out.txt"), b"x")
                     .await
                     .unwrap();
+                // Nested dot-paths, which a first-segment-only guard served.
+                tokio::fs::create_dir_all(sandbox.join("vendor").join("repo").join(".git"))
+                    .await
+                    .unwrap();
+                tokio::fs::write(
+                    sandbox.join("vendor").join("repo").join(".git").join("config"),
+                    b"[remote]\n\ttoken = secret\n",
+                )
+                .await
+                .unwrap();
+                tokio::fs::create_dir_all(sandbox.join("dist")).await.unwrap();
+                tokio::fs::write(sandbox.join("dist").join(".env"), b"API_KEY=secret")
+                    .await
+                    .unwrap();
 
                 let (_, server_opt) = resolve_target_url("index.html", &sandbox).await.unwrap();
                 let server = server_opt.expect("server");
@@ -7094,6 +7154,8 @@ mod tests {
                     "/.harness/tools/t.json",
                     "/.harness_artifacts/out.txt",
                     "/.harness/tools/t.json?x=1",
+                    "/vendor/repo/.git/config",
+                    "/dist/.env",
                 ] {
                     let resp = client.get(format!("{}{}", base, rel)).send().await.unwrap();
                     assert_eq!(resp.status(), 403, "GET {} must be 403 Forbidden", rel);
@@ -7435,6 +7497,51 @@ mod tests {
         let retired = registry.drain_retired();
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].item, 0);
+    }
+
+    /// A call that fails after checking a session out must release it: the
+    /// browser is closed, but the id must not stay "busy" forever.
+    #[test]
+    fn a_failed_call_releases_the_session_it_checked_out() {
+        let mut registry: SessionRegistry<u32> = SessionRegistry::new();
+        let root = session_workspace();
+        let now = Instant::now();
+        registry.put("id".into(), Parked::new(7, now, root.clone()), now);
+
+        assert!(registry.take("id", &root, now).is_some());
+        assert!(registry.is_busy("id"), "a checked-out session is busy");
+
+        registry.release("id");
+        assert!(
+            !registry.is_busy("id"),
+            "a failed call must not leave its session id busy forever"
+        );
+
+        // The next call can park and take the id again.
+        registry.put("id".into(), Parked::new(8, now, root.clone()), now);
+        let again = registry
+            .take("id", &root, now)
+            .expect("the id is usable again");
+        assert_eq!(again.item, 8);
+    }
+
+    /// A parked session must remember where the page ACTUALLY is: a step that
+    /// clicks a link moves it, and a stale record makes the next call skip
+    /// navigation and drive the wrong page.
+    #[test]
+    fn a_parked_session_records_where_the_page_actually_is() {
+        let after_click = json!({ "final_url": "http://127.0.0.1:9/after-click.html" });
+        assert_eq!(
+            parked_last_url(&after_click, "http://127.0.0.1:9/index.html"),
+            "http://127.0.0.1:9/after-click.html"
+        );
+        // A summary without a URL falls back to what the call targeted.
+        assert_eq!(parked_last_url(&json!({}), "fallback"), "fallback");
+        assert_eq!(
+            parked_last_url(&json!({ "final_url": "" }), "fallback"),
+            "fallback",
+            "an empty URL is no better than a missing one"
+        );
     }
 
     /// Without session_id nothing is parked: the call launches, runs and closes
