@@ -8,6 +8,10 @@ use crate::engine::events::HarnessEvent;
 
 pub const MAX_BOARD_MESSAGES: usize = 200;
 pub const MAX_ARTIFACTS: usize = 200;
+/// How many finished subagent records one board keeps after their live
+/// handles are retired. The board messages they posted are the durable
+/// history; this is only the bounded record behind the wait report.
+pub const MAX_FINISHED_SUBAGENTS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmMessage {
@@ -123,11 +127,24 @@ impl ArtifactRecord {
 struct SwarmBoardInner {
     messages: RwLock<VecDeque<SwarmMessage>>,
     next_seq: AtomicUsize,
+    /// Highest seq that has actually been pushed to `messages`. `next_seq`
+    /// runs ahead of it by design (a seq is taken before the push), and a
+    /// reader that captured the assigned-but-unpushed seq as its `since`
+    /// cursor would skip that message forever, because every reader uses a
+    /// strict `>`.
+    pushed_seq: AtomicUsize,
     state_seq: AtomicUsize,
+    /// Terminal subagent transitions seen by this board, monotonic. Finished
+    /// handles are retired from the live map, so counting terminal handles
+    /// would forget a worker the moment it finished; this counter never goes
+    /// backwards.
+    finished_total: AtomicUsize,
     title: RwLock<String>,
     msg_tx: broadcast::Sender<SwarmMessage>,
     notify: Notify,
     subagents: RwLock<HashMap<String, SubagentHandle>>,
+    /// Bounded record of retired (finished) subagents, oldest first.
+    finished_subagents: RwLock<VecDeque<SubagentInfo>>,
     artifacts: RwLock<Vec<ArtifactRecord>>,
     jobs: RwLock<Vec<JobTag>>,
     specialists: RwLock<Vec<SpecialistTag>>,
@@ -163,6 +180,12 @@ fn normalize_opt_tag(tag: Option<String>) -> Option<String> {
     tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A subagent is "active" while its run is live (the same two states
+/// `active_subagent_count` counts).
+fn is_active_status(status: &str) -> bool {
+    matches!(status, "running" | "waiting")
+}
+
 fn normalize_job_status(status: &str) -> Option<&'static str> {
     match status.trim().to_ascii_lowercase().as_str() {
         "open" | "todo" | "pending" => Some("open"),
@@ -179,11 +202,14 @@ impl SwarmBoard {
             inner: Arc::new(SwarmBoardInner {
                 messages: RwLock::new(VecDeque::with_capacity(32)),
                 next_seq: AtomicUsize::new(1),
+                pushed_seq: AtomicUsize::new(0),
                 state_seq: AtomicUsize::new(0),
+                finished_total: AtomicUsize::new(0),
                 title: RwLock::new(String::new()),
                 msg_tx,
                 notify: Notify::new(),
                 subagents: RwLock::new(HashMap::new()),
+                finished_subagents: RwLock::new(VecDeque::new()),
                 artifacts: RwLock::new(Vec::new()),
                 jobs: RwLock::new(Vec::new()),
                 specialists: RwLock::new(Vec::new()),
@@ -215,9 +241,15 @@ impl SwarmBoard {
         lock.clone()
     }
 
-    /// Return the latest assigned message sequence number (`0` if empty).
+    /// Return the latest message sequence number that is actually readable on
+    /// the board (`0` if empty).
+    ///
+    /// This is the watermark of PUSHED messages, not of assigned seqs: a seq is
+    /// taken before the message is pushed, so `next_seq - 1` could name a
+    /// message a reader cannot see yet - and with the strict `>` every reader
+    /// uses, a cursor captured there would skip that message permanently.
     pub fn latest_seq(&self) -> usize {
-        self.inner.next_seq.load(Ordering::SeqCst).saturating_sub(1)
+        self.inner.pushed_seq.load(Ordering::SeqCst)
     }
 
     /// Post a message to the board, capping retained history at `MAX_BOARD_MESSAGES`.
@@ -258,6 +290,9 @@ impl SwarmBoard {
             }
             lock.push_back(msg.clone());
         }
+        // Only now is the seq readable: `latest_seq` is a cursor source, so it
+        // must never move before the message it names is on the board.
+        self.inner.pushed_seq.fetch_max(msg.seq, Ordering::SeqCst);
 
         {
             let mut subs = self.inner.subagents.write().await;
@@ -393,12 +428,7 @@ impl SwarmBoard {
         cancel: &Notify,
     ) -> Option<(Vec<SwarmMessage>, usize, bool)> {
         let mut rx = self.subscribe();
-        let initial_terminal = {
-            let lock = self.inner.subagents.read().await;
-            lock.values()
-                .filter(|h| !matches!(h.info.status.as_str(), "running" | "waiting"))
-                .count()
-        };
+        let initial_terminal = self.inner.finished_total.load(Ordering::SeqCst);
 
         let existing = self.read_messages(since).await;
         let has_hit = if mentions_only {
@@ -417,13 +447,13 @@ impl SwarmBoard {
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
+            // Register BEFORE checking the count. `notify_waiters` wakes only
+            // waiters that are already registered, so a worker finishing
+            // between the check and the select would otherwise be lost and
+            // cost a full timeout slice.
+            notified.as_mut().enable();
 
-            let current_terminal = {
-                let lock = self.inner.subagents.read().await;
-                lock.values()
-                    .filter(|h| !matches!(h.info.status.as_str(), "running" | "waiting"))
-                    .count()
-            };
+            let current_terminal = self.inner.finished_total.load(Ordering::SeqCst);
             if !mentions_only && current_terminal > initial_terminal {
                 let msgs = self.read_messages(since).await;
                 let active = self.active_subagent_count().await;
@@ -476,12 +506,7 @@ impl SwarmBoard {
                     } else {
                         !msgs.is_empty()
                     };
-                    let now_terminal = {
-                        let lock = self.inner.subagents.read().await;
-                        lock.values()
-                            .filter(|h| !matches!(h.info.status.as_str(), "running" | "waiting"))
-                            .count()
-                    };
+                    let now_terminal = self.inner.finished_total.load(Ordering::SeqCst);
                     if has_msgs || (!mentions_only && now_terminal > initial_terminal) {
                         let active = self.active_subagent_count().await;
                         return Some((msgs, active, false));
@@ -512,6 +537,10 @@ impl SwarmBoard {
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
+            // Same ordering as `wait_for_activity_or_cancel`: register first,
+            // then read the state, or the finishing worker's wake is lost and
+            // the wait sleeps out its whole timeout.
+            notified.as_mut().enable();
 
             let active = self.active_subagent_count().await;
             if active == 0 {
@@ -826,10 +855,14 @@ impl SwarmBoard {
     ) -> bool {
         let mut lock = self.inner.subagents.write().await;
         if let Some(handle) = lock.get_mut(id) {
+            let was_active = is_active_status(&handle.info.status);
             handle.info.status = status.to_string();
             handle.info.updated_at = chrono::Local::now().to_rfc3339();
             if let Some(s) = summary {
                 handle.info.summary = s;
+            }
+            if was_active && !is_active_status(status) {
+                self.inner.finished_total.fetch_add(1, Ordering::SeqCst);
             }
             drop(lock);
             self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
@@ -854,14 +887,46 @@ impl SwarmBoard {
         list
     }
 
+    /// The bounded record of finished subagents, oldest first.
+    pub async fn list_finished_subagents(&self) -> Vec<SubagentInfo> {
+        let lock = self.inner.finished_subagents.read().await;
+        lock.iter().cloned().collect()
+    }
+
+    /// Move a finished subagent out of the live registry.
+    ///
+    /// The live map is what `active_subagent_count`, the swarm guard and the
+    /// waits read: a completed worker left there forever inflates the guard's
+    /// "finished" count with every worker of the session and keeps its strings
+    /// alive. The record is kept (bounded at [`MAX_FINISHED_SUBAGENTS`]) for
+    /// the wait report, and the messages the worker posted stay on the board as
+    /// the durable history. Returns the archived record, or `None` for an
+    /// unknown id or one that is still active.
+    pub async fn retire_subagent(&self, id: &str) -> Option<SubagentInfo> {
+        let info = {
+            let mut lock = self.inner.subagents.write().await;
+            match lock.get(id).map(|h| is_active_status(&h.info.status)) {
+                Some(false) => lock.remove(id).map(|h| h.info),
+                _ => None,
+            }
+        }?;
+        let mut record = self.inner.finished_subagents.write().await;
+        if record.len() >= MAX_FINISHED_SUBAGENTS {
+            record.pop_front();
+        }
+        record.push_back(info.clone());
+        Some(info)
+    }
+
     /// Signal cancellation for a single subagent and mark active ones as `"stopped"`.
     pub async fn cancel_subagent(&self, id: &str) -> bool {
         let mut lock = self.inner.subagents.write().await;
         if let Some(handle) = lock.get_mut(id) {
             handle.cancel_notify.notify_one();
-            if matches!(handle.info.status.as_str(), "running" | "waiting") {
+            if is_active_status(&handle.info.status) {
                 handle.info.status = "stopped".to_string();
                 handle.info.updated_at = chrono::Local::now().to_rfc3339();
+                self.inner.finished_total.fetch_add(1, Ordering::SeqCst);
             }
             drop(lock);
             self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
@@ -878,9 +943,10 @@ impl SwarmBoard {
         let now = chrono::Local::now().to_rfc3339();
         for handle in lock.values_mut() {
             handle.cancel_notify.notify_one();
-            if matches!(handle.info.status.as_str(), "running" | "waiting") {
+            if is_active_status(&handle.info.status) {
                 handle.info.status = "stopped".to_string();
                 handle.info.updated_at = now.clone();
+                self.inner.finished_total.fetch_add(1, Ordering::SeqCst);
             }
         }
         drop(lock);
@@ -892,7 +958,7 @@ impl SwarmBoard {
     pub async fn active_subagent_count(&self) -> usize {
         let lock = self.inner.subagents.read().await;
         lock.values()
-            .filter(|h| matches!(h.info.status.as_str(), "running" | "waiting"))
+            .filter(|h| is_active_status(&h.info.status))
             .count()
     }
 
@@ -1097,5 +1163,102 @@ mod tests {
                 .is_ok(),
             "wait_for_activity_or_cancel swallowed the Stop"
         );
+    }
+
+    /// `latest_seq` feeds `since` cursors, and every reader uses a strict `>`.
+    /// It must therefore only ever name a message that is already readable: the
+    /// seq is assigned before the push, so reading `next_seq - 1` could hand
+    /// out a cursor that skips the in-flight message forever.
+    #[tokio::test]
+    async fn latest_seq_never_names_a_message_that_is_not_pushed_yet() {
+        let board = SwarmBoard::new();
+        assert_eq!(board.latest_seq(), 0);
+
+        // The window inside post_message_with_tags: seq taken, push not done.
+        let assigned = board.inner.next_seq.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            board.latest_seq(),
+            0,
+            "seq {assigned} is assigned but not readable"
+        );
+
+        let posted = board.post_message("a", None, "hello").await;
+        assert_eq!(posted.seq, assigned + 1);
+        assert_eq!(board.latest_seq(), posted.seq);
+
+        // Clearing the retained history must not rewind the cursor.
+        board.clear_messages().await;
+        assert_eq!(board.latest_seq(), posted.seq);
+    }
+
+    /// Finished workers leave the live map (so the guard's "finished" count is
+    /// not every worker of the session) but their record is kept, bounded.
+    #[tokio::test]
+    async fn finished_subagents_leave_the_live_map_and_keep_a_bounded_record() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_live", "worker", "still going", None)
+            .await;
+        board
+            .register_subagent("sub_done", "worker", "done", None)
+            .await;
+        board
+            .update_subagent_status("sub_done", "completed", Some("ok".into()))
+            .await;
+
+        assert!(
+            board.retire_subagent("sub_live").await.is_none(),
+            "an active worker is never retired"
+        );
+        assert!(board.get_subagent("sub_live").await.is_some());
+
+        let retired = board
+            .retire_subagent("sub_done")
+            .await
+            .expect("a finished worker retires");
+        assert_eq!(retired.status, "completed");
+        assert_eq!(retired.summary, "ok");
+        assert!(board.get_subagent("sub_done").await.is_none());
+        assert_eq!(board.active_subagent_count().await, 1);
+        assert_eq!(board.list_finished_subagents().await.len(), 1);
+
+        for i in 0..(MAX_FINISHED_SUBAGENTS + 5) {
+            let id = format!("sub_x_{i}");
+            board.register_subagent(id.as_str(), "worker", "t", None).await;
+            board.update_subagent_status(&id, "completed", None).await;
+            board
+                .retire_subagent(&id)
+                .await
+                .expect("terminal handles retire");
+        }
+        let record = board.list_finished_subagents().await;
+        assert_eq!(record.len(), MAX_FINISHED_SUBAGENTS);
+        assert_eq!(
+            record.last().unwrap().id,
+            format!("sub_x_{}", MAX_FINISHED_SUBAGENTS + 4),
+            "the oldest records are dropped first"
+        );
+    }
+
+    /// The terminal counter is what the waits compare, and it must survive the
+    /// retirement of the handle it counted.
+    #[tokio::test]
+    async fn a_terminal_transition_stays_counted_after_the_handle_is_retired() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_1", "worker", "t", None).await;
+        assert_eq!(board.inner.finished_total.load(Ordering::SeqCst), 0);
+
+        board.update_subagent_status("sub_1", "completed", None).await;
+        board.retire_subagent("sub_1").await;
+        assert_eq!(board.inner.finished_total.load(Ordering::SeqCst), 1);
+
+        // A later cancel of a finished handle changes nothing, so a wait that
+        // compares counts cannot see a phantom second finish.
+        board.register_subagent("sub_2", "worker", "t", None).await;
+        board.update_subagent_status("sub_2", "failed", None).await;
+        board.cancel_subagent("sub_2").await;
+        assert_eq!(board.inner.finished_total.load(Ordering::SeqCst), 2);
+        board.retire_subagent("sub_2").await;
+        assert_eq!(board.inner.finished_total.load(Ordering::SeqCst), 2);
     }
 }

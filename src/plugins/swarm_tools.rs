@@ -479,6 +479,41 @@ async fn register_and_announce_subagent(
     cancel
 }
 
+/// Build the runner for one locally executed subagent.
+///
+/// `with_subagent` sets the child's depth but leaves `max_depth` at the struct
+/// default (2). A session whose ceiling was configured differently would have
+/// its children check a different limit than the one that admitted them, so
+/// the child is handed the PARENT's value explicitly.
+fn build_local_child_runner(
+    ctx: &SessionToolContext,
+    subagent_id: &str,
+    spec: &SubagentSpec,
+    child_config: crate::config::HarnessConfig,
+    sandbox: PathBuf,
+    child_model: Arc<dyn ModelAdapter>,
+    child_cancel: Arc<Notify>,
+) -> AgentLoopRunner {
+    let mut runner = AgentLoopRunner::new(
+        ctx.session_id.clone(),
+        spec.prompt.clone(),
+        child_config,
+        ctx.registry.clone(),
+        child_model,
+        ctx.state.clone(),
+    )
+    .with_sandbox(sandbox)
+    .with_cancel_notify(child_cancel)
+    .with_subagent(
+        subagent_id.to_string(),
+        spec.role.clone(),
+        Some(ctx.agent_id.clone()),
+        ctx.depth + 1,
+    );
+    runner.max_depth = ctx.max_depth;
+    runner
+}
+
 async fn run_subagent_task(
     ctx: SessionToolContext,
     sandbox: PathBuf,
@@ -599,21 +634,14 @@ async fn run_subagent_task(
             Arc::new(OpenAiClient::new(child_config.clone()))
         };
 
-        let runner = AgentLoopRunner::new(
-            ctx.session_id.clone(),
-            spec.prompt.clone(),
+        let runner = build_local_child_runner(
+            &ctx,
+            &subagent_id,
+            &spec,
             child_config,
-            ctx.registry.clone(),
+            sandbox,
             child_model,
-            ctx.state.clone(),
-        )
-        .with_sandbox(sandbox)
-        .with_cancel_notify(child_cancel)
-        .with_subagent(
-            subagent_id.clone(),
-            spec.role.clone(),
-            Some(ctx.agent_id.clone()),
-            ctx.depth + 1,
+            child_cancel,
         );
 
         tokio::spawn(async move { runner.run(child_tx).await })
@@ -837,7 +865,11 @@ async fn run_subagent_task(
     }
 
     let join_res = runner_handle.await;
-    done_notify.notify_waiters();
+    // `notify_one`, not `notify_waiters`: the forwarder task may not have been
+    // polled yet (a runner that fails fast), and `notify_waiters` drops the wake
+    // on the floor when nobody is registered - leaving the forwarder parked on
+    // the parent's Stop forever. A stored permit ends it either way.
+    done_notify.notify_one();
 
     let duration_secs = started.elapsed().as_secs_f64();
     let (success, status_str, full_summary) = match join_res {
@@ -916,6 +948,14 @@ async fn run_subagent_task(
         },
     )
     .await;
+
+    if let Some(ref sw) = swarm {
+        // The live registry is for running work; a finished handle left there
+        // would inflate the guard's "finished" count with every worker of the
+        // session and keep its strings alive. The board's messages and the
+        // bounded finished record keep what it did.
+        sw.retire_subagent(&subagent_id).await;
+    }
 
     SubagentOutcome {
         subagent_id,
@@ -1484,17 +1524,17 @@ impl ToolPlugin for InvokeSubagentPlugin {
         // count. A coordinator that fans out further than this would reach 584
         // concurrent loops on one machine, so refuse rather than OOM.
         //
-        // The test is `active >= cap`, NOT `active + batch > cap`: a cap of 1 must
-        // still allow the first subagent (that is what the cap of 1 MEANS), and the
-        // additive form refused it with "1 active, limit 1" on a fresh process -
-        // the round-9 QA pass reproduced that 4x, and the operator has to raise the
-        // cap to 2 to get one working subagent.
+        // The WHOLE batch must fit, not just its first runner: `active >= cap`
+        // let a batch of 8 start on the last free slot and overshoot by 7. A cap
+        // of 1 still allows the first subagent (0 + 1 <= 1) - that is what the
+        // cap of 1 MEANS - so the batch-1 case is unchanged.
+        let batch = specs.len();
         if let Some(ref st) = ctx.state {
             let active = st.total_active_subagents().await;
             let cap = st.max_active_subagents().await;
-            if active >= cap {
+            if !subagent_batch_fits(active, batch, cap) {
                 return Err(format!(
-                    "Too many subagents are already running ({active} active, limit {cap}). \
+                    "Too many subagents are already running ({active} active, limit {cap}, requested {batch}). \
                      Wait for the current wave to finish (`swarm_board` action \"wait\") \
                      or raise `max_active_subagents` in settings."
                 ));
@@ -1589,6 +1629,17 @@ impl ToolPlugin for InvokeSubagentPlugin {
 // SwarmBoardPlugin
 // ----------------------------------------------------------------------------
 pub struct SwarmBoardPlugin;
+
+/// Whether a batch of `batch` subagents may start with `active` already
+/// running under `cap`.
+///
+/// Every runner in the batch needs its own slot: checking only `active < cap`
+/// let a batch of 8 start on the last free slot and overshoot the ceiling by 7.
+/// A batch of one is the case the old check was written for - a cap of 1 must
+/// still allow the first subagent - and it fits here too (`0 + 1 <= 1`).
+fn subagent_batch_fits(active: usize, batch: usize, cap: usize) -> bool {
+    active.saturating_add(batch) <= cap
+}
 
 fn format_tag_suffix(job_tag: Option<&str>, specialist: Option<&str>) -> String {
     let mut parts = Vec::new();
@@ -2206,17 +2257,21 @@ impl ToolPlugin for SwarmBoardPlugin {
                 };
 
                 match wait_outcome {
-                    None => Ok("Swarm wait cancelled (session stopping).".to_string()),
+                    // A Stop is an outcome, not a success: the caller loop must
+                    // see the wait as cancelled (and the re-armed permit ends the
+                    // turn), not read a friendly note and keep working.
+                    None => Err("Swarm wait cancelled: the session is stopping.".to_string()),
                     Some((msgs, active_left, timed_out)) => {
                         let head = swarm.latest_seq();
                         let agents = swarm.list_subagents().await;
+                        let finished = swarm.list_finished_subagents().await;
                         let active_names: Vec<String> = agents
                             .iter()
                             .filter(|a| matches!(a.status.as_str(), "running" | "waiting"))
                             .map(|a| format!("@{}({})", a.id, a.role))
                             .collect();
-                        let done_count = agents.iter().filter(|a| a.status == "completed").count();
-                        let fail_count = agents
+                        let done_count = finished.iter().filter(|a| a.status == "completed").count();
+                        let fail_count = finished
                             .iter()
                             .filter(|a| matches!(a.status.as_str(), "failed" | "stopped"))
                             .count();
@@ -2553,5 +2608,111 @@ mod tests {
         );
         // The sentinel is never a provider id, even when nothing else is set.
         assert_eq!(pick_provider_id(Some("follow"), "", "", false), None);
+    }
+
+    /// A batch needs a slot per runner: the old `active < cap` check let eight
+    /// start on the last free slot. A cap of one still allows the first spawn.
+    #[test]
+    fn a_batch_must_fit_the_global_cap() {
+        assert!(
+            subagent_batch_fits(0, 1, 1),
+            "a cap of 1 still allows the first subagent"
+        );
+        assert!(!subagent_batch_fits(1, 1, 1));
+        assert!(subagent_batch_fits(0, 8, 8));
+        assert!(
+            !subagent_batch_fits(1, 8, 8),
+            "a batch of 8 needs 8 free slots, not one"
+        );
+        assert!(subagent_batch_fits(1, 1, 2));
+        assert!(!subagent_batch_fits(1, 2, 2));
+        assert!(
+            !subagent_batch_fits(usize::MAX, 1, 8),
+            "the sum saturates instead of overflowing"
+        );
+    }
+
+    fn tool_ctx(swarm: Option<SwarmBoard>) -> SessionToolContext {
+        let cfg = crate::config::HarnessConfig::default();
+        SessionToolContext {
+            session_id: "ses_unit".into(),
+            agent_id: "coordinator".into(),
+            parent_id: None,
+            depth: 0,
+            max_depth: 4,
+            state: None,
+            swarm,
+            event_tx: None,
+            config: cfg.clone(),
+            registry: crate::plugins::PluginRegistry::new(&cfg),
+            model: Arc::new(MockClient),
+            cancel_notify: Arc::new(Notify::new()),
+            sandbox_roots: Vec::new(),
+            pending_context_evictions: None,
+        }
+    }
+
+    /// `with_subagent` sets the depth but not the ceiling: the child used to
+    /// keep the struct default (2), so a session configured for another limit
+    /// had its children check a different one than the parent that admitted
+    /// them.
+    #[tokio::test]
+    async fn a_child_runner_enforces_the_parents_depth_ceiling() {
+        let ctx = tool_ctx(None);
+        let spec = SubagentSpec {
+            role: "worker".into(),
+            prompt: "do the thing".into(),
+            task_digest: "do the thing".into(),
+            read_only: false,
+            model: None,
+            provider_id: None,
+            thinking_effort: None,
+            server_id: None,
+            job_tag: None,
+            specialist: None,
+        };
+        let runner = build_local_child_runner(
+            &ctx,
+            "sub_unit_1",
+            &spec,
+            ctx.config.clone(),
+            PathBuf::from("."),
+            Arc::new(MockClient),
+            Arc::new(Notify::new()),
+        );
+        assert_eq!(runner.agent_id, "sub_unit_1");
+        assert_eq!(runner.depth, 1);
+        assert_eq!(
+            runner.max_depth, 4,
+            "the child must enforce the parent's ceiling, not the struct default (2)"
+        );
+    }
+
+    /// A Stop inside `swarm_board{action:"wait"}` is an outcome, not a success:
+    /// the tool result must say cancelled, and the permit must be handed back
+    /// so the runner's next check still sees the Stop.
+    #[tokio::test]
+    async fn a_cancelled_wait_is_an_error_not_a_success() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_wait", "worker", "t", None).await;
+        let ctx = tool_ctx(Some(board));
+        let cancel = ctx.cancel_notify.clone();
+        cancel.notify_one();
+
+        let err = SwarmBoardPlugin
+            .execute_with_context(
+                json!({ "action": "wait", "timeout_secs": 5 }),
+                Path::new("."),
+                Some(&ctx),
+            )
+            .await
+            .expect_err("a Stop must not read as a successful wait");
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), cancel.notified())
+                .await
+                .is_ok(),
+            "the cancelled wait swallowed the Stop"
+        );
     }
 }

@@ -3597,8 +3597,13 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
     assert!(invoke_res.contains("auditor"));
 
     let subagents = swarm.list_subagents().await;
-    assert_eq!(subagents.len(), 1);
-    let sub = &subagents[0];
+    assert!(
+        subagents.is_empty(),
+        "a finished worker leaves the live map instead of accumulating"
+    );
+    let finished = swarm.list_finished_subagents().await;
+    assert_eq!(finished.len(), 1);
+    let sub = &finished[0];
     assert_eq!(sub.job_tag.as_deref(), Some("auth-audit"));
     assert_eq!(sub.specialist.as_deref(), Some("security_reviewer"));
     assert!(
@@ -3618,7 +3623,18 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
     let job_after_spawn = swarm.get_job("auth-audit").await.unwrap();
     assert_eq!(job_after_spawn.status, "in_progress");
 
-    // 4. assign_job to existing subagent updates tags & posts compact tagged board message
+    // 4. assign_job to a live subagent updates tags & posts a compact tagged board message.
+    // The auditor above has been retired, so register a live reviewer to target.
+    swarm
+        .register_subagent_with_tags(
+            "sub_live_1",
+            "reviewer",
+            "review the release",
+            Some("coordinator".into()),
+            None,
+            Some("security_reviewer".into()),
+        )
+        .await;
     let assign_res = registry_snapshot
         .execute_with_context(
             "swarm_board",
@@ -3627,7 +3643,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
                 "job_tag": "release-signoff",
                 "title": "Release Signoff",
                 "status": "done",
-                "target": sub.id,
+                "target": "sub_live_1",
                 "content": format!("Long assignment note:\n{}", "word ".repeat(80))
             }),
             &temp_dir,
@@ -3637,7 +3653,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
         .expect("assign_job should succeed");
     assert!(assign_res.contains("release-signoff"));
 
-    let updated_sub = swarm.get_subagent(&sub.id).await.unwrap();
+    let updated_sub = swarm.get_subagent("sub_live_1").await.unwrap();
     assert_eq!(updated_sub.info.job_tag.as_deref(), Some("release-signoff"));
 
     let board_msgs = swarm.all_messages().await;
@@ -4784,10 +4800,15 @@ async fn test_background_swarm_default_wait_title_and_coordinator_metadata() {
     }
     assert!(waited_ok, "background workers should complete and wake wait");
 
-    // Verify model & last_seq populated on finished SubagentInfo records
-    let subagents = swarm.list_subagents().await;
-    assert_eq!(subagents.len(), 2);
-    for s in &subagents {
+    // Finished workers leave the live map; the bounded record keeps their
+    // model & last_seq, and the board keeps their reports.
+    assert!(
+        swarm.list_subagents().await.is_empty(),
+        "completed workers must not accumulate in the live map"
+    );
+    let finished = swarm.list_finished_subagents().await;
+    assert_eq!(finished.len(), 2);
+    for s in &finished {
         assert_eq!(s.status, "completed");
         assert!(s.model.is_some(), "subagent model should be recorded");
         assert!(s.last_seq.is_some(), "subagent last_seq should be updated after finish post");
@@ -4813,8 +4834,14 @@ async fn test_background_swarm_default_wait_title_and_coordinator_metadata() {
     assert_eq!(swarm_json["swarm_title"], "Tower Defense Swarm Build");
     assert_eq!(swarm_json["coordinator"]["id"], "coordinator");
     assert!(swarm_json["coordinator"]["model"].as_str().is_some());
-    assert_eq!(swarm_json["subagents"].as_array().unwrap().len(), 2);
-    assert!(swarm_json["subagents"][0]["last_seq"].as_u64().is_some());
+    assert!(
+        swarm_json["subagents"].as_array().unwrap().is_empty(),
+        "the endpoint lists live subagents only; finished ones live in the board's record"
+    );
+    assert!(
+        swarm_json["board_messages"].as_array().unwrap().len() >= 2,
+        "the finished workers' reports stay on the board"
+    );
 
     server.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -18335,8 +18362,12 @@ async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path()
         .await
         .expect("background spawn");
     assert!(spawned.contains("background subagent"), "{spawned}");
+    // Four spawns in total (single, batch, specialist, background): wait until
+    // the last one is not only inactive but retired into the board's record.
     for _ in 0..200 {
-        if swarm.active_subagent_count().await == 0 {
+        if swarm.active_subagent_count().await == 0
+            && swarm.list_finished_subagents().await.len() >= 4
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -18365,8 +18396,9 @@ async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path()
         "a model must never be sent with another provider's key: {seen:?}"
     );
 
-    // The board records the same names the client was constructed with.
-    let subs = swarm.list_subagents().await;
+    // The board records the same names the client was constructed with, in the
+    // bounded record of workers that already finished.
+    let subs = swarm.list_finished_subagents().await;
     assert!(subs.iter().any(|s| s.model.as_deref() == Some("lean-model")), "{subs:?}");
     assert!(subs.iter().any(|s| s.model.as_deref() == Some("strong-model")), "{subs:?}");
 
