@@ -13,6 +13,14 @@ pub const MAX_ARTIFACTS: usize = 200;
 /// history; this is only the bounded record behind the wait report.
 pub const MAX_FINISHED_SUBAGENTS: usize = 32;
 
+/// How many `(job)` tags one board keeps. A spawn auto-creates a tag from a
+/// model-chosen id, so without a ceiling a board action could grow this list
+/// forever; a finished job stays listed until a new tag needs its slot.
+pub const MAX_JOB_TAGS: usize = 128;
+
+/// How many `(member specialist)` tags one board keeps, oldest evicted.
+pub const MAX_SPECIALIST_TAGS: usize = 128;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmMessage {
     pub seq: usize,
@@ -329,6 +337,16 @@ impl Default for SwarmBoard {
 
 fn normalize_opt_tag(tag: Option<String>) -> Option<String> {
     tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Push `item` onto a tag list, keeping it at `cap` by evicting the first item
+/// `evictable` names - or the oldest one when nothing is.
+fn push_capped<T>(list: &mut Vec<T>, item: T, cap: usize, evictable: impl Fn(&T) -> bool) {
+    if list.len() >= cap {
+        let victim = list.iter().position(evictable).unwrap_or(0);
+        list.remove(victim);
+    }
+    list.push(item);
 }
 
 /// A subagent is "active" while its run is live (the same two states
@@ -1097,7 +1115,7 @@ impl SwarmBoard {
             status: parsed_status.unwrap_or_else(|| "open".to_string()),
             created_at: chrono::Local::now().to_rfc3339(),
         };
-        lock.push(job.clone());
+        push_capped(&mut lock, job.clone(), MAX_JOB_TAGS, |j: &JobTag| j.status == "done");
         job
     }
 
@@ -1209,7 +1227,7 @@ impl SwarmBoard {
             thinking_effort: clean_effort,
             created_at: chrono::Local::now().to_rfc3339(),
         };
-        lock.push(spec.clone());
+        push_capped(&mut lock, spec.clone(), MAX_SPECIALIST_TAGS, |_| false);
         spec
     }
 
@@ -2249,6 +2267,72 @@ mod tests {
         assert_eq!(replaced.thinking_effort, "high");
         assert!(!replaced.default_read_only);
         assert_eq!(board.list_specialists().await.len(), 1);
+    }
+
+    /// Job and specialist tags are capped like messages and artifacts: a
+    /// model-chosen tag id must not grow the board without limit, and a done
+    /// job stays listed until its slot is needed.
+    #[tokio::test]
+    async fn job_and_specialist_tags_are_bounded() {
+        let board = SwarmBoard::new();
+        board
+            .create_or_update_job(
+                "finished".into(),
+                "Finished".into(),
+                String::new(),
+                Some("done".into()),
+            )
+            .await;
+        for i in 0..(MAX_JOB_TAGS - 1) {
+            board
+                .create_or_update_job(
+                    format!("open-{i}"),
+                    String::new(),
+                    String::new(),
+                    Some("open".into()),
+                )
+                .await;
+        }
+        assert_eq!(board.list_jobs().await.len(), MAX_JOB_TAGS);
+        assert!(
+            board.get_job("finished").await.is_some(),
+            "a done job remains listed until evicted"
+        );
+
+        board
+            .create_or_update_job("fresh".into(), String::new(), String::new(), None)
+            .await;
+        assert_eq!(board.list_jobs().await.len(), MAX_JOB_TAGS);
+        assert!(
+            board.get_job("finished").await.is_none(),
+            "the terminal job is evicted first"
+        );
+        assert!(
+            board.get_job("open-0").await.is_some(),
+            "a live job outlives a finished one"
+        );
+        assert!(board.get_job("fresh").await.is_some());
+
+        for i in 0..MAX_SPECIALIST_TAGS {
+            board
+                .create_or_update_specialist(
+                    format!("sp-{i}"),
+                    format!("Sp {i}"),
+                    String::new(),
+                    false,
+                )
+                .await;
+        }
+        assert_eq!(board.list_specialists().await.len(), MAX_SPECIALIST_TAGS);
+        board
+            .create_or_update_specialist("sp-fresh".into(), "Fresh".into(), String::new(), false)
+            .await;
+        assert_eq!(board.list_specialists().await.len(), MAX_SPECIALIST_TAGS);
+        assert!(
+            board.get_specialist("sp-0").await.is_none(),
+            "the oldest specialist is evicted"
+        );
+        assert!(board.get_specialist("sp-fresh").await.is_some());
     }
 
     /// A Stop that lands inside a wait must not be consumed by it: `notify_one`

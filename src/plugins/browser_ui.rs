@@ -526,7 +526,10 @@ impl ToolPlugin for BrowserUiPlugin {
                         "eval",
                         "screenshot",
                         "assert_text",
-                        "assert_selector"
+                        "assert_selector",
+                        "assert_count",
+                        "assert_value",
+                        "wait_for_text"
                     ]
                 },
                 "action": { "type": "string" },
@@ -5917,6 +5920,34 @@ impl WsClient {
 // Headless CLI (--dump-dom / --screenshot) & Reqwest Fallbacks
 // ============================================================================
 
+/// Keep the headless CLI's screenshot only when it is a real PNG, and remove
+/// it when it is not.
+///
+/// A browser that fails to render still creates the `--screenshot` file -
+/// empty, or a few bytes of an error page - and leaving that at the target
+/// path is worse than leaving nothing: the next reader sees a file where a
+/// capture should be. The PNG magic is the whole test; the process has
+/// already been waited on by the caller.
+///
+/// Returns whether the artifact was kept.
+async fn accept_screenshot_artifact(path: &Path) -> bool {
+    let ok = match tokio::fs::File::open(path).await {
+        Ok(mut file) => {
+            let mut magic = [0u8; 8];
+            use tokio::io::AsyncReadExt;
+            let _ = file.read_exact(&mut magic).await;
+            looks_like_png(&magic)
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        // Best-effort: a removal that fails must not replace the capture
+        // error the caller is about to report.
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    ok
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_browser_fallback(
     browser_path: &Path,
@@ -6011,16 +6042,10 @@ async fn run_cli_browser_fallback(
 
     if let Some((full_path, _, _)) = screenshot_target {
         // Only trust the fallback artifact when it is a real PNG image
-        // (browsers occasionally leave behind an empty or corrupt file).
-        let ok_file = match tokio::fs::File::open(full_path).await {
-            Ok(mut f) => {
-                let mut magic = [0u8; 8];
-                use tokio::io::AsyncReadExt;
-                let _ = f.read_exact(&mut magic).await;
-                looks_like_png(&magic)
-            }
-            Err(_) => false,
-        };
+        // (browsers occasionally leave behind an empty or corrupt file), and
+        // remove it when it is not: a rejected capture must not sit at the
+        // target path looking like one.
+        let ok_file = accept_screenshot_artifact(full_path).await;
         if !status.success() || !ok_file {
             return Err(format!(
                 "Both CDP ({}) and headless --screenshot fallback failed (exit {:?})",
@@ -6745,6 +6770,55 @@ mod tests {
         assert!(value_desc.contains("assert_value"), "value description must explain assert_value");
     }
 
+    /// The step item schema must advertise everything `validate_step` accepts:
+    /// a step the model cannot discover is a step it will never write. Each
+    /// advertised interaction is also run through the validator, so the schema
+    /// cannot promise one the parser rejects.
+    #[test]
+    fn test_step_items_advertise_every_accepted_interaction() {
+        let plugin = BrowserUiPlugin::new();
+        let schema = plugin.parameter_schema();
+        let advertised: Vec<&str> = schema["properties"]["steps"]["items"]["properties"]
+            ["interaction"]["enum"]
+            .as_array()
+            .expect("steps.items interaction enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+
+        for expected in ["assert_count", "assert_value", "wait_for_text"] {
+            assert!(
+                advertised.contains(&expected),
+                "step interaction '{expected}' is accepted but not advertised: {advertised:?}"
+            );
+        }
+
+        // Every advertised name really parses: a step carrying every field it
+        // could need passes validate_step under its canonical name.
+        for name in &advertised {
+            let step = InteractionStep {
+                interaction: canonical_step_name(name).to_string(),
+                selector: Some("#target".to_string()),
+                ref_id: Some(1),
+                text: Some("text".to_string()),
+                value: Some("3".to_string()),
+                expression: Some("document.title".to_string()),
+                wait_ms: 100,
+                x: Some(1.0),
+                y: Some(2.0),
+                screenshot_name: None,
+                full_page: None,
+                element_selector: None,
+                visible_only: None,
+            };
+            assert!(
+                validate_step(&step).is_ok(),
+                "advertised step interaction '{name}' is rejected: {:?}",
+                validate_step(&step)
+            );
+        }
+    }
+
     #[test]
     fn test_contract_mentions_workspace_files_and_file_urls() {
         let plugin = BrowserUiPlugin::new();
@@ -7183,6 +7257,41 @@ mod tests {
         assert!(!looks_like_png(b"RIFFWEBP"));
         assert!(!looks_like_png(b"\xFF\xD8\xFF")); // JPEG magic
         assert!(!looks_like_png(b"not-an-image-at-all"));
+    }
+
+    /// A rejected fallback capture must not be left at the target path: a later
+    /// reader would mistake an empty or corrupt file for a screenshot.
+    #[tokio::test]
+    async fn test_rejected_screenshot_artifact_is_removed() {
+        let nonce = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "harness_png_artifact_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let empty = dir.join("empty.png");
+        tokio::fs::write(&empty, b"").await.unwrap();
+        assert!(!accept_screenshot_artifact(&empty).await);
+        assert!(!empty.exists(), "an empty capture must be removed");
+
+        let corrupt = dir.join("corrupt.png");
+        tokio::fs::write(&corrupt, b"\x89PNG\r\n\x1a").await.unwrap();
+        assert!(!accept_screenshot_artifact(&corrupt).await);
+        assert!(!corrupt.exists(), "a truncated capture must be removed");
+
+        let missing = dir.join("never-written.png");
+        assert!(!accept_screenshot_artifact(&missing).await);
+
+        let good = dir.join("good.png");
+        tokio::fs::write(&good, b"\x89PNG\r\n\x1a\na real capture follows")
+            .await
+            .unwrap();
+        assert!(accept_screenshot_artifact(&good).await);
+        assert!(good.exists(), "a real capture stays");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]

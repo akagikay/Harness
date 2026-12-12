@@ -914,11 +914,19 @@ impl Console {
     /// can leave a row selected, have that row deleted from another surface, and
     /// a console that faults on the next keystroke is a console that is gone.
     pub fn selected_row(&self) -> Option<&Row> {
-        let rows = self.rows();
-        if rows.is_empty() {
-            return None;
+        self.selected_index().map(|index| &self.rows()[index])
+    }
+
+    /// The selected row's index, clamped into the rows that exist, or `None`
+    /// when the area has none. The focus ring and Enter both read this, so they
+    /// cannot disagree about which row "the selected one" is.
+    pub fn selected_index(&self) -> Option<usize> {
+        let len = self.rows().len();
+        if len == 0 {
+            None
+        } else {
+            Some(self.selected.min(len - 1))
         }
-        rows.get(self.selected.min(rows.len() - 1))
     }
 
     /// Clamp the selection and the scroll into the list's bounds.
@@ -1957,15 +1965,23 @@ impl Dialog {
 /// The order the keyboard walks the focusable things in: the tabs, then the
 /// list, then the action row, then the dialog's fields while one is open.
 ///
-/// Pure, and tested directly: Tab and Shift+Tab must visit every focusable id
-/// exactly once and wrap, or a UI that needs a mouse is not done.
-pub fn focus_order(rows: usize, actions: &[ButtonId], dialog: Option<&Dialog>) -> Vec<HitId> {
+/// The list is ONE stop, anchored to the selected row (`selected`), not to row
+/// zero: a scrolled list whose ring said row 0 would focus a row that is not
+/// drawn, and Tab from it would fail to find itself in this order and jump to
+/// the second tab. Pure, and tested directly: Tab and Shift+Tab must visit
+/// every focusable id exactly once and wrap, or a UI that needs a mouse is not
+/// done.
+pub fn focus_order(
+    selected: Option<usize>,
+    actions: &[ButtonId],
+    dialog: Option<&Dialog>,
+) -> Vec<HitId> {
     let mut out: Vec<HitId> = Vec::new();
     for tab in Area::ALL {
         out.push(HitId::Tab(tab));
     }
-    if rows > 0 {
-        out.push(HitId::Row { index: 0 });
+    if let Some(index) = selected {
+        out.push(HitId::Row { index });
     }
     // The actions in the order they are drawn, which is the order the buttons
     // are offered in.
@@ -3967,7 +3983,13 @@ impl TrayApp {
     pub fn focus_target(&self) -> Option<HitId> {
         match self.focus {
             Focus::Tab(index) => Area::ALL.get(index).map(|area| HitId::Tab(*area)),
-            Focus::List => Some(HitId::Row { index: 0 }),
+            // The ring's list entry is the SELECTED row: the list scrolls to
+            // keep it drawn, and Tab must find itself in `focus_order` from
+            // wherever the selection is, not only from the top.
+            Focus::List => self
+                .console
+                .selected_index()
+                .map(|index| HitId::Row { index }),
             // While a dialog is open the buttons on screen are its own, not the
             // area's, so the focus walks those.
             Focus::Action(index) => {
@@ -4100,12 +4122,17 @@ impl TrayApp {
                 }));
             }
             ButtonId::RemoveAccount | ButtonId::RemoveServer => {
-                let Some(row) = self.console.selected_row().cloned() else {
-                    return;
-                };
                 let what = match id {
                     ButtonId::RemoveAccount => "account",
                     _ => "server",
+                };
+                let Some(row) = self.console.selected_row().cloned() else {
+                    // The button is never drawn without a row, but a forced
+                    // press (keyboard, harness, a stale hit rect) must still
+                    // say why it did nothing.
+                    self.console
+                        .push_log(format!("select a {what} first - there is nothing to remove"));
+                    return;
                 };
                 self.open_dialog(DialogKind::ConfirmRemove {
                     what: what.to_string(),
@@ -4842,7 +4869,7 @@ impl TrayApp {
         // borrow here ends before the focus is applied. Cloning the dialog on
         // every Tab copied every option list for nothing.
         let order = focus_order(
-            self.console.rows().len(),
+            self.console.selected_index(),
             &ButtonId::for_area(self.console.area, self.console.selected_row()),
             self.dialog.as_ref(),
         );
@@ -4951,18 +4978,12 @@ impl TrayApp {
             }
             return;
         }
-        // On the list, Enter means the row the list is ON - the selected one.
-        // `focus_target` answers `Row { index: 0 }` there because the focus ring
-        // carries one row entry, and taking that literally used to send Enter on
-        // row 5 back to row 1.
-        let target = match self.focus {
-            Focus::List => HitId::Row {
-                index: self.console.selected,
-            },
-            _ => match self.focus_target() {
-                Some(target) => target,
-                None => return,
-            },
+        // On the list, Enter means the row the list is ON - the selected one -
+        // and that is exactly what `focus_target` answers now. It used to
+        // answer row 0 because the ring carried one row entry, and taking that
+        // literally sent Enter on row 5 back to row 1.
+        let Some(target) = self.focus_target() else {
+            return;
         };
         activate(self, target);
     }
@@ -6061,10 +6082,9 @@ impl Painter {
                 w: list_content_w,
                 h: pitch,
             };
-            let is_hovered = !dialog_open
-                && row_hits
-                    .get(index)
-                    .is_some_and(|h| hints.hover == Some(h.id));
+            let hit_id = row_hits.get(index).map(|h| h.id);
+            let is_hovered = !dialog_open && hit_id.is_some_and(|id| hints.hover == Some(id));
+            let is_focused = !dialog_open && hit_id.is_some_and(|id| hints.focus == Some(id));
             if line.kind == LineKind::Selected {
                 // Exact row fill for `step_the_selected_row_fill_is_one_row_tall`.
                 // The live accent, not the dark constant: the capture measures
@@ -6072,6 +6092,12 @@ impl Painter {
                 self.fill_rect(rect, t.accent_blue);
             } else if is_hovered {
                 self.fill_rect(rect, hover_bg);
+            }
+            // The ring the keyboard is on: a list row is focusable, so it has
+            // to LOOK focused. Without this the focus was invisible on the
+            // list - the one stop Tab lands on most often.
+            if is_focused {
+                self.stroke_rect(rect, accent_teal);
             }
             draws.push(TextDraw {
                 rect,
@@ -9115,7 +9141,7 @@ mod tests {
         }
         .open(&account_rows(), &[], &[]);
         let actions = ButtonId::for_area(Area::Accounts, Some(&account_rows()[1]));
-        let order = focus_order(3, &actions, Some(&dialog));
+        let order = focus_order(Some(0), &actions, Some(&dialog));
         // Tabs, the list, the actions, the fields, then the dialog's buttons.
         assert_eq!(
             order.len(),
@@ -9137,12 +9163,12 @@ mod tests {
         assert_eq!(order[(order.len()) % order.len()], order[0]);
 
         // Without a dialog the fields and the dialog's buttons are absent.
-        let plain = focus_order(3, &actions, None);
+        let plain = focus_order(Some(0), &actions, None);
         assert_eq!(plain.len(), 4 + 1 + actions.len());
         assert!(!plain.contains(&HitId::Field { index: 0 }));
 
         // And an empty area has no list entry to walk to.
-        let empty = focus_order(0, &[ButtonId::Refresh], None);
+        let empty = focus_order(None, &[ButtonId::Refresh], None);
         assert!(!empty.contains(&HitId::Row { index: 0 }));
     }
 
@@ -10696,6 +10722,88 @@ mod tests {
         app.handle_key(None, Some(NamedKey::Enter));
         assert_eq!(app.console.selected, 2, "Enter must not jump back to row 1");
         assert_eq!(app.console.selected_row().map(|r| r.id.as_str()), Some("acc-3"));
+    }
+
+    /// The focus ring's list entry is the SELECTED row, so Tab from a scrolled
+    /// list continues to the action row instead of starting the ring over.
+    #[test]
+    fn tab_from_the_list_follows_the_selected_row_not_row_zero() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.console.selected = 2;
+        app.console.scroll = 2;
+        app.focus = Focus::List;
+        assert_eq!(app.focus_target(), Some(HitId::Row { index: 2 }));
+
+        let order = focus_order(
+            app.console.selected_index(),
+            &ButtonId::for_area(app.console.area, app.console.selected_row()),
+            None,
+        );
+        assert!(order.contains(&HitId::Row { index: 2 }));
+        assert!(
+            !order.contains(&HitId::Row { index: 0 }),
+            "the ring carries one list entry, and it is the selected row"
+        );
+
+        app.tab_focus(false);
+        assert_eq!(
+            app.focus,
+            Focus::Action(0),
+            "Tab from the list goes to the action row, not back to the second tab"
+        );
+    }
+
+    /// The row the keyboard is on is drawn with a ring; the list used to be the
+    /// one focus stop with no visible focus at all.
+    #[test]
+    fn the_focused_list_row_is_painted_with_a_ring() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.console.selected = 1;
+        app.focus = Focus::List;
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let hints = app.paint_hints();
+        assert_eq!(hints.focus, Some(HitId::Row { index: 1 }));
+
+        let mut painter = Painter::new(WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32, 1.0);
+        painter.paint_with_hints(&frame, &hints);
+        let row = frame
+            .hits
+            .iter()
+            .find(|h| h.id == HitId::Row { index: 1 })
+            .expect("the selected row is drawn");
+        let accent = painter.theme().tokens.accent_cyan;
+        let stride = painter.width() as usize;
+        // The middle of the left edge: inside the ring, left of the text.
+        let x = row.rect.x as usize;
+        let y = (row.rect.y + row.rect.h / 2.0) as usize;
+        let at = (y * stride + x) * 4;
+        let pixels = painter.pixels();
+        assert_eq!(
+            [pixels[at], pixels[at + 1], pixels[at + 2]],
+            accent,
+            "the focused row's edge must be the focus ring"
+        );
+    }
+
+    /// A forced Remove press with no row is never drawn, but it must still say
+    /// why it did nothing rather than looking like a dead control.
+    #[test]
+    fn a_forced_remove_press_with_no_row_says_why() {
+        for (area, button, what) in [
+            (Area::Accounts, ButtonId::RemoveAccount, "account"),
+            (Area::Servers, ButtonId::RemoveServer, "server"),
+        ] {
+            let mut app = test_app_with(area, Vec::new());
+            let before = app.commands_sent();
+            app.press(button);
+            assert_eq!(app.commands_sent(), before, "nothing may be sent");
+            assert!(app.dialog().is_none(), "no confirm dialog without a row");
+            let said = app.console.status.clone();
+            assert!(
+                said.contains(&format!("select a {what} first")),
+                "{button:?} said nothing useful: {said:?}"
+            );
+        }
     }
 
     /// Enter through a dialog advances its field cursor AND the app's focus, so

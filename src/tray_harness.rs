@@ -1375,18 +1375,37 @@ impl UiHarness {
     // ---- 8. Every focusable thing is reachable by keyboard ---------------
     fn step_every_focusable_thing_is_reachable(&mut self) -> StepRecord {
         let mut step = Step::new(8, "every focusable thing is reachable by keyboard");
-        // `focus_order` carries ONE list entry, `Row { index: 0 }`, and the frame
-        // draws rows from the list's own anchor. Establish the anchor this walk
-        // assumes rather than inheriting whatever a previous step left.
-        self.app.console_mut().scroll = 0;
+        // The ring's list entry is the SELECTED row, not row 0. Establish a
+        // non-zero selection and scroll so this walk proves the anchor follows
+        // the selection: with the old row-0 anchor the focused row would not
+        // even be drawn here, and Tab from the list would skip it.
+        let rows = self.app.console().rows().len();
+        if rows > 1 {
+            self.app.console_mut().selected = 1;
+            self.app.console_mut().scroll = 1;
+        }
         let dialog = self.app.dialog().cloned();
+        let selected = self.app.console().selected_index();
         let order = focus_order(
-            self.app.console().rows().len(),
+            selected,
             &ButtonId::for_area(
                 self.app.console().area,
                 self.app.console().selected_row(),
             ),
             dialog.as_ref(),
+        );
+        let ring_row = order
+            .iter()
+            .find(|id| matches!(id, HitId::Row { .. }))
+            .copied();
+        step.check(
+            "the ring's list entry is the selected row",
+            ring_row == selected.map(|index| HitId::Row { index }),
+            format!(
+                "selected {:?}, ring {:?}",
+                selected.map(|index| HitId::Row { index }),
+                ring_row
+            ),
         );
         let mut visited: Vec<HitId> = Vec::new();
         for index in 0..order.len() {
@@ -1421,8 +1440,8 @@ impl UiHarness {
             format!("focus_order of {}: {:?}, walked: {:?}", order.len(), order, visited),
         );
         // A ring target that is not in the frame's hit map is a ring nobody can
-        // see: the list's entry is Row{0}, so a scrolled list would focus a row
-        // that is not drawn. This is the assumption, asserted, not assumed.
+        // see: the list's entry is the selected row, which the list scrolls to
+        // keep drawn. This is the assumption, asserted, not assumed.
         let frame = self.frame();
         let drawn: Vec<HitId> = frame.hits.iter().map(|hit| hit.id).collect();
         let missing: Vec<HitId> = visited
@@ -1531,6 +1550,18 @@ impl UiHarness {
         let one_row = ((LIST_W - SCROLLBAR_W) * CONSOLE_LINE_HEIGHT) as usize;
         let after = self.painter.count_rgb(SELECTED_FILL_RGBA);
         let bbox = self.painter.bbox_of_rgb(SELECTED_FILL_RGBA);
+        // The focus ring is drawn OVER the row's own edge, so the fill's box is
+        // one ring inside the row on every side. The assertion is about the
+        // ROW: fill plus ring is exactly one row, at the list's left edge.
+        let ring = 1usize;
+        let one_row_box = |b: [u32; 4]| {
+            let w = b[2].saturating_sub(b[0]) + 1;
+            let h = b[3].saturating_sub(b[1]) + 1;
+            w as usize + ring * 2 == (LIST_W - SCROLLBAR_W) as usize
+                && h as usize + ring * 2 == CONSOLE_LINE_HEIGHT as usize
+                && b[0] as usize == ring
+                && b[1] >= TAB_BAR_H as u32
+        };
         step.measure("one row's worth", one_row.to_string());
         let (before, before_box) = self.first_frame_fill.unwrap_or((0, None));
         step.measure(
@@ -1578,19 +1609,12 @@ impl UiHarness {
         // that ran over the whole column, and a selected row with no highlight.
         // The bounding box is the structural fact, and it is the one that caught the
         // defect: the bug was a box 240x310 tall, not a miscount.
-        let box_ok = bbox.is_some_and(|b| {
-            let w = b[2].saturating_sub(b[0]) + 1;
-            let h = b[3].saturating_sub(b[1]) + 1;
-            w as usize == (LIST_W - SCROLLBAR_W) as usize
-                && h as usize == CONSOLE_LINE_HEIGHT as usize
-                && b[0] == 0
-                && b[1] >= TAB_BAR_H as u32
-        });
+        let box_ok = bbox.is_some_and(one_row_box);
         step.check(
             "the selected fill's box is one row, at the list's left edge",
             box_ok,
             format!(
-                "box {:?}, expected {} wide and {} tall at the list's left edge",
+                "box {:?}, expected {} wide and {} tall inside the focus ring at the list's left edge",
                 bbox.map(|b| format!(
                     "left {} top {} right {} bottom {}",
                     b[0], b[1], b[2], b[3]
@@ -1641,14 +1665,7 @@ impl UiHarness {
             );
             step.check(
                 "the selected fill is one row's worth when the first row is selected",
-                first_box.is_some_and(|b| {
-                    let w = b[2].saturating_sub(b[0]) + 1;
-                    let h = b[3].saturating_sub(b[1]) + 1;
-                    w as usize == (LIST_W - SCROLLBAR_W) as usize
-                        && h as usize == CONSOLE_LINE_HEIGHT as usize
-                        && b[0] == 0
-                        && b[1] >= TAB_BAR_H as u32
-                }),
+                first_box.is_some_and(one_row_box),
                 format!(
                     "{first} pixels of {one_row} in a box {:?}, and the whole list \
                      column is {}x{}: the defect this once caught was a fill that ran \
