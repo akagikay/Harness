@@ -811,6 +811,7 @@ impl AgentLoopRunner {
              6. Completion: When the task is accomplished, provide a clear, comprehensive final summary without invoking further tools.\n\
              - IF THE TASK NAMES AN OUTPUT FILE, CREATE IT FIRST. The summary is a description of work that is already on disk; it is not a substitute for the file. A task that says \"write `out.json`\" or \"create `report.md`\" is asking for that file, and finishing with only a chat answer means the task is NOT accomplished, no matter how correct the answer is.\n\
              - Writing the file is the LAST tool call, before the summary. Read it back if the format matters.\n\
+             - COMMIT YOUR CHANGES when the repository is the deliverable: an evaluation or a reviewer reads the committed diff, not your working tree, so an uncommitted change can score as no work at all. Commit on a branch when the task asks for one, then summarize.\n\
              {}{}",
             self.sandbox.display(),
             host_env_line,
