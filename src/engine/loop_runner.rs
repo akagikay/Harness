@@ -82,9 +82,13 @@ fn push_turn_task(messages: &mut Vec<ChatMessage>, task: &str, attachments: &[Ch
     if task.trim().is_empty() && attachments.is_empty() {
         return;
     }
-    let already = messages
-        .last()
-        .is_some_and(|m| m.role == "user" && m.content.as_deref() == Some(task));
+    // Identity is the WHOLE message: the same words with new attachments are a
+    // new turn. Comparing only the text dropped the attachments whenever the
+    // previous turn ended right after an identical prompt (a failed turn leaves
+    // exactly that), and the model then answered about files it never received.
+    let already = messages.last().is_some_and(|m| {
+        m.role == "user" && m.content.as_deref() == Some(task) && m.attachments.as_slice() == attachments
+    });
     if already {
         return;
     }
@@ -129,6 +133,31 @@ fn retry_wait_within(backoff: Duration, deadline: Instant) -> Option<Duration> {
     } else {
         Some(backoff.min(remaining))
     }
+}
+
+/// Decide the next model retry: the attempt number about to start and how long
+/// to wait for it. `None` means fail now.
+///
+/// One place decides, so every refusal reason is enforced together: a partial
+/// stream (a retry would duplicate the answer), a non-transient error, spent
+/// attempts, or a spent deadline. The deadline case used to be
+/// `unwrap_or_default()`, which announced "retrying in 0.0s" and a
+/// `ModelRetryScheduled` event and then failed at the top of the loop anyway.
+fn plan_model_retry(
+    attempt: usize,
+    max_retries: usize,
+    err: &str,
+    deadline: Instant,
+) -> Option<(usize, Duration)> {
+    if attempt >= max_retries || is_partial_stream_error(err) || !is_transient_model_error(err) {
+        return None;
+    }
+    let next = attempt + 1;
+    let wait = retry_wait_within(
+        Duration::from_millis(transient_backoff_ms(next, err)),
+        deadline,
+    )?;
+    Some((next, wait))
 }
 
 /// Detect the harness's own system prompt so a resumed session can replace it
@@ -651,19 +680,37 @@ impl AgentLoopRunner {
             ""
         };
 
-        let host_env_line = if cfg!(windows) {
+        // In Knowledge mode the local filesystem and shell tools are not sent
+        // at all (see `knowledge_section`), so host shell advice would be
+        // telling the model to reach for tools it does not have.
+        let host_env_line = if self.config.knowledge_only {
+            ""
+        } else if cfg!(windows) {
             "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&', use `python` NOT `python3` [Windows Store stub fails]; use `write_file`/`edit_file` NOT PowerShell `Out-File`/`Set-Content`; for >4 independent shards/files use parallel `read_file` calls in one turn or a single `python -c` / script pass rather than serializing reads across turns)"
         } else {
             "Host Environment: Unix (sh - use `python3` for scripted multi-file parsing; for >4 independent shards/files use parallel `read_file` calls in one turn or a single script pass rather than serializing reads across turns)"
         };
 
-        // Advertise exactly the tools that are actually registered. `bash` is
-        // opt-in (it is uncontained), so naming it in the prompt when it is
-        // absent would send the model after a tool that cannot run.
+        // Advertise exactly the tools that are actually registered AND sent.
+        // `bash` is opt-in (it is uncontained), so naming it in the prompt when
+        // it is absent would send the model after a tool that cannot run - and
+        // the same is true of the two mode filters the schema already applies:
+        // a max-depth subagent has no `invoke_subagent`, and a Knowledge-Work
+        // conversation has no filesystem/shell tools. The prompt used to list
+        // every registered contract regardless, so the model was told about
+        // tools the request did not carry.
         let tool_list = self
             .registry
             .get_contracts()
             .into_iter()
+            .filter(|c| self.depth < self.max_depth || c.name != "invoke_subagent")
+            .filter(|c| {
+                !self.config.knowledge_only
+                    || crate::plugins::is_tool_allowed_in_knowledge_mode(
+                        &c.name,
+                        Some(c),
+                    )
+            })
             .map(|c| format!("`{}`", c.name))
             .collect::<Vec<_>>()
             .join(", ");
@@ -725,6 +772,19 @@ impl AgentLoopRunner {
             String::new()
         };
 
+        // Knowledge mode has no filesystem tools, so the parallel-call
+        // examples must not name them as things to reach for.
+        let parallel_examples = if self.config.knowledge_only {
+            "Checking ten URLs, fetching five pages, searching three queries"
+        } else {
+            "Reading ten files, checking five URLs, listing three directories"
+        };
+        let dependency_example = if self.config.knowledge_only {
+            "a `web_fetch` whose URL comes from a `web_search` is a later turn"
+        } else {
+            "a `write_file` whose content comes from a `read_file` is a later turn"
+        };
+
         format!(
             "You are Harness, an autonomous agent runtime\n\
              Workspace Root: {}\n\
@@ -745,9 +805,9 @@ impl AgentLoopRunner {
              5. Self-Correction & Resource Efficiency:\n\
              - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified (use `edit_file` with `edits` array to batch multiple hunks cleanly in one call; use `create_skill` with `triggers` when capturing repeatable project workflows).\n\
              5a. PARALLEL TOOL CALLS - use them, they are the difference between a fast run and a slow one:\n\
-             - When you need several INDEPENDENT results, emit ALL of those tool calls in ONE response instead of one per turn. Reading ten files, checking five URLs, listing three directories: one message, ten calls.\n\
+             - When you need several INDEPENDENT results, emit ALL of those tool calls in ONE response instead of one per turn. {parallel_examples}: one message, ten calls.\n\
              - The runtime executes independent read-only calls in the same turn (see `is_concurrent_safe_tool_call`), so they run concurrently and only cost ONE turn of prompt. A chain of fifty reads issued one at a time re-bills the whole conversation fifty times.\n\
-             - Only what depends on a previous result has to wait: a `write_file` whose content comes from a `read_file` is a later turn. Anything whose arguments you already know can go in this one.\n\
+             - Only what depends on a previous result has to wait: {dependency_example}. Anything whose arguments you already know can go in this one.\n\
              6. Completion: When the task is accomplished, provide a clear, comprehensive final summary without invoking further tools.\n\
              - IF THE TASK NAMES AN OUTPUT FILE, CREATE IT FIRST. The summary is a description of work that is already on disk; it is not a substitute for the file. A task that says \"write `out.json`\" or \"create `report.md`\" is asking for that file, and finishing with only a chat answer means the task is NOT accomplished, no matter how correct the answer is.\n\
              - Writing the file is the LAST tool call, before the summary. Read it back if the format matters.\n\
@@ -1142,16 +1202,16 @@ impl AgentLoopRunner {
                         // A retry after deltas were already emitted is not a
                         // retry: the next attempt re-streams the whole answer
                         // into the same bubble and the same history entry, up
-                        // to six copies of the prefix. The client marks those
-                        // errors; fail the call honestly instead.
-                        let retry_safe = !is_partial_stream_error(&err);
-                        if model_attempt < max_model_retries
-                            && retry_safe
-                            && is_transient_model_error(&err)
-                        {
-                            model_attempt += 1;
-                            let backoff = Duration::from_millis(transient_backoff_ms(model_attempt, &err));
-                            let wait = retry_wait_within(backoff, model_deadline).unwrap_or_default();
+                        // to six copies of the prefix. `plan_model_retry`
+                        // refuses those (the client marks them), and refuses
+                        // when the shared deadline has nothing left to wait.
+                        if let Some((next_attempt, wait)) = plan_model_retry(
+                            model_attempt,
+                            max_model_retries,
+                            &err,
+                            model_deadline,
+                        ) {
+                            model_attempt = next_attempt;
                             let _ = event_tx.send(HarnessEvent::Warning {
                                 message: format!(
                                     "Transient model stream error ({}); retrying in {:.1}s (attempt {}/{})...",
@@ -1212,6 +1272,11 @@ impl AgentLoopRunner {
                     tools_schema_tokens,
                 );
             }
+            // The request's own size, taken BEFORE the reply is pushed. Providers
+            // that report no usage used to be charged the estimate of the
+            // conversation INCLUDING the assistant reply, so the same tokens
+            // were counted once as prompt and once as completion.
+            let prompt_estimate = context.estimate_tokens();
 
             // Push assistant message into context
             context.messages.push(ChatMessage::assistant(
@@ -1269,7 +1334,7 @@ impl AgentLoopRunner {
             let turn_prompt = if turn_result.prompt_tokens > 0 {
                 turn_result.prompt_tokens
             } else {
-                context.estimate_tokens()
+                prompt_estimate
             };
             session_prompt_tokens += turn_prompt;
             session_completion_tokens += turn_result.estimated_tokens;
@@ -1344,9 +1409,49 @@ impl AgentLoopRunner {
                                     .await;
                                 match wait_res {
                                     None => {
-                                        // Session cancelled; allow clean shutdown
+                                        // The Stop request was consumed by this
+                                        // wait. Falling through would run the
+                                        // empty-reply nudge and start ANOTHER
+                                        // model call after the operator already
+                                        // stopped - `notify_one` stores one
+                                        // permit, and this wait just took it.
+                                        // End the turn here, like every other
+                                        // cancellation point.
+                                        if self.depth == 0 {
+                                            swarm.cancel_all_subagents().await;
+                                        }
+                                        let duration_secs = start_time.elapsed().as_secs_f64();
+                                        let _ = event_tx
+                                            .send(HarnessEvent::Warning {
+                                                message: "Session stopped by user request."
+                                                    .to_string(),
+                                            })
+                                            .await;
+                                        let _ = event_tx
+                                            .send(HarnessEvent::SessionCompleted {
+                                                session_id: self.session_id.clone(),
+                                                final_answer: if final_answer.is_empty() {
+                                                    "(Session stopped by user)".to_string()
+                                                } else {
+                                                    final_answer
+                                                },
+                                                total_steps: step,
+                                                duration_secs,
+                                            })
+                                            .await;
+                                        return Ok((
+                                            "(Session stopped by user)".to_string(),
+                                            context.messages,
+                                        ));
                                     }
                                     Some((new_msgs, remaining_active, timed_out)) => {
+                                        // These were delivered in the note below;
+                                        // leaving the inbox cursor behind would
+                                        // deliver them a second time at the top
+                                        // of the next step.
+                                        if let Some(last) = new_msgs.last() {
+                                            board_inbox_seq = board_inbox_seq.max(last.seq);
+                                        }
                                         let sub_list = swarm.list_subagents().await;
                                         if remaining_active == 0 {
                                             // Last slice: clear the waiting row
@@ -2250,6 +2355,39 @@ mod transient_retry_tests {
             None
         );
     }
+
+    /// The retry decision refuses in every case, together: what is planned is
+    /// exactly what is allowed to run.
+    #[test]
+    fn a_retry_is_planned_only_when_it_can_actually_happen() {
+        let far = Instant::now() + Duration::from_secs(60);
+        let transient = "Stream read error: connection reset";
+
+        let (attempt, wait) =
+            plan_model_retry(0, MAX_MODEL_RETRIES, transient, far).expect("a transient error retries");
+        assert_eq!(attempt, 1);
+        assert_eq!(wait, Duration::from_millis(TRANSIENT_BACKOFF_BASE_MS));
+
+        // A partial stream is never retried: the answer would be re-streamed.
+        let partial = format!(
+            "{}connection reset",
+            crate::models::openai_client::PARTIAL_STREAM_ERROR
+        );
+        assert_eq!(plan_model_retry(0, MAX_MODEL_RETRIES, &partial, far), None);
+
+        // A non-transient error is not retried.
+        assert_eq!(plan_model_retry(0, MAX_MODEL_RETRIES, "Model API error (status 400): bad", far), None);
+
+        // Attempts are finite.
+        assert_eq!(plan_model_retry(MAX_MODEL_RETRIES, MAX_MODEL_RETRIES, transient, far), None);
+
+        // And a spent deadline refuses even a transient error with attempts left.
+        assert_eq!(
+            plan_model_retry(0, MAX_MODEL_RETRIES, transient, Instant::now() - Duration::from_millis(1)),
+            None,
+            "a retry that cannot wait must not be announced"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2986,6 +3124,325 @@ mod empty_reply_tests {
         assert_eq!(
             answer, "recovered",
             "the turn must recover from the empty reply, not fall back to the stale answer"
+        );
+    }
+
+    /// Answers once, with no provider usage report - the shape that made the
+    /// loop fall back to its own estimate.
+    struct OneAnswerModel {
+        calls: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for OneAnswerModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            self.calls.lock().unwrap().push(messages.to_vec());
+            Ok(ModelTurnResult {
+                content: Some("a fairly long answer, so its own weight is visible".to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 12,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+            })
+        }
+    }
+
+    /// The prompt figure is the REQUEST's size. It used to be measured after
+    /// the reply was pushed into the context, so with no provider usage every
+    /// reply was billed twice: once as prompt and once as completion.
+    #[tokio::test]
+    async fn a_usage_less_provider_is_charged_the_prompt_it_was_sent() {
+        let model = Arc::new(OneAnswerModel {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (_answer, _msgs, events) = drive_one_turn("ses_prompt_metric", model.clone()).await;
+
+        let sent = {
+            let calls = model.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            calls[0].clone()
+        };
+        let expected = ConversationContext::from_messages(sent, 4096).estimate_tokens();
+        let reported = events
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::TokenUsageUpdate { prompt_tokens, .. } => Some(*prompt_tokens),
+                _ => None,
+            })
+            .expect("the loop reports usage every step");
+        assert_eq!(
+            reported, expected,
+            "the prompt must be measured before the reply is appended"
+        );
+    }
+}
+
+#[cfg(test)]
+mod turn_input_tests {
+    use super::*;
+
+    fn attachment(name: &str) -> ChatAttachment {
+        ChatAttachment {
+            kind: "file".into(),
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 3,
+            data_url: None,
+            text_content: Some("abc".into()),
+        }
+    }
+
+    /// The dedupe compares the WHOLE message. Comparing only the text dropped
+    /// new attachments whenever the previous turn left an identical prompt at
+    /// the end of the history (a failed turn does exactly that).
+    #[test]
+    fn the_same_prompt_with_new_attachments_is_a_new_turn() {
+        let mut messages = vec![ChatMessage::user("hello")];
+        push_turn_task(&mut messages, "hello", &[attachment("a.txt")]);
+        assert_eq!(messages.len(), 2, "the turn's attachments must not be dropped");
+        assert_eq!(messages[1].attachments.len(), 1);
+
+        // The exact same turn twice is still not appended twice.
+        push_turn_task(&mut messages, "hello", &[attachment("a.txt")]);
+        assert_eq!(messages.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod advertised_tools_tests {
+    use super::*;
+
+    async fn runner_for(cfg: HarnessConfig, depth: usize) -> AgentLoopRunner {
+        let state = crate::state::AppState::new(cfg.clone());
+        let registry = state.get_registry_snapshot().await;
+        let model: Arc<dyn ModelAdapter> = Arc::new(crate::models::mock_client::MockClient);
+        let runner = AgentLoopRunner::new(
+            "ses_advertise".into(),
+            "t".into(),
+            cfg,
+            registry,
+            model,
+            None,
+        );
+        if depth > 0 {
+            runner.with_subagent("sub_1".into(), "worker".into(), None, depth)
+        } else {
+            runner
+        }
+    }
+
+    /// The prompt is part of what the model believes it can do. It must name
+    /// exactly what the request carries - the same two filters the tool schema
+    /// applies (max depth, knowledge mode) - or it sends the model after tools
+    /// that are not there.
+    #[tokio::test]
+    async fn the_prompt_names_only_the_tools_the_request_carries() {
+        let root = runner_for(HarnessConfig::default(), 0).await;
+        let prompt = root.build_system_prompt();
+        assert!(prompt.contains("`invoke_subagent`"), "the root may delegate");
+        assert!(prompt.contains("`read_file`"), "the root has filesystem tools");
+
+        let deep = runner_for(HarnessConfig::default(), 2).await;
+        assert!(
+            !deep.build_system_prompt().contains("`invoke_subagent`"),
+            "a max-depth worker cannot delegate, so it must not be told it can"
+        );
+
+        let mut kcfg = HarnessConfig::default();
+        kcfg.knowledge_only = true;
+        let knowledge = runner_for(kcfg, 0).await;
+        let kprompt = knowledge.build_system_prompt();
+        let offenders: Vec<&str> = kprompt
+            .lines()
+            .filter(|l| l.contains("`read_file`") || l.contains("`write_file`"))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "knowledge mode carries no filesystem tools, but the prompt says: {offenders:?}"
+        );
+        assert!(kprompt.contains("`web_search`"), "web tools stay in knowledge mode");
+    }
+}
+
+#[cfg(test)]
+mod swarm_guard_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    /// Empty first, then a real answer: a Stop swallowed by the swarm guard
+    /// lets the empty-reply nudge start the second call.
+    struct EmptyThenAnswerModel {
+        calls: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for EmptyThenAnswerModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(messages.to_vec());
+                calls.len()
+            };
+            Ok(ModelTurnResult {
+                content: Some(if attempt == 1 {
+                    String::new()
+                } else {
+                    "recovered".to_string()
+                }),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Start one real turn and hand back the pieces a guard test needs: the
+    /// runner, the event channel, this session's board, and the cancel token.
+    async fn start_turn(
+        session_id: &str,
+        model: Arc<dyn ModelAdapter>,
+    ) -> (
+        AgentLoopRunner,
+        mpsc::Sender<HarnessEvent>,
+        mpsc::Receiver<HarnessEvent>,
+        crate::engine::swarm::SwarmBoard,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        state
+            .create_session_with_options(
+                session_id.to_string(),
+                "guard".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let swarm = state.get_or_create_swarm(session_id).await;
+        let registry = state.get_registry_snapshot().await;
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(session_id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            session_id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            model,
+            Some(state),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer)
+        .with_cancel_notify(cancel.clone());
+        (runner, tx, rx, swarm, cancel)
+    }
+
+    /// A Stop pressed while the guard waits must end the turn. The wait consumed
+    /// the one stored permit; falling through ran the empty-reply nudge and made
+    /// another model call after the operator had already stopped.
+    #[tokio::test]
+    async fn a_stop_during_the_swarm_guard_ends_the_turn() {
+        let model = Arc::new(EmptyThenAnswerModel {
+            calls: Mutex::new(Vec::new()),
+        });
+        let (runner, tx, _rx, swarm, cancel) = start_turn("ses_guard_stop", model.clone()).await;
+        swarm
+            .register_subagent("sub_1", "verifier", "check the build", None)
+            .await;
+
+        let cancel_later = cancel.clone();
+        let swarm_later = swarm.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel_later.notify_one();
+            // Let the worker finish only after the Stop, so the buggy path
+            // (nudge -> another model call) cannot hang on a 25s guard wait.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            swarm_later
+                .update_subagent_status("sub_1", "completed", None)
+                .await;
+        });
+
+        let (answer, _msgs) = runner
+            .run_with_messages(tx)
+            .await
+            .expect("a stopped turn is an Ok outcome");
+
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "no model call may start after the Stop was consumed by the guard"
+        );
+        drop(calls);
+        assert!(
+            answer.contains("stopped"),
+            "the turn must report the stop, not a recovered answer: {answer}"
+        );
+    }
+
+    /// Board messages already summarized in the guard's note must advance the
+    /// inbox cursor; otherwise the very next step delivers them a second time.
+    #[tokio::test]
+    async fn board_messages_delivered_by_the_guard_are_not_delivered_twice() {
+        let model = Arc::new(EmptyThenAnswerModel {
+            calls: Mutex::new(Vec::new()),
+        });
+        let (runner, tx, _rx, swarm, _cancel) = start_turn("ses_guard_dupe", model.clone()).await;
+        swarm
+            .register_subagent("sub_1", "verifier", "check the build", None)
+            .await;
+
+        let swarm_later = swarm.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            swarm_later
+                .post_message("sub_1", Some("coordinator".into()), "WORKER RESULT: 42")
+                .await;
+            swarm_later
+                .update_subagent_status("sub_1", "completed", None)
+                .await;
+        });
+
+        let (_answer, _msgs) = runner
+            .run_with_messages(tx)
+            .await
+            .expect("the turn completes");
+
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one empty reply, then the answer");
+        let occurrences: usize = calls[1]
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .map(|c| c.matches("WORKER RESULT: 42").count())
+            .sum();
+        assert_eq!(
+            occurrences, 1,
+            "the guard note already carried the message; the inbox must not repeat it"
         );
     }
 }

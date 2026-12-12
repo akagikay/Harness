@@ -211,14 +211,18 @@ impl ConversationContext {
     }
 
     pub fn truncate_tool_output(&self, raw: &str) -> (String, bool) {
-        // Guard against a 0/1-byte limit: `half = 0` would emit the whole payload
-        // plus a truncation notice, exceeding the limit it is meant to enforce.
+        // Guard against a 0/1-byte limit, and reserve room for the notice: the
+        // head and tail are only half each, and the notice itself is ~90 bytes,
+        // so without the reserve the "truncated" result exceeded the limit it
+        // is meant to enforce.
         let limit = self.max_tool_output_bytes.max(64);
         if raw.len() <= limit {
             return (raw.to_string(), false);
         }
 
-        let half = (limit / 2).max(1);
+        const NOTICE_RESERVE: usize = 96;
+        let keep = limit.saturating_sub(NOTICE_RESERVE).max(2);
+        let half = (keep / 2).max(1);
         let head_end = floor_char_boundary(raw, half.min(raw.len()));
         let tail_start = ceil_char_boundary(raw, raw.len().saturating_sub(half));
         let head = &raw[..head_end];
@@ -379,7 +383,12 @@ impl ConversationContext {
                     "paths" => {
                         if let Some(cp) = call_path {
                             let ncp = normalize_rel_path(cp);
-                            norm_paths.iter().any(|want| ncp == *want || ncp.ends_with(want))
+                            // A path matches itself or a path under it. Plain
+                            // `ends_with` matched "mylib.rs" for "lib.rs" -
+                            // evicting a different file's result.
+                            norm_paths.iter().any(|want| {
+                                ncp == *want || ncp.ends_with(&format!("/{}", want))
+                            })
                         } else {
                             false
                         }
@@ -736,7 +745,11 @@ pub fn compact_messages_with_extra(
     let should_fold = !groups.is_empty()
         && (post_stage1_tokens.saturating_add(extra_tokens) > trigger_tokens
             || (force && groups.len() > 2));
-    let should_merge_redundant_wm = existing_wms.len() > 1;
+    // Merging is itself a fold of summaries. With working memory disabled there
+    // is nothing to merge them INTO, and the rebuild below would delete every
+    // existing summary message - history the operator never asked to drop.
+    let should_merge_redundant_wm =
+        memory_config.enable_working_memory && existing_wms.len() > 1;
 
     if should_fold {
         let min_fold = if force && groups.len() > 2 {
@@ -833,6 +846,13 @@ pub fn compact_messages_with_extra(
                         memory_config.summarize_compacted_turns,
                     )));
                 }
+            }
+        } else {
+            // No summary is produced in this mode, so an earlier one must not
+            // be folded away: it is the only record of history that is already
+            // gone. Keep the blocks verbatim instead of deleting them.
+            for wm in &existing_wms {
+                rebuilt.push(ChatMessage::user(wm.clone()));
             }
         }
         for &(ga, gb) in groups[fold_count..].iter() {
@@ -2445,5 +2465,106 @@ mod tests {
         let rep = compact_messages_with_config(&mut msgs, &cfg, true).unwrap();
         assert!(rep.pruned_outputs >= 1);
         assert_eq!(msgs[3].content.as_deref(), Some(MODIFIED_READ_TOMBSTONE));
+    }
+
+    /// A working-memory block is the only record of turns that are already
+    /// gone. With working memory disabled, a fold must not delete the summaries
+    /// earlier folds left behind - it produces no replacement for them.
+    #[test]
+    fn a_fold_never_deletes_an_existing_summary_when_memory_is_disabled() {
+        let mut msgs = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("[COMPRESSED WORKING MEMORY]\nEARLIER SUMMARY CONTENT"),
+            ChatMessage::user("do the next thing"),
+            ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc("c1", "read_file", r#"{"path":"a.rs"}"#)]),
+            ),
+            ChatMessage::tool("c1", "result payload ".repeat(100)),
+            ChatMessage::user("and another"),
+            ChatMessage::assistant(Some("a final note".into()), None, None),
+        ];
+        let cfg = MemoryConfig {
+            max_context_tokens: 10,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 1,
+            prune_tool_outputs_over_bytes: 400,
+            summarize_compacted_turns: true,
+            enable_working_memory: false,
+            ..MemoryConfig::default()
+        };
+
+        let _ = compact_messages_with_config(&mut msgs, &cfg, true);
+        assert!(
+            msgs.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("EARLIER SUMMARY CONTENT"))),
+            "the only record of folded history was deleted: {msgs:?}"
+        );
+        assert_tool_pairs_intact(&msgs);
+    }
+
+    /// `max_tool_output_bytes` is the contract of `truncate_tool_output`: the
+    /// notice is part of the result, so it must be part of the budget.
+    #[test]
+    fn truncated_tool_output_respects_its_byte_limit() {
+        let ctx = ConversationContext::new(200);
+        let (out, truncated) = ctx.truncate_tool_output(&"x".repeat(10_000));
+        assert!(truncated);
+        assert!(out.len() <= 200, "the limit is a limit: {} bytes", out.len());
+
+        // Multi-byte payloads are cut on char boundaries and still fit.
+        let cjk = "你好世界".repeat(500);
+        let (out, truncated) = ctx.truncate_tool_output(&cjk);
+        assert!(truncated);
+        assert!(out.len() <= 200, "multibyte: {} bytes", out.len());
+
+        assert_eq!(
+            ctx.truncate_tool_output("short"),
+            ("short".to_string(), false),
+            "a payload under the limit is passed through untouched"
+        );
+    }
+
+    /// A path eviction names a path, not any string that ends with it:
+    /// "lib.rs" must not evict the result of "src/mylib.rs".
+    #[test]
+    fn path_eviction_matches_a_path_not_a_suffix_of_a_different_one() {
+        let mut ctx = ConversationContext::new(4096);
+        for (id, path) in [("c_lib", "src/lib.rs"), ("c_mylib", "src/mylib.rs")] {
+            ctx.messages.push(ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![ToolCall {
+                    id: id.into(),
+                    r#type: "function".into(),
+                    function: ToolFunctionCall {
+                        name: "read_file".into(),
+                        arguments: format!(r#"{{"path":"{}"}}"#, path),
+                    },
+                }]),
+            ));
+            ctx.messages.push(ChatMessage::tool(id, "content ".repeat(200)));
+        }
+
+        let (evicted, _) = ctx.apply_evictions(&[ContextEvictionRequest {
+            mode: "paths".into(),
+            call_ids: vec![],
+            paths: vec!["lib.rs".into()],
+            note: String::new(),
+        }]);
+        assert_eq!(evicted, 1, "exactly the named file's result");
+        assert!(ctx.messages[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with(EVICTED_READ_PREFIX));
+        assert!(!ctx.messages[3]
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with(EVICTED_READ_PREFIX));
     }
 }

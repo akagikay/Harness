@@ -374,7 +374,10 @@ impl SwarmBoard {
     ) -> Option<Vec<SwarmMessage>> {
         tokio::select! {
             msgs = self.wait_for_mention(agent_name, since) => Some(msgs),
-            _ = cancel.notified() => None,
+            _ = cancel.notified() => {
+                rearm_cancel(cancel);
+                None
+            }
         }
     }
 
@@ -428,7 +431,10 @@ impl SwarmBoard {
             }
 
             tokio::select! {
-                _ = cancel.notified() => return None,
+                _ = cancel.notified() => {
+                    rearm_cancel(cancel);
+                    return None;
+                }
                 _ = &mut deadline => {
                     let msgs = self.read_messages(since).await;
                     let active = self.active_subagent_count().await;
@@ -514,7 +520,10 @@ impl SwarmBoard {
             }
 
             tokio::select! {
-                _ = cancel.notified() => return None,
+                _ = cancel.notified() => {
+                    rearm_cancel(cancel);
+                    return None;
+                }
                 _ = &mut deadline => {
                     let msgs = self.read_messages(since).await;
                     let remaining = self.active_subagent_count().await;
@@ -929,6 +938,17 @@ fn message_mentions(msg: &SwarmMessage, agent_name: &str) -> bool {
     contains_at_mention(&msg.content, agent_name) || contains_at_mention(&msg.content, "all")
 }
 
+/// Hand a consumed cancellation back to the token.
+///
+/// `Notify::notify_one` stores ONE permit and `notified()` consumes it. A wait
+/// that observes the Stop and returns `None` would otherwise swallow it: the
+/// runner's next `notified()` - the next model call - would find nothing and
+/// the turn would keep running after the operator stopped it. Re-arming keeps
+/// the request pending for whoever checks next.
+fn rearm_cancel(cancel: &Notify) {
+    cancel.notify_one();
+}
+
 fn contains_at_mention(content: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -1038,5 +1058,44 @@ mod tests {
         assert_eq!(replaced.thinking_effort, "high");
         assert!(!replaced.default_read_only);
         assert_eq!(board.list_specialists().await.len(), 1);
+    }
+
+    /// A Stop that lands inside a wait must not be consumed by it: `notify_one`
+    /// stores one permit, the wait's `notified()` takes it, and if the wait
+    /// returned without handing it back the runner's next model call would see
+    /// nothing and keep running after the operator stopped the turn.
+    #[tokio::test]
+    async fn a_cancelled_wait_hands_the_stop_back() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_1", "worker", "t", None).await;
+
+        let cancel = Notify::new();
+        cancel.notify_one();
+        assert!(
+            board.wait_for_all_or_cancel(0, 5, &cancel).await.is_none(),
+            "the wait reports the cancellation"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), cancel.notified())
+                .await
+                .is_ok(),
+            "wait_for_all_or_cancel swallowed the Stop"
+        );
+
+        let cancel = Notify::new();
+        cancel.notify_one();
+        assert!(
+            board
+                .wait_for_activity_or_cancel("root", 0, false, 5, &cancel)
+                .await
+                .is_none(),
+            "the wait reports the cancellation"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), cancel.notified())
+                .await
+                .is_ok(),
+            "wait_for_activity_or_cancel swallowed the Stop"
+        );
     }
 }
