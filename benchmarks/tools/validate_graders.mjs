@@ -1,6 +1,6 @@
 // Prove the NEW graders work BEFORE running anything.
 //
-//   node benchmarks/tools/validate_graders.mjs                      # all three new manifests
+//   node benchmarks/tools/validate_graders.mjs                      # all four new manifests
 //   node benchmarks/tools/validate_graders.mjs tasks-cyber.json     # one manifest
 //
 // The original 21 tasks are still validated by validate_graders.py, which reads

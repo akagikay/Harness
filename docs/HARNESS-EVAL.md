@@ -82,12 +82,16 @@ see that trade in the numbers it quotes.
 ## CLI
 
 ```
-harness-cli eval manifest [--mock]
+harness-cli eval manifest [--mock] [--db FILE] [--project DIR]
 harness-cli eval run --tasks F [--repeats N] [--out D] [--seed S] [--note T]
                      [--baseline NAME] [--mock] [--deadline-secs S]
-                     [--check-timeout-secs S] [--eval-dir D]
+                     [--check-timeout-secs S] [--eval-dir D] [--db FILE]
+                     [--project DIR] [--max-cost-usd X]
+                     [--min-task-pass-rate P] [--fail-on-time-regression PCT]
 harness-cli eval compare <before> <after>        # each: results.json path or baseline name
-harness-cli eval baseline --name NAME [--run F]
+                     [--max-cost-usd X] [--min-task-pass-rate P]
+                     [--fail-on-time-regression PCT]
+harness-cli eval baseline --name NAME [--run F] [--force]
 ```
 
 `eval run` boots an **ephemeral in-process server** on `127.0.0.1:0` (the
@@ -143,24 +147,34 @@ timestamp, `--note`); the ledger is append-only.
 
 `eval baseline --name <n>` records a run (default: newest under
 `eval/runs/`) as `eval/baselines/<n>.json`. `--baseline <n>` on `run` and the
-`compare` command both resolve a baseline name or a results path.
+`compare` command both resolve a baseline name or a results path. A baseline
+is evidence a wave may already cite, so an existing name is refused unless
+`--force` is passed (the refusal prints the run it would have replaced).
 
 `compare` prints per-task and total deltas for pass rate, median/total wall
-seconds, tokens (prompt/completion/cached) and USD, then one verdict line:
+seconds, tokens (prompt/completion/cached) and USD, then one verdict line.
+Every delta is **after minus before**: a positive time or cost is more of it,
+never "saved". The report renders them as the `quality`, `time`, `tokens`,
+`cost` and `verdict` lines the RSI contract quotes.
 
 | verdict | when |
 | --- | --- |
-| `quality up` | overall pass rate up, or a task up with none down |
-| `quality down` | overall pass rate down, or a task down with none up |
-| `mixed` | some task up, some down, overall unchanged |
-| `faster at equal quality` | quality unchanged, total wall (or cost) down |
+| `quality up` | overall pass rate up (or a task up with none down), and no task lost more than one attempt |
+| `quality down` | quality is down (overall, or a task with none up) and the loss exceeds one attempt, on one task or in total |
+| `mixed` | some task up and some down at unchanged overall; a lone one-attempt drop at N>=3; or quality up with a task that lost more than one attempt |
+| `faster at equal quality` | quality unchanged, total wall down (or wall equal and measured cost down) |
 | `slower` | quality unchanged, total wall up |
-| `unchanged` | none of the above moved |
+| `unchanged` | quality, time and cost did not move |
+| `refused` | the task set changed, or a one-attempt drop at fewer than three repeats: exit 2, no verdict |
 
-**Exit 1 only for `quality down`.** A speed or cost regression at equal
+Exit codes: `0` unless quality is strictly down or an opt-in gate trips
+(`1`), or the comparison is refused (`2`). A speed or cost regression at equal
 quality is reported, not fatal: gating a wave on wall-clock noise would reject
-good edits on a busy machine. The manifest and task-set hashes are printed so
-a comparison across a changed harness or task set is visibly partial.
+good edits on a busy machine. Opt-in gates (`--max-cost-usd`,
+`--min-task-pass-rate`, `--fail-on-time-regression <pct>`) turn a crossing into
+exit 1 with a named reason that prints the ceiling and the measured value. A
+changed harness is printed as a changed manifest hash; a changed task set is
+refused outright, because editing the yardstick is what `eval baseline` is for.
 
 ## RSI integration
 
@@ -207,12 +221,16 @@ the config.
 ## Commands
 
 ```
-harness-cli eval manifest [--mock]
+harness-cli eval manifest [--mock] [--db FILE] [--project DIR]
 harness-cli eval run --tasks F [--repeats N] [--out D] [--seed S] [--note T]
                      [--baseline NAME] [--mock] [--deadline-secs S]
-                     [--check-timeout-secs S] [--eval-dir DIR]
+                     [--check-timeout-secs S] [--eval-dir DIR] [--db FILE]
+                     [--project DIR] [--max-cost-usd X]
+                     [--min-task-pass-rate P] [--fail-on-time-regression PCT]
 harness-cli eval compare <before> <after>
-harness-cli eval baseline --name NAME [--run F]
+                     [--max-cost-usd X] [--min-task-pass-rate P]
+                     [--fail-on-time-regression PCT]
+harness-cli eval baseline --name NAME [--run F] [--force]
 ```
 
 - `manifest` prints the deterministic JSON manifest of the harness this
@@ -222,13 +240,15 @@ harness-cli eval baseline --name NAME [--run F]
   prints the configured port, not the bound one, so parsing a child's output
   would be a lie), executes the task set, writes `<out>/results.json`, and
   appends one line to `<eval-dir>/ledger.jsonl`. With `--baseline NAME` it
-  compares against a recorded baseline and exits 1 when quality regressed.
+  compares against a recorded baseline and exits 1 when quality regressed or a
+  gate tripped, 2 when the comparison is refused.
 - `compare` prints per-task and total deltas and exits 1 only for a strict
-  quality regression. A slower or more expensive run at equal quality is
-  reported as `slower`, not failed: gating on wall-clock noise would reject
-  good edits on a busy machine.
+  quality regression or a crossed opt-in gate; a refused comparison is exit 2.
+  A slower or more expensive run at equal quality is reported as `slower`, not
+  failed: gating on wall-clock noise would reject good edits on a busy machine.
 - `baseline` records a run (the newest under `<eval-dir>/runs/`, or `--run F`)
-  as `<eval-dir>/baselines/<name>.json` for later comparisons.
+  as `<eval-dir>/baselines/<name>.json` for later comparisons. An existing
+  baseline is never overwritten without `--force`.
 
 ## The task file
 
@@ -321,14 +341,17 @@ ledger that can be edited in place can be made to agree with any present.
   on top; `--project` pins the sandbox root (default: the eval dir, never the
   CWD), so a manifest has one identity.
 - **Exit codes:** `0` when quality did not regress; `1` on a real quality
-  regression or a crossed gate; `2` on a refused comparison (fewer than three
-  repeats with `--baseline`, a changed task set, an existing baseline without
-  `--force`).
-- **Failing a wave:** `--baseline` requires at least three repeats. A drop of
-  one attempt is noise ("mixed"); a larger or aggregated drop is
-  "quality down". Opt-in gates: `--max-cost-usd`, `--min-task-pass-rate`,
-  `--fail-on-time-regression <pct>`. Defaults keep speed regressions
-  reported, not fatal.
+  regression or a crossed gate; `2` on a refused comparison (a changed task
+  set, or a one-attempt drop with fewer than three repeats on one side). The
+  `baseline` command refuses to overwrite an existing baseline without
+  `--force` (a command error, exit 1).
+- **Failing a wave:** `--baseline` requires at least three repeats (exit 2
+  otherwise). A one-attempt drop is noise: `mixed` at N>=3, `refused` (exit 2)
+  below it; a larger or aggregated drop is `quality down` (exit 1). A task that
+  collapses by more than one attempt demotes `quality up` to `mixed`. Opt-in
+  gates: `--max-cost-usd`, `--min-task-pass-rate`,
+  `--fail-on-time-regression <pct>`; a crossing is exit 1 with a named reason.
+  Defaults keep speed regressions reported, not fatal.
 - **Honest numbers:** a failed cost fetch is marked `cost_unknown` (never a
   fake $0.00), and a timed-out turn is confirmed stopped before its sandbox
   is reused.

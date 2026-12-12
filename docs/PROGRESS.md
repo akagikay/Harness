@@ -2,6 +2,25 @@
 
 _Running log. Each round: a set of adversarial agents attacks the project; findings are consolidated here and fixed; the loop repeats until a clean round._
 
+## 2026-12 sweep
+
+_2026-12-12 - a full-tree rescan, one line per lane. The fixes are on `main`; this lists themes, not counts._
+
+- **loop** - a Stop during a swarm ends the turn, and a wait gives its permit back.
+- **skills** - every documented call is a call the tools accept.
+- **UI** - the permission ask is docked where the operator is; UI guards guard and the parser keeps nested fences.
+- **tools** - the advertised tool list is the registry, and a failed call releases what it took.
+- **state** - a delete wins over an in-flight persist, and eviction never drops queued work.
+- **db** - credentials are sealed at rest, and every multi-step write is one transaction.
+- **web** - a failed turn's error reaches the stream, and a lagged stream says it lagged.
+- **engine** - waits are bounded and named, retry budgets are shared, and a stall flag counts from its own report.
+- **models** - the stream parser and the context budget tell the truth.
+- **plugins** - a saved config never silently loses its settings, and privileged is privileged.
+- **eval** - an unknown number is never a win, and a dirty sandbox is never a pass.
+- **tray** - a dialog is modal for the mouse too, and Enter acts on what is focused.
+- **CLI** - a typo is refused, the port the tray shows is the port bound, and the CLI binaries share one help surface and one error shape.
+- **native** - the window shows the swarm it is running and stops carrying dead wire.
+
 Last updated: 2026-11-28 (round 5 findings applied + round 4 consolidated)
 
 ---

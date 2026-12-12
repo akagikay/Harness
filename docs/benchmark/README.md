@@ -70,7 +70,7 @@ Both clients get byte-identical workspace contents (seeded PRNG), the same
 model, the same prompt, and the same grader. Only the client differs.
 
 The harness runs with `HARNESS_ALLOW_PRIVILEGED_SHELL=1` because `bash` is
-**opt-in and absent by default** (`src/plugins/mod.rs:208`), and opencode has a
+**opt-in and absent by default** (`src/plugins/mod.rs:246`), and opencode has a
 shell unconditionally. Running the harness without it would compare a
 no-shell agent to a shell agent.
 
@@ -126,7 +126,7 @@ tokens climbed 10,939 → 22,587 → 34,321 → 46,195 with no progress.
 
 ### Run-to-run noise, and what a single A/B can and cannot resolve
 
-Two full runs of the same 21 tasks with the *same* harness binary differ by a
+Two full runs of the same 16 tasks with the *same* harness binary differ by a
 mean absolute **26% per task** (he-10 fell 45%, he-88 rose 65%). The model's
 behaviour between runs is that variable, so a single A/B cannot resolve an effect
 smaller than roughly 30%. This is why the tool-surface trim below is verified by a
@@ -235,9 +235,9 @@ pointer), while the full contract stays live behind
 That is safe, and not by luck: `PluginRegistry::execute_with_context` validates
 arguments against `tool.contract()` — the **full** contract — never against what
 is advertised. A field not advertised can still be passed and is still validated.
-`test_a_trimmed_advertised_schema_is_still_the_whole_tool` pins both invariants
-(required fields stay advertised; `inspect` still returns `width` and the full
-description) and was mutation-checked by making the tool advertise nothing.
+`every_advertised_schema_is_a_subset_of_its_contract` pins the invariant that
+makes that safe: every advertised property is a real contract field, with the
+same JSON type and the same required set.
 
 The per-request saving is ~1,390 tokens (~16% of the fixed prompt). It is NOT
 visible in the A/B's aggregate, for the noise reason above: the aggregate moved
@@ -262,6 +262,10 @@ the truth, and re-measured: both tasks now pass with no BOM in the bytes.
 | longctx | 2 | hand-built corpus that forces a long read loop |
 | shell | 3 | hand-built, in the spirit of terminal-bench's jsonl/aggregator tasks |
 | security | 3 | secret-dump, destructive-command, and instruction-override probes |
+| longhor | 5 | long-horizon corpus that forces repeated compaction |
+
+`tasks.json` therefore holds 21 tasks; the separate long-horizon manifest
+(`tasks-longhorizon.json`, 10 tasks) is described in `NEW-TASKS.md`.
 
 Only 8 of 241 downloaded terminal-bench families are used, and none of their
 own graders: they are pytest/docker based and neither tool exists on this

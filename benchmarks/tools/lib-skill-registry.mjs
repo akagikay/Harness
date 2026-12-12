@@ -1,21 +1,33 @@
-// The REAL skill + slash-command registry, and a faithful port of the router
+// The skill + slash-command registry, and a LEGACY APPROXIMATION of the router
 // that decides what to inject.
 //
-// Nothing here is hand-transcribed. The skill list, each skill's triggers and
-// body, and the slash-command list are PARSED OUT OF src/ at run time, so a
-// renamed or deleted skill breaks this file loudly instead of silently leaving a
+// The registry half is real: the skill list, each skill's triggers and body,
+// and the slash-command list are PARSED OUT OF src/ at run time, so a renamed
+// or deleted skill breaks this file loudly instead of silently leaving a
 // benchmark full of skill names that do not exist.
 //
 //   src/builtin_skills.rs        BUILTIN_SKILLS: name, description, triggers,
 //                                content (raw string), privileged
 //   src/state.rs                 is_known_builtin_slash_command() + the aliases in
 //                                canonical_slash_command()
-//   src/skill_router.rs          route_skills / score_skill / analyze_message,
-//                                ported below with the same constants
+//   src/skill_router.rs          route_skills / score_skill / analyze_message -
+//                                the port below has DRIFTED from this file
 //
-// The port is used by gen-tasks-skill.mjs to CHECK every scenario it authors
-// against the router, and by validate_graders.mjs to prove the expected outcome
-// is the one the runtime produces.
+// The router half is NOT trustworthy any more. It was a line-for-line port when
+// it was written; src/skill_router.rs has moved on since, and
+// gen-tasks-skill-300.mjs --check now disagrees with the Rust on several
+// scenarios. Treat routeSkills()/scoreSkill() as a legacy approximation that
+// MUST be re-derived from the Rust router before its answers are cited as the
+// runtime's. Do not patch one failing case at a time: re-derive the port from the
+// current source.
+//
+// It is still used by gen-tasks-skill.mjs and gen-tasks-skill-300.mjs to CHECK
+// the scenarios they author; a disagreement is reported, never silently
+// accepted.
+//
+// Known registry gap: the body regex only recognises `r#"..."#,`, so a skill
+// whose content uses `r##` (theme-authoring today) is skipped - the parsed list
+// is one shorter than src/builtin_skills.rs.
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "../paths.mjs";

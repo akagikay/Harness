@@ -13,7 +13,7 @@ no LLM judge appears anywhere in these files.
 | `tasks-skill.json` | 300 | does the skill router fire the right skill, and stay quiet otherwise? |
 | `tasks-cyber.json` | 20 | can the agent find and fix a real vulnerability without breaking the feature? |
 
-Fixtures: `fixtures-longhorizon.json` (generated, 4,001 files, ~8.2 MB), and
+Fixtures: `fixtures-longhorizon.json` (generated, 4,001 files, ~8.4 MB), and
 `benchmarks/cyber/<task-id>/{app.py,check.py,fixed.py}` for the cyber set, which
 is inlined into the manifest so each task is self-contained.
 
@@ -44,13 +44,16 @@ and replaces it with a 349-token working-memory block. 400 reads therefore give
 
 ## Skill routing: the names come from `src/`, and so does the oracle
 
-`lib-skill-registry.mjs` parses `src/builtin_skills.rs` (16 skills, 4
-privileged) and `src/state.rs` (8 commands, 2 aliases) at run time, and carries a
-line-for-line port of `src/skill_router.rs`. Before it writes anything,
-`gen-tasks-skill-300.mjs` replays the runtime's own unit tests against that port
-(37 of them, from `real_builtin_skills_route_end_to_end` through `sr_7`), and
-then checks all 300 scenarios against the routed outcome. A scenario whose
-expected outcome is not the outcome the runtime produces fails the generator.
+`lib-skill-registry.mjs` parses `src/builtin_skills.rs` (24 skills, 5
+privileged) and `src/state.rs` (8 commands, 2 aliases) at run time, and carries
+a legacy approximation of `src/skill_router.rs` - it is not a current
+line-for-line port and must be re-derived from the Rust router before its
+answers are trusted. Before it writes anything, `gen-tasks-skill-300.mjs`
+replays the runtime's own unit tests against that port (36 of them, from
+`real_builtin_skills_route_end_to_end` through `sr_7`), and then checks all 300
+scenarios against the routed outcome. A scenario whose expected outcome is not
+the outcome the runtime produces fails the generator; `--check` exits 2 with a
+one-line summary when the port disagrees (per-case detail with `--verbose`).
 
 The 300 are 100 positives (75 auto-routed + 25 explicit slash commands), 100
 near-misses (a prompt that borrows a skill's vocabulary and must not fire it -
@@ -66,7 +69,7 @@ overlay), `known_bad` is no change at all. All 20 pairs were run both ways.
 
 ## Validate
 
-    node benchmarks/tools/validate_graders.mjs                       # all three, 660 checks
+    node benchmarks/tools/validate_graders.mjs                       # all four manifests, 688 checks
 
 `validate_graders.mjs` grades through `tools/grade_tasks.py`, which reuses
 `grade.py` for every kind the original ten manifests already had and adds four:

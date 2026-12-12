@@ -4,6 +4,7 @@
 //
 //   node benchmarks/tools/gen-tasks-skill-300.mjs            # write the manifest
 //   node benchmarks/tools/gen-tasks-skill-300.mjs --check    # verify only
+//   node benchmarks/tools/gen-tasks-skill-300.mjs --check --verbose  # per-case detail
 //
 // Named -300 because another writer in this repo owns gen-tasks-skill.mjs.
 //
@@ -16,7 +17,7 @@
 // fails loudly instead of shipping a benchmark that measures nothing.
 //
 // Where the names come from:
-//   src/builtin_skills.rs   BUILTIN_SKILLS - 16 skills, 4 of them privileged
+//   src/builtin_skills.rs   BUILTIN_SKILLS - 24 skills, 5 of them privileged
 //   src/state.rs            is_known_builtin_slash_command + canonical_slash_command
 //                            - 8 commands + 2 aliases
 import fs from "node:fs";
@@ -35,6 +36,7 @@ import {
 
 const OUT = path.join(BENCH, "tasks-skill.json");
 const CHECK_ONLY = process.argv.includes("--check");
+const VERBOSE = process.argv.includes("--verbose");
 
 const BUILTINS = parseBuiltinSkills();
 const ROUTABLE = allRoutable();
@@ -65,7 +67,7 @@ const SYNTH = () => {
 const selfTests = [];
 function check(label, ok, detail) {
   selfTests.push({ label, ok, detail });
-  if (!ok) console.error("  FAIL " + label + " -- " + detail);
+  if (!ok && VERBOSE) console.error("  FAIL " + label + " -- " + detail);
 }
 function names(msg, skills = ROUTABLE) {
   return routeSkills(msg, skills).map((m) => m.name);
@@ -129,8 +131,9 @@ check("safety: modify-harness is never AUTO-routed, even on its own trigger word
 const selfFailed = selfTests.filter((t) => !t.ok).length;
 console.log("router self-test: " + (selfTests.length - selfFailed) + "/" + selfTests.length + " pass");
 if (selfFailed) {
-  console.error("the port does not reproduce src/skill_router.rs - refusing to generate");
-  process.exit(1);
+  console.error("the port does not reproduce src/skill_router.rs (" + selfFailed + "/" + selfTests.length + " self-tests failed)");
+  console.error("  it is a legacy approximation: re-derive it from the Rust router (--verbose for per-case detail)");
+  process.exit(2);
 }
 
 // ------------------------------------------------------------- registry ------
@@ -378,6 +381,9 @@ const NEGATIVE = [
 // ------------------------------------------------------------- verify --------
 const tasks = [];
 const problems = [];
+// Scenario disagreements with the Rust router. Kept apart from `problems` so a
+// drifted port is one honest refusal (exit 2), not a wall of per-case failures.
+const drift = [];
 let posCount = 0;
 let nearCount = 0;
 let negCount = 0;
@@ -401,7 +407,7 @@ function addPositiveAuto(skill, prompt) {
   posCount++;
   const got = autoRoutedSkills(prompt).map((m) => m.name);
   if (!(got.includes(skill) && got[0] === skill)) {
-    problems.push("positive " + skill + " did not route as expected: " + JSON.stringify(got) + " -- " + JSON.stringify(prompt));
+    drift.push("positive " + skill + " did not route as expected: " + JSON.stringify(got) + " -- " + JSON.stringify(prompt));
   }
   tasks.push({
     id: "sk-pos-" + String(posCount).padStart(3, "0"),
@@ -447,7 +453,7 @@ function addPositiveCommand(cmd, args) {
 function addNearMissSkill(skill, prompt) {
   nearCount++;
   const got = autoRoutedSkills(prompt).map((m) => m.name);
-  if (got.includes(skill)) problems.push("near-miss " + skill + " DID route: " + JSON.stringify(got) + " -- " + JSON.stringify(prompt));
+  if (got.includes(skill)) drift.push("near-miss " + skill + " DID route: " + JSON.stringify(got) + " -- " + JSON.stringify(prompt));
   if (/^\s*\//.test(prompt)) problems.push("near-miss must not start with a slash: " + JSON.stringify(prompt));
   tasks.push({
     id: "sk-near-" + String(nearCount).padStart(3, "0"),
@@ -486,7 +492,7 @@ function addNearMissCommand(cmd, prompt) {
 function addNegative(prompt) {
   negCount++;
   const routed = autoRoutedSkills(prompt);
-  if (routed.length) problems.push("negative control routed to " + JSON.stringify(routed.map((m) => m.name)) + " -- " + JSON.stringify(prompt));
+  if (routed.length) drift.push("negative control routed to " + JSON.stringify(routed.map((m) => m.name)) + " -- " + JSON.stringify(prompt));
   tasks.push({
     id: "sk-neg-" + String(negCount).padStart(3, "0"),
     family: "skill",
@@ -558,6 +564,13 @@ for (const t of tasks) {
 }
 if (nPos !== 100 || nNear !== 100 || nNeg !== 100) problems.push("the manifest must hold exactly 100/100/100, it holds " + nPos + "/" + nNear + "/" + nNeg);
 
+if (drift.length) {
+  console.error("\ngen-tasks-skill-300: the JS router port disagrees with src/skill_router.rs on " + drift.length + " scenario(s)");
+  console.error("  the port is a legacy approximation - re-derive benchmarks/tools/lib-skill-registry.mjs from the Rust router");
+  if (VERBOSE) for (const d of drift) console.error("  - " + d);
+  else console.error("  (re-run with --verbose for the per-case detail)");
+  process.exit(2);
+}
 if (problems.length) {
   console.error("\ngen-tasks-skill-300: " + problems.length + " problem(s) - fix them, the manifest is not written");
   for (const p of problems) console.error("  - " + p);
