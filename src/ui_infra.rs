@@ -391,6 +391,237 @@ impl ThemeTokens {
     }
 }
 
+/// Shape language: how sharp the corners of the interface are.
+///
+/// The three variants are the three answers an operator actually has - a
+/// terminal-sharp console, the shipped soft default, and a rounded consumer
+/// feel - and each maps onto the SAME four rungs (`--radius-sm` .. `--radius-xl`)
+/// rather than defining its own scale. `Soft` is the default and reproduces
+/// the values this stylesheet always had, which is what keeps the dark theme
+/// pixel-identical at default property values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RadiusStyle {
+    Sharp,
+    #[default]
+    Soft,
+    Round,
+}
+
+impl RadiusStyle {
+    /// The four rungs, in pixels, in scale order (sm, md, lg, xl).
+    pub const fn rungs(self) -> [u8; 4] {
+        match self {
+            Self::Sharp => [2, 4, 6, 8],
+            Self::Soft => [6, 10, 14, 18],
+            Self::Round => [10, 16, 22, 28],
+        }
+    }
+}
+
+/// Rhythm: how much air sits between things. A multiplier over the one
+/// `--space-*` scale, never a second scale - `compact` tightens the rungs that
+/// already exist, `roomy` opens them, and the rung names keep meaning what
+/// they meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+    Roomy,
+}
+
+impl Density {
+    /// The `--density-scale` value: 1 is the shipped rhythm.
+    pub const fn scale(self) -> &'static str {
+        match self {
+            Self::Compact => "0.85",
+            Self::Comfortable => "1",
+            Self::Roomy => "1.15",
+        }
+    }
+}
+
+/// Voice: the family body text is set in. Code stays monospace whatever this
+/// says - this is the reading face, not the code face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontFamily {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl FontFamily {
+    /// The `--font-body` stack. Sans and mono reuse the existing stacks so
+    /// there is one list per family; serif is the only new one.
+    pub const fn stack(self) -> &'static str {
+        match self {
+            Self::Sans => "var(--font-sans)",
+            Self::Serif => "Georgia, 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', serif",
+            Self::Mono => "var(--font-mono)",
+        }
+    }
+}
+
+/// Elevation language: how loudly a surface floats above the one behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShadowStyle {
+    Flat,
+    #[default]
+    Soft,
+    Deep,
+}
+
+impl ShadowStyle {
+    /// The four elevation rungs (`--shadow-1` .. `--shadow-4`), smallest first.
+    ///
+    /// `Soft` repeats the shadow values the stylesheet already painted, so the
+    /// default theme is unchanged; `Flat` removes them and `Deep` doubles down.
+    pub const fn rungs(self) -> [&'static str; 4] {
+        match self {
+            Self::Flat => ["none", "none", "none", "none"],
+            Self::Soft => [
+                "0 1px 3px rgba(0, 0, 0, 0.45)",
+                "0 6px 18px var(--shadow-soft)",
+                "0 14px 34px rgba(0, 0, 0, 0.65)",
+                "0 24px 64px rgba(0, 0, 0, 0.85)",
+            ],
+            Self::Deep => [
+                "0 2px 6px rgba(0, 0, 0, 0.55)",
+                "0 10px 26px var(--shadow-soft)",
+                "0 20px 46px rgba(0, 0, 0, 0.72)",
+                "0 34px 86px rgba(0, 0, 0, 0.9)",
+            ],
+        }
+    }
+}
+
+/// The non-colour half of a theme: shape, rhythm, voice, elevation, weight.
+///
+/// A palette alone is not a design system - two themes with the same 23
+/// colours and a different radius and density read as different products.
+/// These live beside `ThemeTokens` rather than inside it because `ThemeTokens`
+/// is the 23-token wire contract the web editor and the native window already
+/// speak, and because a theme saved before this wave is a colours-only object:
+/// every field here is `#[serde(default)]`, so an old theme loads as exactly
+/// itself. They are THEME properties, not operator settings - a theme carries
+/// its personality, and a settings page that also has an opinion still wins
+/// where it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeDesign {
+    #[serde(default)]
+    pub radius: RadiusStyle,
+    #[serde(default)]
+    pub density: Density,
+    #[serde(default)]
+    pub font_family: FontFamily,
+    #[serde(default)]
+    pub shadow: ShadowStyle,
+    /// 1 or 2; anything else is refused by the parser.
+    #[serde(default = "default_border_weight")]
+    pub border_weight: u8,
+}
+
+fn default_border_weight() -> u8 {
+    1
+}
+
+// Hand-written rather than derived: `u8::default()` is 0, and a theme with no
+// border at all is not the default theme - one pixel is.
+impl Default for ThemeDesign {
+    fn default() -> Self {
+        Self {
+            radius: RadiusStyle::default(),
+            density: Density::default(),
+            font_family: FontFamily::default(),
+            shadow: ShadowStyle::default(),
+            border_weight: default_border_weight(),
+        }
+    }
+}
+
+impl ThemeDesign {
+    /// The design property names, in the order the editor shows them. Also the
+    /// list the flat JSON parser accepts as known keys.
+    pub const FIELDS: [&'static str; 5] =
+        ["radius", "density", "font_family", "shadow", "border_weight"];
+
+    /// The CSS custom properties this design resolves to. This is the design
+    /// half of the ONE resolution point (`Theme::css_variables`); nothing
+    /// else in the codebase is allowed to spell these values.
+    pub fn css_variables(&self) -> Vec<(String, String)> {
+        let [sm, md, lg, xl] = self.radius.rungs();
+        let mut out = vec![
+            ("--radius-sm".to_string(), format!("{sm}px")),
+            ("--radius-md".to_string(), format!("{md}px")),
+            ("--radius-lg".to_string(), format!("{lg}px")),
+            ("--radius-xl".to_string(), format!("{xl}px")),
+            ("--density-scale".to_string(), self.density.scale().to_string()),
+            ("--font-body".to_string(), self.font_family.stack().to_string()),
+            ("--border-width".to_string(), format!("{}px", self.border_weight)),
+        ];
+        for (i, rung) in self.shadow.rungs().iter().enumerate() {
+            out.push((format!("--shadow-{}", i + 1), rung.to_string()));
+        }
+        out
+    }
+
+    /// Parse the five optional keys out of a flat theme object.
+    ///
+    /// Absent means default; present but wrong is an error NAMING the field,
+    /// the same contract the colour fields have - a half-applied theme fails
+    /// at the door, not in the middle of a repaint.
+    pub fn from_value(
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, String> {
+        let radius = match obj.get("radius") {
+            None => RadiusStyle::default(),
+            Some(v) => serde_json::from_value::<RadiusStyle>(v.clone())
+                .map_err(|e| format!("radius: {e}"))?,
+        };
+        let density = match obj.get("density") {
+            None => Density::default(),
+            Some(v) => serde_json::from_value::<Density>(v.clone())
+                .map_err(|e| format!("density: {e}"))?,
+        };
+        let font_family = match obj.get("font_family") {
+            None => FontFamily::default(),
+            Some(v) => serde_json::from_value::<FontFamily>(v.clone())
+                .map_err(|e| format!("font_family: {e}"))?,
+        };
+        let shadow = match obj.get("shadow") {
+            None => ShadowStyle::default(),
+            Some(v) => serde_json::from_value::<ShadowStyle>(v.clone())
+                .map_err(|e| format!("shadow: {e}"))?,
+        };
+        let border_weight = match obj.get("border_weight") {
+            None => default_border_weight(),
+            Some(v) => match v.as_u64() {
+                Some(1) => 1,
+                Some(2) => 2,
+                _ => return Err("border_weight: expected 1 or 2".to_string()),
+            },
+        };
+        Ok(Self { radius, density, font_family, shadow, border_weight })
+    }
+
+    /// The flat JSON entries `to_value` writes back, so export -> edit ->
+    /// import is a fixed point for the design fields too.
+    pub fn to_value_entries(&self) -> [(&'static str, serde_json::Value); 5] {
+        [
+            ("radius", serde_json::json!(self.radius)),
+            ("density", serde_json::json!(self.density)),
+            ("font_family", serde_json::json!(self.font_family)),
+            ("shadow", serde_json::json!(self.shadow)),
+            ("border_weight", serde_json::json!(self.border_weight)),
+        ]
+    }
+}
+
 /// One gradient painted behind a surface, for themes that want one.
 ///
 /// The native painter has no gradient primitive, so it paints the bands itself
@@ -433,6 +664,9 @@ pub struct Theme {
     pub slug: String,
     pub label: String,
     pub tokens: ThemeTokens,
+    /// Shape, rhythm, voice, elevation and border weight. Defaulted on load,
+    /// so a colours-only theme from before this wave is unchanged.
+    pub design: ThemeDesign,
     /// Keyed by token field name (`bg_base`, `bg_sidebar`, ...). A background
     /// with an entry here paints as a gradient everywhere it is the surface;
     /// everywhere else it falls back to its flat colour, because a gradient
@@ -487,8 +721,17 @@ impl Theme {
             slug: slug.to_string(),
             label: label.to_string(),
             tokens,
+            design: ThemeDesign::default(),
             gradients: BTreeMap::new(),
         }
+    }
+
+    /// Resolve a theme from the name the config carries plus the saved theme,
+    /// if there is one. The caller has already looked the name up; this is the
+    /// one place the two answers become a theme, so the web's pre-paint frame,
+    /// its runtime injection and the native window cannot disagree.
+    pub fn resolve(name: &str, saved: Option<&Theme>) -> Theme {
+        saved.cloned().unwrap_or_else(|| Self::by_name(name))
     }
 
     /// Resolve a theme by the slug the config carries.
@@ -514,6 +757,13 @@ impl Theme {
     }
 
     /// The `:root` custom properties this theme paints, as name/value pairs.
+    ///
+    /// THE one resolution point: colours, gradient paint twins and the design
+    /// properties all come out of here. The web's pre-paint frame
+    /// (`get_index`), its runtime injection (`/api/themes`) and the editor's
+    /// live preview all call this, and the native window reads the same
+    /// `Theme` fields directly because it has no CSS. A second copy of any of
+    /// these values is how the page paint and the window disagree.
     ///
     /// Every background gets a `-paint` twin alongside its flat colour. The CSS
     /// paints surfaces from the twin, so a pasted gradient works with no
@@ -560,6 +810,7 @@ impl Theme {
                 .unwrap_or_else(|| ThemeTokens::hex(flat));
             out.push((format!("{name}-paint"), paint));
         }
+        out.extend(self.design.css_variables());
         out
     }
 
@@ -581,7 +832,10 @@ impl Theme {
     // Accepted shape (flat, one JSON object). Any of the 19 hex colour fields
     // (3, 6 or 8 hex digits, hash-prefixed). The 4 border fields additionally
     // accept rgba(r, g, b, a). Optional <bg_field>_gradient objects with
-    // from, to and angle_deg (defaults 180). Optional label and slug.
+    // from, to and angle_deg (defaults 180). Optional label and slug. Optional
+    // design properties (radius, density, font_family, shadow, border_weight),
+    // each defaulted when absent so a 23-colour theme from before the design
+    // system still loads as itself.
     //
     // Unknown keys are rejected so a typo in a hand-written theme cannot smuggle
     // a field the renderer ignores while the author believes it is applied.
@@ -590,6 +844,7 @@ impl Theme {
             .as_object()
             .ok_or_else(|| "theme must be a JSON object".to_string())?;
 
+        let design = ThemeDesign::from_value(obj)?;
         let mut gradients: BTreeMap<String, ThemeGradient> = BTreeMap::new();
         let mut label: Option<String> = None;
         let mut slug: Option<String> = None;
@@ -604,7 +859,10 @@ impl Theme {
                 }
                 continue;
             }
-            if !HEX_FIELDS.contains(&key.as_str()) && !BORDER_FIELDS.contains(&key.as_str()) {
+            if !HEX_FIELDS.contains(&key.as_str())
+                && !BORDER_FIELDS.contains(&key.as_str())
+                && !ThemeDesign::FIELDS.contains(&key.as_str())
+            {
                 return Err(format!("unknown theme field {key}"));
             }
         }
@@ -706,6 +964,7 @@ impl Theme {
                 accent_amber: rgb("accent_amber")?,
                 accent_red: rgb("accent_red")?,
             },
+            design,
             gradients,
         })
     }
@@ -744,6 +1003,9 @@ impl Theme {
                     "angle_deg": gradient.angle_deg,
                 }),
             );
+        }
+        for (field, value) in self.design.to_value_entries() {
+            map.insert(field.to_string(), value);
         }
         serde_json::Value::Object(map)
     }
@@ -1277,6 +1539,9 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
 #[derive(Debug, Clone, Serialize)]
 pub struct UiManifest {
     pub theme: ThemeTokens,
+    /// The non-colour half of the same theme, so the native window reads the
+    /// whole design from one endpoint instead of only the palette.
+    pub design: ThemeDesign,
     pub layout: LayoutSpec,
     pub starter_prompts: Vec<StarterPromptSpec>,
     pub provider_catalog: Vec<ProviderPresetSpec>,
@@ -1295,13 +1560,10 @@ impl UiManifest {
     /// path is how the page paint and the manifest disagree.
     pub fn for_config(cfg: &crate::config::HarnessConfig) -> Self {
         let theme_name = crate::config::normalize_theme(&cfg.theme, &cfg.custom_themes);
-        let resolved = cfg
-            .custom_themes
-            .get(&theme_name)
-            .cloned()
-            .unwrap_or_else(|| Theme::by_name(&theme_name));
+        let resolved = Theme::resolve(&theme_name, cfg.custom_themes.get(&theme_name));
         Self {
             theme: resolved.tokens,
+            design: resolved.design,
             layout: LayoutSpec::WEB_PARITY,
             starter_prompts: STARTER_PROMPTS.to_vec(),
             provider_catalog: PROVIDER_CATALOG.to_vec(),
@@ -1911,6 +2173,288 @@ mod tests {
         let bad = full.replacen("0.065", "nope", 1);
         let err = Theme::from_json("t", &bad).unwrap_err();
         assert!(err.contains("border_subtle"), "{err}");
+    }
+
+    /// A theme saved before the design system existed is 23 colours, a slug
+    /// and a label. It must load as itself, with every design property at the
+    /// default the dark theme paints - not as an error, and not as a theme
+    /// that silently lost its shape.
+    #[test]
+    fn a_colours_only_theme_loads_with_the_default_design() {
+        let mut old = Theme::builtin("dark", "Midnight", ThemeTokens::DARK).to_value();
+        let obj = old.as_object_mut().expect("a theme exports as an object");
+        for field in ThemeDesign::FIELDS {
+            assert!(obj.remove(field).is_some(), "a fresh export carries {field}");
+        }
+        let back = Theme::from_json("old-export", &old.to_string())
+            .expect("a 23-colour theme still loads");
+        assert_eq!(back.design, ThemeDesign::default());
+
+        // And a design that was chosen survives a full export -> import cycle.
+        let mut styled = back.clone();
+        styled.slug = "styled".to_string();
+        styled.design = ThemeDesign {
+            radius: RadiusStyle::Round,
+            density: Density::Compact,
+            font_family: FontFamily::Serif,
+            shadow: ShadowStyle::Deep,
+            border_weight: 2,
+        };
+        let again = Theme::from_json("styled", &styled.to_json()).expect("the export parses");
+        assert_eq!(again, styled);
+        assert_eq!(again.css_variables(), styled.css_variables());
+    }
+
+    /// A design value that is not one of the three answers is refused at the
+    /// door, with the field named - the same contract the colour fields keep.
+    #[test]
+    fn a_malformed_design_field_names_itself() {
+        let base = Theme::builtin("dark", "Midnight", ThemeTokens::DARK).to_value();
+        for (key, value) in [
+            ("radius", serde_json::json!("blob")),
+            ("density", serde_json::json!("airy")),
+            ("font_family", serde_json::json!("comic")),
+            ("shadow", serde_json::json!("glow")),
+            ("border_weight", serde_json::json!(3)),
+        ] {
+            let mut v = base.clone();
+            v.as_object_mut().expect("an object").insert(key.to_string(), value);
+            let err = Theme::from_json("t", &v.to_string()).unwrap_err();
+            assert!(err.contains(key), "the error must name {key}: {err}");
+        }
+    }
+
+    /// Every shipped theme resolves every design property to a value the
+    /// stylesheet can consume - the non-colour half of "all 7 builtins stay
+    /// legible". A palette is not a design system if one of the seven has no
+    /// shape, rhythm or voice.
+    #[test]
+    fn every_builtin_theme_resolves_every_design_property() {
+        for (slug, label, tokens) in BUILTIN_THEMES {
+            let vars: std::collections::HashMap<String, String> =
+                Theme::builtin(slug, label, tokens).css_variables().into_iter().collect();
+            for rung in ["--radius-sm", "--radius-md", "--radius-lg", "--radius-xl"] {
+                let v = vars.get(rung).unwrap_or_else(|| panic!("{slug} has no {rung}"));
+                let px = v.strip_suffix("px").and_then(|n| n.parse::<u16>().ok());
+                assert!(px.is_some_and(|n| n > 0), "{slug}: {rung} is not a px length: {v}");
+            }
+            let density: f32 = vars["--density-scale"].parse().expect("a numeric density");
+            assert!((0.5..2.0).contains(&density), "{slug}: density scale {density}");
+            assert!(!vars["--font-body"].trim().is_empty(), "{slug}: no body font");
+            for shadow in ["--shadow-1", "--shadow-2", "--shadow-3", "--shadow-4"] {
+                assert!(!vars[shadow].trim().is_empty(), "{slug}: {shadow} is empty");
+            }
+            assert!(
+                matches!(vars["--border-width"].as_str(), "1px" | "2px"),
+                "{slug}: border width {}",
+                vars["--border-width"]
+            );
+        }
+    }
+
+    /// The default design IS what the stylesheet paints. If these drift, the
+    /// dark theme stops being pixel-identical at default property values - the
+    /// one rule this wave cannot break.
+    #[test]
+    fn the_default_design_matches_what_the_stylesheet_paints() {
+        let css = include_str!("web/static/style.css");
+        let defaults = ThemeDesign::default().css_variables();
+        assert_eq!(defaults.len(), 11, "the design resolves to its full token set");
+        let dark: std::collections::HashMap<String, String> =
+            Theme::by_name("dark").css_variables().into_iter().collect();
+        for (name, value) in &defaults {
+            let needle = format!("{name}: {value};");
+            assert!(css.contains(&needle), "style.css :root is missing `{needle}`");
+            assert_eq!(&dark[name], value, "the dark theme resolves {name} away from its default");
+        }
+        // Density MULTIPLIES the one scale instead of forking it: every rung
+        // is still its historical value times the theme's factor.
+        for (i, rung) in ["2px", "4px", "6px", "8px", "10px", "12px"].iter().enumerate() {
+            let needle = format!("--space-{}: calc({rung} * var(--density-scale));", i + 1);
+            assert!(css.contains(&needle), "style.css lost the density multiplier on --space-{}", i + 1);
+        }
+    }
+
+    /// The RADIUS census, the same contract the spacing scale keeps: a rung
+    /// typed literally outside `:root` is a migration undone, and a new
+    /// literal is a new number the design system does not know about.
+    ///
+    /// When a deliberate migration lands, re-run `node target/U3-census.mjs`
+    /// and paste its table here - that is the contract, not a workaround.
+    #[test]
+    fn radius_literals_stay_inside_the_census_scale() {
+        use std::collections::BTreeMap;
+        let css = include_str!("web/static/style.css");
+        const RUNGS: [&str; 4] = ["6px", "10px", "14px", "18px"];
+        const CENSUS: [(&str, usize); 14] = [
+            ("8px", 39),
+            ("999px", 40),
+            ("4px", 34),
+            ("5px", 31),
+            ("7px", 20),
+            ("50%", 13),
+            ("3px", 12),
+            ("12px", 9),
+            ("0", 4),
+            ("2px", 3),
+            ("16px", 2),
+            ("9px", 2),
+            ("13px", 1),
+            ("14px 14px 4px 14px", 1),
+        ];
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut rungs_typed: Vec<String> = Vec::new();
+        let mut in_root = false;
+        let mut depth = 0i32;
+        let mut in_comment = false;
+        for (n, raw) in css.lines().enumerate() {
+            if in_comment {
+                if raw.contains("*/") {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if raw.trim_start().starts_with("/*") {
+                if !raw.contains("*/") {
+                    in_comment = true;
+                }
+                continue;
+            }
+            if !in_root && raw.trim_start().starts_with(":root") {
+                in_root = true;
+                depth = 0;
+            }
+            if in_root {
+                for ch in raw.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if depth <= 0 {
+                    in_root = false;
+                }
+                continue;
+            }
+            let mut rest = raw;
+            while let Some(at) = rest.find("border-radius:") {
+                let after = &rest[at + "border-radius:".len()..];
+                let end = after.find([';', '}']).unwrap_or(after.len());
+                let value = after[..end].trim();
+                if !value.contains("var(") {
+                    if RUNGS.contains(&value) {
+                        rungs_typed.push(format!("{}: {}", n + 1, raw.trim()));
+                    } else {
+                        *seen.entry(value.to_string()).or_insert(0) += 1;
+                    }
+                }
+                rest = &after[end..];
+            }
+        }
+        assert!(
+            rungs_typed.is_empty(),
+            "{} radius rung(s) typed literally where var(--radius-*) belongs - \
+             the migration came undone: {rungs_typed:#?}",
+            rungs_typed.len()
+        );
+        let pinned: BTreeMap<String, usize> =
+            CENSUS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert_eq!(
+            seen, pinned,
+            "the radius census moved - every entry must be a migration that landed; \
+             re-run `node target/U3-census.mjs` and paste its table here"
+        );
+    }
+
+    /// Borders and elevation at a coarser grain: the recipes that read the
+    /// theme tokens are the migration, and the literal counts are the measure.
+    /// A new `1px solid` or a new painted shadow fails here until it is either
+    /// migrated or counted.
+    #[test]
+    fn border_and_shadow_literals_stay_inside_the_census() {
+        let css = include_str!("web/static/style.css");
+        let mut one_px = 0usize;
+        let mut token_borders = 0usize;
+        let mut literal_shadows = 0usize;
+        let mut in_root = false;
+        let mut depth = 0i32;
+        let mut in_comment = false;
+        for raw in css.lines() {
+            if in_comment {
+                if raw.contains("*/") {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if raw.trim_start().starts_with("/*") {
+                if !raw.contains("*/") {
+                    in_comment = true;
+                }
+                continue;
+            }
+            if !in_root && raw.trim_start().starts_with(":root") {
+                in_root = true;
+                depth = 0;
+            }
+            if in_root {
+                for ch in raw.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if depth <= 0 {
+                    in_root = false;
+                }
+                continue;
+            }
+            for literal in ["1px solid", "1px dashed", "1px dotted"] {
+                one_px += raw.matches(literal).count();
+            }
+            token_borders += raw.matches("var(--border-width) solid").count();
+            if let Some(i) = raw.find("box-shadow:") {
+                let value = raw[i + "box-shadow:".len()..].trim_start();
+                if !value.starts_with("var(--shadow-") {
+                    literal_shadows += 1;
+                }
+            }
+        }
+        assert_eq!(
+            one_px, 261,
+            "a border literal moved - migrate it onto --border-width or update the count"
+        );
+        assert_eq!(token_borders, 11, "a --border-width border was removed");
+        assert_eq!(
+            literal_shadows, 31,
+            "a box-shadow literal moved - migrate it onto --shadow-* or update the count"
+        );
+    }
+
+    /// The editor controls are only real if every design property is offered,
+    /// and the preview is only real if its element is both in the markup and
+    /// bound in app.js. Pinned as a pair, the way the inspector ids are.
+    #[test]
+    fn the_theme_editor_offers_every_design_property_and_a_preview() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        for field in ThemeDesign::FIELDS {
+            assert!(
+                js.contains(&format!("'{field}'")),
+                "app.js never offers the {field} control"
+            );
+        }
+        assert!(html.contains("id=\"theme-preview\""), "index.html has no preview card");
+        assert!(
+            js.contains("getElementById('theme-preview')"),
+            "app.js never binds #theme-preview"
+        );
+        assert!(js.contains("segmented-control"), "the design controls are not segmented");
+        assert!(
+            js.contains("syncThemePreview()"),
+            "a design control never re-renders the preview"
+        );
     }
 
     #[test]

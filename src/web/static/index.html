@@ -957,12 +957,24 @@
                             <div class="settings-pref-meta">
                                 <span class="settings-pref-title">Edit this theme</span>
                                 <span class="settings-pref-desc">
-                                    Every colour the interface paints with. Edits apply live as a preview; saving
-                                    stores them as your own copy, the built-in is never overwritten.
+                                    Every colour and design property the interface paints with. Edits apply
+                                    live as a preview; saving stores them as your own copy, the built-in is
+                                    never overwritten.
                                 </span>
                             </div>
                             <div class="theme-editor" id="theme-editor">
                                 <div class="theme-editor-groups" id="theme-editor-groups"></div>
+                                <div class="theme-preview" id="theme-preview">
+                                    <div class="theme-preview-card">
+                                        <div class="theme-preview-bubble">Can you tighten the spacing?</div>
+                                        <div class="theme-preview-bubble is-user">Sure &mdash; one notch.</div>
+                                        <div class="theme-preview-row">
+                                            <span class="theme-preview-chip">chip</span>
+                                            <button type="button" class="btn-primary btn-small">Apply</button>
+                                        </div>
+                                    </div>
+                                    <p class="theme-preview-caption" aria-live="polite"></p>
+                                </div>
                                 <div class="theme-editor-foot">
                                     <label class="theme-slug-field">Slug for your copy
                                         <input type="text" id="theme-custom-slug" class="form-control" spellcheck="false" autocomplete="off" maxlength="32" placeholder="my-theme">

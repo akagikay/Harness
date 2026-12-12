@@ -147,6 +147,7 @@ const settingsSendMode = document.getElementById('settings-send-mode');
 const themeGrid = document.getElementById('theme-grid');
 const themeGridStatus = document.getElementById('theme-grid-status');
 const themeEditorGroups = document.getElementById('theme-editor-groups');
+const themePreview = document.getElementById('theme-preview');
 const themeEditorStatus = document.getElementById('theme-editor-status');
 const themeCustomSlug = document.getElementById('theme-custom-slug');
 const themeJsonBox = document.getElementById('theme-json');
@@ -2637,7 +2638,7 @@ document.addEventListener('DOMContentLoaded', () => {
         loadThemeCatalog().catch(() => {});
         if (btnThemeSaveCustom) btnThemeSaveCustom.addEventListener('click', () => saveCustomTheme());
         if (btnThemeDelete) btnThemeDelete.addEventListener('click', () => deleteCustomTheme());
-        if (btnThemeReset) btnThemeReset.addEventListener('click', () => { resetThemeDraft(); setThemeEditorStatus('Edits discarded.', false); });
+        if (btnThemeReset) btnThemeReset.addEventListener('click', () => { resetThemeDraft(); syncThemePreview(); setThemeEditorStatus('Edits discarded.', false); });
         if (btnThemeExport) btnThemeExport.addEventListener('click', () => exportThemeJson());
         if (btnThemeImport) btnThemeImport.addEventListener('click', () => importThemeJson());
     }
@@ -4165,6 +4166,18 @@ const THEME_FIELD_GROUPS = [
     ['Accents', THEME_ACCENT_FIELDS, false],
     ['Borders', THEME_BORDER_FIELDS, false],
 ];
+// The non-colour half of a theme. Values are the flat JSON values the Rust
+// `ThemeDesign` accepts; the last entry is the default for a theme saved
+// before these properties existed. The scale each value resolves to is owned
+// by src/ui_infra.rs - this table only picks a variant, it never spells a
+// radius or a shadow, so there is no second copy to drift.
+const THEME_DESIGN_FIELDS = [
+    ['radius', 'Shape', [['sharp', 'Sharp'], ['soft', 'Soft'], ['round', 'Round']], 'soft'],
+    ['density', 'Density', [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['roomy', 'Roomy']], 'comfortable'],
+    ['font_family', 'Body font', [['sans', 'Sans'], ['serif', 'Serif'], ['mono', 'Mono']], 'sans'],
+    ['shadow', 'Elevation', [['flat', 'Flat'], ['soft', 'Soft'], ['deep', 'Deep']], 'soft'],
+    ['border_weight', 'Border weight', [[1, 'Thin'], [2, 'Bold']], 1],
+];
 
 let themeCatalog = [];
 let themeDraft = null;
@@ -4249,6 +4262,53 @@ function applyThemeCss(css) {
     if (!root || !css) return;
     for (const [name, value] of Object.entries(css)) {
         root.style.setProperty(name, value);
+    }
+}
+
+function renderThemePreview() {
+    if (!themePreview || !themeDraft) return;
+    const caption = themePreview.querySelector('.theme-preview-caption');
+    if (!caption) return;
+    const summary = THEME_DESIGN_FIELDS.map(([field, , , fallback]) => {
+        const value = themeDraft[field] ?? fallback;
+        return field === 'border_weight' ? `${value}px border` : String(value);
+    });
+    caption.textContent = summary.join(' · ');
+}
+
+let themePreviewSeq = 0;
+/// Resolve the draft on the SERVER and paint its answer.
+///
+/// The browser owns no copy of the design scale: /api/themes/validate runs the
+/// same `Theme::css_variables()` the page injection and the native window use,
+/// so what the preview shows is exactly what saving would produce. Colours
+/// stay local (themeToCss) because they are the operator's own hexes; shape,
+/// rhythm, voice, elevation and weight are the server's to resolve.
+async function syncThemePreview() {
+    renderThemePreview();
+    if (!themeDraft) return;
+    applyThemeCss(themeToCss(themeDraft));
+    const seq = ++themePreviewSeq;
+    try {
+        const res = await fetch('/api/themes/validate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slug: 'theme-preview', json: themeToFlatJson(themeDraft) }),
+        });
+        const body = await res.json().catch(() => ({}));
+        // A slow answer for an older edit must not overwrite a newer one.
+        if (seq !== themePreviewSeq) return;
+        if (!res.ok) {
+            setThemeEditorStatus(body.error || 'The preview was refused by the server.', true);
+            return;
+        }
+        applyThemeCss(body.css || {});
+        // Colours edited while the request was in flight are newer than the
+        // snapshot the server resolved, so the draft's own hexes go back on top.
+        applyThemeCss(themeToCss(themeDraft));
+        setThemeEditorStatus('Previewing unsaved edits.', false);
+    } catch (e) {
+        if (seq === themePreviewSeq) setThemeEditorStatus(`Preview unavailable: ${e.message}`, true);
     }
 }
 
@@ -4450,6 +4510,38 @@ function renderThemeEditor() {
         }
         themeEditorGroups.appendChild(group);
     }
+    // The design properties: segmented controls, one row each. A click writes
+    // the draft and asks the server to resolve it - the scale itself is never
+    // spelled here.
+    const designGroup = document.createElement('div');
+    designGroup.className = 'theme-editor-group';
+    const designHead = document.createElement('div');
+    designHead.className = 'theme-editor-group-title';
+    designHead.textContent = 'Design';
+    designGroup.appendChild(designHead);
+    for (const [field, label, options, fallback] of THEME_DESIGN_FIELDS) {
+        const current = t[field] ?? fallback;
+        const row = document.createElement('div');
+        row.className = 'theme-field-row theme-design-row';
+        row.innerHTML = `
+            <span class="theme-field-label">${label}</span>
+            <div class="segmented-control" role="group" aria-label="${escapeHtml(label)}">
+                ${options.map(([value, text]) => `<button type="button" class="seg-btn${String(value) === String(current) ? ' active' : ''}" aria-pressed="${String(value) === String(current)}" data-value="${value}">${text}</button>`).join('')}
+            </div>`;
+        row.querySelectorAll('.seg-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                t[field] = field === 'border_weight' ? Number(btn.dataset.value) : btn.dataset.value;
+                row.querySelectorAll('.seg-btn').forEach((b) => {
+                    b.classList.toggle('active', b === btn);
+                    b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+                });
+                syncThemePreview();
+            });
+        });
+        designGroup.appendChild(row);
+    }
+    themeEditorGroups.appendChild(designGroup);
+    renderThemePreview();
     const isCustom = themeCustomSlug && themeCustomSlug.value && currentConfig && currentConfig.custom_themes && currentConfig.custom_themes[themeCustomSlug.value];
     if (btnThemeDelete) btnThemeDelete.classList.toggle('hidden', !isCustom);
 }
