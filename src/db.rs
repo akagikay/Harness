@@ -169,6 +169,62 @@ fn token_digest_of(raw: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Whether a stored RFC3339 timestamp is in the past.
+///
+/// Parsed, not compared as text: expiry strings are supplied by callers, so an
+/// offset like `+02:00` would sort wrongly against a `+00:00` now. An
+/// unparseable value falls back to the text comparison, which is exact for the
+/// fixed-width UTC form this app writes.
+fn is_past(expires_at: &str, now: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(expires_at),
+        chrono::DateTime::parse_from_rfc3339(now),
+    ) {
+        (Ok(exp), Ok(now)) => exp < now,
+        _ => expires_at < now,
+    }
+}
+
+/// Field-wise merge of two credential blobs: `base` wins wherever it already
+/// holds a value, `extra` fills only what `base` left empty.
+///
+/// Done over the JSON shape rather than field by field, so a field added to
+/// `SecretsBlob` later cannot be silently forgotten here.
+fn merge_missing_secrets(
+    base: &mut crate::secrets::SecretsBlob,
+    extra: &crate::secrets::SecretsBlob,
+) {
+    use serde_json::Value;
+    fn merge(b: &mut Value, e: &Value) {
+        match (b, e) {
+            (Value::Object(b), Value::Object(e)) => {
+                for (k, v) in e {
+                    match b.get_mut(k) {
+                        Some(slot) => merge(slot, v),
+                        None => {
+                            b.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (Value::String(b), Value::String(e)) => {
+                if b.is_empty() && !e.is_empty() {
+                    *b = e.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut b, e) = (
+        serde_json::to_value(&*base).unwrap_or(Value::Null),
+        serde_json::to_value(extra).unwrap_or(Value::Null),
+    );
+    merge(&mut b, &e);
+    if let Ok(merged) = serde_json::from_value::<crate::secrets::SecretsBlob>(b) {
+        *base = merged;
+    }
+}
+
 /// Parse a stored `server_scope` column. A missing or malformed column reads as
 /// the empty set, which means every server - the same answer an account created
 /// before the column existed must get.
@@ -299,7 +355,13 @@ fn quarantine_corrupt_db(path: &Path) -> Option<std::path::PathBuf> {
         );
         quarantined = path.with_file_name(unique);
     }
-    std::fs::rename(path, &quarantined).ok()?;
+    // The main file can legitimately be ABSENT here: the preflight sends a
+    // missing main file with live `-wal`/`-shm` siblings down this path, and
+    // renaming something that is not there used to abort the whole open. The
+    // sidecars below are the part that must be preserved.
+    if path.exists() {
+        std::fs::rename(path, &quarantined).ok()?;
+    }
     for sidecar in ["-wal", "-shm"] {
         let from = std::path::PathBuf::from(format!("{}{sidecar}", path.display()));
         if from.exists() {
@@ -357,6 +419,105 @@ fn preflight_db_file(path: &Path) -> Option<String> {
         }
         Err(e) => Some(format!("database file is unreadable: {e}")),
     }
+}
+
+/// Add a column an older database lacks.
+///
+/// The ONLY error that means "already migrated" is SQLite's duplicate-column
+/// refusal. Every other failure - a locked file, a full disk, a schema this
+/// build does not understand - leaves the column MISSING, and every later
+/// query would fail with a confusing "no such column" far from the cause, so
+/// those propagate instead of being swallowed like the duplicate.
+fn add_column_if_missing(conn: &Connection, sql: &str) -> Result<(), String> {
+    match conn.execute(sql, []) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().to_lowercase().contains("duplicate column") => Ok(()),
+        Err(e) => Err(format!("Failed to migrate SQLite schema ({sql}): {e}")),
+    }
+}
+
+/// Whether a named index exists. A one-time repair guarded by this is a
+/// single lookup per open instead of a full table scan per open.
+fn index_exists(conn: &Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| format!("Failed to inspect the SQLite schema: {e}"))
+}
+
+/// Encrypt any credential an older build left in PLAINTEXT in a column that is
+/// not `app_secrets`.
+///
+/// The config's own credentials have been split out and encrypted for a while,
+/// but the `servers` row and the per-conversation Discord webhook were still
+/// written as the raw values. Both are bearer credentials - anyone holding the
+/// string can use it - so a leaked `harness.db` handed them out.
+///
+/// Values already carrying the cipher prefix are left alone (idempotent), and
+/// a value that fails to decrypt is not touched here: the read path surfaces
+/// that error where it matters instead of destroying the row.
+fn encrypt_legacy_plaintext_secrets(
+    conn: &Connection,
+    key: &crate::crypto::MasterKey,
+) -> Result<(), String> {
+    use crate::crypto::CIPHER_PREFIX;
+    // (SELECT that finds raw rows, UPDATE that seals one). Both are constants.
+    let passes = [
+        (
+            "SELECT id, api_token FROM servers WHERE api_token != ''",
+            "UPDATE servers SET api_token = ?1 WHERE id = ?2",
+        ),
+        (
+            "SELECT id, discord_webhook_url FROM conversations WHERE discord_webhook_url != ''",
+            "UPDATE conversations SET discord_webhook_url = ?1 WHERE id = ?2",
+        ),
+    ];
+    for (select, update) in passes {
+        // Collect FIRST and drop the statement: writing while a SELECT is
+        // still open on the same connection is how "database table is locked"
+        // happens.
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare(select)
+                .map_err(|e| format!("Failed to read legacy plaintext credentials: {e}"))?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("Failed to read legacy plaintext credentials: {e}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read legacy plaintext credentials: {e}"))?
+        };
+        let raw: Vec<(String, String)> = rows
+            .into_iter()
+            .filter(|(_, v)| !v.starts_with(CIPHER_PREFIX))
+            .collect();
+        if raw.is_empty() {
+            continue;
+        }
+        // Updating a cell does not by itself erase the old bytes: they can
+        // survive in the page's free space. secure_delete zeroes them, and it
+        // is switched back off afterwards so ordinary deletes do not pay for
+        // it forever.
+        conn.execute_batch("PRAGMA secure_delete = ON;")
+            .map_err(|e| format!("Failed to enable secure delete: {e}"))?;
+        for (id, value) in raw {
+            let sealed = key
+                .encrypt(&value)
+                .map_err(|e| format!("Failed to encrypt a stored credential: {e}"))?;
+            conn.execute(update, params![sealed, id])
+                .map_err(|e| format!("Failed to encrypt a stored credential: {e}"))?;
+        }
+        conn.execute_batch("PRAGMA secure_delete = OFF;")
+            .map_err(|e| format!("Failed to disable secure delete: {e}"))?;
+        // The old plaintext can also still sit in the WAL. Best effort: another
+        // process reading the file makes a truncating checkpoint impossible,
+        // and the next clean close will checkpoint it anyway.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    Ok(())
 }
 
 impl HarnessDb {
@@ -573,8 +734,12 @@ impl HarnessDb {
             -- merely an index. An index alone would let a doubled insert create
             -- two rows for the same position, and `load_events` would then
             -- replay an event twice (wave 18, RSI round 1).
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_events_position
-                ON conversation_events(session_id, seq);
+            --
+            -- Deliberately NOT created here. On a legacy database that already
+            -- holds duplicates this statement FAILS, and a failure inside
+            -- execute_batch aborts the whole schema init - so such a database
+            -- could never open at all. It is created (after the duplicates are
+            -- removed) further down in `init_conn`.
 
             CREATE TABLE IF NOT EXISTS conversation_messages (
                 session_id TEXT PRIMARY KEY,
@@ -799,31 +964,30 @@ impl HarnessDb {
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
 
-        let _ = conn.execute(
+        // The DEFAULT is what makes an upgrade safe: a pre-existing row gets
+        // '' ("inherit the outer level"), never a webhook nobody configured.
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE conversations ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        // Best-effort and idempotent, exactly like the one above: a fresh
-        // database already has the column from CREATE TABLE, so this fails with
-        // 'duplicate column' and is ignored. The DEFAULT is what makes an
-        // upgrade safe - a pre-existing row gets '' ("inherit the outer
-        // level"), never a webhook nobody configured.
-        let _ = conn.execute(
+        )?;
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE conversations ADD COLUMN discord_webhook_url TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        // Best-effort, exactly like the one above: on a database that predates server
-        // scoping this adds the column, and on a fresh one the CREATE TABLE already
-        // made it so this fails with 'duplicate column' and is ignored.
-        //
+        )?;
         // The DEFAULT is what makes this safe. An existing row gets '[]' - the empty
         // set - which the scope predicate reads as EVERY server, which is what that
         // account had before the column existed. A default of anything else would
         // silently lock accounts out of servers on upgrade.
-        let _ = conn.execute(
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE accounts ADD COLUMN server_scope TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
+        )?;
+
+        // Seal the credentials an older build wrote in plaintext (see the
+        // helper): the servers row's API token and the per-conversation Discord
+        // webhook. Runs after the ALTERs, because the webhook column may have
+        // just been created. Idempotent: already-sealed values are skipped.
+        encrypt_legacy_plaintext_secrets(&conn, &key)?;
 
         // No owner code is minted here. None exists until an operator asks for
         // one on the machine (see `generate_owner_code`), which is the whole
@@ -842,16 +1006,25 @@ impl HarnessDb {
         // depends on this constraint, and a table with duplicates would have
         // `load_events` replay events twice. Keep the lowest id of each group,
         // so the surviving row is the one the ordering already used.
-        let _ = conn.execute(
-            "DELETE FROM conversation_events WHERE id NOT IN (
-                 SELECT MIN(id) FROM conversation_events GROUP BY session_id, seq
-             )",
-            [],
-        );
-        let _ = conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_events_position
-                 ON conversation_events(session_id, seq);",
-        );
+        //
+        // Guarded by the index's absence: the dedupe is a full GROUP BY scan,
+        // and it used to run on EVERY open even though a database only ever
+        // needs it once. Errors propagate - a half-repaired table is exactly
+        // the state the append path must not run against.
+        if !index_exists(&conn, "idx_conversation_events_position")? {
+            conn.execute(
+                "DELETE FROM conversation_events WHERE id NOT IN (
+                     SELECT MIN(id) FROM conversation_events GROUP BY session_id, seq
+                 )",
+                [],
+            )
+            .map_err(|e| format!("Failed to repair duplicate conversation events: {e}"))?;
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_events_position
+                     ON conversation_events(session_id, seq);",
+            )
+            .map_err(|e| format!("Failed to enforce one event per position: {e}"))?;
+        }
 
         // MIGRATION: split every stored `messages_json` blob into rows.
         //
@@ -867,7 +1040,18 @@ impl HarnessDb {
         // unparseable blob is skipped with a warning rather than dropped silently -
         // the same posture `load_events` takes with a corrupt event row.
         let sessions: Vec<String> = {
-            let mut stmt = match conn.prepare("SELECT session_id FROM conversation_messages") {
+            // Only the sessions that still need the split, asked in ONE query.
+            // The old shape read every session and then ran a COUNT per one on
+            // every open - O(sessions) round-trips forever, for work that is
+            // done once.
+            let mut stmt = match conn.prepare(
+                "SELECT m.session_id FROM conversation_messages m
+                 WHERE m.messages_json NOT IN ('', '[]')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_message_rows r
+                       WHERE r.session_id = m.session_id
+                   )",
+            ) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("[harness-db] could not list sessions for the row migration: {e}");
@@ -894,14 +1078,9 @@ impl HarnessDb {
                     |r| r.get(0),
                 )
                 .unwrap_or_default();
-            let already_split: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = ?1",
-                    params![sid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if already_split > 0 || blob.is_empty() {
+            // The listing above already excluded sessions that have rows, so
+            // the only guard left is a blob that turned out empty.
+            if blob.is_empty() {
                 continue;
             }
             let parsed: Vec<ChatMessage> = match serde_json::from_str(&blob) {
@@ -921,6 +1100,12 @@ impl HarnessDb {
                     continue;
                 }
             };
+            if parsed.is_empty() {
+                // `[ ]` parses to nothing to split, and without this the same
+                // session would be selected (and open a transaction) on every
+                // future open because it never grows any rows.
+                continue;
+            }
             let now = chrono::Local::now().to_rfc3339();
             let mut ok = true;
             {
@@ -1032,7 +1217,10 @@ impl HarnessDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         // Best-effort; a checkpoint needs no active readers to fully truncate.
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        conn.execute_batch("ANALYZE; PRAGMA optimize; VACUUM;")
+        // VACUUM first: it rebuilds the file, so statistics gathered before it
+        // would describe a file that no longer exists. ANALYZE then refreshes
+        // them, and `optimize` is the planner's own housekeeping hint.
+        conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1044,7 +1232,10 @@ impl HarnessDb {
     /// `config_json`. A decryption failure is surfaced as an error rather than
     /// silently returning a config with no credentials.
     pub fn load_config(&self) -> Result<Option<HarnessConfig>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // One lock hold for the whole read-and-migrate: the migration branch
+        // writes back what it just read, and dropping the lock in between let
+        // another writer land a config that the migration then overwrote.
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT config_json FROM app_config WHERE id = 1",
@@ -1059,6 +1250,10 @@ impl HarnessDb {
         };
         let mut parsed: HarnessConfig = serde_json::from_str(&s)
             .map_err(|e| format!("Failed to deserialize DB config: {}", e))?;
+        // Whether the RAW row still carries a plaintext secret - asked before
+        // anything is applied, because after `apply_secrets` the answer is yes
+        // for every config that has credentials at all.
+        let raw_had_secrets = parsed.has_secrets();
 
         let ciphertext: Option<String> = conn
             .query_row("SELECT ciphertext FROM app_secrets WHERE id = 1", [], |row| {
@@ -1074,12 +1269,62 @@ impl HarnessDb {
                 .map_err(|e| format!("Failed to decrypt stored credentials: {e}"))?;
             let blob: crate::secrets::SecretsBlob = serde_json::from_str(&plaintext)
                 .map_err(|e| format!("Failed to parse stored credentials: {e}"))?;
+            // Capture what the RAW row carries BEFORE the blob overwrites it: a
+            // plaintext secret beside the blob is a leftover from the old
+            // non-atomic two-row write (or a downgrade), and `apply_secrets`
+            // wipes it from memory, so it could otherwise only be lost.
+            let leftover = if raw_had_secrets {
+                let mut probe = parsed.clone();
+                probe.extract_secrets()
+            } else {
+                crate::secrets::SecretsBlob::default()
+            };
             parsed.apply_secrets(&blob);
+            if !leftover.is_empty() {
+                // Fold the leftover into the encrypted row rather than leaving
+                // it in the clear: the blob wins for every field it holds, a
+                // field only the plaintext carried is preserved.
+                let mut merged = blob.clone();
+                merge_missing_secrets(&mut merged, &leftover);
+                let merged_json = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+                let ct = self
+                    .key
+                    .encrypt(&merged_json)
+                    .map_err(|e| format!("Failed to encrypt credentials during migration: {e}"))?;
+                // The scrubbed config_json: every secret blanked, nothing else
+                // touched. It is written from `parsed`, which still holds the
+                // applied blob, so no non-secret field is lost either.
+                let mut scrubbed = parsed.clone();
+                let _ = scrubbed.extract_secrets();
+                let blanked = serde_json::to_string(&scrubbed).map_err(|e| e.to_string())?;
+                let now = chrono::Local::now().to_rfc3339();
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                tx.execute(
+                    "UPDATE app_config SET config_json = ?1, updated_at = ?2 WHERE id = 1",
+                    params![blanked, now],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT INTO app_secrets (id, ciphertext, updated_at) VALUES (1, ?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+                    params![ct, now],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+                // The cached hash no longer describes what is on disk.
+                if let Ok(mut guard) = self.last_config_hash.lock() {
+                    *guard = None;
+                }
+                parsed.apply_secrets(&merged);
+                eprintln!(
+                    "[harness-db] folded plaintext credentials left beside the encrypted blob into it"
+                );
+            }
             return Ok(Some(parsed));
         }
 
         // No encrypted blob: legacy database (or genuinely no secrets).
-        if parsed.has_secrets() {
+        if raw_had_secrets {
             let blob = parsed.extract_secrets();
             let blob_json = serde_json::to_string(&blob).map_err(|e| e.to_string())?;
             let ct = self
@@ -1088,8 +1333,6 @@ impl HarnessDb {
                 .map_err(|e| format!("Failed to encrypt credentials during migration: {e}"))?;
             let blanked = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
             let now = chrono::Local::now().to_rfc3339();
-            drop(conn);
-            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute(
                 "UPDATE app_config SET config_json = ?1, updated_at = ?2 WHERE id = 1",
@@ -1103,10 +1346,83 @@ impl HarnessDb {
             )
             .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
+            // The cached hash of the last save no longer describes the row on
+            // disk, so the next save must not be skipped as a no-op.
+            if let Ok(mut guard) = self.last_config_hash.lock() {
+                *guard = None;
+            }
             eprintln!("[harness-db] migrated stored credentials to encrypted storage");
             parsed.apply_secrets(&blob);
         }
         Ok(Some(parsed))
+    }
+
+    /// Encrypt one credential value for storage. Empty stays empty, so "not
+    /// set" remains one state and no row gains ciphertext for nothing.
+    fn seal(&self, plaintext: &str) -> Result<String, String> {
+        if plaintext.is_empty() {
+            return Ok(String::new());
+        }
+        self.key
+            .encrypt(plaintext)
+            .map_err(|e| format!("Failed to encrypt a stored credential: {e}"))
+    }
+
+    /// The inverse of [`Self::seal`]. A value without the cipher prefix is a
+    /// legacy plaintext row and is returned as-is, which is what keeps a
+    /// database written by an older build readable (the open-time migration
+    /// then seals it).
+    fn open_sealed(&self, stored: &str) -> Result<String, String> {
+        if stored.is_empty() {
+            return Ok(String::new());
+        }
+        self.key
+            .decrypt(stored)
+            .map_err(|e| format!("Failed to decrypt a stored credential: {e}"))
+    }
+
+    /// The one conversation upsert, shared by [`Self::upsert_conversation`] and
+    /// [`Self::persist_session_snapshot`].
+    ///
+    /// Two copies of this statement meant a column added to one could silently
+    /// miss the other - and the Discord webhook is a credential, so a write path
+    /// that stored it raw would be a quiet leak.
+    fn write_conversation(
+        &self,
+        conn: &Connection,
+        conv: &DbConversationRecord,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+               project_id = excluded.project_id,
+               title = excluded.title,
+               status = excluded.status,
+               model = excluded.model,
+               provider_id = excluded.provider_id,
+               reasoning_effort = excluded.reasoning_effort,
+               server_id = excluded.server_id,
+               orchestrator_mode = excluded.orchestrator_mode,
+               updated_at = excluded.updated_at,
+               discord_webhook_url = excluded.discord_webhook_url",
+            params![
+                conv.id,
+                conv.project_id,
+                conv.title,
+                conv.status,
+                conv.model,
+                conv.provider_id,
+                conv.reasoning_effort,
+                conv.server_id,
+                i32::from(conv.orchestrator_mode),
+                conv.created_at,
+                conv.updated_at,
+                self.seal(&conv.discord_webhook_url)?
+            ],
+        )
+        .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
+        Ok(())
     }
 
     pub fn upsert_project(&self, project: &Project) -> Result<(), String> {
@@ -1157,7 +1473,9 @@ impl HarnessDb {
                 srv.id,
                 srv.name,
                 srv.url,
-                srv.api_token,
+                // A bearer credential: sealed before it touches a column, the
+                // same way app_secrets and account_providers store theirs.
+                self.seal(&srv.api_token)?,
                 i32::from(srv.enabled),
                 i32::from(srv.is_default),
                 now
@@ -1180,37 +1498,7 @@ impl HarnessDb {
             cache.remove(&conv.id);
         }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(id) DO UPDATE SET
-               project_id = excluded.project_id,
-               title = excluded.title,
-               status = excluded.status,
-               model = excluded.model,
-               provider_id = excluded.provider_id,
-               reasoning_effort = excluded.reasoning_effort,
-               server_id = excluded.server_id,
-               orchestrator_mode = excluded.orchestrator_mode,
-               updated_at = excluded.updated_at,
-               discord_webhook_url = excluded.discord_webhook_url",
-            params![
-                conv.id,
-                conv.project_id,
-                conv.title,
-                conv.status,
-                conv.model,
-                conv.provider_id,
-                conv.reasoning_effort,
-                conv.server_id,
-                i32::from(conv.orchestrator_mode),
-                conv.created_at,
-                conv.updated_at,
-                conv.discord_webhook_url
-            ],
-        )
-        .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
-        Ok(())
+        self.write_conversation(&conn, conv)
     }
 
     pub fn list_conversations(&self) -> Result<Vec<DbConversationRecord>, String> {
@@ -1246,14 +1534,19 @@ impl HarnessDb {
 
         let mut list = Vec::new();
         for row in rows {
-            list.push(row.map_err(|e| e.to_string())?);
+            let mut rec = row.map_err(|e| e.to_string())?;
+            // The webhook is a bearer credential: it is stored sealed, so the
+            // in-memory record is the only place it appears in the clear.
+            rec.discord_webhook_url = self.open_sealed(&rec.discord_webhook_url)?;
+            list.push(rec);
         }
         Ok(list)
     }
 
     pub fn get_conversation(&self, id: &str) -> Result<Option<DbConversationRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
+        let rec: Option<DbConversationRecord> = conn
+            .query_row(
             "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url
              FROM conversations WHERE id = ?1",
             params![id],
@@ -1276,7 +1569,14 @@ impl HarnessDb {
             },
         )
         .optional()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        match rec {
+            Some(mut r) => {
+                r.discord_webhook_url = self.open_sealed(&r.discord_webhook_url)?;
+                Ok(Some(r))
+            }
+            None => Ok(None),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1382,7 +1682,8 @@ impl HarnessDb {
         }
     }
 
-    /// Every account, for the admin page. Newest first. Never returns hashes.
+    /// Every account, for the admin page. Oldest first, so a row does not jump
+    /// when one is edited. Never returns hashes.
     pub fn list_accounts(&self) -> Result<Vec<crate::accounts::AccountRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -1425,7 +1726,11 @@ impl HarnessDb {
         password_hash: Option<&str>,
     ) -> Result<(), String> {
         let now = crate::accounts::now_iso();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // The UPDATE and the session revocation are ONE unit: a password
+        // change that commits without revoking leaves the stolen token live,
+        // which is exactly the hole the revocation exists to close.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut sets: Vec<String> = vec!["updated_at = ?1".to_string()];
         let mut idx = 2u32;
         if role.is_some() {
@@ -1454,7 +1759,7 @@ impl HarnessDb {
             args.push(Box::new(h.to_string()));
         }
         args.push(Box::new(id.to_string()));
-        conn.execute(&sql, rusqlite::params_from_iter(args.into_iter()))
+        tx.execute(&sql, rusqlite::params_from_iter(args.into_iter()))
             .map_err(|e| format!("Failed to update account: {}", e))?;
         // A PASSWORD CHANGE MUST REVOKE THE ACCOUNT'S LIVE SESSIONS.
         //
@@ -1473,12 +1778,13 @@ impl HarnessDb {
         // removing the disabled check in `find_account_by_session_token` would
         // re-open a live P1. Make the comment true.
         if password_hash.is_some() {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM account_sessions WHERE account_id = ?1",
                 params![id],
             )
             .map_err(|e| format!("Failed to revoke sessions for the updated account: {}", e))?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1497,20 +1803,25 @@ impl HarnessDb {
     /// does not inherit the pragma), and it keeps the intent readable here
     /// rather than only in the schema.
     pub fn delete_account(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // One unit: a half-done delete that removed the account but left its
+        // sessions (or provider) behind is the exact state this function exists
+        // to make impossible.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "DELETE FROM account_sessions WHERE account_id = ?1",
             params![id],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM account_providers WHERE account_id = ?1",
             params![id],
         )
         .map_err(|e| e.to_string())?;
-        let n = conn
+        let n = tx
             .execute("DELETE FROM accounts WHERE id = ?1", params![id])
             .map_err(|e| format!("Failed to delete account: {}", e))?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
 
@@ -1557,7 +1868,11 @@ impl HarnessDb {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        conn.execute(
+        // Read and write under one transaction: the ON CONFLICT keeps the
+        // stored created_at, so the value returned below must be the one the
+        // row actually holds, not a second reader's guess.
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT INTO account_providers (account_id, api_base, api_key_enc, model, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(account_id) DO UPDATE SET
@@ -1582,6 +1897,7 @@ impl HarnessDb {
                 format!("Failed to save the account provider: {}", e)
             }
         })?;
+        tx.commit().map_err(|e| e.to_string())?;
         drop(conn);
         Ok(crate::config::AccountProvider {
             account_id: account_id.to_string(),
@@ -1632,25 +1948,18 @@ impl HarnessDb {
         account_id: &str,
     ) -> Result<Option<crate::config::AccountProvider>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let row: Option<(String, String, String, String)> = conn
+        // ONE query: updated_at is the fifth column of the same row, not a
+        // second probe of the same primary key on every engine call.
+        let row: Option<(String, String, String, String, String)> = conn
             .query_row(
-                "SELECT api_base, api_key_enc, model, created_at
+                "SELECT api_base, api_key_enc, model, created_at, updated_at
                  FROM account_providers WHERE account_id = ?1",
                 params![account_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let updated_at: String = conn
-            .query_row(
-                "SELECT updated_at FROM account_providers WHERE account_id = ?1",
-                params![account_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let Some((api_base, api_key_enc, model, created_at)) = row else {
+        let Some((api_base, api_key_enc, model, created_at, updated_at)) = row else {
             return Ok(None);
         };
         // A legacy plaintext row (there are none today, and the column has never
@@ -1700,15 +2009,20 @@ impl HarnessDb {
         detail: &str,
     ) -> Result<(), String> {
         let entry = crate::accounts::audit_event(actor, action, target, detail);
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        Self::append_audit_in(&conn, &entry)?;
-        // Bounded ring buffer: drop past the cap, oldest first.
-        let _ = conn.execute(
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // The append and the ring-buffer trim are one unit; a trim that runs
+        // against a half-visible insert is how an id gap appears.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        Self::append_audit_in(&tx, &entry)?;
+        // Bounded ring buffer: drop past the cap, oldest first. Best-effort:
+        // failing to trim must not undo the record that was just written.
+        let _ = tx.execute(
             "DELETE FROM audit_log WHERE id <= (
                  SELECT MAX(id) - ?1 FROM audit_log
              )",
             params![crate::accounts::AUDIT_LOG_CAP],
         );
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2041,8 +2355,22 @@ impl HarnessDb {
         // Delete, not flag: an unconsumed code is the only kind there is, and the
         // row's presence IS 'a code is outstanding'. The redemption itself is
         // already in the audit log, which is where the trail belongs.
-        let _ = conn.execute("DELETE FROM owner_code WHERE id = 1", []);
+        //
+        // The delete is CONDITIONED on the digest that was just compared - not
+        // on the caller's input - so the compare stays constant-time, and a
+        // second process that redeemed between the read and the delete finds no
+        // row instead of both of them succeeding. Ignoring the result (the old
+        // shape) answered `true` even when nothing was deleted.
+        let removed = conn
+            .execute(
+                "DELETE FROM owner_code WHERE id = 1 AND code_digest = ?1",
+                params![stored],
+            )
+            .unwrap_or(0);
         drop(conn);
+        if removed == 0 {
+            return false;
+        }
         if let Ok(mut guard) = self.owner_code_shown.lock() {
             guard.clear();
         }
@@ -2152,10 +2480,12 @@ impl HarnessDb {
 
     /// Redeem an invitation: spend one use and create the account it grants.
     ///
-    /// ONE lock hold, exactly like `redeem_owner_code`, and for the same reason:
-    /// checking `uses_left` and then decrementing in two steps lets two concurrent
-    /// redemptions both see a use left before either spends it, which is a
-    /// double-spend of a single-use invitation.
+    /// The spend and the account insert are ONE transaction. The old shape
+    /// spent the use, released the lock, and THEN created the account - so a
+    /// failed insert (a collision, a full disk) destroyed the use and handed
+    /// the redeemer nothing. The expensive Argon2 hash sits between the two
+    /// short lock holds, so a redemption never stalls every other request for
+    /// the duration of a password hash.
     ///
     /// Every dead kind returns the same `ReferenceRefused` shape to the caller, so
     /// the handler can answer with one message and not become an oracle for which
@@ -2170,68 +2500,109 @@ impl HarnessDb {
         }
         let digest = token_digest_of(&token);
         let now = crate::accounts::now_iso();
-        // A poisoned lock is not the caller's business and must not read as a
-        // different answer from 'no such token': the same opaque refusal.
-        let conn = self.conn.lock().map_err(|_| ReferenceRefused::NotFound)?;
-        let row: Option<(String, String, String, String, i64, Option<String>, i64)> = conn
-            .query_row(
-                "SELECT id, name, grants_role, server_scope, uses_left, expires_at, revoked
-                 FROM reference_tokens WHERE token_digest = ?1",
-                params![digest],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|_| ReferenceRefused::NotFound)?;
-        let Some((id, name, role_raw, scope_json, uses_left, expires_at, revoked)) = row else {
-            return Err(ReferenceRefused::NotFound);
-        };
-        if revoked != 0 {
-            return Err(ReferenceRefused::Revoked);
-        }
-        // Lazy expiry, so a row that expired while the server was down is dead.
-        if let Some(exp) = expires_at.as_deref() {
-            if exp < now.as_str() {
-                let _ = conn.execute("UPDATE reference_tokens SET revoked = 1 WHERE id = ?1", params![id]);
-                return Err(ReferenceRefused::Expired);
+        // Phase 1 - read and validate under a SHORT lock hold. Nothing is
+        // written here except marking an expired row dead, which is a fact
+        // about the row rather than part of the redemption.
+        let (id, name, role, scope) = {
+            // A poisoned lock is not the caller's business and must not read as a
+            // different answer from 'no such token': the same opaque refusal.
+            let conn = self.conn.lock().map_err(|_| ReferenceRefused::NotFound)?;
+            let row: Option<(String, String, String, String, i64, Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT id, name, grants_role, server_scope, uses_left, expires_at, revoked
+                     FROM reference_tokens WHERE token_digest = ?1",
+                    params![digest],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|_| ReferenceRefused::NotFound)?;
+            let Some((id, name, role_raw, scope_json, uses_left, expires_at, revoked)) = row
+            else {
+                return Err(ReferenceRefused::NotFound);
+            };
+            if revoked != 0 {
+                return Err(ReferenceRefused::Revoked);
             }
-        }
-        if uses_left <= 0 {
-            return Err(ReferenceRefused::UsedUp);
-        }
-        // Spend it under the SAME lock hold that read it.
-        let spent = conn
+            // Lazy expiry, so a row that expired while the server was down is dead.
+            if let Some(exp) = expires_at.as_deref() {
+                if is_past(exp, &now) {
+                    let _ = conn.execute(
+                        "UPDATE reference_tokens SET revoked = 1 WHERE id = ?1",
+                        params![id],
+                    );
+                    return Err(ReferenceRefused::Expired);
+                }
+            }
+            if uses_left <= 0 {
+                return Err(ReferenceRefused::UsedUp);
+            }
+            (
+                id,
+                name,
+                crate::accounts::AccountRole::parse(&role_raw)
+                    .unwrap_or(crate::accounts::AccountRole::Viewer),
+                serde_json::from_str::<Vec<String>>(&scope_json).unwrap_or_default(),
+            )
+        };
+
+        // Phase 2 - the slow part, with no lock held and nothing yet spent.
+        let username = format!("ref-{}", crate::accounts::uuidish());
+        let account_id = format!("acct-{}", crate::accounts::uuidish());
+        let secret = crate::accounts::generate_session_token();
+        let hash =
+            crate::accounts::hash_password(&secret).map_err(|_| ReferenceRefused::NotFound)?;
+        let created = crate::accounts::now_iso();
+
+        // Phase 3 - spend and create atomically. The UPDATE re-checks the two
+        // states that can change between the phases; if it touches no row, the
+        // invitation died in the meantime and nothing is inserted.
+        let mut conn = self.conn.lock().map_err(|_| ReferenceRefused::NotFound)?;
+        let tx = conn.transaction().map_err(|_| ReferenceRefused::NotFound)?;
+        let spent = tx
             .execute(
-                "UPDATE reference_tokens SET uses_left = uses_left - 1 WHERE id = ?1 AND uses_left > 0",
+                "UPDATE reference_tokens SET uses_left = uses_left - 1
+                 WHERE id = ?1 AND uses_left > 0 AND revoked = 0",
                 params![id],
             )
             .map_err(|_| ReferenceRefused::NotFound)?;
         if spent == 0 {
             return Err(ReferenceRefused::UsedUp);
         }
-        let role = crate::accounts::AccountRole::parse(&role_raw)
-            .unwrap_or(crate::accounts::AccountRole::Viewer);
-        let scope: Vec<String> = serde_json::from_str(&scope_json).unwrap_or_default();
-        // The account it creates carries the invitation's role and scope, and is
-        // found by username on later redemptions so the row is stable.
-        let username = format!("ref-{}", crate::accounts::uuidish());
-        let secret = crate::accounts::generate_session_token();
-        let hash = crate::accounts::hash_password(&secret).map_err(|_| ReferenceRefused::NotFound)?;
-        drop(conn);
-        let account = self
-            .create_scoped_account(&username, &hash, role, scope)
-            .map_err(|_| ReferenceRefused::NotFound)?;
+        tx.execute(
+            "INSERT INTO accounts (id, username, password_hash, role, disabled, created_at, updated_at, server_scope)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, ?6)",
+            params![
+                account_id,
+                username,
+                hash,
+                role.as_str(),
+                created,
+                scope_json(&scope)
+            ],
+        )
+        .map_err(|_| ReferenceRefused::NotFound)?;
+        tx.commit().map_err(|_| ReferenceRefused::NotFound)?;
         Ok(RedeemedReference {
-            account,
+            account: crate::accounts::AccountRecord {
+                id: account_id,
+                username,
+                role,
+                disabled: false,
+                created_at: created.clone(),
+                updated_at: created,
+                last_login_at: None,
+                server_scope: scope,
+            },
             token_name: name,
             grants_role: role,
         })
@@ -2257,10 +2628,10 @@ impl HarnessDb {
     /// Create an API key. Returns the record AND the RAW key, which is shown to
     /// its owner exactly once and stored only as a digest.
     ///
-    /// `capabilities` is the key's own scope, capped to the account's: a caller
-    /// cannot mint a key broader than the account that asked for it, which is
-    /// what stops "create a key with everything" from being a privilege-
-    /// escalation route.
+    /// `capabilities` is stored as given: the cap against the caller's own
+    /// capabilities is enforced by the handler before it gets here (see
+    /// `web::handlers::create_api_key`), because only that layer knows who is
+    /// asking.
     pub fn create_api_key(
         &self,
         account_id: &str,
@@ -2308,7 +2679,9 @@ impl HarnessDb {
         Ok((record, raw))
     }
 
-    /// List an account's keys. Never returns digests.
+    /// List an account's keys. The record still carries `key_digest`, because
+    /// this is the storage shape; the owner-facing answer is
+    /// `ApiKeyRecord::to_public`, which never includes it.
     pub fn list_api_keys(
         &self,
         account_id: &str,
@@ -2349,15 +2722,15 @@ impl HarnessDb {
     ///
     /// Soft delete rather than a row removal: `last_used_at` on a revoked key is
     /// what tells you whether it was ever exercised, which is the first question
-    /// after a suspected leak.
+    /// after a suspected leak. That is also why revoking does NOT stamp it - the
+    /// old shape wrote the revoke time there, so every revoked key looked used.
     pub fn revoke_api_key(&self, id: &str, account_id: &str) -> Result<bool, String> {
-        let now = chrono::Utc::now().to_rfc3339();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let n = conn
             .execute(
-                "UPDATE api_keys SET revoked = 1, last_used_at = ?1
-                 WHERE id = ?2 AND account_id = ?3 AND revoked = 0",
-                params![now, id, account_id],
+                "UPDATE api_keys SET revoked = 1
+                 WHERE id = ?1 AND account_id = ?2 AND revoked = 0",
+                params![id, account_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
@@ -2440,7 +2813,7 @@ impl HarnessDb {
         };
         let expired = expires_at
             .as_deref()
-            .map(|e| e < now.as_str())
+            .map(|e| is_past(e, &now))
             .unwrap_or(false);
         if revoked != 0 || expired {
             // Lazy cleanup: a key that stopped being valid stops working now.
@@ -2466,9 +2839,17 @@ impl HarnessDb {
         if account.disabled {
             return Ok(None);
         }
+        // `last_used_at` is displayed, so it is written - but not on every
+        // request: this runs inside the one mutex-guarded connection, and a
+        // write per authenticated call serialises against all other work. A
+        // minute of granularity is all a "last used" column can mean, so the
+        // UPDATE itself decides (the WHERE sees the stored value) and costs an
+        // index seek with no write when the value is fresh.
+        let stale_before = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
         let _ = conn.execute(
-            "UPDATE api_keys SET last_used_at = ?1 WHERE key_digest = ?2",
-            params![now, digest],
+            "UPDATE api_keys SET last_used_at = ?1
+             WHERE key_digest = ?2 AND (last_used_at IS NULL OR last_used_at < ?3)",
+            params![now, digest, stale_before],
         );
         Ok(Some((account, caps, name)))
     }
@@ -2676,9 +3057,13 @@ impl HarnessDb {
     /// it is a single pass over the row tables rather than a scan of the
     /// conversations table.
     pub fn sweep_orphaned_conversation_rows(&self) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // One unit: the two tables are swept from the same parent set, and a
+        // half-swept answer (a count for one table but not the other) is not
+        // something a caller can act on.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut removed = 0usize;
-        removed += conn
+        removed += tx
             .execute(
                 "DELETE FROM conversation_message_rows WHERE session_id NOT IN (
                      SELECT id FROM conversations
@@ -2686,7 +3071,7 @@ impl HarnessDb {
                 [],
             )
             .map_err(|e| e.to_string())?;
-        removed += conn
+        removed += tx
             .execute(
                 "DELETE FROM conversation_checkpoint_rows WHERE session_id NOT IN (
                      SELECT id FROM conversations
@@ -2694,6 +3079,7 @@ impl HarnessDb {
                 [],
             )
             .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }
 
@@ -3077,14 +3463,30 @@ impl HarnessDb {
         // events and messages paths: a count alone cannot tell an append from a
         // rewrite, and appending onto a stale prefix silently returns the OLD
         // checkpoints. `(session_id, turn_id)` is this table's primary key, so
-        // the ids are distinct and the MAX stored id IS the row at position
-        // `stored - 1` in ascending order - which is the boundary the old
-        // full-list comparison used. MAX is already in hand from the aggregate,
-        // so the check stays free.
+        // the ids are distinct and the MAX stored id is the row at position
+        // `stored - 1` in ascending order. The id alone is not the prefix,
+        // though: the ROW at that id must still be the caller's checkpoint, or
+        // an appended tail would be written over a stale prefix - the exact bug
+        // the events path's boundary check exists for. One row read is cheap.
         let append_only = want > stored
             && match (max_stored, stored) {
                 (_, 0) => true,
-                (Some(m), s) => m == want_ids[s - 1],
+                (Some(m), s) => {
+                    m == want_ids[s - 1] && {
+                        let stored_json: Option<String> = tx
+                            .query_row(
+                                "SELECT item_json FROM conversation_checkpoint_rows
+                                 WHERE session_id = ?1 AND turn_id = ?2",
+                                params![session_id, m],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?;
+                        let expect_json =
+                            serde_json::to_string(&checkpoints[s - 1]).unwrap_or_default();
+                        matches!(stored_json, Some(v) if v == expect_json)
+                    }
+                }
                 // COUNT > 0 with no MAX cannot happen; treating it as a mismatch
                 // is the safe answer and sends this down the rewrite path.
                 (None, _) => false,
@@ -3173,6 +3575,10 @@ impl HarnessDb {
             // snapshot path, so leaving it out would let a webhook-only change
             // look "unchanged" and never reach the row.
             &conv.discord_webhook_url,
+            // And so is the timestamp: `conversations.updated_at` is what the
+            // conversation list sorts on, so a turn that changed nothing else
+            // must still move the row to the top rather than leave a stale one.
+            &conv.updated_at,
         ));
         let events_hash = JsonFnvWriter::digest(events);
         let msgs_hash = JsonFnvWriter::digest(messages);
@@ -3203,36 +3609,7 @@ impl HarnessDb {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
         if prev.map_or(true, |p| p.conv_hash != conv_hash) {
-            tx.execute(
-                "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(id) DO UPDATE SET
-                   project_id = excluded.project_id,
-                   title = excluded.title,
-                   status = excluded.status,
-                   model = excluded.model,
-                   provider_id = excluded.provider_id,
-                   reasoning_effort = excluded.reasoning_effort,
-                   server_id = excluded.server_id,
-                   orchestrator_mode = excluded.orchestrator_mode,
-                   updated_at = excluded.updated_at,
-                   discord_webhook_url = excluded.discord_webhook_url",
-                params![
-                    conv.id,
-                    conv.project_id,
-                    conv.title,
-                    conv.status,
-                    conv.model,
-                    conv.provider_id,
-                    conv.reasoning_effort,
-                    conv.server_id,
-                    i32::from(conv.orchestrator_mode),
-                    conv.created_at,
-                    conv.updated_at,
-                    conv.discord_webhook_url
-                ],
-            )
-            .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
+            self.write_conversation(&tx, conv)?;
         }
 
         if prev.map_or(true, |p| p.events_len != events.len() || p.events_hash != events_hash) {
@@ -3366,7 +3743,14 @@ impl HarnessDb {
                 })
                 .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
+            // Tracked separately from `out`: a row that failed to parse is
+            // still a row, and the blob fallback below is only for a session
+            // with NO rows. Falling back after every row was corrupt would
+            // resurrect a stale legacy blob over the rows that are the source
+            // of truth.
+            let mut row_count = 0usize;
             for row in rows {
+                row_count += 1;
                 match row.map_err(|e| e.to_string())? {
                     Some(m) => out.push(m),
                     None => eprintln!(
@@ -3375,7 +3759,7 @@ impl HarnessDb {
                     ),
                 }
             }
-            if out.is_empty() {
+            if row_count == 0 {
                 // No rows: fall back to the blob an older build wrote.
                 let blob: String = conn
                     .query_row(
@@ -3416,7 +3800,11 @@ impl HarnessDb {
                 })
                 .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
+            // Same rule as the messages above: rows exist means the rows are
+            // the answer, even when every one of them failed to parse.
+            let mut row_count = 0usize;
             for row in rows {
+                row_count += 1;
                 match row.map_err(|e| e.to_string())? {
                     Some(c) => out.push(c),
                     None => eprintln!(
@@ -3425,7 +3813,7 @@ impl HarnessDb {
                     ),
                 }
             }
-            if out.is_empty() {
+            if row_count == 0 {
                 // No rows: the blob an older build wrote.
                 let blob: String = conn
                     .query_row(
@@ -5368,6 +5756,277 @@ mod tests {
             "key-b"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 41: credentials at rest, and the migration/transaction edges
+    // -----------------------------------------------------------------------
+
+    /// The webhook is a bearer credential, so the column holds ciphertext while
+    /// every read path hands back the URL.
+    #[test]
+    fn w41_a_conversation_webhook_is_sealed_and_round_trips() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let rec = sample_record();
+        db.upsert_conversation(&rec).unwrap();
+
+        let raw: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT discord_webhook_url FROM conversations WHERE id = 'ses_test'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            raw.starts_with(crate::crypto::CIPHER_PREFIX),
+            "the webhook must be stored sealed, got {raw}"
+        );
+        assert!(!raw.contains("discord.com"), "the URL itself must not be at rest");
+
+        let got = db.get_conversation("ses_test").unwrap().expect("row");
+        assert_eq!(got.discord_webhook_url, rec.discord_webhook_url);
+        let listed = db.list_conversations().unwrap();
+        assert_eq!(listed[0].discord_webhook_url, rec.discord_webhook_url);
+
+        // The snapshot path writes the same column, so it must seal too - and a
+        // webhook-only change must still land (it is in the write digest).
+        let mut changed = rec.clone();
+        changed.discord_webhook_url = "https://discord.com/api/webhooks/second".to_string();
+        db.persist_session_snapshot(&changed, &[], &[], &[], 0).unwrap();
+        let got = db.get_conversation("ses_test").unwrap().expect("row");
+        assert_eq!(got.discord_webhook_url, changed.discord_webhook_url);
+    }
+
+    /// The servers row stores its API token sealed as well - empty stays empty.
+    #[test]
+    fn w41_a_server_api_token_is_sealed_in_its_column() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let srv = ServerNodeConfig {
+            id: "node-1".into(),
+            name: "node".into(),
+            url: "https://node.example.org".into(),
+            api_token: "tok-super-secret".into(),
+            enabled: true,
+            is_default: false,
+        };
+        db.upsert_server(&srv).unwrap();
+        let raw: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT api_token FROM servers WHERE id = 'node-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert!(raw.starts_with(crate::crypto::CIPHER_PREFIX), "got {raw}");
+        assert!(!raw.contains("tok-super-secret"));
+        assert_eq!(db.key.decrypt(&raw).unwrap(), "tok-super-secret");
+
+        let mut cleared = srv.clone();
+        cleared.api_token = String::new();
+        db.upsert_server(&cleared).unwrap();
+        let raw: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT api_token FROM servers WHERE id = 'node-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(raw, "", "an empty token is stored as empty, not as ciphertext of nothing");
+    }
+
+    /// A checkpoint whose content changed at the stored boundary must be a
+    /// rewrite, not an append over the stale prefix. The id at the boundary is
+    /// the same in both lists, so only a content check can tell.
+    #[test]
+    fn w41_a_changed_checkpoint_boundary_is_not_appended_over() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let rec = sample_record();
+        db.upsert_conversation(&rec).unwrap();
+        let mk = |id: usize, tag: &str| TurnCheckpoint {
+            turn_id: id,
+            prompt: format!("{tag}-{id}"),
+            history_index: id,
+            llm_msg_start_idx: 0,
+            timestamp: "2026-01-01T00:00:00+00:00".to_string(),
+        };
+        db.persist_session_snapshot(&rec, &[], &[], &[mk(0, "old"), mk(1, "old")], 2)
+            .unwrap();
+        // One more checkpoint AND the boundary one edited: want > stored and the
+        // max id still matches, which is exactly the append-looking shape.
+        db.persist_session_snapshot(
+            &rec,
+            &[],
+            &[],
+            &[mk(0, "old"), mk(1, "new"), mk(2, "new")],
+            3,
+        )
+        .unwrap();
+        let (_, cps, _) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cps.len(), 3);
+        assert_eq!(
+            cps[1].prompt, "new-1",
+            "the edited boundary row must be stored, not skipped by an append"
+        );
+    }
+
+    /// Rows are the source of truth: a session whose rows are all corrupt must
+    /// not resurrect the stale legacy blob.
+    #[test]
+    fn w41_corrupt_rows_do_not_resurrect_the_stale_blob() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        db.upsert_conversation(&sample_record()).unwrap();
+        db.save_messages_and_checkpoints("ses_test", &[], &[], 0)
+            .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let stale_msgs = serde_json::to_string(&vec![ChatMessage::user("stale")]).unwrap();
+            let stale_cps = serde_json::to_string(&vec![TurnCheckpoint {
+                turn_id: 9,
+                prompt: "stale".into(),
+                history_index: 0,
+                llm_msg_start_idx: 0,
+                timestamp: "x".into(),
+            }])
+            .unwrap();
+            conn.execute(
+                "UPDATE conversation_messages SET messages_json = ?1, checkpoints_json = ?2 \
+                 WHERE session_id = 'ses_test'",
+                params![stale_msgs, stale_cps],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_message_rows (session_id, seq, item_json, created_at)
+                 VALUES ('ses_test', 0, '{corrupt', 'now')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_checkpoint_rows (session_id, turn_id, item_json, created_at)
+                 VALUES ('ses_test', 0, '{corrupt', 'now')",
+                [],
+            )
+            .unwrap();
+        }
+        let (msgs, cps, _) = db
+            .load_messages_and_checkpoints("ses_test")
+            .unwrap()
+            .unwrap();
+        assert!(
+            msgs.is_empty(),
+            "a corrupt row must not fall back to the stale blob: {msgs:?}"
+        );
+        assert!(
+            cps.is_empty(),
+            "same for checkpoints: {cps:?}"
+        );
+    }
+
+    /// A password change kills the account's live sessions, in the same
+    /// transaction as the hash update.
+    #[test]
+    fn w41_a_password_change_revokes_live_sessions() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w35_account(&db, "pw-reset");
+        let token = "pw-reset-token";
+        db.create_session(
+            &acct.id,
+            &crate::accounts::session_token_digest(token),
+            3600,
+        )
+        .unwrap();
+        assert!(db.find_account_by_session_token(token).unwrap().is_some());
+
+        db.update_account(&acct.id, None, None, Some("new-hash"))
+            .unwrap();
+        assert!(
+            db.find_account_by_session_token(token).unwrap().is_none(),
+            "a password reset must revoke every live session of that account"
+        );
+    }
+
+    /// A refused redemption creates nothing: the spend and the account insert
+    /// are one transaction.
+    #[test]
+    fn w41_a_refused_redemption_creates_no_account() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let (_rec, plaintext) = db
+            .mint_reference_token(
+                "one",
+                crate::accounts::AccountRole::Viewer,
+                vec![],
+                1,
+                None,
+            )
+            .unwrap();
+        assert!(db.redeem_reference_token(&plaintext).is_ok());
+        let before = db.count_accounts().unwrap();
+        assert_eq!(
+            db.redeem_reference_token(&plaintext).err(),
+            Some(ReferenceRefused::UsedUp)
+        );
+        assert_eq!(
+            db.count_accounts().unwrap(),
+            before,
+            "a refused redemption must not create an account"
+        );
+    }
+
+    /// Plaintext left beside the encrypted blob is folded into it, not left at
+    /// rest. The blob wins for a field it holds; a field only the plaintext
+    /// carried survives into the new blob.
+    #[test]
+    fn w41_a_plaintext_leftover_beside_the_blob_is_folded_in() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let mut first = HarnessConfig::default();
+        first.api_key = "blob-key".to_string();
+        db.save_config(&first).unwrap();
+
+        let mut raw = HarnessConfig::default();
+        raw.api_key = "injected-plaintext".to_string();
+        raw.search.brave_api_key = "brave-leftover".to_string();
+        db.inject_raw_config_for_test(&serde_json::to_string(&raw).unwrap());
+
+        let loaded = db.load_config().unwrap().unwrap();
+        // The encrypted blob wins where both have a value.
+        assert_eq!(loaded.api_key, "blob-key");
+        // A field only the plaintext row had is not lost.
+        assert_eq!(loaded.search.brave_api_key, "brave-leftover");
+
+        let json: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT config_json FROM app_config WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert!(!json.contains("injected-plaintext"));
+        assert!(!json.contains("brave-leftover"));
+
+        // And a second load sees the folded value from the blob.
+        let again = db.load_config().unwrap().unwrap();
+        assert_eq!(again.search.brave_api_key, "brave-leftover");
+        assert_eq!(again.api_key, "blob-key");
+    }
+
+    /// The timestamp drives the conversation ordering, so a change to it
+    /// alone must not be cached away.
+    #[test]
+    fn w41_an_updated_at_only_change_reaches_the_row() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let mut rec = sample_record();
+        db.persist_session_snapshot(&rec, &[], &[], &[], 0).unwrap();
+        rec.updated_at = "2026-02-02T00:00:00+00:00".to_string();
+        db.persist_session_snapshot(&rec, &[], &[], &[], 0).unwrap();
+        let got = db.get_conversation("ses_test").unwrap().unwrap();
+        assert_eq!(
+            got.updated_at, "2026-02-02T00:00:00+00:00",
+            "the timestamp drives the conversation ordering, so it must not be cached away"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5579,6 +6238,240 @@ mod encryption_tests {
         );
         assert!(std::path::Path::new(&format!("{stem}-shm")).exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 41: at-rest sealing and the one-time migrations
+    // -----------------------------------------------------------------------
+
+    fn sample_rec() -> DbConversationRecord {
+        DbConversationRecord {
+            id: "c1".to_string(),
+            project_id: String::new(),
+            title: "t".to_string(),
+            status: "completed".to_string(),
+            model: "m".to_string(),
+            provider_id: String::new(),
+            reasoning_effort: String::new(),
+            server_id: "local".to_string(),
+            orchestrator_mode: false,
+            discord_webhook_url: String::new(),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_string(),
+        }
+    }
+
+    /// A token or webhook written by THIS build never appears in any database
+    /// file, including the WAL a running connection keeps.
+    #[test]
+    fn a_new_credential_is_not_plaintext_in_the_database_files() {
+        const TOKEN: &str = "srv-token-very-secret";
+        const HOOK: &str = "https://discord.com/api/webhooks/very-secret";
+        let (dir, db_path) = temp_db("sealed-on-disk");
+        {
+            let db = HarnessDb::open(&db_path).unwrap();
+            db.upsert_server(&ServerNodeConfig {
+                id: "s1".into(),
+                name: "s1".into(),
+                url: "https://s1".into(),
+                api_token: TOKEN.into(),
+                enabled: true,
+                is_default: false,
+            })
+            .unwrap();
+            let mut rec = sample_rec();
+            rec.discord_webhook_url = HOOK.to_string();
+            db.upsert_conversation(&rec).unwrap();
+            db.persist_session_snapshot(&rec, &[], &[], &[], 1).unwrap();
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{}{suffix}", db_path.display());
+            if let Ok(bytes) = std::fs::read(&p) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains(TOKEN), "plaintext server token in {p}");
+                assert!(!text.contains(HOOK), "plaintext webhook in {p}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A truncated deployment - the main file gone, its WAL siblings left -
+    /// must start fresh and quarantine the siblings, not abort the open.
+    #[test]
+    fn a_missing_main_file_with_sidecars_is_quarantined() {
+        let (dir, db_path) = temp_db("orphan-sidecars");
+        std::fs::write(format!("{}-wal", db_path.display()), b"wal-bytes").unwrap();
+        std::fs::write(format!("{}-shm", db_path.display()), b"shm-bytes").unwrap();
+
+        let db = HarnessDb::open(&db_path).expect("a truncated deployment must recover");
+        assert!(db.load_config().unwrap().is_none(), "the fresh DB is empty");
+
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".corrupt-"))
+            })
+            .collect();
+        assert_eq!(
+            quarantined.len(),
+            2,
+            "both sidecars must be preserved for recovery: {quarantined:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A legacy plaintext token/webhook is sealed the first time this build
+    /// opens the database, and the read path still answers with the plaintext.
+    #[test]
+    fn legacy_plaintext_server_and_webhook_rows_are_sealed_on_open() {
+        let (dir, db_path) = temp_db("legacy-cols");
+        {
+            let db = HarnessDb::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO servers (id, name, url, api_token, enabled, is_default, created_at)
+                 VALUES ('s1', 's1', 'https://s1', 'plain-server-token', 1, 0, 'now')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, project_id, title, status, model, provider_id, server_id, created_at, updated_at, discord_webhook_url)
+                 VALUES ('c1', '', 't', 's', 'm', '', 'local', 'now', 'now', 'https://discord.com/api/webhooks/plain')",
+                [],
+            )
+            .unwrap();
+        }
+        // Reopen: the migration seals both columns in place.
+        let db = HarnessDb::open(&db_path).unwrap();
+        let (tok, hook): (String, String) = {
+            let conn = db.conn.lock().unwrap();
+            (
+                conn.query_row("SELECT api_token FROM servers WHERE id = 's1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap(),
+                conn.query_row(
+                    "SELECT discord_webhook_url FROM conversations WHERE id = 'c1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(
+            tok.starts_with(crate::crypto::CIPHER_PREFIX),
+            "the server token must be sealed, got {tok}"
+        );
+        assert!(
+            hook.starts_with(crate::crypto::CIPHER_PREFIX),
+            "the webhook must be sealed, got {hook}"
+        );
+        assert!(!tok.contains("plain-server-token"));
+        assert!(!hook.contains("discord.com"));
+
+        // Nothing is lost: the reader sees the original URL, and the token
+        // decrypts back with the same key.
+        let conv = db.get_conversation("c1").unwrap().unwrap();
+        assert_eq!(conv.discord_webhook_url, "https://discord.com/api/webhooks/plain");
+        assert_eq!(db.key.decrypt(&tok).unwrap(), "plain-server-token");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The one-time message split runs once: the second open neither repeats
+    /// nor duplicates it.
+    #[test]
+    fn a_legacy_messages_blob_is_split_exactly_once() {
+        let (dir, db_path) = temp_db("split-once");
+        let blob =
+            serde_json::to_string(&vec![ChatMessage::user("one"), ChatMessage::user("two")])
+                .unwrap();
+        {
+            let db = HarnessDb::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversation_messages (session_id, messages_json, checkpoints_json, next_turn_id, updated_at)
+                 VALUES ('legacy', ?1, '[]', 2, 'now')",
+                params![blob],
+            )
+            .unwrap();
+        }
+        let count = |db: &HarnessDb| -> i64 {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM conversation_message_rows WHERE session_id = 'legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let db = HarnessDb::open(&db_path).unwrap();
+        assert_eq!(count(&db), 2, "the blob is split into one row per message");
+        let (msgs, _, turn) = db
+            .load_messages_and_checkpoints("legacy")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(turn, 2);
+        drop(db);
+        let db = HarnessDb::open(&db_path).unwrap();
+        assert_eq!(count(&db), 2, "a second open must not re-split or duplicate");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database that predates the unique event index AND holds duplicates
+    /// must open: the repair runs before the index is created. When the CREATE
+    /// lived in the schema batch, its failure aborted the whole open.
+    #[test]
+    fn duplicate_event_positions_are_repaired_on_open() {
+        let (dir, db_path) = temp_db("dup-events");
+        {
+            let db = HarnessDb::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("DROP INDEX idx_conversation_events_position;")
+                .unwrap();
+            let ev = serde_json::to_string(&HarnessEvent::IterationStep {
+                step: 0,
+                max_steps: 1,
+            })
+            .unwrap();
+            for _ in 0..2 {
+                conn.execute(
+                    "INSERT INTO conversation_events (session_id, seq, event_json, created_at)
+                     VALUES ('s', 0, ?1, 'now')",
+                    params![ev],
+                )
+                .unwrap();
+            }
+        }
+        let db = HarnessDb::open(&db_path)
+            .expect("a legacy duplicate must be repaired, not abort the open");
+        {
+            let conn = db.conn.lock().unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM conversation_events WHERE session_id = 's' AND seq = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "the repair keeps exactly one row per position");
+            let idx: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = 'idx_conversation_events_position'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx, 1, "the unique index must exist after the repair");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
