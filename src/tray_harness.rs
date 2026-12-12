@@ -42,9 +42,9 @@ use std::path::{Path, PathBuf};
 use winit::keyboard::NamedKey;
 
 use crate::tray::{
-    activate, focus_order, resolve_click, ui_frame, ui_layout, Area, ButtonId, CARD_RGBA, Column,
-    Focus, FrameLine, HitId, LineKind, Painter, SELECTED_FILL_RGBA, TrayApp, UiFrame,
-    CONSOLE_LINE_HEIGHT, LIST_W, SCROLLBAR_W, HINT, TAB_BAR_H, WINDOW_HEIGHT,
+    activate, focus_order, hit_at, resolve_click, ui_frame, ui_layout, Area, ButtonId, CARD_RGBA,
+    Column, Focus, FrameLine, HitId, LineKind, Painter, SELECTED_FILL_RGBA, TrayApp, UiCommand,
+    UiFrame, CONSOLE_LINE_HEIGHT, LIST_W, SCROLLBAR_W, HINT, TAB_BAR_H, WINDOW_HEIGHT,
     WINDOW_WIDTH,
 };
 
@@ -167,6 +167,10 @@ impl UiHarness {
     /// One harness, writing into `dir` (created if absent).
     pub fn new(dir: &Path, width: u32, height: u32) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // A run owns its transcript: captures append to it, so a previous run
+        // left in the same directory would be read as part of this one's story.
+        let transcript = dir.join("transcript.txt");
+        fs::write(&transcript, b"").map_err(|e| format!("{}: {e}", transcript.display()))?;
         let painter = Painter::new(width.max(1), height.max(1), 1.0);
         let mut app = TrayApp::new_for_harness("http://127.0.0.1:9");
         app.set_size(width as f32, height as f32);
@@ -532,7 +536,7 @@ impl UiHarness {
         }
     }
 
-    /// Run the fixed, self-checking scenario. Ten steps, in order, each one
+    /// Run the fixed, self-checking scenario. Twelve steps, in order, each one
     /// driving the console through the functions the window uses and then
     /// capturing what it drew.
     pub fn run_scenario(&mut self) -> Vec<StepRecord> {
@@ -557,6 +561,104 @@ impl UiHarness {
         records
     }
 
+    /// The buttons a frame draws, in the order it drew them.
+    fn drawn_buttons(frame: &UiFrame) -> Vec<ButtonId> {
+        let mut out: Vec<ButtonId> = Vec::new();
+        for hit in &frame.hits {
+            if let HitId::Button(id) = hit.id {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Close a dialog the way the operator would, so the next press starts from
+    /// the same state a mouse would find. Without this a dialog left open by one
+    /// button makes every later press modal-blind: the sweep would keep
+    /// "passing" while silently no longer reaching the buttons it claims to.
+    fn close_dialog(&mut self) {
+        if self.app.dialog().is_some() {
+            activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+        }
+    }
+
+    /// Click `area`'s tab, then its first row if it has one, so a later press is
+    /// against the state a mouse could reach. Returns why it could not.
+    fn go_to_area_with_a_row(&mut self, area: Area) -> Result<(), String> {
+        self.close_dialog();
+        let frame = self.frame();
+        let Some((x, y)) = self.centre(&frame, HitId::Tab(area)) else {
+            return Err(format!("no {} tab hit", area.name()));
+        };
+        self.click(x, y, &format!("12-{}-tab", area.name()));
+        let frame = self.frame();
+        if frame.hits.iter().any(|hit| matches!(hit.id, HitId::Row { .. })) {
+            let Some((x, y)) = self.centre(&frame, HitId::Row { index: 0 }) else {
+                return Err(format!("no first-row hit in {}", area.name()));
+            };
+            self.click(x, y, &format!("12-{}-row", area.name()));
+        }
+        Ok(())
+    }
+
+    /// The confirm dialog, driven the way a mouse would: open it, cancel it,
+    /// then open it again and submit it. A confirm has no fields, so OK must
+    /// CLOSE it and send the removal, not refuse it. Returns the number of
+    /// dialogs opened.
+    fn drive_confirm(&mut self) -> Result<usize, String> {
+        self.go_to_area_with_a_row(Area::Accounts)?;
+        let rows_before = self.app.console().rows().len();
+        let commands_before = self.app.commands_sent();
+        self.press_as_clicked(ButtonId::RemoveAccount)?;
+        match self.app.dialog().map(|d| d.title.clone()) {
+            Some(title) if title.starts_with("Remove account") => {}
+            other => return Err(format!("the button opened {other:?}")),
+        }
+        activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+        if self.app.dialog().is_some() {
+            return Err("Cancel left the dialog open".to_string());
+        }
+        if self.app.console().rows().len() != rows_before {
+            return Err("Cancel removed the row".to_string());
+        }
+        self.press_as_clicked(ButtonId::RemoveAccount)?;
+        activate(&mut self.app, HitId::Button(ButtonId::DialogOk));
+        if self.app.dialog().is_some() {
+            return Err("OK refused a dialog that has nothing to fill in".to_string());
+        }
+        if self.app.commands_sent() == commands_before {
+            return Err("OK closed the dialog and sent nothing".to_string());
+        }
+        Ok(1)
+    }
+
+    /// Press `id` the way a mouse would: resolve the centre of its hit rect
+    /// against the frame the console is showing, and activate what that
+    /// resolves to. A hit rect whose centre resolves to a different hit is a
+    /// button the operator cannot actually click, so it is refused rather than
+    /// pressed blind.
+    fn press_as_clicked(&mut self, id: ButtonId) -> Result<(), String> {
+        let frame = self.frame();
+        let Some((x, y)) = self.centre(&frame, HitId::Button(id)) else {
+            return Err(format!("{id:?}: no hit rect in the frame"));
+        };
+        let resolved = hit_at(&frame, x, y);
+        if resolved != Some(HitId::Button(id)) {
+            return Err(format!(
+                "{id:?}: its centre ({x}, {y}) resolves to {resolved:?}"
+            ));
+        }
+        match resolve_click(&mut self.app, x, y) {
+            Some(UiCommand::Hit(hit)) => {
+                activate(&mut self.app, hit);
+                Ok(())
+            }
+            other => Err(format!("{id:?}: a click at ({x}, {y}) resolved to {other:?}")),
+        }
+    }
+
     // ---- 1. Open on the right frame ------------------------------------
     /// Drive EVERY button in EVERY area, in BOTH states, and assert none of them is
     /// silent.
@@ -579,108 +681,163 @@ impl UiHarness {
     /// missing. Then it presses each again with a row selected and checks that
     /// the console changed in either direction - a dialog opened, a command went
     /// out, or a log line was written. Silence is the failure in both runs.
+    ///
+    /// "Nothing selected" is an EMPTY LIST, because `selected_row` answers the
+    /// first row whenever the area has one - there is no other state in which
+    /// the console has no row to act on.
     fn step_every_button_in_every_area_is_alive(&mut self) -> StepRecord {
         let mut step = Step::new(11, "every button in every area answers when pressed");
-        step.drove("walked all 4 areas and every button the console draws, twice: once with nothing selected, once with a row selected");
-
-        // Start from a known place: the accounts area, nothing selected.
-        if let Some((x, y)) = self.centre(&self.frame(), HitId::Tab(Area::Accounts)) {
-            self.click(x, y, "11a-accounts-tab");
-        }
+        step.drove(
+            "walked all 4 areas twice - once with the area's list empty, once with a \
+             row selected - pressing every button the frame draws",
+        );
 
         let mut silent: Vec<String> = Vec::new();
-        let mut total = 0usize;
-        let mut dead_with_row: Vec<String> = Vec::new();
+        let mut inert_with_row: Vec<String> = Vec::new();
+        let mut not_drawn: Vec<String> = Vec::new();
+        let mut unreachable: Vec<String> = Vec::new();
+        let mut offered_total = 0usize;
+        let mut presses_without_rows = 0usize;
+        let mut presses_with_row = 0usize;
 
         for area in Area::ALL {
-            // Move to the area.
+            // Arrive with no dialog open. A dialog is modal, so a tab click behind
+            // one never lands - the sweep would silently stop reaching the next
+            // area while still reporting success.
+            self.close_dialog();
             let frame = self.frame();
-            if let Some((x, y)) = self.centre(&frame, HitId::Tab(area)) {
-                self.click(x, y, &format!("11-{}-tab", area.name()));
-            }
-            // Let the area's own rows arrive before pressing anything that needs
-            // a selection: a button pressed against an empty list is a different
-            // state from one pressed against a populated one, and both matter.
-            std::thread::sleep(std::time::Duration::from_millis(120));
-
-            // Every button this area draws, read from the frame's own hit map so
-            // this cannot drift from what is on screen.
-            let frame = self.frame();
-            let mut ids: Vec<ButtonId> = Vec::new();
-            for hit in &frame.hits {
-                if let HitId::Button(id) = hit.id {
-                    if !ids.contains(&id) && !matches!(id, ButtonId::DialogOk | ButtonId::DialogCancel) {
-                        ids.push(id);
-                    }
-                }
-            }
-            ids.sort_by_key(|b| b.label());
-            if ids.is_empty() {
+            let Some((x, y)) = self.centre(&frame, HitId::Tab(area)) else {
                 step.check(
-                    &format!("the {} area draws buttons", area.name()),
+                    &format!("the {} tab is on screen", area.name()),
                     false,
-                    "the area's frame holds no Button hits at all".to_string(),
+                    "no tab hit".to_string(),
                 );
                 continue;
-            }
+            };
+            self.click(x, y, &format!("11-{}-tab", area.name()));
 
-            // ---- run 1: nothing selected. EVERY button must say something. ----
-            for id in &ids {
-                total += 1;
-                let before = self.observable();
-                // `activate`, not `TrayApp::press`: the private method is not
-                // reachable from here, and going through the same public entry
-                // the window's MouseInput path uses means this step exercises the
-                // real dispatch rather than a copy of it.
-                activate(&mut self.app, HitId::Button(*id));
-                if self.observable() == before {
-                    silent.push(format!("{}/{} pressed with nothing selected said nothing", area.name(), id.label()));
-                }
+            // ---- run 1: the area has no rows at all ----
+            // `Console::selected_row` answers the first row whenever the area has
+            // one, so "nothing selected" is only reachable with an empty list.
+            // Clearing it is what makes this run mean what its words say.
+            let saved = self
+                .app
+                .console()
+                .by_area
+                .get(&area)
+                .cloned()
+                .unwrap_or_default();
+            self.app.console_mut().set_rows(area, Vec::new());
+            let frame = self.frame();
+            let offered = ButtonId::for_area(area, None);
+            offered_total += offered.len();
+            let drawn = Self::drawn_buttons(&frame);
+            if drawn != offered {
+                not_drawn.push(format!(
+                    "{}/no rows: offered {offered:?}, drawn {drawn:?}",
+                    area.name()
+                ));
             }
+            for id in &drawn {
+                presses_without_rows += 1;
+                let before = self.observable();
+                if let Err(why) = self.press_as_clicked(*id) {
+                    unreachable.push(format!("{}/{}", area.name(), why));
+                    continue;
+                }
+                if self.observable() == before {
+                    silent.push(format!(
+                        "{}/{} pressed with no rows said nothing",
+                        area.name(),
+                        id.label()
+                    ));
+                }
+                self.close_dialog();
+            }
+            self.app.console_mut().set_rows(area, saved);
 
             // ---- run 2: a row selected. Each must DO something. ----
             let frame = self.frame();
-            let has_row = frame.hits.iter().any(|h| matches!(h.id, HitId::Row { .. }));
-            if has_row {
-                if let Some((x, y)) = self.centre(&frame, HitId::Row { index: 0 }) {
-                    self.click(x, y, &format!("11-{}-row", area.name()));
+            if let Some((x, y)) = self.centre(&frame, HitId::Row { index: 0 }) {
+                self.click(x, y, &format!("11-{}-row", area.name()));
+            }
+            let frame = self.frame();
+            let offered = ButtonId::for_area(area, self.app.console().selected_row());
+            offered_total += offered.len();
+            let drawn = Self::drawn_buttons(&frame);
+            if drawn != offered {
+                not_drawn.push(format!(
+                    "{}/row: offered {offered:?}, drawn {drawn:?}",
+                    area.name()
+                ));
+            }
+            for id in &drawn {
+                // Close any dialog the previous button left open, so "did
+                // something" is about THIS press and not an earlier one.
+                self.close_dialog();
+                presses_with_row += 1;
+                let before = self.observable();
+                if let Err(why) = self.press_as_clicked(*id) {
+                    unreachable.push(format!("{}/{}", area.name(), why));
+                    continue;
                 }
-                for id in &ids {
-                    // Close any dialog the previous button left open, so "opened"
-                    // means THIS press opened one rather than an earlier one.
-                    if self.app.dialog().is_some() {
-                        activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
-                    }
-                    let before = self.observable();
-                    activate(&mut self.app, HitId::Button(*id));
-                    if self.observable() == before {
-                        dead_with_row.push(format!("{}/{}", area.name(), id.label()));
-                    }
+                if self.observable() == before {
+                    inert_with_row.push(format!("{}/{}", area.name(), id.label()));
                 }
             }
+            self.close_dialog();
         }
 
         step.check(
-            &format!("all {total} buttons say something when pressed with nothing selected"),
+            &format!("all {presses_without_rows} buttons drawn with no rows say something"),
             silent.is_empty(),
             if silent.is_empty() {
                 "every button answered".to_string()
             } else {
-                format!("{} of {} were silent: {}", silent.len(), total, silent.join(" | "))
+                format!(
+                    "{} of {} were silent: {}",
+                    silent.len(),
+                    presses_without_rows,
+                    silent.join(" | ")
+                )
             },
         );
         step.check(
             "no button is inert once a row is selected",
-            dead_with_row.is_empty(),
-            if dead_with_row.is_empty() {
+            inert_with_row.is_empty(),
+            if inert_with_row.is_empty() {
                 "every button did something with a row selected".to_string()
             } else {
-                format!("inert: {}", dead_with_row.join(", "))
+                format!("inert: {}", inert_with_row.join(", "))
             },
         );
-        step.measure("buttons pressed", total.to_string());
-        step.measure("silent with nothing selected", silent.len().to_string());
-        step.measure("inert with a row selected", dead_with_row.len().to_string());
+        // Every button the console OFFERS must be drawn and swept. A hit map that
+        // quietly loses one is a sweep that stops asserting without failing.
+        step.check(
+            "every area draws exactly the buttons it offers",
+            not_drawn.is_empty(),
+            if not_drawn.is_empty() {
+                "all four areas, both states".to_string()
+            } else {
+                not_drawn.join(" | ")
+            },
+        );
+        // And each drawn button must be reachable at the centre of its own rect:
+        // a hit rect that resolves to a neighbour is a button nobody can click.
+        step.check(
+            "every button's centre resolves to that button",
+            unreachable.is_empty(),
+            if unreachable.is_empty() {
+                "every hit rect is its own".to_string()
+            } else {
+                unreachable.join(" | ")
+            },
+        );
+        step.measure("buttons offered", offered_total.to_string());
+        step.measure("button presses with no rows", presses_without_rows.to_string());
+        step.measure("button presses with a row", presses_with_row.to_string());
+        step.measure("silent with no rows", silent.len().to_string());
+        step.measure("inert with a row selected", inert_with_row.len().to_string());
         self.finish(step)
     }
 
@@ -699,87 +856,116 @@ impl UiHarness {
         let mut step = Step::new(12, "every dialog opens whole and refuses to submit empty");
         step.drove("opened all 7 dialog kinds through the buttons that open them, and pressed OK with every field empty");
 
-        // (label, the button that opens it, the field names it must carry)
-        let cases: Vec<(&str, ButtonId, Vec<&str>)> = vec![
-            ("New account", ButtonId::NewAccount, vec!["username", "role", "password"]),
-            ("Set provider", ButtonId::SetProvider, vec!["api base", "model", "api key"]),
-            ("Invite", ButtonId::Invite, vec![]),
-            ("Add server", ButtonId::AddServer, vec![]),
-            ("Edit server", ButtonId::EditServer, vec![]),
-            ("Set install-wide provider", ButtonId::SetInstallProvider, vec![]),
+        // One dialog kind, and how it must behave when it opens.
+        struct Case {
+            label: &'static str,
+            area: Area,
+            button: ButtonId,
+            /// The fields it must carry. Every list is the fields that kind
+            /// actually needs: an empty one would let a dialog regress to no
+            /// fields at all and still pass.
+            fields: Vec<&'static str>,
+            /// Whether OK on the dialog AS IT OPENS must be refused because the
+            /// fields are empty - or whether it is a real submit, because the
+            /// dialog pre-fills from the selected row.
+            refuses_empty: bool,
+        }
+        let cases = vec![
+            Case { label: "New account", area: Area::Accounts, button: ButtonId::NewAccount, fields: vec!["username", "role", "password"], refuses_empty: true },
+            Case { label: "Set provider", area: Area::Accounts, button: ButtonId::SetProvider, fields: vec!["api base", "model", "api key"], refuses_empty: true },
+            Case { label: "Invite", area: Area::Invitations, button: ButtonId::Invite, fields: vec!["name", "role", "uses", "scope"], refuses_empty: true },
+            Case { label: "Add server", area: Area::Servers, button: ButtonId::AddServer, fields: vec!["name", "url"], refuses_empty: true },
+            // The one dialog that opens FILLED: its OK is a submit, not an
+            // empty one, so it is checked for going through rather than for
+            // being refused.
+            Case { label: "Edit server", area: Area::Servers, button: ButtonId::EditServer, fields: vec!["name", "url"], refuses_empty: false },
+            Case { label: "Set install-wide provider", area: Area::Providers, button: ButtonId::SetInstallProvider, fields: vec!["api base", "model", "api key"], refuses_empty: true },
         ];
 
         let mut broken: Vec<String> = Vec::new();
         let mut opened_count = 0usize;
 
-        // A confirm dialog is driven from a row, so the accounts area is where
-        // the sweep starts and where a row can be selected.
-        let frame = self.frame();
-        if let Some((x, y)) = self.centre(&frame, HitId::Tab(Area::Accounts)) {
-            self.click(x, y, "12-accounts");
-        }
-        let frame = self.frame();
-        if let Some((x, y)) = self.centre(&frame, HitId::Row { index: 0 }) {
-            self.click(x, y, "12-row");
-        }
-
-        for (label, id, want_fields) in &cases {
-            if self.app.dialog().is_some() {
-                activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+        for case in &cases {
+            let Case { label, area, button, fields, refuses_empty } = case;
+            // Each dialog is driven from the area that draws its button, with a
+            // row selected where the button needs one: the route a mouse would
+            // take, not `activate` on a button that is not on screen.
+            if let Err(why) = self.go_to_area_with_a_row(*area) {
+                broken.push(format!("{label}: {why}"));
+                continue;
             }
             let before = self.observable();
-            activate(&mut self.app, HitId::Button(*id));
-            let dialog = self.app.dialog();
-            match dialog {
-                None => {
-                    broken.push(format!("{label}: the button opened no dialog"));
-                    continue;
-                }
-                Some(d) => {
-                    opened_count += 1;
-                    if d.title.trim().is_empty() {
-                        broken.push(format!("{label}: the dialog has no title"));
-                    }
-                    let have: Vec<String> = d.fields.iter().map(|f| f.label.to_string()).collect();
-                    for want in want_fields {
-                        if !have.iter().any(|h| h == want) {
-                            broken.push(format!("{label}: missing the '{want}' field (has {have:?})"));
-                        }
-                    }
-                    // A credential field must be flagged as one, or it renders.
-                    if let Some(key) = d.fields.iter().find(|f| f.label == "api key") {
-                        if !key.secret {
-                            broken.push(format!("{label}: the 'api key' field is not marked secret"));
-                        }
-                    }
-                    if let Some(pw) = d.fields.iter().find(|f| f.label == "password") {
-                        if !pw.secret {
-                            broken.push(format!("{label}: the 'password' field is not marked secret"));
-                        }
-                    }
-                    // Empty submit must be refused, and must say so.
-                    if !d.fields.is_empty() && self.observable() == before {
-                        broken.push(format!("{label}: opening it changed nothing observable"));
-                    }
-                    let log_before = self.app.console().log_tail(1).join("\n");
-                    activate(&mut self.app, HitId::Button(ButtonId::DialogOk));
-                    if self.app.dialog().is_none() {
-                        broken.push(format!("{label}: an empty submit closed the dialog instead of refusing"));
-                    } else if self.app.console().log_tail(1).join("\n") == log_before
-                        && self.app.console().status.trim().is_empty()
-                    {
-                        broken.push(format!("{label}: an empty submit was refused silently"));
-                    }
-                    activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
-                    if self.app.dialog().is_some() {
-                        broken.push(format!("{label}: Cancel left the dialog open"));
-                    }
+            if let Err(why) = self.press_as_clicked(*button) {
+                broken.push(format!("{label}: {why}"));
+                continue;
+            }
+            let Some(d) = self.app.dialog() else {
+                broken.push(format!("{label}: the button opened no dialog"));
+                continue;
+            };
+            opened_count += 1;
+            if d.title.trim().is_empty() {
+                broken.push(format!("{label}: the dialog has no title"));
+            }
+            let have: Vec<String> = d.fields.iter().map(|f| f.label.to_string()).collect();
+            for want in fields {
+                if !have.iter().any(|h| h == want) {
+                    broken.push(format!("{label}: missing the '{want}' field (has {have:?})"));
                 }
             }
+            // A credential field must be flagged as one, or it renders.
+            if let Some(key) = d.fields.iter().find(|f| f.label == "api key") {
+                if !key.secret {
+                    broken.push(format!("{label}: the 'api key' field is not marked secret"));
+                }
+            }
+            if let Some(pw) = d.fields.iter().find(|f| f.label == "password") {
+                if !pw.secret {
+                    broken.push(format!("{label}: the 'password' field is not marked secret"));
+                }
+            }
+            if self.observable() == before {
+                broken.push(format!("{label}: opening it changed nothing observable"));
+            }
+            let log_before = self.app.console().log_tail(1).join("\n");
+            // The status too: it usually still carries the row click from
+            // before the dialog opened, so "not empty" is not the same
+            // question as "did the refusal say anything".
+            let status_before = self.app.console().status.clone();
+            let commands_before = self.app.commands_sent();
+            activate(&mut self.app, HitId::Button(ButtonId::DialogOk));
+            if *refuses_empty {
+                if self.app.dialog().is_none() {
+                    broken.push(format!("{label}: an empty submit closed the dialog instead of refusing"));
+                } else if self.app.console().log_tail(1).join("\n") == log_before
+                    && self.app.console().status == status_before
+                {
+                    broken.push(format!("{label}: an empty submit was refused silently"));
+                }
+            } else if self.app.dialog().is_some() {
+                broken.push(format!("{label}: OK refused a dialog that opened with values"));
+            } else if self.app.commands_sent() == commands_before {
+                broken.push(format!("{label}: OK closed the dialog and sent nothing"));
+            }
+            if self.app.dialog().is_some() {
+                activate(&mut self.app, HitId::Button(ButtonId::DialogCancel));
+                if self.app.dialog().is_some() {
+                    broken.push(format!("{label}: Cancel left the dialog open"));
+                }
+            }
+        }
+
+        // ---- the seventh kind: a confirm -----------------------------------
+        // It is the one dialog with NO fields, so the "refuses an empty submit"
+        // rule above must not be applied to it: OK is SUPPOSED to close it and
+        // send the removal.
+        match self.drive_confirm() {
+            Ok(opened) => opened_count += opened,
+            Err(why) => broken.push(format!("Confirm remove: {why}")),
         }
 
         step.check(
-            &format!("all {} opening dialogs open whole", cases.len()),
+            "every dialog kind opens whole and refuses to submit empty",
             broken.is_empty(),
             if broken.is_empty() {
                 "every dialog opened, titled, with its fields, and refused empty".to_string()
@@ -823,10 +1009,10 @@ impl UiHarness {
         self.capture("01-empty");
         // The `LineKind::Selected` fill, on the very first frame, before anything
         // has been selected. Measured here and remembered, because step 10's
-        // "zero before it" is a claim about exactly this frame. It is NOT zero,
-        // and not because a row is selected: the ACTIVE TAB is drawn as
-        // `LineKind::Selected` too, so the tab bar's active box is filled with
-        // the same colour by design. Step 10 reports both halves.
+        // "zero before it" is a claim about exactly this frame. The active tab
+        // used to share this colour, which is why it was once non-zero; it has
+        // its own `LineKind::ActiveTab` now, so this is the count step 10 pins
+        // at zero.
         let before = self.painter.count_rgb(SELECTED_FILL_RGBA);
         let before_box = self.painter.bbox_of_rgb(SELECTED_FILL_RGBA);
         self.first_frame_fill = Some((before, before_box));
@@ -1016,15 +1202,20 @@ impl UiHarness {
                 format!("{:?}", titles),
             );
         }
-        let dimmed = UiHarness::lines_in(&frame, Column::Detail)
-            .iter()
-            .chain(UiHarness::lines_in(&frame, Column::Actions).iter())
-            .chain(UiHarness::lines_in(&frame, Column::Bottom).iter())
-            .all(|line| line.kind == LineKind::Dim);
+        // Non-empty as well as all-dim: an empty column set would make `all`
+        // true while proving nothing.
+        let background: Vec<&FrameLine> = UiHarness::lines_in(&frame, Column::Detail)
+            .into_iter()
+            .chain(UiHarness::lines_in(&frame, Column::Actions))
+            .chain(UiHarness::lines_in(&frame, Column::Bottom))
+            .collect();
         step.check(
             "the background is dimmed while the dialog is open",
-            dimmed,
-            "every detail, action and bottom line is LineKind::Dim".to_string(),
+            !background.is_empty() && background.iter().all(|line| line.kind == LineKind::Dim),
+            format!(
+                "{} detail/action/bottom lines, not all LineKind::Dim",
+                background.len()
+            ),
         );
         self.finish(step)
     }
@@ -1184,6 +1375,10 @@ impl UiHarness {
     // ---- 8. Every focusable thing is reachable by keyboard ---------------
     fn step_every_focusable_thing_is_reachable(&mut self) -> StepRecord {
         let mut step = Step::new(8, "every focusable thing is reachable by keyboard");
+        // `focus_order` carries ONE list entry, `Row { index: 0 }`, and the frame
+        // draws rows from the list's own anchor. Establish the anchor this walk
+        // assumes rather than inheriting whatever a previous step left.
+        self.app.console_mut().scroll = 0;
         let dialog = self.app.dialog().cloned();
         let order = focus_order(
             self.app.console().rows().len(),
@@ -1224,6 +1419,21 @@ impl UiHarness {
             "Tab visits every focusable id exactly once and wraps",
             same,
             format!("focus_order of {}: {:?}, walked: {:?}", order.len(), order, visited),
+        );
+        // A ring target that is not in the frame's hit map is a ring nobody can
+        // see: the list's entry is Row{0}, so a scrolled list would focus a row
+        // that is not drawn. This is the assumption, asserted, not assumed.
+        let frame = self.frame();
+        let drawn: Vec<HitId> = frame.hits.iter().map(|hit| hit.id).collect();
+        let missing: Vec<HitId> = visited
+            .iter()
+            .filter(|id| !drawn.contains(id))
+            .cloned()
+            .collect();
+        step.check(
+            "every focus target is drawn in the frame",
+            missing.is_empty(),
+            format!("not drawn: {missing:?}"),
         );
         step.measure("focus order length", order.len().to_string());
         step.measure("focus targets visited", visited.len().to_string());
@@ -1286,25 +1496,24 @@ impl UiHarness {
     // ---- 10. The liveliest measurement ----------------------------------
     ///
     /// `Painter::count_rgb(SELECTED_FILL_RGBA)` - the `LineKind::Selected` fill -
-    /// must equal exactly one row's worth of pixels, `(LIST_W - SCROLLBAR_W) x
+    /// must be exactly one row's worth of pixels, `(LIST_W - SCROLLBAR_W) x
     /// CONSOLE_LINE_HEIGHT`, after step 3 has selected a row, and must be ZERO
     /// before it.
     ///
-    /// Neither half holds, and both are measured rather than argued with:
+    /// Both halves once failed, and the measurements are what caught it:
     ///
-    /// - **Not zero before.** The active TAB is drawn as `LineKind::Selected`
-    ///   too, so its box carries the same fill from the first frame on.
-    /// - **Not one row after.** `Painter::paint` builds ONE shaping group out of
-    ///   the whole list column and fills the group's rectangle when its FIRST
-    ///   line is the selected row. So with the first row selected the ENTIRE
-    ///   list column is filled - which is what the live screenshot shows - and
-    ///   with any other row selected the column is not filled at all and the
-    ///   selected row has no highlight whatsoever. Which of the two you get
-    ///   depends on where in the list the selection sits, which is why both are
-    ///   measured here.
+    /// - **Not zero before.** The active TAB was drawn as `LineKind::Selected`
+    ///   too, so its box carried the same fill from the first frame on. It has
+    ///   its own `LineKind::ActiveTab` now.
+    /// - **Not one row after.** `Painter::paint` built ONE shaping group out of
+    ///   the whole list column and filled the group's rectangle when its FIRST
+    ///   line was the selected row - so the ENTIRE column was filled with the
+    ///   first row selected, and with any other row selected there was no
+    ///   highlight at all. The painter fills per row now.
     ///
-    /// The production code is NOT changed to make these numbers agree with the
-    /// intent. That is a fix, and it belongs to the code, not to its test.
+    /// The pixel COUNT is not asserted to be exactly one row, because the row's
+    /// own glyphs are drawn over the fill. The bounding box is the structural
+    /// fact, and it is measured in both selection positions.
     fn step_the_selected_row_fill_is_one_row_tall(&mut self) -> StepRecord {
         let mut step = Step::new(10, "the selected-row fill is one row tall");
         step.drove("resized back to 780x480, selected row 2 again, and measured the fill");
@@ -2086,43 +2295,21 @@ mod tests {
 
     /// The scenario itself, as a test.
     ///
-    /// Steps 1 to 8 must pass: the console opens on the card colour, every area
-    /// lists, a click selects a row, a button opens its dialog, typing lands in
-    /// the field and Backspace takes it back, a secret field never shows its
-    /// key, Escape closes the dialog, and Tab reaches every focusable thing.
-    ///
-    /// Steps 9 and 10 FAIL, and this test asserts exactly that, because both
-    /// failures are real defects in the drawing code and a harness that agreed
-    /// with a broken window would be worse than no harness at all:
-    ///
-    /// - **Step 9, the hint.** At 240x300 the status line's budget is 24
-    ///   characters and `HINT` is 25, so the fallback that exists to protect the
-    ///   hint truncates it anyway: the window reads "tab to move, enter to r...".
-    /// - **Step 10, the selected-row fill.** `Painter::paint` builds ONE shaping
-    ///   group out of the whole list column and fills the group's whole
-    ///   rectangle when its FIRST line is the selected row, so the entire column
-    ///   carries that colour rather than the one row; the active tab box is
-    ///   drawn as `LineKind::Selected` too, so it carries it as well, and the
-    ///   "zero before anything is selected" half of the assertion cannot hold
-    ///   either.
-    ///
-    /// Neither is fixed here. Fixing them is a decision for the production code,
-    /// and this test's job is to keep the measurement honest and reproducible.
+    /// EVERY step must pass. The scenario walks the console through the same
+    /// functions the window uses: opening frames, listing every area, clicking a
+    /// row and a button, typing, secrets, Escape, the whole focus ring, a narrow
+    /// window, the selected-row fill, and the exhaustive button and dialog
+    /// sweeps. Steps that once failed did so because the drawing code was wrong,
+    /// and their failures are what got it fixed - a harness that is allowed to
+    /// fail is a harness that agrees with a broken window.
     #[test]
     fn the_scenario_passes_every_step_including_the_exhaustive_button_sweep() {
         let dir = scratch("scenario");
         let mut harness =
             UiHarness::new(&dir, WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32).expect("a harness");
         let records = harness.run_scenario();
-        // Eleven, after the operator reported the console as dead in places and
-        // step 11 was added to drive EVERY button in EVERY area. The name change
-        // is deliberate: it used to say "eight steps ... and the two that fail",
-        // which was true once and stopped being true the moment those two were
-        // fixed - a test named after the failures it no longer has is a test that
-        // misdescribes itself.
         assert_eq!(records.len(), 12, "twelve steps in the scenario");
-        // EVERY step passes, including the two that used to fail and whose failure
-        // is what got them fixed. A harness scenario that is allowed to fail is a
+        // EVERY step passes. A harness scenario that is allowed to fail is a
         // harness that agrees with a broken window.
         for record in &records {
             assert!(
@@ -2169,12 +2356,21 @@ mod tests {
                 .map(|(_, value)| value.clone())
                 .unwrap_or_default()
         };
-        let pressed: usize = sweep("buttons pressed").parse().expect("a count");
+        let pressed_without_rows: usize =
+            sweep("button presses with no rows").parse().expect("a count");
+        let pressed_with_row: usize = sweep("button presses with a row").parse().expect("a count");
+        // Both halves of the sweep must actually run: the rowless run drives the
+        // two buttons every area draws without a row (its own action + Refresh),
+        // and the row run drives the console's 17.
         assert!(
-            pressed >= 17,
-            "the sweep must drive at least the console's 17 buttons, drove {pressed}"
+            pressed_without_rows >= 8,
+            "the rowless sweep must drive every area's rowless buttons, drove {pressed_without_rows}"
         );
-        assert_eq!(sweep("silent with nothing selected"), "0");
+        assert!(
+            pressed_with_row >= 17,
+            "the sweep must drive at least the console's 17 buttons, drove {pressed_with_row}"
+        );
+        assert_eq!(sweep("silent with no rows"), "0");
         assert_eq!(sweep("inert with a row selected"), "0");
         // Step 12 is the dialog sweep. Its measurements are pinned the same way
         // step 11's are: a step that stops opening dialogs must not pass by
@@ -2190,7 +2386,10 @@ mod tests {
                 .unwrap_or_default()
         };
         let opened: usize = dialogs("dialogs opened").parse().expect("a count");
-        assert!(opened >= 6, "the sweep must open at least the 6 button-opened dialogs, opened {opened}");
+        assert!(
+            opened >= 7,
+            "the sweep must open all 7 dialog kinds, opened {opened}"
+        );
         assert_eq!(dialogs("dialog defects"), "0");
         let one_row = ((LIST_W - SCROLLBAR_W) * CONSOLE_LINE_HEIGHT) as usize;
         let after: usize = measured("selected fill after the click")
@@ -2232,5 +2431,204 @@ mod tests {
             .filter(|entry| entry.path().extension().map(|e| e == "png").unwrap_or(false))
             .count();
         assert!(captures >= 20, "one PNG per driven step, got {captures}");
+    }
+
+    /// Every hit rect must be its own centre's answer, and must fit on the
+    /// canvas the frame is painted onto. A hit that resolves to a neighbour is
+    /// a button the operator aims at and misses; a hit outside the window is
+    /// one nobody can even aim at.
+    fn assert_hits_are_where_they_are_drawn(
+        harness: &UiHarness,
+        what: &str,
+        canvas: Option<(f32, f32)>,
+    ) -> usize {
+        let frame = harness.frame();
+        for hit in &frame.hits {
+            let (x, y) = (hit.rect.x + hit.rect.w / 2.0, hit.rect.y + hit.rect.h / 2.0);
+            assert_eq!(
+                hit_at(&frame, x, y),
+                Some(hit.id),
+                "{what}: {:?} at its centre ({x}, {y})",
+                hit.id
+            );
+            // The canvas bound is only checked at sizes the real window can be:
+            // the 240-wide capture is a layout stress case below the window's
+            // own 620-pixel minimum, where a dialog's buttons are known to
+            // overflow their box.
+            if let Some((width, height)) = canvas {
+                assert!(
+                    hit.rect.x >= 0.0 && hit.rect.y >= 0.0,
+                    "{what}: {:?} starts off the canvas: {:?}",
+                    hit.id,
+                    hit.rect
+                );
+                assert!(
+                    hit.rect.x + hit.rect.w <= width + 0.5
+                        && hit.rect.y + hit.rect.h <= height + 0.5,
+                    "{what}: {:?} runs off a {width}x{height} canvas: {:?}",
+                    hit.id,
+                    hit.rect
+                );
+            }
+        }
+        frame.hits.len()
+    }
+
+    #[test]
+    fn every_hit_rect_resolves_to_itself_and_sits_on_the_canvas() {
+        let mut harness = UiHarness::new(&scratch("hits"), 780, 480).expect("a harness");
+        harness.seed_all_areas();
+        let full = Some((780.0, 480.0));
+        let mut checked = assert_hits_are_where_they_are_drawn(&harness, "accounts", full);
+        for area in Area::ALL {
+            let frame = harness.frame();
+            if let Some((x, y)) = harness.centre(&frame, HitId::Tab(area)) {
+                harness.click(x, y, &format!("hits-{}", area.name()));
+            }
+            checked += assert_hits_are_where_they_are_drawn(&harness, area.name(), full);
+        }
+        // With a dialog open the hit map is only the dialog's own, and each of
+        // those must still be its own centre's answer.
+        activate(harness.app_mut(), HitId::Button(ButtonId::NewAccount));
+        assert!(harness.app().dialog().is_some(), "a dialog to walk");
+        checked += assert_hits_are_where_they_are_drawn(&harness, "dialog", full);
+        // A narrow window: the rects move, the centre agreement must not.
+        harness.resize(240, 300);
+        checked += assert_hits_are_where_they_are_drawn(&harness, "narrow", None);
+        assert!(checked > 40, "the walk checked {checked} hits");
+    }
+
+    #[test]
+    fn the_ascii_art_maps_luminance_and_keeps_the_aspect() {
+        fn solid(colour: [u8; 4], width: u32, height: u32) -> Vec<u8> {
+            colour
+                .iter()
+                .copied()
+                .cycle()
+                .take((width * height * 4) as usize)
+                .collect()
+        }
+        // 8 wide is 8 art columns of one pixel, and a cell is twice as tall as
+        // it is wide, so 8 pixels of height are 4 art lines.
+        let white = ascii_art(&solid([255, 255, 255, 255], 8, 8), 8, 8);
+        assert_eq!(white, "@@@@@@@@\n".repeat(4), "white is the ramp's top");
+        let black = ascii_art(&solid([0, 0, 0, 255], 8, 8), 8, 8);
+        assert_eq!(black, "        \n".repeat(4), "black is the ramp's bottom");
+        // Half white over half black: two light lines, then two dark ones.
+        let mut half = solid([0, 0, 0, 255], 8, 8);
+        for (at, byte) in half.iter_mut().enumerate() {
+            if at / 4 < 8 * 4 {
+                *byte = 255;
+            }
+        }
+        assert_eq!(
+            ascii_art(&half, 8, 8),
+            format!("{}{}", "@@@@@@@@\n".repeat(2), "        \n".repeat(2))
+        );
+        // A frame narrower than ART_COLUMNS is one column per pixel, and a
+        // zero-sized frame is empty rather than a panic.
+        assert_eq!(ascii_art(&solid([255, 255, 255, 255], 3, 2), 3, 2), "@@@\n");
+        assert_eq!(ascii_art(&[], 0, 0), "");
+    }
+
+    /// Inflate the stored-block zlib stream `write_png` emits, checking the
+    /// block headers and the trailer against the payload.
+    fn inflate_stored(zlib: &[u8]) -> Vec<u8> {
+        assert_eq!(&zlib[..2], &[0x78, 0x01], "the zlib header the writer emits");
+        let mut at = 2usize;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let header = zlib[at];
+            at += 1;
+            assert_eq!(header >> 1 & 0b11, 0, "stored deflate blocks only");
+            let len = u16::from_le_bytes([zlib[at], zlib[at + 1]]) as usize;
+            let nlen = u16::from_le_bytes([zlib[at + 2], zlib[at + 3]]);
+            at += 4;
+            assert_eq!(!(len as u16), nlen, "NLEN is LEN's complement");
+            out.extend_from_slice(&zlib[at..at + len]);
+            at += len;
+            if header & 1 == 1 {
+                break;
+            }
+        }
+        let want =
+            u32::from_be_bytes([zlib[at], zlib[at + 1], zlib[at + 2], zlib[at + 3]]);
+        assert_eq!(want, adler32(&out), "the trailer checksums the payload");
+        out
+    }
+
+    /// The header-only test above cannot tell a wrong NLEN or a wrong Adler
+    /// from a right one. This walks every chunk, checks its CRC, inflates the
+    /// IDAT and compares the unfiltered rows with the pixels that went in.
+    #[test]
+    fn the_png_holds_exactly_the_pixels_it_was_written_from() {
+        let dir = scratch("png-round-trip");
+        let mut painter = Painter::new(7, 3, 1.0);
+        let app = TrayApp::new_for_harness("http://127.0.0.1:9");
+        painter.paint(&ui_frame(&app, 7.0, 3.0));
+        let path = dir.join("frame.png");
+        write_png(&path, 7, 3, painter.pixels()).expect("a written png");
+        let bytes = fs::read(&path).expect("a readable png");
+        assert_eq!(&bytes[..8], &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+        let mut at = 8usize;
+        let mut ihdr: Option<(u32, u32)> = None;
+        let mut idat: Vec<u8> = Vec::new();
+        let mut saw_end = false;
+        while at < bytes.len() {
+            let len = u32::from_be_bytes([
+                bytes[at],
+                bytes[at + 1],
+                bytes[at + 2],
+                bytes[at + 3],
+            ]) as usize;
+            let kind = &bytes[at + 4..at + 8];
+            let data = &bytes[at + 8..at + 8 + len];
+            let crc = u32::from_be_bytes([
+                bytes[at + 8 + len],
+                bytes[at + 9 + len],
+                bytes[at + 10 + len],
+                bytes[at + 11 + len],
+            ]);
+            let mut crc_input = kind.to_vec();
+            crc_input.extend_from_slice(data);
+            assert_eq!(crc, crc32(&crc_input), "the CRC of {:?}", kind);
+            if kind == &b"IHDR"[..] {
+                ihdr = Some((
+                    u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+                    u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+                ));
+                assert_eq!(&data[8..], &[8, 6, 0, 0, 0], "8-bit RGBA, no filter, no interlace");
+            } else if kind == &b"IDAT"[..] {
+                idat.extend_from_slice(data);
+            } else if kind == &b"IEND"[..] {
+                saw_end = true;
+            } else {
+                panic!("unexpected chunk {kind:?}");
+            }
+            at += 12 + len;
+        }
+        assert!(saw_end, "the file ends with IEND");
+        assert_eq!(ihdr, Some((7, 3)));
+
+        let raw = inflate_stored(&idat);
+        assert_eq!(raw.len(), 3 * (1 + 7 * 4), "one filter byte per row");
+        let mut pixels: Vec<u8> = Vec::new();
+        for row in 0..3 {
+            let start = row * (1 + 7 * 4);
+            assert_eq!(raw[start], 0, "filter type 0, None");
+            pixels.extend_from_slice(&raw[start + 1..start + 1 + 7 * 4]);
+        }
+        assert_eq!(pixels.as_slice(), painter.pixels(), "the PNG holds the painted pixels");
+    }
+
+    #[test]
+    fn write_png_refuses_pixels_that_are_not_the_frame() {
+        let dir = scratch("png-refuses");
+        let path = dir.join("bad.png");
+        let err = write_png(&path, 4, 2, &[0u8; 7]).expect_err("7 bytes are not 4x2 RGBA");
+        assert!(err.contains("32 bytes"), "it says what a 4x2 frame needs: {err}");
+        assert!(err.contains("4x2"), "{err}");
+        assert!(!path.exists(), "a refused write leaves no file");
     }
 }
