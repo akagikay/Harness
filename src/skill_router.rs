@@ -282,22 +282,28 @@ pub struct MessageFeatures {
 
 /// Strip fenced code blocks (```...```) so pasted logs, HTML, or JSON payloads
 /// do not pollute natural-language intent routing.
+///
+/// Fences are removed by segment, not by line: an inline ```cargo test``` in
+/// the middle of a sentence keeps the prose on both sides, and a line that
+/// merely starts with a fence no longer swallows everything after it. A space
+/// is left where each segment was removed so the surrounding words stay apart.
 fn strip_fenced_code_blocks(message: &str) -> String {
     if !message.contains("```") {
         return message.to_string();
     }
     let mut out = String::with_capacity(message.len());
     let mut in_fence = false;
-    for line in message.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
+    let mut rest = message;
+    while let Some(idx) = rest.find("```") {
         if !in_fence {
-            out.push_str(line);
-            out.push(' ');
+            out.push_str(&rest[..idx]);
         }
+        out.push(' ');
+        rest = &rest[idx + 3..];
+        in_fence = !in_fence;
+    }
+    if !in_fence {
+        out.push_str(rest);
     }
     if out.trim().is_empty() {
         // If the entire prompt was a fenced block, fall back to the raw text.
@@ -319,7 +325,10 @@ pub fn analyze_message(message: &str) -> MessageFeatures {
     let prose = strip_fenced_code_blocks(message);
     let mut stems: Vec<String> = Vec::new();
     let mut tool_mentions: Vec<String> = Vec::new();
+    // Tool mentions and prose stems are separate namespaces: `@bash` and the
+    // word "bash" must both survive, and neither may suppress the other.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut negate_window: usize = 0;
 
     for raw in prose.split_whitespace() {
@@ -338,7 +347,7 @@ pub fn analyze_message(message: &str) -> MessageFeatures {
             if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 && !name.is_empty()
             {
-                push_unique(&mut tool_mentions, &mut seen, &name.to_ascii_lowercase());
+                push_unique(&mut tool_mentions, &mut seen_tools, &name.to_ascii_lowercase());
             }
             negate_window = 0;
             continue;
@@ -460,11 +469,27 @@ pub fn stem(word: &str) -> String {
             .map(|s| s.to_string())
             .unwrap_or_else(|| w.to_string())
     };
+    // A plural of a word the later rules inflect must reach the same stem as
+    // its singular: `strings` and `string` are one word, and stripping the bare
+    // `s` first would stop `strings` at `string` while `string` itself became
+    // `str`. Re-stem the singular instead of taking the short road.
+    if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        let singular = &w[..w.len() - 1];
+        if singular.ends_with("ing") || singular.ends_with("ed") {
+            return stem(singular);
+        }
+    }
     if w.len() > 4 && w.ends_with("ies") {
         return format!("{}y", &w[..w.len() - 3]);
     }
     if w.len() > 5 && w.ends_with("ing") {
-        return strip("ing");
+        let base = &w[..w.len() - 3];
+        // A base with no vowel is not an English stem: `string` is a noun, not
+        // `str` + `ing`, and stripping it would split the word from its own
+        // plural. Every real -ing base carries a vowel (`test`, `brows`, `runn`).
+        if base.chars().any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y')) {
+            return strip("ing");
+        }
     }
     if w.len() > 4 && w.ends_with("ed") {
         let silent_e = ["ated", "ized", "ised", "uted"]
@@ -556,6 +581,15 @@ fn stem_eq(a: &str, b: &str) -> bool {
     a.strip_suffix('e') == Some(b) || b.strip_suffix('e') == Some(a)
 }
 
+/// Identity of a stem for "one signal per word" bookkeeping.
+///
+/// Matching treats a silent trailing `e` as the same word ([`stem_eq`]), so the
+/// accounting that must not score one word twice has to use the same identity:
+/// `optimize` and `optimiz` are one signal, not two.
+fn signal_key(stemmed: &str) -> &str {
+    stemmed.strip_suffix('e').unwrap_or(stemmed)
+}
+
 /// True when a message stem matches a keyword, exactly or by prefix.
 ///
 /// Matching tolerates a silent trailing `e` in either direction, so `optimiz`
@@ -571,13 +605,21 @@ fn stem_eq(a: &str, b: &str) -> bool {
 /// game-building task to the reviewer skill on a 0.37-confidence ghost match.
 /// Short keywords must therefore match exactly.
 fn keyword_matches(keyword: &str, stems: &[String]) -> bool {
-    let key = stem(keyword);
+    stem_matches(&stem(keyword), stems)
+}
+
+/// [`keyword_matches`] for a key that is already a stem.
+///
+/// [`phrase_words`] returns stems, so grading a phrase with `keyword_matches`
+/// stemmed them a second time - and the stemmer is not idempotent: `browsing`
+/// became `brows`, which `stem` then shortened to `brow`.
+fn stem_matches(key: &str, stems: &[String]) -> bool {
     if key.len() < MIN_KEYWORD_LEN || key.contains(char::is_whitespace) {
         return false;
     }
     stems
         .iter()
-        .any(|s| stem_eq(s, &key) || (key.len() >= PREFIX_MATCH_MIN_LEN && s.starts_with(&key)))
+        .any(|s| stem_eq(s, key) || (key.len() >= PREFIX_MATCH_MIN_LEN && s.starts_with(key)))
 }
 
 /// True when two stems are members of the same word family, in either
@@ -654,7 +696,7 @@ fn phrase_match(phrase: &str, stems: &[String]) -> PhraseMatch {
     if words.is_empty() {
         return PhraseMatch::None;
     }
-    let present = words.iter().filter(|w| keyword_matches(w, stems)).count();
+    let present = words.iter().filter(|w| stem_matches(w, stems)).count();
     if words.len() == 1 {
         return if present > 0 {
             PhraseMatch::Partial
@@ -703,7 +745,9 @@ pub fn route_skills_detailed(
         let mut skill_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
         for kw in &skill.triggers {
             if !kw.contains(char::is_whitespace) {
-                skill_stems.insert(stem(kw));
+                // Key by the same identity matching uses: `optimize` and
+                // `optimizing` are one claimed word, not two unique ones.
+                skill_stems.insert(signal_key(&stem(kw)).to_string());
             }
         }
         for st in skill_stems {
@@ -753,6 +797,25 @@ pub fn route_skills_detailed(
     (selected, scored)
 }
 
+/// True when `needle` occurs in `haystack` as a whole word.
+///
+/// A tool hint is evidence only when the tool name is the word, not a fragment
+/// of one: `@read` must not count as a reference to a skill whose body says
+/// `thread`. `_` counts as a word character, so `read` does not match
+/// `read_file` either - they are different tools.
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        let before = haystack[..start].chars().next_back();
+        let after = haystack[end..].chars().next();
+        before.map_or(true, |c| !(c.is_alphanumeric() || c == '_'))
+            && after.map_or(true, |c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
 /// Weighted scoring of one skill; `None` when nothing matched.
 fn score_skill(
     features: &MessageFeatures,
@@ -777,7 +840,7 @@ fn score_skill(
         let stemmed = stem(keyword);
         if STOPWORDS.contains(&keyword.to_ascii_lowercase().as_str())
             || STOPWORDS.contains(&stemmed.as_str())
-            || !seen_triggers.insert(stemmed.clone())
+            || !seen_triggers.insert(signal_key(&stemmed).to_string())
         {
             continue;
         }
@@ -791,8 +854,8 @@ fn score_skill(
                 PhraseMatch::None => continue,
             }
             for word in phrase_words(keyword) {
-                if keyword_matches(&word, &features.stems) {
-                    counted_stems.insert(word);
+                if stem_matches(&word, &features.stems) {
+                    counted_stems.insert(signal_key(&word).to_string());
                 }
             }
             matched.push(keyword.clone());
@@ -800,7 +863,7 @@ fn score_skill(
         }
         if keyword_matches(keyword, &features.stems) {
             trigger_hits += 1;
-            counted_stems.insert(stemmed.clone());
+            counted_stems.insert(signal_key(&stemmed).to_string());
             // A trigger claimed by exactly one skill in the corpus is that
             // skill's subject matter, so it earns a modest specificity bonus:
             // one unambiguous signal clears the gate. Derived from the corpus
@@ -818,7 +881,7 @@ fn score_skill(
             // not, "check" is not a skill request - "check this diff" routes
             // because `diff` is there as the second signal.
             if corpus_size >= 4
-                && trigger_df.get(&stemmed).copied().unwrap_or(0) == 1
+                && trigger_df.get(signal_key(&stemmed)).copied().unwrap_or(0) == 1
                 && !is_generic_trigger(&stemmed)
             {
                 unique_trigger_bonus = (unique_trigger_bonus + 0.28).min(0.45);
@@ -836,7 +899,7 @@ fn score_skill(
     // message that said "review", and injected the fan-out skill for it.
     let parts: Vec<&str> = skill.name.split(|c| c == '-' || c == '_').collect();
     let name_stem = stem(&skill.name);
-    let name_counted = counted_stems.contains(&name_stem);
+    let name_counted = counted_stems.contains(signal_key(&name_stem));
     // The one-word-name family rule plays by the same rule as the df bonus: it
     // only means something in a corpus wide enough to have contrast. In a
     // handful of generic one-word entries, "write" ~ "writer" is an accident of
@@ -851,7 +914,10 @@ fn score_skill(
     // A part that already scored as a trigger (or phrase) signal earns no
     // second signal: web-research's `research` counted as a trigger hit, so it
     // cannot also fire the `research` name part.
-    let part_scored = |p: &str| !counted_stems.contains(&stem(p)) && keyword_matches(p, &features.stems);
+    let part_scored = |p: &str| {
+        let key = stem(p);
+        !counted_stems.contains(signal_key(&key)) && keyword_matches(p, &features.stems)
+    };
     let whole_name = !name_counted
         && (keyword_matches(&skill.name, &features.stems)
             || single_word_named
@@ -861,10 +927,11 @@ fn score_skill(
     if whole_name || part_hit {
         // The name signal spends its stems too.
         for p in &parts {
-            counted_stems.insert(stem(p));
+            let key = stem(p);
+            counted_stems.insert(signal_key(&key).to_string());
         }
         if parts.len() == 1 {
-            counted_stems.insert(name_stem);
+            counted_stems.insert(signal_key(&name_stem).to_string());
         }
         matched.push(skill.name.clone());
     }
@@ -872,10 +939,11 @@ fn score_skill(
     let mut seen_hints: std::collections::HashSet<String> = std::collections::HashSet::new();
     for keyword in &skill.hints {
         let stemmed = stem(keyword);
+        let signal = signal_key(&stemmed).to_string();
         if STOPWORDS.contains(&keyword.to_ascii_lowercase().as_str())
             || STOPWORDS.contains(&stemmed.as_str())
-            || counted_stems.contains(&stemmed)
-            || !seen_hints.insert(stemmed)
+            || counted_stems.contains(&signal)
+            || !seen_hints.insert(signal)
         {
             continue;
         }
@@ -890,7 +958,8 @@ fn score_skill(
         for mention in &features.tool_mentions {
             let name = mention.to_ascii_lowercase();
             let referenced = name.len() >= MIN_KEYWORD_LEN
-                && (haystack.contains(&name) || skill.triggers.iter().any(|t| *t == name));
+                && (contains_word(&haystack, &name)
+                    || skill.triggers.iter().any(|t| *t == name));
             if referenced {
                 tool_hints.push(mention.clone());
             }
@@ -1108,6 +1177,19 @@ mod tests {
         assert_eq!(fixed.min_confidence, DEFAULT_MIN_CONFIDENCE);
         assert_eq!(fixed.max_skills, MAX_INJECTABLE_SKILLS);
         assert_eq!(fixed.min_margin, 0.0);
+
+        // Infinities fall back to the defaults rather than to the range bound:
+        // a hand-edited config must not silently disable injection (the config
+        // doc's promise), and `+inf` clamped to 1.0 would do exactly that.
+        let inf = RouterSettings {
+            min_confidence: f32::INFINITY,
+            max_skills: 0,
+            min_margin: f32::NEG_INFINITY,
+        };
+        let fixed = inf.clamped();
+        assert_eq!(fixed.min_confidence, DEFAULT_MIN_CONFIDENCE);
+        assert_eq!(fixed.min_margin, DEFAULT_MIN_MARGIN);
+        assert_eq!(fixed.max_skills, 0, "zero is the off switch, not a value to clamp up");
     }
 
     #[test]
@@ -1545,6 +1627,179 @@ mod tests {
             vec!["reviewer".to_string()],
             "the same ordinary word plus a distinctive one still routes"
         );
+    }
+
+    #[test]
+    fn sr_18_a_phrase_word_is_stemmed_once() {
+        // phrase_words already returns stems, and keyword_matches stemmed them
+        // again. The stemmer is not idempotent, so a phrase containing such a
+        // word could never reach Full against the message it was written for.
+        // `browsing` stems to `brows`, which a second stem pass shortens to
+        // `brow`; the message keeps `brows`.
+        let browsing = analyze_message("browsing history for the week");
+        assert_eq!(
+            phrase_match("browsing history", &browsing.stems),
+            PhraseMatch::Full,
+            "{:?}",
+            browsing.stems
+        );
+        // `housing` stems to `hous`, which a second pass shortens to `hou`.
+        let housing = analyze_message("the housing market report");
+        assert_eq!(
+            phrase_match("housing market", &housing.stems),
+            PhraseMatch::Full,
+            "{:?}",
+            housing.stems
+        );
+    }
+
+    #[test]
+    fn sr_19_tool_mentions_do_not_consume_prose_stems() {
+        // Tool mentions and prose stems shared one `seen` set, so `bash` could
+        // be recorded as a mention OR as a stem, never both: whichever came
+        // first suppressed the other.
+        let mention_first = analyze_message("@bash then bash");
+        assert_eq!(mention_first.tool_mentions, vec!["bash".to_string()]);
+        assert!(
+            mention_first.stems.contains(&"bash".to_string()),
+            "{:?}",
+            mention_first.stems
+        );
+
+        let prose_first = analyze_message("bash then @bash");
+        assert_eq!(prose_first.tool_mentions, vec!["bash".to_string()]);
+        assert!(
+            prose_first.stems.contains(&"bash".to_string()),
+            "{:?}",
+            prose_first.stems
+        );
+    }
+
+    #[test]
+    fn sr_20_a_tool_hint_matches_a_word_not_a_substring() {
+        let threaded = RoutableSkill {
+            name: "pool-tools".to_string(),
+            description: "Pool tooling".to_string(),
+            content: "Handle the thread pool carefully; call read_file if needed.".to_string(),
+            path: "builtin://pool-tools".to_string(),
+            triggers: vec!["pool".to_string()],
+            hints: Vec::new(),
+        };
+        let features = analyze_message("@read the pool");
+        let matched = score_skill(&features, &threaded, &std::collections::HashMap::new(), 1)
+            .expect("pool is a trigger");
+        assert!(
+            matched.tool_hints.is_empty(),
+            "`read` is only a fragment of `thread`/`read_file`: {:?}",
+            matched.tool_hints
+        );
+        assert_eq!(matched.score, TRIGGER_HIT_WEIGHT);
+
+        let bashy = RoutableSkill {
+            content: "Run bash for this.".to_string(),
+            ..threaded
+        };
+        let features = analyze_message("@bash the pool");
+        let matched = score_skill(&features, &bashy, &std::collections::HashMap::new(), 1)
+            .expect("pool is a trigger");
+        assert_eq!(matched.tool_hints, vec!["bash".to_string()]);
+    }
+
+    #[test]
+    fn sr_21_one_signal_per_word_family_inside_a_skill() {
+        // `optimize` and `optimizing` are one word to the matcher (stem_eq),
+        // but seen_triggers compared exact stems, so one message word scored
+        // two trigger hits.
+        let skills = vec![skill("toolbox", &["optimize", "optimizing"])];
+        // Inspect the candidate, not the selection: one hit is below the gate.
+        let (_, candidates) =
+            route_skills_detailed("optimizing the loop", &skills, RouterSettings::default());
+        let toolbox = candidates
+            .iter()
+            .find(|m| m.name == "toolbox")
+            .expect("the optimize trigger matches");
+        assert_eq!(
+            toolbox.score, TRIGGER_HIT_WEIGHT,
+            "one word must be one hit: {:?}",
+            toolbox.matched_terms
+        );
+        assert_eq!(toolbox.matched_terms.len(), 1);
+    }
+
+    #[test]
+    fn sr_22_corpus_uniqueness_counts_a_word_family() {
+        // Two skills claiming two inflections of one word are not two unique
+        // claimants: df must see the same equivalence the matcher does, or
+        // both collect the specificity bonus for the same word.
+        let skills = vec![
+            skill("alpha", &["optimize"]),
+            skill("beta", &["optimizing"]),
+            skill("gamma", &["zebra"]),
+            skill("delta", &["yak"]),
+        ];
+        assert!(
+            route_skills("optimizing the loop", &skills, RouterSettings::default()).is_empty(),
+            "one shared word family must not clear the gate twice"
+        );
+    }
+
+    #[test]
+    fn sr_23_a_plural_reaches_its_singulars_stem() {
+        // The `-s` rule ran after `-ing`/`-ed`, so `strings` stopped at
+        // `string` while `string` itself became `str`: one word, two stems.
+        for (plural, singular) in [
+            ("strings", "string"),
+            ("springs", "spring"),
+            ("settings", "setting"),
+            ("speeds", "speed"),
+            ("buildings", "building"),
+        ] {
+            assert_eq!(stem(plural), stem(singular), "{plural} vs {singular}");
+        }
+        // A base with no vowel is not an English stem: `string` is not
+        // `str` + `ing`, and splitting it would lose `stringing`.
+        assert_eq!(stem("string"), "string");
+        assert!(keyword_matches("string", &analyze_message("stringing along").stems));
+    }
+
+    #[test]
+    fn sr_24_inline_fences_keep_the_prose_around_them() {
+        // Fences were stripped line by line, so a line that started with ```
+        // swallowed everything after it - including the rest of the sentence.
+        let inline = analyze_message("research ```x``` implement");
+        assert!(inline.stems.contains(&"research".to_string()), "{:?}", inline.stems);
+        assert!(inline.stems.contains(&"implement".to_string()), "{:?}", inline.stems);
+
+        let block = analyze_message("```\nfn main() {}\n```\nresearch this");
+        assert!(block.stems.contains(&"research".to_string()), "{:?}", block.stems);
+        assert!(
+            !block.stems.contains(&"main".to_string()),
+            "fenced code leaked: {:?}",
+            block.stems
+        );
+
+        // An unclosed fence still swallows what follows it.
+        let unclosed = analyze_message("research ``` x implement");
+        assert!(unclosed.stems.contains(&"research".to_string()), "{:?}", unclosed.stems);
+        assert!(
+            !unclosed.stems.contains(&"implement".to_string()),
+            "{:?}",
+            unclosed.stems
+        );
+    }
+
+    #[test]
+    fn sr_25_routing_is_deterministic() {
+        let skills = builtin_router();
+        let msg = "research the latest rust async patterns and cite sources";
+        let first = route_skills(msg, &skills, RouterSettings::default());
+        for _ in 0..3 {
+            assert_eq!(
+                route_skills(msg, &skills, RouterSettings::default()),
+                first,
+                "same input must give the same ranking and scores"
+            );
+        }
     }
 
     #[test]
