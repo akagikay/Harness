@@ -528,10 +528,10 @@ impl ModelAdapter for OpenAiClient {
             let mut in_think_tag = false;
             // Content not yet classified: it may end with half of a think tag.
             let mut pending_content = String::new();
-            // A `data:` line that did not parse yet: SSE allows one event's
-            // JSON to span several data lines, and silently dropping it lost
-            // the whole event.
-            let mut pending_data: Option<String> = None;
+            // The event being assembled: SSE fields accumulate until a blank
+            // line dispatches them, as the format defines. The old line-by-line
+            // heuristic guessed at multi-line JSON and could mis-join it.
+            let mut sse_event = SseEvent::default();
             // An error object sent inside a 200 stream. It used to be ignored,
             // turning a provider failure into an "empty answer" turn.
             let mut stream_error: Option<String> = None;
@@ -540,9 +540,9 @@ impl ModelAdapter for OpenAiClient {
             let mut cached_tokens = 0usize;
             let mut emitted_any = false;
             let mut retry_pre_stream = false;
-            // Set once the stream has ended and its final, newline-less
-            // remainder has been fed through the parser. Prevents the
-            // synthesized newline from being processed twice.
+            // Set once the stream has ended and its final remainder has been
+            // fed through the parser. Prevents the synthesized terminators
+            // from being processed twice.
             let mut flushed_tail = false;
 
             loop {
@@ -565,257 +565,239 @@ impl ModelAdapter for OpenAiClient {
                     Some(chunk) => raw_buffer.push(&chunk),
                     None => {
                         // A provider may close the stream without a final
-                        // newline (and without `[DONE]`). Feed the remainder
-                        // through the SAME parser by giving it the newline it
-                        // never sent: the reduced second parser that used to
-                        // handle this dropped tool calls and leaked think tags.
-                        if flushed_tail || retry_pre_stream || is_done || raw_buffer.tail().is_empty() {
+                        // newline, or without the blank line that ends the
+                        // last event (and without `[DONE]`). Feed the
+                        // remainder through the SAME parser: complete the
+                        // partial line, then send the blank line that
+                        // dispatches the event. The reduced second parser
+                        // that used to handle this dropped tool calls and
+                        // leaked think tags.
+                        if flushed_tail || retry_pre_stream || is_done {
                             break;
                         }
                         flushed_tail = true;
+                        if !raw_buffer.tail().is_empty() {
+                            raw_buffer.push(b"\n");
+                        }
                         raw_buffer.push(b"\n");
                     }
                 }
 
                 while let Some(line) = raw_buffer.next_line() {
-                    let trimmed = line.trim();
-
-                    if trimmed.is_empty() {
-                        // SSE event boundary: a fragment that never parsed
-                        // must not swallow the next event.
-                        pending_data = None;
+                    // A blank line dispatches the event. `event:`, `id:`,
+                    // `retry:` and comments are consumed by the assembler
+                    // without disturbing the accumulated data.
+                    let Some(event) = sse_event.push_line(&line) else {
                         continue;
-                    }
-                    if trimmed.starts_with(':') {
-                        continue;
+                    };
+                    let SseEvent { data, event: event_type, id, retry, .. } = event;
+                    // The OpenAI stream's payload is all in `data`; the other
+                    // fields are parsed and recorded for protocol completeness.
+                    let _recorded = (event_type, id, retry);
+                    let data = data.trim();
+                    if data == "[DONE]" {
+                        is_done = true;
+                        break;
                     }
 
-                    if let Some(data) = trimmed.strip_prefix("data:") {
-                        let data = data.trim();
-                        if data == "[DONE]" {
-                            is_done = true;
-                            pending_data = None;
-                            break;
+                    if let Ok(val) = serde_json::from_str::<Value>(data) {
+                        // A provider error can ride a 200 stream as a JSON
+                        // object; recording it keeps the failure visible.
+                        if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+                            stream_error = Some(
+                                err.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| err.to_string()),
+                            );
+                        }
+                        // Parse usage details if returned in stream (OpenAI, DeepSeek, Anthropic proxies)
+                        if let Some(usage) = val.get("usage") {
+                            if let Some(pt) = usage
+                                .get("prompt_tokens")
+                                .or_else(|| usage.get("input_tokens"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                prompt_tokens = pt as usize;
+                            }
+                            if let Some(ct) = usage
+                                .get("completion_tokens")
+                                .or_else(|| usage.get("output_tokens"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                completion_tokens = ct as usize;
+                            }
+                            let parsed_cached = usage
+                                .get("prompt_tokens_details")
+                                .and_then(|d| d.get("cached_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .or_else(|| {
+                                    usage
+                                        .get("input_tokens_details")
+                                        .and_then(|d| d.get("cached_tokens"))
+                                        .and_then(|v| v.as_u64())
+                                })
+                                .or_else(|| {
+                                    usage
+                                        .get("prompt_cache_hit_tokens")
+                                        .and_then(|v| v.as_u64())
+                                })
+                                .or_else(|| {
+                                    usage
+                                        .get("cache_read_input_tokens")
+                                        .and_then(|v| v.as_u64())
+                                });
+                            if let Some(cached) = parsed_cached {
+                                cached_tokens = cached_tokens.max(cached as usize);
+                            }
                         }
 
-                        // SSE joins an event's `data:` lines with newlines, so
-                        // one JSON object may span several lines. Keep a failed
-                        // fragment only while it still looks like unfinished
-                        // JSON; the blank line above drops anything else.
-                        let joined: std::borrow::Cow<'_, str> = match pending_data.take() {
-                            Some(prev) => std::borrow::Cow::Owned(format!("{}\n{}", prev, data)),
-                            None => std::borrow::Cow::Borrowed(data),
-                        };
-                        let parsed = serde_json::from_str::<Value>(&joined);
-                        if parsed.is_err() {
-                            let head = joined.trim_start();
-                            let looks_unfinished = (head.starts_with('{') || head.starts_with('['))
-                                && !head.ends_with('}')
-                                && !head.ends_with(']');
-                            if looks_unfinished && joined.len() <= MAX_SSE_LINE_BYTES {
-                                pending_data = Some(joined.into_owned());
-                            }
-                        }
+                        if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
+                            if let Some(first) = choices.first() {
+                                if let Some(fr) = first.get("finish_reason").and_then(|r| r.as_str()) {
+                                    finish_reason = Some(fr.to_string());
+                                }
 
-                        if let Ok(val) = parsed {
-                            // A provider error can ride a 200 stream as a JSON
-                            // object; recording it keeps the failure visible.
-                            if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
-                                stream_error = Some(
-                                    err.get("message")
-                                        .and_then(|m| m.as_str())
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| err.to_string()),
-                                );
-                            }
-                            // Parse usage details if returned in stream (OpenAI, DeepSeek, Anthropic proxies)
-                            if let Some(usage) = val.get("usage") {
-                                if let Some(pt) = usage
-                                    .get("prompt_tokens")
-                                    .or_else(|| usage.get("input_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                {
-                                    prompt_tokens = pt as usize;
-                                }
-                                if let Some(ct) = usage
-                                    .get("completion_tokens")
-                                    .or_else(|| usage.get("output_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                {
-                                    completion_tokens = ct as usize;
-                                }
-                                let parsed_cached = usage
-                                    .get("prompt_tokens_details")
-                                    .and_then(|d| d.get("cached_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .or_else(|| {
-                                        usage
-                                            .get("input_tokens_details")
-                                            .and_then(|d| d.get("cached_tokens"))
-                                            .and_then(|v| v.as_u64())
-                                    })
-                                    .or_else(|| {
-                                        usage
-                                            .get("prompt_cache_hit_tokens")
-                                            .and_then(|v| v.as_u64())
-                                    })
-                                    .or_else(|| {
-                                        usage
-                                            .get("cache_read_input_tokens")
-                                            .and_then(|v| v.as_u64())
-                                    });
-                                if let Some(cached) = parsed_cached {
-                                    cached_tokens = cached_tokens.max(cached as usize);
-                                }
-                            }
+                                if let Some(delta) = first.get("delta") {
+                                    // 1. Explicit reasoning fields (DeepSeek, NVIDIA, Groq, OpenRouter, Gemini).
+                                    // Each key is tried as a STRING: a provider that sends
+                                    // `reasoning_content: null` next to a real `reasoning`
+                                    // used to stop the chain at the null.
+                                    let explicit_reasoning: Option<String> =
+                                        ["reasoning_content", "reasoning", "thought"]
+                                            .iter()
+                                            .find_map(|key| {
+                                                delta
+                                                    .get(*key)
+                                                    .and_then(|r| r.as_str())
+                                                    .map(str::to_string)
+                                            })
+                                            .or_else(|| {
+                                                delta
+                                                    .get("reasoning_details")
+                                                    .and_then(|d| d.as_array())
+                                                    .map(|parts| {
+                                                        parts
+                                                            .iter()
+                                                            .filter_map(|p| {
+                                                                p.get("text")
+                                                                    .and_then(|t| t.as_str())
+                                                            })
+                                                            .collect::<String>()
+                                                    })
+                                                    .filter(|text| !text.is_empty())
+                                            });
 
-                            if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
-                                if let Some(first) = choices.first() {
-                                    if let Some(fr) = first.get("finish_reason").and_then(|r| r.as_str()) {
-                                        finish_reason = Some(fr.to_string());
+                                    if let Some(reasoning) =
+                                        explicit_reasoning.filter(|r| !r.is_empty())
+                                    {
+                                        emitted_any = true;
+                                        full_reasoning.push_str(&reasoning);
+                                        let _ = event_tx.send(HarnessEvent::ThoughtDelta {
+                                            delta: reasoning,
+                                        }).await;
                                     }
 
-                                    if let Some(delta) = first.get("delta") {
-                                        // 1. Explicit reasoning fields (DeepSeek, NVIDIA, Groq, OpenRouter, Gemini).
-                                        // Each key is tried as a STRING: a provider that sends
-                                        // `reasoning_content: null` next to a real `reasoning`
-                                        // used to stop the chain at the null.
-                                        let explicit_reasoning: Option<String> =
-                                            ["reasoning_content", "reasoning", "thought"]
-                                                .iter()
-                                                .find_map(|key| {
-                                                    delta
-                                                        .get(*key)
-                                                        .and_then(|r| r.as_str())
-                                                        .map(str::to_string)
-                                                })
-                                                .or_else(|| {
-                                                    delta
-                                                        .get("reasoning_details")
-                                                        .and_then(|d| d.as_array())
-                                                        .map(|parts| {
-                                                            parts
-                                                                .iter()
-                                                                .filter_map(|p| {
-                                                                    p.get("text")
-                                                                        .and_then(|t| t.as_str())
-                                                                })
-                                                                .collect::<String>()
-                                                        })
-                                                        .filter(|text| !text.is_empty())
-                                                });
+                                    // 2. Standard content stream with dynamic <think> tag extraction
+                                    if let Some(content) = delta_content_text(delta) {
+                                        if !content.is_empty() {
+                                            pending_content.push_str(&content);
+                                            let segments = drain_content_segments(
+                                                &mut pending_content,
+                                                &mut in_think_tag,
+                                                false,
+                                            );
+                                            emit_content_segments(
+                                                segments,
+                                                &mut full_content,
+                                                &mut full_reasoning,
+                                                &mut emitted_any,
+                                                event_tx,
+                                            ).await;
+                                        }
+                                    }
 
-                                        if let Some(reasoning) =
-                                            explicit_reasoning.filter(|r| !r.is_empty())
-                                        {
+                                    // 3. Tool calls stream
+                                    if let Some(tc_array) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                                        for tc in tc_array {
                                             emitted_any = true;
-                                            full_reasoning.push_str(&reasoning);
-                                            let _ = event_tx.send(HarnessEvent::ThoughtDelta {
-                                                delta: reasoning,
-                                            }).await;
-                                        }
-
-                                        // 2. Standard content stream with dynamic <think> tag extraction
-                                        if let Some(content) = delta_content_text(delta) {
-                                            if !content.is_empty() {
-                                                pending_content.push_str(&content);
-                                                let segments = drain_content_segments(
-                                                    &mut pending_content,
-                                                    &mut in_think_tag,
-                                                    false,
-                                                );
-                                                emit_content_segments(
-                                                    segments,
-                                                    &mut full_content,
-                                                    &mut full_reasoning,
-                                                    &mut emitted_any,
-                                                    event_tx,
-                                                ).await;
+                                            let explicit_index = tc
+                                                .get("index")
+                                                .and_then(|i| i.as_u64())
+                                                .map(|i| i as usize);
+                                            let id = tc
+                                                .get("id")
+                                                .and_then(|s| s.as_str())
+                                                .filter(|s| !s.is_empty());
+                                            // `index` is what the OpenAI schema says identifies a
+                                            // parallel call, but some providers omit it. Defaulting
+                                            // it to 0 merged every parallel call into one entry and
+                                            // concatenated their arguments into invalid JSON, so
+                                            // when it is absent the id is the key: a new id gets a
+                                            // fresh slot, a repeated id continues its own call.
+                                            let idx = match explicit_index {
+                                                Some(i) => i,
+                                                None => match id {
+                                                    Some(id) => {
+                                                        if let Some(&i) =
+                                                            tool_call_index_by_id.get(id)
+                                                        {
+                                                            i
+                                                        } else {
+                                                            let i = next_tool_call_index;
+                                                            next_tool_call_index += 1;
+                                                            tool_call_index_by_id
+                                                                .insert(id.to_string(), i);
+                                                            i
+                                                        }
+                                                    }
+                                                    // Neither index nor id: a fragment of the
+                                                    // call that was touched last.
+                                                    None => last_tool_call_index,
+                                                },
+                                            };
+                                            if let Some(id) = id {
+                                                tool_call_index_by_id
+                                                    .entry(id.to_string())
+                                                    .or_insert(idx);
                                             }
-                                        }
+                                            if explicit_index.is_some() {
+                                                next_tool_call_index =
+                                                    next_tool_call_index.max(idx + 1);
+                                            }
+                                            last_tool_call_index = idx;
+                                            let entry = tool_calls_builder.entry(idx).or_insert_with(|| (
+                                                String::new(),
+                                                String::new(),
+                                                String::new()
+                                            ));
 
-                                        // 3. Tool calls stream
-                                        if let Some(tc_array) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-                                            for tc in tc_array {
-                                                emitted_any = true;
-                                                let explicit_index = tc
-                                                    .get("index")
-                                                    .and_then(|i| i.as_u64())
-                                                    .map(|i| i as usize);
-                                                let id = tc
-                                                    .get("id")
-                                                    .and_then(|s| s.as_str())
-                                                    .filter(|s| !s.is_empty());
-                                                // `index` is what the OpenAI schema says identifies a
-                                                // parallel call, but some providers omit it. Defaulting
-                                                // it to 0 merged every parallel call into one entry and
-                                                // concatenated their arguments into invalid JSON, so
-                                                // when it is absent the id is the key: a new id gets a
-                                                // fresh slot, a repeated id continues its own call.
-                                                let idx = match explicit_index {
-                                                    Some(i) => i,
-                                                    None => match id {
-                                                        Some(id) => {
-                                                            if let Some(&i) =
-                                                                tool_call_index_by_id.get(id)
-                                                            {
-                                                                i
-                                                            } else {
-                                                                let i = next_tool_call_index;
-                                                                next_tool_call_index += 1;
-                                                                tool_call_index_by_id
-                                                                    .insert(id.to_string(), i);
-                                                                i
-                                                            }
-                                                        }
-                                                        // Neither index nor id: a fragment of the
-                                                        // call that was touched last.
-                                                        None => last_tool_call_index,
-                                                    },
-                                                };
-                                                if let Some(id) = id {
-                                                    tool_call_index_by_id
-                                                        .entry(id.to_string())
-                                                        .or_insert(idx);
+                                            if let Some(id) = tc.get("id").and_then(|s| s.as_str()) {
+                                                if entry.0.is_empty() {
+                                                    entry.0.push_str(id);
                                                 }
-                                                if explicit_index.is_some() {
-                                                    next_tool_call_index =
-                                                        next_tool_call_index.max(idx + 1);
-                                                }
-                                                last_tool_call_index = idx;
-                                                let entry = tool_calls_builder.entry(idx).or_insert_with(|| (
-                                                    String::new(),
-                                                    String::new(),
-                                                    String::new()
-                                                ));
+                                            }
 
-                                                if let Some(id) = tc.get("id").and_then(|s| s.as_str()) {
-                                                    if entry.0.is_empty() {
-                                                        entry.0.push_str(id);
+                                            if let Some(func) = tc.get("function") {
+                                                if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
+                                                    if entry.1.is_empty() {
+                                                        entry.1.push_str(name);
+                                                        // The name is known but the arguments are still
+                                                        // streaming, so the call cannot run yet. Say what
+                                                        // the model is writing rather than leaving the
+                                                        // transcript silent until the call is complete.
+                                                        let _ = event_tx
+                                                            .send(HarnessEvent::ToolCallWriting {
+                                                                tool: name.to_string(),
+                                                            })
+                                                            .await;
                                                     }
                                                 }
-
-                                                if let Some(func) = tc.get("function") {
-                                                    if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
-                                                        if entry.1.is_empty() {
-                                                            entry.1.push_str(name);
-                                                            // The name is known but the arguments are still
-                                                            // streaming, so the call cannot run yet. Say what
-                                                            // the model is writing rather than leaving the
-                                                            // transcript silent until the call is complete.
-                                                            let _ = event_tx
-                                                                .send(HarnessEvent::ToolCallWriting {
-                                                                    tool: name.to_string(),
-                                                                })
-                                                                .await;
-                                                        }
-                                                    }
-                                                    if let Some(args_val) = func.get("arguments") {
-                                                        if let Some(args_str) = args_val.as_str() {
-                                                            entry.2.push_str(args_str);
-                                                        } else if !args_val.is_null() {
-                                                            entry.2.push_str(&args_val.to_string());
-                                                        }
+                                                if let Some(args_val) = func.get("arguments") {
+                                                    if let Some(args_str) = args_val.as_str() {
+                                                        entry.2.push_str(args_str);
+                                                    } else if !args_val.is_null() {
+                                                        entry.2.push_str(&args_val.to_string());
                                                     }
                                                 }
                                             }
@@ -921,10 +903,16 @@ impl ModelAdapter for OpenAiClient {
 /// the newline search has looked. Without the second one every chunk
 /// re-scanned the whole incomplete line from byte zero - the O(n²) half of the
 /// endless-line bug; without the cap it was also an OOM.
+///
+/// A line ends at LF, CR, or CRLF. A CR that ends the buffer is held until the
+/// next byte arrives: only then is it known whether it pairs with an LF.
 struct SseLineBuffer {
     bytes: Vec<u8>,
     consumed: usize,
     scanned: usize,
+    /// No line has been returned yet: a UTF-8 BOM at the head is byte-order
+    /// noise, not content.
+    at_start: bool,
 }
 
 impl SseLineBuffer {
@@ -933,6 +921,7 @@ impl SseLineBuffer {
             bytes: Vec::new(),
             consumed: 0,
             scanned: 0,
+            at_start: true,
         }
     }
 
@@ -940,23 +929,49 @@ impl SseLineBuffer {
         self.bytes.extend_from_slice(chunk);
     }
 
-    /// The next complete line, without its newline, if one is buffered.
+    /// The next complete line, without its terminator, if one is buffered.
     fn next_line(&mut self) -> Option<String> {
-        match self.bytes[self.scanned..].iter().position(|&b| b == b'\n') {
-            Some(rel) => {
-                let end = self.scanned + rel;
-                let line = String::from_utf8_lossy(&self.bytes[self.consumed..end]).into_owned();
-                self.consumed = end + 1;
-                self.scanned = self.consumed;
-                Some(line)
-            }
+        let rel = match self.bytes[self.scanned..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
+            Some(rel) => rel,
             None => {
                 // Remember how far the scan got: the next chunk only has to
                 // look at the bytes appended after this.
                 self.scanned = self.bytes.len();
-                None
+                return None;
+            }
+        };
+        let end = self.scanned + rel;
+        let skip = match self.bytes[end] {
+            b'\n' => 1,
+            // A CR at the very end cannot be classified yet: it may be the
+            // first half of a CRLF. Hold the line, not the whole scan.
+            _ if end + 1 == self.bytes.len() => {
+                self.scanned = end;
+                return None;
+            }
+            // CRLF is one terminator, not a line ending plus an empty line.
+            _ if self.bytes[end + 1] == b'\n' => 2,
+            _ => 1,
+        };
+        let line = self.take_line(end);
+        self.consumed = end + skip;
+        self.scanned = self.consumed;
+        Some(line)
+    }
+
+    /// The line ending at `end`, minus the BOM if this is the first one.
+    fn take_line(&mut self, end: usize) -> String {
+        let mut start = self.consumed;
+        if self.at_start {
+            self.at_start = false;
+            if self.bytes[start..end].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                start += 3;
             }
         }
+        String::from_utf8_lossy(&self.bytes[start..end]).into_owned()
     }
 
     /// Drop the lines already handed out so the buffer holds only the
@@ -977,6 +992,83 @@ impl SseLineBuffer {
     /// Whether the incomplete tail has grown past the parser's cap.
     fn is_overflowed(&self) -> bool {
         self.tail().len() > MAX_SSE_LINE_BYTES
+    }
+}
+
+/// One SSE event, assembled from its field lines until a blank line
+/// dispatches it.
+///
+/// This is the event state machine: `data:` values are joined with newlines
+/// in arrival order, `event:`/`id:`/`retry:` are recorded, comments are
+/// ignored without splitting the event, and only the blank line ends it.
+#[derive(Debug, Default)]
+struct SseEvent {
+    /// `data:` values in arrival order, joined with newlines.
+    data: String,
+    /// The `event:` type, if one was named.
+    event: Option<String>,
+    /// The `id:` of the event, if one was sent.
+    id: Option<String>,
+    /// The `retry:` reconnection hint in milliseconds, when numeric.
+    retry: Option<u64>,
+    /// Whether a `data:` line was seen at all - an event with none is not
+    /// dispatched, per the SSE spec.
+    has_data: bool,
+    /// The event outgrew the line cap: hold no more data until the blank
+    /// line resets it.
+    dropped: bool,
+}
+
+impl SseEvent {
+    /// Feed one line, terminator already stripped. Returns the event when the
+    /// line was the blank one that ends it.
+    fn push_line(&mut self, line: &str) -> Option<SseEvent> {
+        if line.is_empty() {
+            if !self.has_data || self.dropped {
+                *self = SseEvent::default();
+                return None;
+            }
+            return Some(std::mem::take(self));
+        }
+        if line.starts_with(':') {
+            // Comment / keep-alive: ignored, and it must not split an event.
+            return None;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "data" => {
+                if self.dropped {
+                    return None;
+                }
+                let sep = usize::from(self.has_data);
+                if self.data.len() + sep + value.len() > MAX_SSE_LINE_BYTES {
+                    // As broken as one endless line: drop it rather than
+                    // grow without bound.
+                    self.data.clear();
+                    self.has_data = false;
+                    self.dropped = true;
+                    return None;
+                }
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
+            }
+            "event" => self.event = Some(value.to_string()),
+            "id" => self.id = Some(value.to_string()),
+            "retry" => {
+                if let Ok(ms) = value.parse::<u64>() {
+                    self.retry = Some(ms);
+                }
+            }
+            // Unknown fields are ignored, per the SSE spec.
+            _ => {}
+        }
+        None
     }
 }
 
@@ -1374,6 +1466,104 @@ mod tests {
         assert!(!buf.is_overflowed(), "exactly at the cap is still a line");
         buf.push(b"x");
         assert!(buf.is_overflowed(), "past the cap must be an error, not an OOM");
+    }
+
+    /// Run a byte stream through the same line buffer and event assembler
+    /// the client uses, including the terminators it synthesizes at EOF.
+    fn collect_sse_events(chunks: &[&[u8]]) -> Vec<SseEvent> {
+        let mut buf = SseLineBuffer::new();
+        let mut event = SseEvent::default();
+        let mut events = Vec::new();
+        for chunk in chunks {
+            buf.push(chunk);
+            while let Some(line) = buf.next_line() {
+                if let Some(dispatched) = event.push_line(&line) {
+                    events.push(dispatched);
+                }
+            }
+            buf.compact();
+        }
+        if !buf.tail().is_empty() {
+            buf.push(b"\n");
+        }
+        buf.push(b"\n");
+        while let Some(line) = buf.next_line() {
+            if let Some(dispatched) = event.push_line(&line) {
+                events.push(dispatched);
+            }
+        }
+        events
+    }
+
+    /// `event:`, `id:`, `retry:` and comments are SSE fields, not data.
+    ///
+    /// The old line-oriented parser only understood `data:`: the other
+    /// fields were never consumed as fields, and a comment in the middle of
+    /// an event was only harmless by accident. They must now be recorded
+    /// (or ignored) without splitting the event's data.
+    #[test]
+    fn sse_event_id_retry_and_comment_fields_are_consumed() {
+        let events = collect_sse_events(&[
+            b": keep-alive\n",
+            b"event: message\nid: 42\nretry: 1500\n",
+            b"data: first\n: a comment mid-event must not split it\ndata: second\n\n",
+            b"data: after\n\n",
+        ]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "first\nsecond");
+        assert_eq!(events[0].event.as_deref(), Some("message"));
+        assert_eq!(events[0].id.as_deref(), Some("42"));
+        assert_eq!(events[0].retry, Some(1500));
+        assert_eq!(events[1].data, "after");
+        assert_eq!(events[1].event, None, "fields must not carry into the next event");
+        assert_eq!(events[1].id, None);
+        assert_eq!(events[1].retry, None);
+    }
+
+    /// A multi-line event split across chunks joins the same way, whatever
+    /// the line ending: CRLF may even be split between its two bytes.
+    #[test]
+    fn a_multi_line_event_split_across_chunks_is_joined() {
+        let events = collect_sse_events(&[
+            b"data: {\"choices\":[{\"delta\":{\"content\":\r",
+            b"\ndata: \"split answer\"}}]}\r\n\r\n",
+        ]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].data,
+            "{\"choices\":[{\"delta\":{\"content\":\n\"split answer\"}}]}"
+        );
+
+        // A lone CR is a line ending too.
+        let events = collect_sse_events(&[b"data: one\rdata: two\r\r"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "one\ntwo");
+    }
+
+    /// A UTF-8 BOM at the head of the stream is byte-order noise, not a field
+    /// name: without stripping it the first line is "\u{feff}data: ..." and
+    /// the whole first event is lost. It may also arrive split across chunks.
+    #[test]
+    fn a_bom_prefixed_stream_parses_its_first_event() {
+        let split_bom: &[&[u8]] = &[&[0xEF], &[0xBB, 0xBF], b"data: hello\n\n"];
+        let events = collect_sse_events(split_bom);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "hello");
+    }
+
+    /// A stream that ends without the blank line still dispatches its last
+    /// event; the payload must not be dropped just because the provider
+    /// omitted the terminator.
+    #[test]
+    fn an_event_interrupted_by_eof_is_flushed() {
+        let events = collect_sse_events(&[b"data: first\ndata: second"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "first\nsecond");
+
+        // A complete line with no blank line after it is pending too.
+        let events = collect_sse_events(&[b"data: complete\n"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "complete");
     }
 
     /// The last line of a stream gets the same parser as every other line.
