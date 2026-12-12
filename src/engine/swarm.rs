@@ -124,6 +124,132 @@ impl ArtifactRecord {
     }
 }
 
+/// Every status a task can be in. `open` is unclaimed; `claimed`, `blocked`
+/// and `review` are ACTIVE (the task still owns its files); `done` and
+/// `failed` are terminal (the files are released).
+pub const TASK_STATUSES: &[&str] = &["open", "claimed", "blocked", "review", "done", "failed"];
+
+/// How many tasks one board keeps. Tasks are small, but they are per-session
+/// state like the messages and artifacts, so they get a ceiling too.
+pub const MAX_TASKS: usize = 256;
+
+/// The structured outcome a worker reports back for a task.
+///
+/// `status` is the outcome the worker reached, `files_changed` is what it
+/// touched, `tests_run` is what it actually executed (not what it plans to),
+/// `blockers` is what stopped it, and `acceptance_notes` says how the task's
+/// contract was checked. `update_task` validates every field, so a worker
+/// cannot close a task with a free-text "done".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskResult {
+    /// One of [`TASK_STATUSES`]. `open` and `claimed` are not outcomes.
+    pub status: String,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub tests_run: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    #[serde(default)]
+    pub acceptance_notes: String,
+}
+
+/// A structured unit of work on the board: what must exist at the end
+/// (`deliverable`), how it is checked (`contract`), what must not change
+/// (`constraints`), and which files the worker owns while it runs.
+///
+/// Ownership is enforced, not advisory: an active task's `owned_files` block
+/// another task from claiming (or a subagent from spawning over) the same
+/// paths until the task is `done` or `failed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    /// What must exist at the end.
+    pub deliverable: String,
+    /// The acceptance criteria: how the deliverable is checked.
+    pub contract: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    /// Workspace paths this task owns while it is not terminal.
+    #[serde(default)]
+    pub owned_files: Vec<String>,
+    /// One of [`TASK_STATUSES`].
+    pub status: String,
+    #[serde(default)]
+    pub claimed_by: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub result: Option<TaskResult>,
+    pub created_by: String,
+    /// Who checked the contract, set when the task is accepted as `done`.
+    #[serde(default)]
+    pub verified_by: Option<String>,
+    /// Why a blocked task is waiting (and on whom).
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl Task {
+    /// A task that is being worked: it still owns its files.
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "claimed" | "blocked" | "review")
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.status == "open"
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "done" | "failed")
+    }
+
+    /// One compact digest line: id, title, status, owner, blocked reason.
+    pub fn digest_line(&self) -> String {
+        let mut line = format!(
+            "- {} [{}] \"{}\" owner: {}",
+            self.id,
+            self.status,
+            clip_chars(&self.title, 60),
+            self.claimed_by.as_deref().unwrap_or("-")
+        );
+        if let Some(ref reason) = self.blocked_reason {
+            line.push_str(&format!(" blocked: {}", clip_chars(reason, 90)));
+        }
+        if let Some(ref verifier) = self.verified_by {
+            line.push_str(&format!(" verified_by: {}", verifier));
+        }
+        line
+    }
+}
+
+/// What a caller supplies to [`SwarmBoard::create_task`]; the board fills in
+/// the id (when omitted), status, and timestamps.
+#[derive(Debug, Clone, Default)]
+pub struct TaskDraft {
+    pub id: Option<String>,
+    pub title: String,
+    pub deliverable: String,
+    pub contract: String,
+    pub constraints: Vec<String>,
+    pub owned_files: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub created_by: String,
+}
+
+/// The mutable half of a task, for [`SwarmBoard::update_task`]. Every field
+/// that is `None` keeps the stored value.
+#[derive(Debug, Clone, Default)]
+pub struct TaskUpdate {
+    pub status: Option<String>,
+    pub result: Option<TaskResult>,
+    pub verified_by: Option<String>,
+    pub blocked_reason: Option<String>,
+}
+
 struct SwarmBoardInner {
     messages: RwLock<VecDeque<SwarmMessage>>,
     next_seq: AtomicUsize,
@@ -148,6 +274,10 @@ struct SwarmBoardInner {
     artifacts: RwLock<Vec<ArtifactRecord>>,
     jobs: RwLock<Vec<JobTag>>,
     specialists: RwLock<Vec<SpecialistTag>>,
+    /// Structured tasks on this board, oldest first.
+    tasks: RwLock<Vec<Task>>,
+    /// Source of generated task ids (`task_1`, `task_2`, ...).
+    next_task_seq: AtomicUsize,
 }
 
 /// Lightweight, memory-bounded per-session swarm message board and subagent registry.
@@ -186,13 +316,160 @@ fn is_active_status(status: &str) -> bool {
     matches!(status, "running" | "waiting")
 }
 
-fn normalize_job_status(status: &str) -> Option<&'static str> {
+/// Normalize one job status, accepting the usual spellings.
+pub fn normalize_job_status(status: &str) -> Option<&'static str> {
     match status.trim().to_ascii_lowercase().as_str() {
         "open" | "todo" | "pending" => Some("open"),
         "in_progress" | "in-progress" | "active" | "running" => Some("in_progress"),
         "done" | "completed" | "closed" => Some("done"),
         _ => None,
     }
+}
+
+/// Normalize one task status, accepting `in progress`-style spellings.
+pub fn normalize_task_status(raw: &str) -> Option<&'static str> {
+    let clean = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    TASK_STATUSES.iter().copied().find(|s| *s == clean)
+}
+
+/// Normalize one owned path for ownership comparison: forward slashes, no
+/// `.` or empty segments, no trailing slash.
+pub fn normalize_task_path(raw: &str) -> String {
+    let mut out = String::new();
+    for part in raw.trim().replace('\\', "/").split('/') {
+        let part = part.trim();
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Whether two normalized owned paths name the same file or one contains the
+/// other. Ownership is a claim on a subtree as much as on a file: a task that
+/// owns `src/engine` must also block one that owns `src/engine/swarm.rs`.
+/// Compared case-insensitively, because the harness ships to case-insensitive
+/// filesystems where `Src/Foo.rs` and `src/foo.rs` are one file - a false
+/// positive only asks the orchestrator to rename the claim.
+fn task_paths_overlap(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    match long.get(..short.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(short) => {
+            long.as_bytes().get(short.len()) == Some(&b'/')
+        }
+        _ => false,
+    }
+}
+
+/// Trim, normalize and dedupe an owned-files list, keeping the first spelling.
+fn normalize_task_files(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in raw {
+        let clean = normalize_task_path(path);
+        if clean.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// First path in `owned` that overlaps `other`, with the spelling from each.
+fn first_owned_overlap(owned: &[String], other: &[String]) -> Option<String> {
+    for mine in owned {
+        for theirs in other {
+            if task_paths_overlap(mine, theirs) {
+                return Some(format!("'{}' (also claimed as '{}')", mine, theirs));
+            }
+        }
+    }
+    None
+}
+
+/// Clip a string to `max` characters, ending with an ellipsis when it was cut.
+fn clip_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    if max <= 3 {
+        return s.chars().take(max).collect();
+    }
+    let head: String = s.chars().take(max - 3).collect();
+    format!("{}...", head)
+}
+
+/// Validate a worker result against the contract: a real outcome status, no
+/// blank entries, blockers named when blocked, and acceptance notes that say
+/// how the task's contract was checked.
+pub fn validate_task_result(result: &TaskResult) -> Result<(), String> {
+    let status = normalize_task_status(&result.status).ok_or_else(|| {
+        format!(
+            "Result status '{}' is not a task status (expected one of: {}).",
+            result.status,
+            TASK_STATUSES.join(", ")
+        )
+    })?;
+    if matches!(status, "open" | "claimed") {
+        return Err(format!(
+            "Result status '{}' is not an outcome; report blocked, review, done or failed.",
+            status
+        ));
+    }
+    for (label, list) in [
+        ("files_changed", &result.files_changed),
+        ("tests_run", &result.tests_run),
+        ("blockers", &result.blockers),
+    ] {
+        if list.iter().any(|s| s.trim().is_empty()) {
+            return Err(format!(
+                "Result '{}' entries must be non-empty strings.",
+                label
+            ));
+        }
+    }
+    if status == "blocked" && result.blockers.is_empty() {
+        return Err("A blocked result must name at least one blocker.".to_string());
+    }
+    if result.acceptance_notes.trim().is_empty() {
+        return Err("Result 'acceptance_notes' must say how the contract was checked.".to_string());
+    }
+    Ok(())
+}
+
+/// The whole task board as one compact digest, for the orchestrator.
+pub fn format_task_digest(tasks: &[Task]) -> String {
+    if tasks.is_empty() {
+        return "Task board is empty.".to_string();
+    }
+    let done = tasks.iter().filter(|t| t.status == "done").count();
+    let mut counts = Vec::new();
+    for status in TASK_STATUSES {
+        let n = tasks.iter().filter(|t| t.status == *status).count();
+        if n > 0 {
+            counts.push(format!("{} {}", status, n));
+        }
+    }
+    let mut out = format!(
+        "Task board: {}/{} done | {}",
+        done,
+        tasks.len(),
+        counts.join(", ")
+    );
+    for task in tasks {
+        out.push('\n');
+        out.push_str(&task.digest_line());
+    }
+    out
 }
 
 impl SwarmBoard {
@@ -213,6 +490,8 @@ impl SwarmBoard {
                 artifacts: RwLock::new(Vec::new()),
                 jobs: RwLock::new(Vec::new()),
                 specialists: RwLock::new(Vec::new()),
+                tasks: RwLock::new(Vec::new()),
+                next_task_seq: AtomicUsize::new(1),
             }),
             identity: Arc::new(()),
         }
@@ -993,6 +1272,454 @@ impl SwarmBoard {
         let lock = self.inner.artifacts.read().await;
         lock.clone()
     }
+
+    // ------------------------------------------------------------------
+    // Task board
+    // ------------------------------------------------------------------
+
+    /// Create a structured task.
+    ///
+    /// Validates what the task is FOR: a non-empty deliverable, contract and
+    /// owned-files list. Two tasks that are both open may not own the same
+    /// path - the ownership the design review asked for - and the refusal
+    /// names both tasks. Active tasks are checked again at claim and at spawn.
+    pub async fn create_task(&self, draft: TaskDraft) -> Result<Task, String> {
+        let deliverable = draft.deliverable.trim();
+        if deliverable.is_empty() {
+            return Err(
+                "A task needs a non-empty 'deliverable' (what must exist at the end).".to_string(),
+            );
+        }
+        let contract = draft.contract.trim();
+        if contract.is_empty() {
+            return Err(
+                "A task needs a non-empty 'contract' (how the deliverable is checked).".to_string(),
+            );
+        }
+        let owned_files = normalize_task_files(&draft.owned_files);
+        if owned_files.is_empty() {
+            return Err("A task needs at least one non-empty owned file path.".to_string());
+        }
+
+        let mut lock = self.inner.tasks.write().await;
+        if lock.len() >= MAX_TASKS {
+            return Err(format!(
+                "This board already holds the maximum of {} tasks; finish or fail some before creating more.",
+                MAX_TASKS
+            ));
+        }
+
+        let id = match draft.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => loop {
+                let n = self.inner.next_task_seq.fetch_add(1, Ordering::SeqCst);
+                let candidate = format!("task_{}", n);
+                if !lock.iter().any(|t| t.id.eq_ignore_ascii_case(&candidate)) {
+                    break candidate;
+                }
+            },
+        };
+        if let Some(existing) = lock.iter().find(|t| t.id.eq_ignore_ascii_case(&id)) {
+            return Err(format!(
+                "Task '{}' already exists on this board (status: {}).",
+                existing.id, existing.status
+            ));
+        }
+
+        // Two OPEN tasks may not own the same path. The check is against open
+        // tasks only by design: claiming is the second gate, where an active
+        // task's ownership is enforced.
+        let mut conflict: Option<(String, String)> = None;
+        for other in lock.iter().filter(|t| t.is_open() && !t.owned_files.is_empty()) {
+            if let Some(pair) = first_owned_overlap(&owned_files, &other.owned_files) {
+                conflict = Some((
+                    other.id.clone(),
+                    format!("{} (\"{}\")", pair, other.title),
+                ));
+                break;
+            }
+        }
+        if let Some((blocker_id, detail)) = conflict {
+            return Err(format!(
+                "Task '{}' cannot own {}: open task '{}' already owns it.",
+                id, detail, blocker_id
+            ));
+        }
+
+        let depends_on = {
+            let mut deps: Vec<String> = Vec::new();
+            for dep in &draft.depends_on {
+                let dep = dep.trim();
+                if dep.is_empty() || dep.eq_ignore_ascii_case(&id) {
+                    continue;
+                }
+                if !deps.iter().any(|d| d.eq_ignore_ascii_case(dep)) {
+                    deps.push(dep.to_string());
+                }
+            }
+            deps
+        };
+
+        let now = chrono::Local::now().to_rfc3339();
+        let title = draft.title.trim();
+        let title = if title.is_empty() {
+            id.clone()
+        } else {
+            title.to_string()
+        };
+        let task = Task {
+            id,
+            title,
+            deliverable: deliverable.to_string(),
+            contract: contract.to_string(),
+            constraints: draft
+                .constraints
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            owned_files,
+            status: "open".to_string(),
+            claimed_by: None,
+            depends_on,
+            result: None,
+            created_by: draft.created_by.trim().to_string(),
+            verified_by: None,
+            blocked_reason: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        lock.push(task.clone());
+        drop(lock);
+        self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
+        Ok(task)
+    }
+
+    /// Look up a task by id (case-insensitive).
+    pub async fn get_task(&self, id: &str) -> Option<Task> {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let lock = self.inner.tasks.read().await;
+        lock.iter()
+            .find(|t| t.id.eq_ignore_ascii_case(needle))
+            .cloned()
+    }
+
+    /// Every task on the board, oldest first.
+    pub async fn list_tasks(&self) -> Vec<Task> {
+        let lock = self.inner.tasks.read().await;
+        lock.clone()
+    }
+
+    /// A worker takes an open task. Refuses when the task is not open, when a
+    /// dependency is not done, or when its owned files overlap another ACTIVE
+    /// task's - naming both tasks.
+    pub async fn claim_task(&self, task_id: &str, worker_id: &str) -> Result<Task, String> {
+        let worker = worker_id.trim();
+        if worker.is_empty() {
+            return Err("claim_task needs a non-empty worker id.".to_string());
+        }
+        let mut lock = self.inner.tasks.write().await;
+        let idx = lock
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+            .ok_or_else(|| format!("No task '{}' on this board.", task_id.trim()))?;
+
+        let id = lock[idx].id.clone();
+        if let Some(dep) = lock[idx].depends_on.iter().find(|dep| {
+            !lock
+                .iter()
+                .any(|t| t.id.eq_ignore_ascii_case(dep) && t.status == "done")
+        }) {
+            let dep_state = lock
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(dep))
+                .map(|t| t.status.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(format!(
+                "Task '{}' depends on '{}' ({}); it cannot be claimed until that task is done.",
+                id, dep, dep_state
+            ));
+        }
+        if !lock[idx].is_open() {
+            let task = &lock[idx];
+            return Err(match task.claimed_by.as_deref() {
+                Some(owner) if !owner.is_empty() => format!(
+                    "Task '{}' is already {} (claimed by '{}').",
+                    task.id, task.status, owner
+                ),
+                _ => format!("Task '{}' is already {}.", task.id, task.status),
+            });
+        }
+
+        let owned = lock[idx].owned_files.clone();
+        for other in lock.iter().filter(|t| {
+            !t.id.eq_ignore_ascii_case(&id) && t.is_active() && !t.owned_files.is_empty()
+        }) {
+            if let Some(pair) = first_owned_overlap(&owned, &other.owned_files) {
+                return Err(format!(
+                    "Task '{}' cannot be claimed: its owned file {} overlaps ACTIVE task '{}' (\"{}\", status: {}, owner: {}).",
+                    id,
+                    pair,
+                    other.id,
+                    other.title,
+                    other.status,
+                    other.claimed_by.as_deref().unwrap_or("nobody")
+                ));
+            }
+        }
+
+        let task = &mut lock[idx];
+        task.status = "claimed".to_string();
+        task.claimed_by = Some(worker.to_string());
+        task.blocked_reason = None;
+        task.updated_at = chrono::Local::now().to_rfc3339();
+        let claimed = task.clone();
+        drop(lock);
+        self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
+        Ok(claimed)
+    }
+
+    /// Update a task's status and/or structured result.
+    ///
+    /// Only the task's owner, its creator, or the orchestrator may do this.
+    /// The result is validated; a task can only become `done` with a valid
+    /// result AND a `verified_by` naming who checked its contract.
+    pub async fn update_task(
+        &self,
+        task_id: &str,
+        caller: &str,
+        orchestrator: bool,
+        update: TaskUpdate,
+    ) -> Result<Task, String> {
+        let mut lock = self.inner.tasks.write().await;
+        let idx = lock
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+            .ok_or_else(|| format!("No task '{}' on this board.", task_id.trim()))?;
+
+        {
+            let task = &lock[idx];
+            let is_owner = task
+                .claimed_by
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(caller.trim()));
+            let is_creator = task.created_by.eq_ignore_ascii_case(caller.trim());
+            if !(orchestrator || is_owner || is_creator) {
+                return Err(format!(
+                    "Task '{}' is owned by '{}'; only that worker or the orchestrator can update it.",
+                    task.id,
+                    task.claimed_by.as_deref().unwrap_or("nobody")
+                ));
+            }
+        }
+
+        let mut status = match update.status.as_deref() {
+            Some(raw) => Some(
+                normalize_task_status(raw)
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid task status '{}' (expected one of: {}).",
+                            raw.trim(),
+                            TASK_STATUSES.join(", ")
+                        )
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
+
+        if let Some(ref result) = update.result {
+            validate_task_result(result)?;
+            match status {
+                Some(ref requested) if !result.status.eq_ignore_ascii_case(requested) => {
+                    return Err(format!(
+                        "Result status '{}' contradicts the requested task status '{}'.",
+                        result.status, requested
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    status = normalize_task_status(&result.status).map(str::to_string);
+                }
+            }
+        }
+
+        let next_status = status.clone().unwrap_or_else(|| lock[idx].status.clone());
+        let next_result = update.result.clone().or_else(|| lock[idx].result.clone());
+        let next_verified = update
+            .verified_by
+            .clone()
+            .or_else(|| lock[idx].verified_by.clone());
+
+        if next_status == "done" {
+            let result = next_result.as_ref().ok_or_else(|| {
+                format!(
+                    "Task '{}' cannot be marked done without a structured result (status, files_changed, tests_run, blockers, acceptance_notes).",
+                    lock[idx].id
+                )
+            })?;
+            validate_task_result(result)?;
+            let verified = next_verified.as_deref().unwrap_or("").trim();
+            if verified.is_empty() {
+                return Err(format!(
+                    "Task '{}' cannot be marked done until its contract is checked: pass verified_by with the verifier's id.",
+                    lock[idx].id
+                ));
+            }
+        }
+        let next_blocked_reason = if next_status == "blocked" {
+            let from_update = update
+                .blocked_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let from_result = next_result
+                .as_ref()
+                .map(|r| r.blockers.join("; "))
+                .filter(|s| !s.is_empty());
+            match from_update
+                .map(str::to_string)
+                .or(from_result)
+                .or_else(|| lock[idx].blocked_reason.clone())
+            {
+                Some(reason) => Some(reason),
+                None => {
+                    return Err(format!(
+                        "Task '{}' cannot be marked blocked without a reason (blocked_reason or result.blockers).",
+                        lock[idx].id
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+
+        let task = &mut lock[idx];
+        if let Some(st) = status {
+            if st == "open" {
+                task.claimed_by = None;
+            }
+            task.status = st;
+        }
+        if let Some(result) = update.result {
+            task.result = Some(result);
+        }
+        let verifier = update
+            .verified_by
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(verifier) = verifier {
+            task.verified_by = Some(verifier);
+        }
+        if task.status == "blocked" {
+            task.blocked_reason = next_blocked_reason;
+        } else {
+            task.blocked_reason = None;
+        }
+        task.updated_at = chrono::Local::now().to_rfc3339();
+        let updated = task.clone();
+        drop(lock);
+        self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
+        Ok(updated)
+    }
+
+    /// Post a blocking request tied to a task and wake the target.
+    ///
+    /// The task is marked `blocked` with the reason (and who it waits on), and
+    /// a directed board message reaches the target's inbox - the same routing
+    /// a `send_message` to a peer uses - so a `wait` on that peer wakes.
+    pub async fn request_help(
+        &self,
+        task_id: &str,
+        caller: &str,
+        orchestrator: bool,
+        target: &str,
+        reason: &str,
+    ) -> Result<(Task, SwarmMessage), String> {
+        let target = target.trim().trim_start_matches('@').trim();
+        if target.is_empty() {
+            return Err("request_help needs a non-empty target (peer id or role).".to_string());
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("request_help needs a non-empty reason (use 'content').".to_string());
+        }
+
+        let task = {
+            let mut lock = self.inner.tasks.write().await;
+            let idx = lock
+                .iter()
+                .position(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+                .ok_or_else(|| format!("No task '{}' on this board.", task_id.trim()))?;
+            {
+                let task = &lock[idx];
+                let is_owner = task
+                    .claimed_by
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(caller.trim()));
+                let is_creator = task.created_by.eq_ignore_ascii_case(caller.trim());
+                if !(orchestrator || is_owner || is_creator) {
+                    return Err(format!(
+                        "Task '{}' is owned by '{}'; only that worker or the orchestrator can request help for it.",
+                        task.id,
+                        task.claimed_by.as_deref().unwrap_or("nobody")
+                    ));
+                }
+                if task.is_terminal() {
+                    return Err(format!(
+                        "Task '{}' is already {}; there is nothing to unblock.",
+                        task.id, task.status
+                    ));
+                }
+            }
+            let task = &mut lock[idx];
+            task.status = "blocked".to_string();
+            task.blocked_reason = Some(format!("{} (waiting on @{})", reason, target));
+            task.updated_at = chrono::Local::now().to_rfc3339();
+            task.clone()
+        };
+
+        let msg = self
+            .post_message_with_tags(
+                caller.to_string(),
+                Some(target.to_string()),
+                format!("HELP REQUEST [task {}]: {}", task.id, reason),
+                None,
+                None,
+            )
+            .await;
+        Ok((task, msg))
+    }
+
+    /// Refuse a subagent spawn whose files an active task already owns.
+    ///
+    /// `files` used to be advisory - a worker could be spawned over another
+    /// worker's files while the first was still editing them. The message
+    /// names the task and its owner so the orchestrator can pick another file
+    /// or wait.
+    pub async fn check_file_ownership(&self, files: &[String]) -> Result<(), String> {
+        let owned = normalize_task_files(files);
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let lock = self.inner.tasks.read().await;
+        for task in lock.iter().filter(|t| t.is_active() && !t.owned_files.is_empty()) {
+            if let Some(pair) = first_owned_overlap(&owned, &task.owned_files) {
+                return Err(format!(
+                    "{} is owned by ACTIVE task '{}' (\"{}\", status: {}, owner: {}); wait for it or pick different files.",
+                    pair,
+                    task.id,
+                    task.title,
+                    task.status,
+                    task.claimed_by.as_deref().unwrap_or("nobody")
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn message_mentions(msg: &SwarmMessage, agent_name: &str) -> bool {
@@ -1260,5 +1987,357 @@ mod tests {
         assert_eq!(board.inner.finished_total.load(Ordering::SeqCst), 2);
         board.retire_subagent("sub_2").await;
         assert_eq!(board.inner.finished_total.load(Ordering::SeqCst), 2);
+    }
+
+    // ------------------------------------------------------------------
+    // Task board
+    // ------------------------------------------------------------------
+
+    fn task_draft(id: &str, title: &str, files: &[&str]) -> TaskDraft {
+        TaskDraft {
+            id: Some(id.to_string()),
+            title: title.to_string(),
+            deliverable: format!("{} exists", title),
+            contract: format!("{} is checked", title),
+            constraints: vec![],
+            owned_files: files.iter().map(|f| f.to_string()).collect(),
+            depends_on: vec![],
+            created_by: "coordinator".to_string(),
+        }
+    }
+
+    fn done_result(files: &[&str]) -> TaskResult {
+        TaskResult {
+            status: "done".to_string(),
+            files_changed: files.iter().map(|f| f.to_string()).collect(),
+            tests_run: vec!["cargo test --lib".to_string()],
+            blockers: vec![],
+            acceptance_notes: "contract checked: the suite passes".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_creation_refuses_empty_fields_and_duplicate_ownership() {
+        let board = SwarmBoard::new();
+
+        let mut no_files = task_draft("T0", "Empty", &[]);
+        no_files.owned_files = vec![];
+        assert!(board
+            .create_task(no_files)
+            .await
+            .unwrap_err()
+            .contains("owned file"));
+
+        let mut no_contract = task_draft("T0", "No contract", &["src/a.rs"]);
+        no_contract.contract = "   ".to_string();
+        assert!(board
+            .create_task(no_contract)
+            .await
+            .unwrap_err()
+            .contains("contract"));
+
+        let mut no_deliverable = task_draft("T0", "Nothing", &["src/a.rs"]);
+        no_deliverable.deliverable = String::new();
+        assert!(board
+            .create_task(no_deliverable)
+            .await
+            .unwrap_err()
+            .contains("deliverable"));
+
+        board
+            .create_task(task_draft("T1", "Parser", &["src/parser.rs"]))
+            .await
+            .unwrap();
+        assert!(board
+            .create_task(task_draft("T1", "Parser again", &["src/other.rs"]))
+            .await
+            .unwrap_err()
+            .contains("already exists"));
+
+        // The same file spelled with a Windows separator is the same claim.
+        let err = board
+            .create_task(task_draft("T2", "Parser twice", &["src\\parser.rs"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("T1") && err.contains("T2"), "names both tasks: {err}");
+
+        // A directory claim owns everything under it.
+        board
+            .create_task(task_draft("T3", "Engine", &["src/engine"]))
+            .await
+            .unwrap();
+        let err = board
+            .create_task(task_draft("T4", "Swarm", &["src/engine/swarm.rs"]))
+            .await
+            .unwrap_err();
+        assert!(err.contains("T3") && err.contains("T4"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn claiming_an_overlapping_task_is_refused_and_names_both() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "First", &["src/shared.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        // An active task's files are still owned, so an overlapping task can
+        // be created - and then cannot be claimed.
+        board
+            .create_task(task_draft("T2", "Second", &["src/shared.rs"]))
+            .await
+            .unwrap();
+        let err = board.claim_task("T2", "sub_b").await.unwrap_err();
+        assert!(err.contains("T1") && err.contains("T2"), "{err}");
+        assert!(err.contains("sub_a"), "names the owner: {err}");
+
+        // Finishing T1 releases the files.
+        board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(done_result(&["src/shared.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    blocked_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        let claimed = board.claim_task("T2", "sub_b").await.unwrap();
+        assert_eq!(claimed.claimed_by.as_deref(), Some("sub_b"));
+    }
+
+    #[tokio::test]
+    async fn update_task_enforces_owner_and_validates_the_result_contract() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        let err = board
+            .update_task(
+                "T1",
+                "sub_other",
+                false,
+                TaskUpdate {
+                    status: Some("review".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("sub_a"), "{err}");
+
+        // A result without acceptance notes is not a result.
+        let mut bad = done_result(&["src/a.rs"]);
+        bad.acceptance_notes = "  ".to_string();
+        let err = board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    result: Some(bad),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("acceptance_notes"), "{err}");
+
+        // A blocked result must name a blocker.
+        let blocked = TaskResult {
+            status: "blocked".to_string(),
+            acceptance_notes: "waiting for the parser".to_string(),
+            ..Default::default()
+        };
+        assert!(board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    result: Some(blocked),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .contains("blocker"));
+
+        // Done without verification is refused, even with a valid result.
+        let err = board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    result: Some(done_result(&["src/a.rs"])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("verified_by"), "{err}");
+
+        let done = board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    result: Some(done_result(&["src/a.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.verified_by.as_deref(), Some("sub_verifier"));
+
+        // The orchestrator can update any task, not only its own.
+        board
+            .create_task(task_draft("T2", "Next", &["src/b.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T2", "sub_b").await.unwrap();
+        let reviewed = board
+            .update_task(
+                "T2",
+                "coordinator",
+                true,
+                TaskUpdate {
+                    status: Some("review".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reviewed.status, "review");
+    }
+
+    #[tokio::test]
+    async fn claim_refuses_a_task_whose_dependency_is_not_done() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "Base", &["src/a.rs"]))
+            .await
+            .unwrap();
+        let mut on_top = task_draft("T2", "On top", &["src/b.rs"]);
+        on_top.depends_on = vec!["T1".to_string()];
+        board.create_task(on_top).await.unwrap();
+
+        let err = board.claim_task("T2", "sub_b").await.unwrap_err();
+        assert!(err.contains("T1"), "{err}");
+
+        board.claim_task("T1", "sub_a").await.unwrap();
+        board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(done_result(&["src/a.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    blocked_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        board.claim_task("T2", "sub_b").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_digest_names_every_task_and_its_blocked_reason() {
+        let board = SwarmBoard::new();
+        assert_eq!(format_task_digest(&board.list_tasks().await), "Task board is empty.");
+
+        board
+            .create_task(task_draft("T1", "Parser", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board
+            .create_task(task_draft("T2", "Board", &["src/b.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T2", "sub_b").await.unwrap();
+        board
+            .request_help("T2", "sub_b", false, "sub_a", "needs the parser change")
+            .await
+            .unwrap();
+
+        let digest = format_task_digest(&board.list_tasks().await);
+        assert!(digest.contains("0/2 done"), "{digest}");
+        assert!(digest.contains("T1") && digest.contains("[open]"), "{digest}");
+        assert!(digest.contains("T2") && digest.contains("[blocked]"), "{digest}");
+        assert!(digest.contains("owner: sub_b"), "{digest}");
+        assert!(digest.contains("needs the parser change"), "{digest}");
+        assert!(digest.contains("waiting on @sub_a"), "{digest}");
+    }
+
+    #[tokio::test]
+    async fn request_help_blocks_the_task_and_wakes_the_target() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        let waiter_board = board.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let msgs = waiter_board.wait_for_mention("sub_b", 0).await;
+            let _ = tx.send(msgs);
+        });
+
+        let (task, msg) = board
+            .request_help("T1", "sub_a", false, "sub_b", "need B's change first")
+            .await
+            .unwrap();
+        assert_eq!(task.status, "blocked");
+        assert_eq!(msg.target.as_deref(), Some("sub_b"));
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("the target's wait wakes on the help request")
+            .unwrap();
+        assert!(delivered.iter().any(|m| m.content.contains("need B's change first")));
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_ownership_check_refuses_files_of_an_active_task() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "Parser", &["src/parser.rs"]))
+            .await
+            .unwrap();
+        // An open task does not block the spawn that is about to claim it.
+        board
+            .check_file_ownership(&["src/parser.rs".to_string()])
+            .await
+            .unwrap();
+
+        board.claim_task("T1", "sub_a").await.unwrap();
+        let err = board
+            .check_file_ownership(&["src/parser.rs".to_string()])
+            .await
+            .unwrap_err();
+        assert!(err.contains("T1") && err.contains("sub_a"), "{err}");
+
+        // Disjoint files are still free.
+        board
+            .check_file_ownership(&["src/other.rs".to_string()])
+            .await
+            .unwrap();
     }
 }
