@@ -172,30 +172,65 @@ pub fn is_downgrade(candidate: &str, current: &str) -> bool {
 }
 
 /// Compare dotted versions; `true` when `candidate` is newer than `current`.
+///
+/// Pre-release suffixes follow semver ordering rather than being ignored: a
+/// release is newer than its own pre-release (`1.2.3` > `1.2.3-beta`), which is
+/// what lets a build that shipped as a beta ever update to the final one.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    fn parts(v: &str) -> Vec<u64> {
-        v.trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V')
-            // Ignore pre-release/build metadata.
-            .split(['-', '+'])
+    /// Numeric core plus the pre-release identifiers, in semver order.
+    fn parts(v: &str) -> (Vec<u64>, Vec<String>) {
+        let v = v.trim().trim_start_matches('v').trim_start_matches('V');
+        let (core, pre) = match v.split_once('-') {
+            Some((a, b)) => (a, b),
+            None => (v, ""),
+        };
+        // Build metadata is ignored, as semver says.
+        let core = core.split('+').next().unwrap_or(core);
+        let numeric = core
+            .split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect();
+        let pre = pre
+            .split('+')
             .next()
             .unwrap_or("")
             .split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect()
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        (numeric, pre)
     }
-    let a = parts(candidate);
-    let b = parts(current);
-    let len = a.len().max(b.len());
+    let (a_num, a_pre) = parts(candidate);
+    let (b_num, b_pre) = parts(current);
+    let len = a_num.len().max(b_num.len());
     for i in 0..len {
-        let x = *a.get(i).unwrap_or(&0);
-        let y = *b.get(i).unwrap_or(&0);
+        let x = *a_num.get(i).unwrap_or(&0);
+        let y = *b_num.get(i).unwrap_or(&0);
         if x != y {
             return x > y;
         }
     }
-    false
+    match (a_pre.is_empty(), b_pre.is_empty()) {
+        (true, true) => false,
+        // No pre-release is newer than any pre-release of the same core.
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => {
+            for (x, y) in a_pre.iter().zip(b_pre.iter()) {
+                match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) if x != y => return x > y,
+                    (Ok(_), Ok(_)) => {}
+                    // Numeric identifiers sort before alphanumeric ones.
+                    (Ok(_), Err(_)) => return false,
+                    (Err(_), Ok(_)) => return true,
+                    (Err(_), Err(_)) if x != y => return x.as_str() > y.as_str(),
+                    _ => {}
+                }
+            }
+            // A longer identifier list wins when it is a prefix of the other.
+            a_pre.len() > b_pre.len()
+        }
+    }
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -245,11 +280,14 @@ pub async fn get_with_retry(
     url: &str,
     accept: Option<&str>,
 ) -> Result<reqwest::Response, String> {
+    // One client for every attempt: it pools the connection and the retries are
+    // the same host anyway.
+    let client = client()?;
     let mut attempt = 0;
     let mut delay = FIRST_RETRY_DELAY;
     loop {
         attempt += 1;
-        let mut req = client()?.get(url);
+        let mut req = client.get(url);
         if let Some(a) = accept {
             req = req.header("Accept", a);
         }
@@ -305,24 +343,28 @@ pub fn is_valid_version_pin(v: &str) -> bool {
     if core.is_empty() {
         return false;
     }
-    // Split off optional pre-release / build metadata.
-    let (numeric, _meta) = match core.split_once('-') {
+    // Build metadata is interpolated into the URL too, so validate it instead
+    // of discarding it: `1.2.3+anything` used to be accepted whole.
+    let (core, build) = match core.split_once('+') {
         Some((a, b)) => (a, Some(b)),
         None => (core, None),
     };
-    let numeric = numeric.split('+').next().unwrap_or(numeric);
-    let mut parts = numeric.split('.');
-    let first = parts.next().unwrap_or("");
-    numeric
-        .split('.')
-        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-        && !first.is_empty()
-        && _meta.map(|m| {
-            !m.is_empty()
-                && m.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        })
-        .unwrap_or(true)
+    let (numeric, pre) = match core.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (core, None),
+    };
+    let valid_meta = |m: &str| {
+        !m.is_empty()
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    };
+    if !build.map(valid_meta).unwrap_or(true) || !pre.map(valid_meta).unwrap_or(true) {
+        return false;
+    }
+    !numeric.is_empty()
+        && numeric
+            .split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Query the latest GitHub release and compare it with the running version.
@@ -394,7 +436,7 @@ pub async fn check_for_exe_pinned(
         }
         if !status.is_success() {
             return Err(format!(
-                "Update check failed: GitHub API returned {} after {MAX_ATTEMPTS} attempts",
+                "Update check failed: GitHub API returned {}",
                 status_phrase(status)
             ));
         }
@@ -416,12 +458,25 @@ pub async fn check_for_exe_pinned(
         None => return Err(format!("No published releases found for {repo}")),
     };
 
+    Ok(info_from_release(&body, current_version, exe_name, pinned))
+}
+
+/// Build the public [`UpdateInfo`] from a GitHub release body.
+///
+/// Pure so asset/checksum selection and the version comparison can be tested
+/// without the network.
+fn info_from_release(
+    body: &serde_json::Value,
+    current_version: &str,
+    exe_name: &str,
+    pinned: bool,
+) -> UpdateInfo {
     let tag = body
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let latest = tag.trim_start_matches('v').to_string();
+        .unwrap_or_default();
+    // Same normalization as every other comparison, so `V1.2.3` is `1.2.3`.
+    let latest = normalize_version(tag);
     let wanted = exe_name.to_ascii_lowercase();
     // Prefer the exact running binary; otherwise fall back to the unified one.
     let fallback = "harness.exe";
@@ -462,16 +517,15 @@ pub async fn check_for_exe_pinned(
             }
         }
     }
-    let asset = asset.or(fallback_asset);
 
-    Ok(UpdateInfo {
+    UpdateInfo {
         current_version: current_version.to_string(),
         available: if latest.is_empty() {
             false
         } else if pinned {
             // A pin is authoritative: install that release even when it is
             // older than the running build.
-            normalize_version(&latest) != normalize_version(current_version)
+            latest != normalize_version(current_version)
         } else {
             is_newer(&latest, current_version)
         },
@@ -494,9 +548,9 @@ pub async fn check_for_exe_pinned(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        asset,
+        asset: asset.or(fallback_asset),
         checksums,
-    })
+    }
 }
 
 /// Expected digest for `asset_name` from a `SHA256SUMS` file.
@@ -515,8 +569,11 @@ fn digest_for(sums: &str, asset_name: &str) -> Option<String> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let first = parts.next()?;
-        let second = parts.next()?;
+        // A junk line (one token, or a comment without `#`) must be skipped,
+        // not abort the whole file: the real digest may be further down.
+        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         // Determine which token is the digest and which is the file name.
         let (hex, name) = if is_hex(first) {
             (first, second)
@@ -538,6 +595,36 @@ fn digest_for(sums: &str, asset_name: &str) -> Option<String> {
 /// Returns the written path.
 pub async fn download(info: &UpdateInfo, dest_dir: &Path) -> Result<PathBuf, String> {
     download_with_progress(info, dest_dir, |_, _| {}).await
+}
+
+/// Removes a staged `.part` file when dropped, unless it was renamed into place.
+///
+/// Every early return in the download pipeline used to leak the partial file
+/// (stream error, write error, missing checksums, digest mismatch, rename
+/// failure), so a few failed updates filled the temp directory with truncated
+/// binaries.
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// The file is where it belongs; leave it alone.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Like [`download`], but streams the payload so `on_progress(done, total)`
@@ -563,7 +650,7 @@ where
     let status = resp.status();
     let resp = resp.error_for_status().map_err(|_| {
         format!(
-            "Download failed: GitHub returned {} after {MAX_ATTEMPTS} attempts",
+            "Download failed: GitHub returned {}",
             status_phrase(status)
         )
     })?;
@@ -576,6 +663,8 @@ where
 
     let dest = dest_dir.join(&asset.name);
     let part = dest_dir.join(format!("{}.part", asset.name));
+    // Declared before `file` so the handle drops first on an early return.
+    let mut part_guard = PartFileGuard::new(part.clone());
     let mut file = tokio::fs::File::create(&part)
         .await
         .map_err(|e| format!("Failed to create update file: {e}"))?;
@@ -595,22 +684,27 @@ where
     file.flush()
         .await
         .map_err(|e| format!("Failed to flush update: {e}"))?;
+    // Nothing reads the handle after this; close it before the rename.
+    drop(file);
 
-    // Guard against a truncated or swapped payload.
-    if asset.size > 0 && done != asset.size {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "Downloaded size {done} does not match published size {}",
-            asset.size
-        ));
+    // Guard against a truncated or swapped payload. `total` is the published
+    // asset size, or Content-Length when the API reported 0.
+    if let Some(expected) = total {
+        if expected > 0 && done != expected {
+            return Err(format!(
+                "Downloaded size {done} does not match expected size {expected}"
+            ));
+        }
     }
 
     // Fail closed: a release with no `SHA256SUMS` (or an asset URL that redirects
     // somewhere the checksums never mention) is an unsigned binary. There is no
     // signature anywhere else in the chain, and the next step here executes the
     // file, so it is never installed.
+    //
+    // No explicit cleanup below: `part_guard` deletes the partial file on every
+    // `return Err` and is disarmed only once it has been renamed into place.
     let Some(sums_asset) = &info.checksums else {
-        let _ = tokio::fs::remove_file(&part).await;
         return Err(format!(
             "Release {} publishes no SHA256SUMS; refusing to install an unverified {}",
             info.latest_version, asset.name
@@ -626,23 +720,20 @@ where
         Some(expected) => {
             let actual = hex::encode(hasher.finalize());
             if actual != expected {
-                let _ = tokio::fs::remove_file(&part).await;
                 return Err(format!(
                     "Checksum mismatch for {}: expected {expected}, got {actual}",
                     asset.name
                 ));
             }
         }
-        None => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(format!("{} missing from SHA256SUMS", asset.name));
-        }
+        None => return Err(format!("{} missing from SHA256SUMS", asset.name)),
     }
 
     // Only now is the payload trusted; publish it under its final name.
     tokio::fs::rename(&part, &dest)
         .await
         .map_err(|e| format!("Failed to stage update: {e}"))?;
+    part_guard.disarm();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -656,10 +747,31 @@ where
 /// Restarting without them would silently drop `--port`, `--db`, `--sandbox`,
 /// `--mode`, ... and the updated process would come up somewhere else.
 pub fn relaunch_args() -> Vec<String> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // Our own flags are one-shot: never replay them into the child process.
-    args.retain(|a| a != "--update" && a != "--check-update");
-    args
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    filter_relaunch_args(&args)
+}
+
+/// Drop the one-shot update flags (and the pin's value) from a relaunch.
+///
+/// `--update-pin` is a flag/value pair, so filtering the flag alone would leave
+/// its version behind as a stray argument - and a surviving pin would keep the
+/// relaunched process pinned to the version it just installed, ignoring every
+/// later release forever.
+fn filter_relaunch_args(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--update" | "--check-update" => {}
+            "--update-pin" => skip_value = true,
+            _ => kept.push(arg.clone()),
+        }
+    }
+    kept
 }
 
 /// The Windows process-creation flag that stops a console window appearing.
@@ -781,40 +893,74 @@ pub fn apply_and_restart_with_args(new_exe: &Path, args: &[String]) -> Result<Pa
         return Err(format!("Update file not found: {}", new_exe.display()));
     }
 
-    // Relaunch from a temp copy only if it equals the current binary (a caller
-    // may hand us a differently named download).
-    let install_target = current.clone();
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let backup = install_binary(&current, new_exe, &stamp)?;
 
-    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    // Relaunch the updated binary with the *same* arguments (port, db, sandbox).
+    if let Err(e) = spawn_detached(Some(&current), args) {
+        // The new binary is on disk but nothing is running it. Put the old one
+        // back at the install path: otherwise this process keeps running from a
+        // renamed `.old-*` file and the next attempt would install over THAT,
+        // leaving the real launch path in a half-updated state.
+        return Err(match restore_binary(&current, &backup) {
+            Ok(()) => format!(
+                "Update installed but restart failed: {e}; the previous executable was restored"
+            ),
+            Err(restore) => format!("Update installed but restart failed: {e}; {restore}"),
+        });
+    }
+    prune_old_backups(&current);
+
+    Ok(backup)
+}
+
+/// The timestamped backup path beside `current`.
+fn backup_path(current: &Path, stamp: &str) -> PathBuf {
     let stem = current
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "harness.exe".to_string());
-    let backup = current
+    current
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!("{stem}.old-{stamp}"));
-    // Move the running binary aside (allowed on Windows even while executing).
-    std::fs::rename(&install_target, &backup)
-        .map_err(|e| format!("Failed to move current executable aside: {e}"))?;
+        .join(format!("{stem}.old-{stamp}"))
+}
 
-    if let Err(e) = std::fs::copy(new_exe, &install_target) {
-        // Roll back so the user is not left without a binary.
-        let _ = std::fs::rename(&backup, &install_target);
-        return Err(format!("Failed to install update: {e}"));
+/// Move `current` aside and copy `new_exe` over it; returns the backup path.
+///
+/// A failed copy puts the old binary back, because a user must never be left
+/// without one at the install path.
+fn install_binary(current: &Path, new_exe: &Path, stamp: &str) -> Result<PathBuf, String> {
+    let backup = backup_path(current, stamp);
+    // Allowed on Windows even while the file is executing.
+    std::fs::rename(current, &backup)
+        .map_err(|e| format!("Failed to move current executable aside: {e}"))?;
+    if let Err(e) = std::fs::copy(new_exe, current) {
+        return Err(match std::fs::rename(&backup, current) {
+            Ok(()) => format!("Failed to install update: {e}"),
+            Err(rollback) => format!(
+                "Failed to install update: {e}; also failed to restore the previous executable: {rollback}"
+            ),
+        });
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&install_target, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755));
     }
-    prune_old_backups(&install_target);
-
-    // Relaunch the updated binary with the *same* arguments (port, db, sandbox).
-    spawn_detached(Some(&install_target), args)
-        .map_err(|e| format!("Update installed but restart failed: {e}"))?;
-
     Ok(backup)
+}
+
+/// Undo [`install_binary`] when the relaunch fails: drop the new copy and put
+/// the previous executable back at the install path.
+fn restore_binary(current: &Path, backup: &Path) -> Result<(), String> {
+    if let Err(e) = std::fs::remove_file(current) {
+        if current.exists() {
+            return Err(format!("failed to remove the new executable: {e}"));
+        }
+    }
+    std::fs::rename(backup, current)
+        .map_err(|e| format!("failed to restore the previous executable: {e}"))
 }
 
 /// Bind the UI listener, retrying for a while. The old process may still be
@@ -877,17 +1023,178 @@ pub async fn update_now_pinned(
 mod tests {
     use super::*;
 
+    /// A throwaway directory removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "harness-updater-{tag}-{}-{stamp}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A minimal HTTP/1.1 server for the download tests: `(path, status, body)`
+    /// routes, one response per connection, then close.
+    async fn serve(routes: Vec<(&'static str, u16, Vec<u8>)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = std::sync::Arc::new(
+            routes
+                .into_iter()
+                .map(|(p, s, b)| (p.to_string(), s, b))
+                .collect::<Vec<_>>(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = std::sync::Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, body) = routes
+                        .iter()
+                        .find(|(p, _, _)| p.as_str() == path)
+                        .map(|(_, s, b)| (*s, b.clone()))
+                        .unwrap_or((404, Vec::new()));
+                    let head = format!(
+                        "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        if status == 200 { "OK" } else { "Error" },
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn update_info(
+        asset_url: String,
+        size: u64,
+        checksums_url: Option<String>,
+    ) -> UpdateInfo {
+        UpdateInfo {
+            current_version: "1.0.0".to_string(),
+            latest_version: "1.0.1".to_string(),
+            available: true,
+            html_url: String::new(),
+            notes: String::new(),
+            published_at: String::new(),
+            asset: Some(ReleaseAsset {
+                name: "harness.exe".to_string(),
+                url: asset_url,
+                size,
+            }),
+            checksums: checksums_url.map(|url| ReleaseAsset {
+                name: "SHA256SUMS".to_string(),
+                url,
+                size: 0,
+            }),
+            pinned: false,
+        }
+    }
+
+    fn dir_entries(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+    }
+
     #[test]
     fn version_comparison() {
         assert!(is_newer("0.4.0", "0.3.0"));
         assert!(is_newer("v0.4.0", "0.3.9"));
+        assert!(is_newer("V0.4.0", "0.3.9"));
         assert!(is_newer("1.0.0", "0.99.99"));
         assert!(is_newer("0.3.1", "0.3.0"));
         assert!(!is_newer("0.3.0", "0.3.0"));
         assert!(!is_newer("0.2.9", "0.3.0"));
         assert!(!is_newer("garbage", "0.3.0"));
-        // pre-release suffixes compare on the numeric core
+        // Build metadata never changes the order.
+        assert!(!is_newer("1.0.0+build.2", "1.0.0+build.1"));
+    }
+
+    /// A final release is newer than its own pre-release, and pre-release
+    /// identifiers follow semver: numeric before textual, longer after a
+    /// shared prefix.
+    #[test]
+    fn prereleases_sort_below_their_release() {
         assert!(!is_newer("0.3.0-beta", "0.3.0"));
+        assert!(is_newer("0.3.0", "0.3.0-beta"));
+        assert!(is_newer("0.3.0-beta.2", "0.3.0-beta.1"));
+        assert!(is_newer("0.3.0-beta", "0.3.0-alpha"));
+        assert!(!is_newer("0.3.0-alpha", "0.3.0-beta"));
+        assert!(is_newer("0.3.0-beta.1", "0.3.0-beta"));
+        assert!(!is_newer("0.3.0-beta", "0.3.0-beta.1"));
+    }
+
+    #[test]
+    fn the_downgrade_guard_only_refuses_the_older_direction() {
+        assert!(!is_downgrade("v1.2.3", "1.2.3"));
+        assert!(!is_downgrade("1.2.4", "1.2.3"));
+        assert!(is_downgrade("1.2.2", "1.2.3"));
+        // A final release is an upgrade from its pre-release, not a downgrade.
+        assert!(!is_downgrade("1.2.3", "1.2.3-beta"));
+        assert!(is_downgrade("1.2.3-beta", "1.2.3"));
+    }
+
+    #[test]
+    fn version_pins_are_dotted_versions_only() {
+        for ok in [
+            "1.2.3",
+            "v1.2.3",
+            "V1.2.3",
+            "1",
+            "1.2",
+            "1.2.3-beta",
+            "1.2.3-beta.1",
+            "1.2.3+build",
+            "1.2.3-beta+build.2",
+        ] {
+            assert!(is_valid_version_pin(ok), "{ok:?} should be a valid pin");
+        }
+        for bad in [
+            "",
+            "v",
+            "1.2.",
+            ".1.2",
+            "1..2",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3+bad meta",
+            "1.2.3+bad!",
+            "1.2.3/4",
+            "1.2.3?x",
+            "1.2.3#x",
+            "1.2.3\n4",
+            "latest",
+        ] {
+            assert!(!is_valid_version_pin(bad), "{bad:?} should be refused");
+        }
     }
 
     #[test]
@@ -937,6 +1244,164 @@ mod tests {
         assert!(digest_for("not a digest at all\n", "harness.exe").is_none());
         // too short / wrong character set
         assert!(digest_for("abc123  harness.exe\n", "harness.exe").is_none());
+    }
+
+    /// One malformed line must not hide a valid digest further down: the old
+    /// parser returned `None` from the whole file on a one-token line.
+    #[test]
+    fn a_junk_line_does_not_hide_the_real_digest() {
+        let sums = "a line with only one token\n\
+                    ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  harness.exe\n";
+        assert_eq!(
+            digest_for(sums, "harness.exe").unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The invariant: a release without SHA256SUMS is refused, and the partial
+    /// file is not left behind.
+    #[tokio::test]
+    async fn a_release_without_checksums_is_refused_and_leaves_nothing_staged() {
+        let base = serve(vec![("/harness.exe", 200, b"payload".to_vec())]).await;
+        let dir = TempDir::new("no-sums");
+        let info = update_info(format!("{base}/harness.exe"), 7, None);
+        let err = download(&info, dir.path()).await.unwrap_err();
+        assert!(err.contains("no SHA256SUMS"), "{err}");
+        assert_eq!(dir_entries(dir.path()), 0, "the .part file must be removed");
+    }
+
+    #[tokio::test]
+    async fn a_checksum_mismatch_is_refused_and_leaves_nothing_staged() {
+        let base = serve(vec![
+            ("/harness.exe", 200, b"payload".to_vec()),
+            (
+                "/SHA256SUMS",
+                200,
+                b"0000000000000000000000000000000000000000000000000000000000000000  harness.exe\n"
+                    .to_vec(),
+            ),
+        ])
+        .await;
+        let dir = TempDir::new("mismatch");
+        let info = update_info(
+            format!("{base}/harness.exe"),
+            7,
+            Some(format!("{base}/SHA256SUMS")),
+        );
+        let err = download(&info, dir.path()).await.unwrap_err();
+        assert!(err.contains("Checksum mismatch"), "{err}");
+        assert_eq!(dir_entries(dir.path()), 0);
+    }
+
+    /// A junk line before the real digest must not block an otherwise valid
+    /// download, and the verified file lands under its final name.
+    #[tokio::test]
+    async fn a_verified_download_lands_under_its_final_name() {
+        let payload = b"hello updater".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let sums = format!("junk line\n{digest}  harness.exe\n");
+        let base = serve(vec![
+            ("/harness.exe", 200, payload.clone()),
+            ("/SHA256SUMS", 200, sums.into_bytes()),
+        ])
+        .await;
+        let dir = TempDir::new("verified");
+        let info = update_info(
+            format!("{base}/harness.exe"),
+            payload.len() as u64,
+            Some(format!("{base}/SHA256SUMS")),
+        );
+        let staged = download(&info, dir.path()).await.unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), payload);
+        assert_eq!(dir_entries(dir.path()), 1, "only the final file remains");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_download_is_refused_and_leaves_nothing_staged() {
+        let base = serve(vec![("/harness.exe", 200, b"short".to_vec())]).await;
+        let dir = TempDir::new("truncated");
+        // The release says the asset is bigger than what the server sent.
+        let info = update_info(format!("{base}/harness.exe"), 50, None);
+        let err = download(&info, dir.path()).await.unwrap_err();
+        assert!(err.contains("does not match expected size"), "{err}");
+        assert_eq!(dir_entries(dir.path()), 0);
+    }
+
+    /// A rename failure (the final name is a directory) must not leave the
+    /// `.part` file behind either.
+    #[tokio::test]
+    async fn a_failed_stage_removes_the_part_file() {
+        let payload = b"payload".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let sums = format!("{digest}  harness.exe\n");
+        let base = serve(vec![
+            ("/harness.exe", 200, payload.clone()),
+            ("/SHA256SUMS", 200, sums.into_bytes()),
+        ])
+        .await;
+        let dir = TempDir::new("failed-stage");
+        // Occupying the destination with a directory makes the final rename fail.
+        std::fs::create_dir(dir.path().join("harness.exe")).unwrap();
+        let info = update_info(
+            format!("{base}/harness.exe"),
+            payload.len() as u64,
+            Some(format!("{base}/SHA256SUMS")),
+        );
+        let err = download(&info, dir.path()).await.unwrap_err();
+        assert!(err.contains("Failed to stage update"), "{err}");
+        assert!(!dir.path().join("harness.exe.part").exists());
+    }
+
+    #[test]
+    fn release_info_picks_the_running_asset_and_checksums() {
+        let body = serde_json::json!({
+            "tag_name": "V1.2.3",
+            "html_url": "https://example.test/r",
+            "body": "notes",
+            "published_at": "2026-01-01T00:00:00Z",
+            "assets": [
+                {"name": "harness.exe", "browser_download_url": "https://example.test/harness.exe", "size": 10},
+                {"name": "harness-server.exe", "browser_download_url": "https://example.test/harness-server.exe", "size": 20},
+                {"name": "SHA256SUMS", "browser_download_url": "https://example.test/SHA256SUMS", "size": 30},
+                {"name": "unnamed", "size": 1}
+            ]
+        });
+        let info = info_from_release(&body, "1.0.0", "harness.exe", false);
+        assert_eq!(
+            info.latest_version, "1.2.3",
+            "an uppercase V must normalize like every other comparison"
+        );
+        assert!(info.available);
+        assert_eq!(
+            info.asset.as_ref().unwrap().url,
+            "https://example.test/harness.exe"
+        );
+        assert_eq!(info.checksums.as_ref().unwrap().name, "SHA256SUMS");
+        assert_eq!(info.notes, "notes");
+    }
+
+    #[test]
+    fn release_info_falls_back_to_the_unified_asset() {
+        let body = serde_json::json!({
+            "tag_name": "v1.2.3",
+            "assets": [
+                {"name": "HARNESS.EXE", "browser_download_url": "https://example.test/harness.exe", "size": 10}
+            ]
+        });
+        let info = info_from_release(&body, "1.0.0", "renamed-test.exe", false);
+        assert_eq!(info.asset.as_ref().unwrap().name, "HARNESS.EXE");
+        // No SHA256SUMS published: download refuses this release.
+        assert!(info.checksums.is_none());
+    }
+
+    #[test]
+    fn a_pinned_release_is_available_even_when_it_is_older() {
+        let body = serde_json::json!({"tag_name": "v1.0.0"});
+        let info = info_from_release(&body, "1.2.0", "harness.exe", true);
+        assert!(info.available, "a pin is authoritative in both directions");
+        assert!(info.pinned);
+        // A pin equal to the running version is not "available".
+        assert!(!info_from_release(&body, "1.0.0", "harness.exe", true).available);
     }
 
     #[test]
@@ -1024,18 +1489,49 @@ mod tests {
         assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
     }
 
+    /// The one-shot flags never reach the relaunched process, and the pin's
+    /// VALUE goes with the pin: leaving `--update-pin 1.2.3` in place keeps the
+    /// new process pinned to the version it just installed.
     #[test]
-    fn relaunch_args_drop_one_shot_flags() {
-        // `cargo test` passes its own args, so just assert the filter behaves.
-        let args: Vec<String> = vec!["--port".into(), "8099".into(), "--db".into(), "x.db".into()];
-        let mut kept: Vec<String> = args
+    fn relaunch_args_drop_one_shot_flags_and_the_pins_value() {
+        let args: Vec<String> = [
+            "--port",
+            "8099",
+            "--update-pin",
+            "v1.2.3",
+            "--update",
+            "--check-update",
+            "--db",
+            "x.db",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            filter_relaunch_args(&args),
+            vec!["--port", "8099", "--db", "x.db"]
+        );
+    }
+
+    #[test]
+    fn relaunch_args_keep_runtime_flags() {
+        let args: Vec<String> = [
+            "--port", "8099", "--db", "harness.db", "--sandbox", "C:/ws", "--mode", "server",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(filter_relaunch_args(&args), args);
+    }
+
+    /// A trailing pin with no value must not panic or swallow anything else.
+    #[test]
+    fn a_trailing_pin_is_dropped_too() {
+        let args: Vec<String> = ["--port", "8099", "--update-pin"]
             .iter()
-            .filter(|a| *a != "--update" && *a != "--check-update")
-            .cloned()
+            .map(|s| s.to_string())
             .collect();
-        assert_eq!(kept, vec!["--port", "8099", "--db", "x.db"]);
-        kept.retain(|a| a != "--update" && a != "--check-update");
-        assert_eq!(kept.len(), 4);
+        assert_eq!(filter_relaunch_args(&args), vec!["--port", "8099"]);
     }
 
     #[test]
@@ -1078,21 +1574,65 @@ mod tests {
         drop(deadline_listener);
     }
 
+    /// A failed install (copy error) must leave the original binary in place.
     #[test]
-    fn relaunch_args_keep_runtime_flags_and_get_them_back() {
-        let args = vec![
-            "--port".to_string(),
-            "8099".to_string(),
-            "--db".to_string(),
-            "harness.db".to_string(),
-            "--update".to_string(),
-        ];
-        let kept: Vec<String> = args
-            .iter()
-            .filter(|a| *a != "--update" && *a != "--check-update")
-            .cloned()
+    fn a_failed_install_keeps_the_original_binary() {
+        let dir = TempDir::new("failed-install");
+        let current = dir.path().join("harness.exe");
+        std::fs::write(&current, b"old").unwrap();
+        let missing = dir.path().join("missing.exe");
+        let err = install_binary(&current, &missing, "20260101000000").unwrap_err();
+        assert!(err.contains("Failed to install update"), "{err}");
+        assert_eq!(std::fs::read(&current).unwrap(), b"old");
+        assert!(!dir.path().join("harness.exe.old-20260101000000").exists());
+    }
+
+    /// Install moves the old binary to a backup; restore puts it back.
+    #[test]
+    fn install_and_restore_round_trip() {
+        let dir = TempDir::new("install-restore");
+        let current = dir.path().join("harness.exe");
+        let new = dir.path().join("new.exe");
+        std::fs::write(&current, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+
+        let backup = install_binary(&current, &new, "20260101000000").unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+
+        restore_binary(&current, &backup).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"old");
+        assert!(!backup.exists());
+    }
+
+    /// Old backups do not accumulate forever: only the newest survives.
+    #[test]
+    fn pruning_keeps_only_the_newest_backup() {
+        let dir = TempDir::new("prune");
+        let current = dir.path().join("harness.exe");
+        std::fs::write(&current, b"live").unwrap();
+        for stamp in ["20260101000000", "20260102000000", "20260103000000"] {
+            std::fs::write(dir.path().join(format!("harness.exe.old-{stamp}")), b"old").unwrap();
+        }
+        prune_old_backups(&current);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".old-"))
             .collect();
-        assert_eq!(kept, vec!["--port", "8099", "--db", "harness.db"]);
+        left.sort();
+        assert_eq!(left, vec!["harness.exe.old-20260103000000"]);
+    }
+
+    /// A missing binary is reported, not panicked on.
+    #[test]
+    fn spawning_a_missing_binary_is_an_error() {
+        let res = spawn_detached(
+            Some(Path::new("definitely-not-a-real-binary-xyz")),
+            &[],
+        );
+        assert!(res.is_err());
     }
 }
 
@@ -1123,6 +1663,9 @@ mod live_tests {
     ///
     /// A budget that grows is honest here because the thing being measured is
     /// "did the OS honour a spawn", not "how fast is this disk".
+    ///
+    /// Windows-only: it launches `cmd.exe` with a `cmd` builtin.
+    #[cfg(windows)]
     #[test]
     fn spawn_detached_launches_a_process_that_actually_runs() {
         let stamp = std::time::SystemTime::now()
