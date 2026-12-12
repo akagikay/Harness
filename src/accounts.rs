@@ -27,6 +27,7 @@ use argon2::Argon2;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// How long a login session stays valid.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60; // 30 days
@@ -175,14 +176,6 @@ impl AccountRole {
             // An admin may invite at any level.
             | (Admin, _)
         )
-    }
-
-    /// True when holding `self` is at least as privileged as `other`.
-    ///
-    /// The readable form of `may_grant` for logs and messages. Same explicit
-    /// ordering for the same reason.
-    pub fn at_least(&self, other: AccountRole) -> bool {
-        self.may_grant(other)
     }
 
     /// The capabilities this role holds, as ONE static list.
@@ -436,6 +429,29 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
     }
 }
 
+/// Spend one real password check on a username that does not exist.
+///
+/// Login answers "no such account" and "wrong password" with the same 401, but
+/// returning before any Argon2 work made the two distinguishable by time alone:
+/// an unknown username answered in microseconds, a known one only after a KDF.
+/// This runs the same verify a real account would, against a hash whose
+/// password was random and thrown away - so it costs the same and can never
+/// succeed. Always answers false.
+///
+/// The dummy hash is built once per process, on the first call, by the same
+/// [`hash_password`] a real account uses: it follows the current Argon2
+/// parameters instead of freezing today's in a constant that would silently
+/// drift from them later.
+pub fn verify_unknown_user(password: &str) -> bool {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    let hash = DUMMY_HASH.get_or_init(|| {
+        // The password is never kept: nobody, this process included, can
+        // present it again.
+        hash_password(&generate_session_token()).unwrap_or_default()
+    });
+    verify_password(password, hash)
+}
+
 /// Generate a fresh, URL-safe session token (256 bits of entropy, hex encoded).
 pub fn generate_session_token() -> String {
     let mut bytes = [0u8; TOKEN_BYTES];
@@ -459,17 +475,47 @@ pub fn session_token_digest(token: &str) -> String {
 /// run a shell, so the setup flow enforces it and says why.
 pub const MIN_PASSWORD_LEN: usize = 10;
 
+/// A maximum password length. Argon2 hashes every byte it is given, so an
+/// unbounded password is unbounded CPU per login attempt - a cheap way to make
+/// the server work. 1024 characters is far past any real passphrase.
+pub const MAX_PASSWORD_LEN: usize = 1024;
+
 /// Validate a password for a new or changed account. Returns the reason on
 /// failure, so the UI can show it rather than a generic error.
+///
+/// This is the username-blind half: it enforces length and whitespace. A caller
+/// that knows whose password it is should call
+/// [`validate_password_for`] so the username check applies too.
 pub fn validate_password(password: &str) -> Result<(), String> {
-    if password.chars().count() < MIN_PASSWORD_LEN {
+    validate_password_for(password, "")
+}
+
+/// Validate a password against the account it belongs to.
+///
+/// The username rule lives here rather than in [`validate_password`] because it
+/// needs the name: a password equal to the username - in any case - is the
+/// first guess anybody makes, so it is refused. An empty username (the
+/// username-blind call) skips only that rule.
+pub fn validate_password_for(password: &str, username: &str) -> Result<(), String> {
+    let len = password.chars().count();
+    if len < MIN_PASSWORD_LEN {
         return Err(format!(
             "Password must be at least {} characters.",
             MIN_PASSWORD_LEN
         ));
     }
+    if len > MAX_PASSWORD_LEN {
+        return Err(format!(
+            "Password must be {} characters or fewer.",
+            MAX_PASSWORD_LEN
+        ));
+    }
     if password.trim() != password {
         return Err("Password must not start or end with whitespace.".to_string());
+    }
+    let username = username.trim();
+    if !username.is_empty() && password.eq_ignore_ascii_case(username) {
+        return Err("Password must not be the username.".to_string());
     }
     Ok(())
 }
@@ -490,6 +536,17 @@ pub fn validate_username(username: &str) -> Result<String, String> {
         return Err(
             "Username may contain letters, digits, dot, underscore and hyphen only.".to_string(),
         );
+    }
+    // "." and ".." pass the character rule but are every filesystem's names for
+    // this directory and its parent. A username is not a path today, and this is
+    // how it stays that way if one ever becomes one.
+    if matches!(trimmed, "." | "..") {
+        return Err("Username must not be '.' or '..'.".to_string());
+    }
+    // The rest of the punctuation-only shapes ("...", "_-_") pass the character
+    // rule too, but name nothing a person could be addressed by.
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err("Username must contain at least one letter or digit.".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -569,7 +626,12 @@ pub fn audit_event(actor: &str, action: &str, target: &str, detail: &str) -> Aud
 
 /// A per-account API key, as stored. The key itself is never here: `key_digest`
 /// is a SHA-256 digest, so a leaked database does not hand out a working key.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Deliberately NOT `Serialize`: [`ApiKeyPublic`] is the shape anything a
+/// caller sees goes through, and a record that serialized would be one `Json()`
+/// away from returning the digest. Its `Debug` is redacting for the same
+/// reason - a digest in a log line is a digest leaked.
+#[derive(Clone, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: String,
     pub account_id: String,
@@ -583,6 +645,23 @@ pub struct ApiKeyRecord {
     pub expires_at: Option<String>,
     pub last_used_at: Option<String>,
     pub revoked: bool,
+}
+
+impl std::fmt::Debug for ApiKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyRecord")
+            .field("id", &self.id)
+            .field("account_id", &self.account_id)
+            .field("name", &self.name)
+            // The one field that is not printed as stored.
+            .field("key_digest", &"<redacted>")
+            .field("capabilities", &self.capabilities)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
 }
 
 /// A key as returned to its owner: everything except the digest.
@@ -668,6 +747,37 @@ mod api_key_tests {
     fn an_anonymous_principal_holds_nothing() {
         assert!(!Principal::Anonymous.can(Capability::View));
         assert!(!Principal::Anonymous.is_api_key());
+    }
+
+    #[test]
+    fn a_key_record_never_debugs_its_digest() {
+        // `ApiKeyRecord` is what the database hands back, digest included; the
+        // safe shape is `ApiKeyPublic`. A derived Debug would put the digest in
+        // every log line that prints the record, so the manual impl redacts it.
+        let digest = "deadbeef".repeat(8);
+        let record = ApiKeyRecord {
+            id: "k1".into(),
+            account_id: "a1".into(),
+            name: "nightly".into(),
+            key_digest: digest.clone(),
+            capabilities: vec![Capability::View],
+            created_at: "2026-12-01T00:00:00+00:00".into(),
+            expires_at: None,
+            last_used_at: None,
+            revoked: false,
+        };
+        let printed = format!("{record:?}");
+        assert!(
+            !printed.contains(&digest),
+            "the digest must never be printed: {printed}"
+        );
+        assert!(
+            !printed.contains("deadbeef"),
+            "not even a prefix of it: {printed}"
+        );
+        assert!(printed.contains("<redacted>"), "{printed}");
+        // The owner-facing shape stays serializable; the record itself does not.
+        assert!(serde_json::to_value(record.to_public()).is_ok());
     }
 }
 
@@ -833,21 +943,6 @@ mod tests {
     }
 
     #[test]
-    fn at_least_reads_the_same_privilege_order_as_may_grant() {
-        for holder in [AccountRole::Admin, AccountRole::Operator, AccountRole::Viewer] {
-            for granted in [AccountRole::Admin, AccountRole::Operator, AccountRole::Viewer] {
-                assert_eq!(
-                    holder.at_least(granted),
-                    holder.may_grant(granted),
-                    "{} at_least {} must agree with may_grant",
-                    holder.as_str(),
-                    granted.as_str()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn scope_within_narrows_but_never_widens() {
         let all: Vec<String> = vec![];
         let two = vec!["s1".to_string(), "s2".to_string()];
@@ -883,6 +978,46 @@ mod tests {
         assert_eq!(AccountRole::parse("read-only"), Some(AccountRole::Viewer));
     }
 
+    /// Every capability's position in [`Capability::all()`], with NO wildcard
+    /// arm.
+    ///
+    /// This is the compile-time half of the guard: a new variant fails to
+    /// compile here until it is named. The test below is the runtime half - the
+    /// named position must be inside `all()`, every position claimed exactly
+    /// once, and `all()[position]` must actually be that capability.
+    fn capability_index(cap: Capability) -> usize {
+        match cap {
+            Capability::View => 0,
+            Capability::RunAgent => 1,
+            Capability::ManageWorkspace => 2,
+            Capability::ManageTools => 3,
+            Capability::ManageSkills => 4,
+            Capability::ManageAutomations => 5,
+            Capability::ManageProjects => 6,
+            Capability::DecidePermissions => 7,
+            Capability::ReadSecrets => 8,
+            Capability::ManageSettings => 9,
+            Capability::ManageAccounts => 10,
+        }
+    }
+
+    #[test]
+    fn all_names_every_capability_exactly_once() {
+        let all = Capability::all();
+        let mut seen = vec![false; all.len()];
+        for cap in all {
+            let i = capability_index(*cap);
+            assert!(i < all.len(), "{cap:?} names a position outside all()");
+            assert!(!seen[i], "two capabilities claim position {i}");
+            seen[i] = true;
+            assert_eq!(all[i], *cap, "all()[{i}] must be {cap:?}");
+        }
+        assert!(
+            seen.iter().all(|s| *s),
+            "all() misses a capability that capability_index knows"
+        );
+    }
+
     #[test]
     fn password_policy_is_enforced_with_a_usable_reason() {
         assert!(validate_password("short").is_err());
@@ -894,6 +1029,55 @@ mod tests {
         assert!(validate_username("").is_err());
         assert!(validate_username("has space").is_err());
         assert!(validate_username("../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn a_username_is_never_a_reserved_or_blank_path_component() {
+        // "." and ".." are every filesystem's own names, and the reason names them.
+        for bad in [".", ".."] {
+            let err = validate_username(bad).unwrap_err();
+            assert!(
+                err.contains("'.'"),
+                "{bad:?} must be named in the reason: {err}"
+            );
+        }
+        // Punctuation-only names pass the character rule but address nobody.
+        for bad in ["...", "_-_", "._-"] {
+            assert!(validate_username(bad).is_err(), "{bad:?} is punctuation only");
+        }
+        // Everything that was valid stays valid, including a leading punctuation.
+        for good in ["alice", "alice-1.b_2", "_alice", "-ops", "a.b"] {
+            assert_eq!(validate_username(good).unwrap(), good);
+        }
+        assert_eq!(validate_username("  alice  ").unwrap(), "alice");
+    }
+
+    #[test]
+    fn a_password_is_bounded_and_is_not_the_username() {
+        assert!(validate_password(&"x".repeat(MAX_PASSWORD_LEN)).is_ok());
+        assert!(validate_password(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err());
+        // Case-insensitive, in both directions.
+        assert!(validate_password_for("Alice_2026!", "alice_2026!").is_err());
+        assert!(validate_password_for("secret-pass", "SECRET-PASS").is_err());
+        assert!(validate_password_for("secret-pass", "alice").is_ok());
+        // The username-blind form keeps working exactly as before.
+        assert!(validate_password("secret-pass").is_ok());
+    }
+
+    #[test]
+    fn an_unknown_user_still_pays_for_a_password_check() {
+        // The dummy hash's password is random and discarded, so nothing verifies.
+        assert!(!verify_unknown_user("hunter2"));
+        assert!(!verify_unknown_user(""));
+
+        // And the work is real: one Argon2 verify is milliseconds even in
+        // release, so a one-millisecond floor is a safe lower bound.
+        let started = std::time::Instant::now();
+        let _ = verify_unknown_user("anything");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1),
+            "the unknown-user path must do the same KDF work as a real check"
+        );
     }
 
     #[test]
