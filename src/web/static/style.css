@@ -9325,6 +9325,325 @@ body[data-verbosity="compact"] .ag-activity-steps {
     border-top: 1px solid var(--border-strong);
     padding-top: var(--space-6);
 }
+
+/* ==========================================================================
+   THE PROVIDER MENU - Settings -> AI Providers
+
+   This surface was rebuilt as a list-and-detail menu, and shipped with no
+   rules of its own: every column, card and badge rendered as bare markup. One
+   card recipe covers the menu columns, the add card and the editor, so the
+   page reads as one surface instead of three widgets sharing a tab. Lengths
+   on scaled properties use the --space-* / --text-* rungs (the census test
+   pins that); colours are theme tokens only, so both themes and every
+   registered theme colour are covered.
+   ========================================================================== */
+.provider-menu {
+    display: grid;
+    grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+    gap: var(--space-6);
+    align-items: start;
+    margin-top: var(--space-6);
+}
+
+.provider-menu-col {
+    background: var(--surface-14);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: var(--space-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+    min-width: 0;
+}
+
+.provider-menu-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+}
+
+.provider-menu-col-title {
+    font-size: var(--text-xl);
+    font-weight: 600;
+    color: var(--text-primary);
+    min-width: 0;
+}
+
+.provider-menu-col-detail {
+    gap: var(--space-6);
+}
+
+/* The "pick one on the left" pane: quiet, and never shorter than a real card
+   so the grid does not jump when a provider is selected and it is hidden. */
+.provider-menu-col-empty {
+    color: var(--text-muted);
+    justify-content: center;
+    min-height: 180px;
+}
+
+.provider-menu-detail-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+}
+
+.configured-providers-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+}
+
+/* One provider in the list. The whole row is the target (app.js makes it a
+   tab stop too), and selected/in-use are different states: selected is what
+   the right pane shows, active is whose model is in force. */
+.provider-menu-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    padding: var(--space-4);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background var(--motion-fast) ease, border-color var(--motion-fast) ease;
+}
+
+.provider-menu-row:hover {
+    background: var(--hover-surface);
+}
+
+.provider-menu-row.selected {
+    background: var(--hover-surface);
+    border-color: var(--border-card);
+}
+
+.provider-menu-row.active {
+    border-color: color-mix(in srgb, var(--accent-green) 35%, transparent);
+}
+
+.provider-menu-row:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: -2px;
+}
+
+.provider-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+}
+
+.provider-card-title-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+}
+
+.provider-card-name {
+    font-weight: 600;
+    color: var(--text-primary);
+    font-size: var(--text-xl);
+}
+
+.provider-card-url {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+}
+
+.provider-card-model {
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+}
+
+.provider-card-actions {
+    display: flex;
+    gap: var(--space-2);
+    flex-shrink: 0;
+}
+
+/* The "model in use" pill. Colour is never the only signal - it is a worded
+   badge with a title - so it survives a colour-blind reader and a theme. */
+.badge-active-provider {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--space-1) var(--space-3);
+    border-radius: 999px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--accent-green-300);
+    background: color-mix(in srgb, var(--accent-green) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-green) 32%, transparent);
+}
+
+.provider-menu-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border-subtle);
+}
+
+.provider-menu-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border-subtle);
+}
+
+.provider-menu-actions-right {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+}
+
+.provider-models-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+.provider-model-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    text-align: left;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+}
+
+.provider-model-row-ctx {
+    color: var(--text-dim);
+    flex-shrink: 0;
+}
+
+.provider-model-detail {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    padding: var(--space-5);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--surface-1) 60%, transparent);
+}
+
+.provider-model-spec {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+}
+
+.provider-model-spec-row {
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: var(--space-4);
+    align-items: baseline;
+}
+
+.provider-model-spec-row dt {
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+}
+
+.provider-model-spec-row dd {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: var(--text-md);
+    min-width: 0;
+}
+
+/* The shared editor card: the add card here, and the server/MCP/skill editors
+   that reuse the same class. */
+.provider-editor-card {
+    background: var(--surface-14);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: var(--space-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+}
+
+.provider-add-card {
+    margin-top: var(--space-6);
+}
+
+.editor-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+}
+
+.editor-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-4);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border-subtle);
+}
+
+.editor-save-group {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+}
+
+.provider-add-test-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+}
+
+/* Inline probe result: neutral until an answer, then the theme's own
+   green/red. It also carries the auth gate's and tools' status lines. */
+.provider-test-status {
+    font-size: var(--text-md);
+    color: var(--text-muted);
+    min-height: 18px;
+}
+
+.provider-test-status.success { color: var(--accent-green-300); }
+.provider-test-status.error { color: var(--accent-red-300); }
+
+/* The "+ Add" pill and the empty-state CTA: the same chip as Test/Edit, in the
+   accent colour, because it is the one action that creates something. */
+.btn-card-action.primary {
+    background: var(--accent-blue);
+    border-color: transparent;
+    color: var(--ink-on-accent);
+    font-weight: 600;
+}
+
+.btn-card-action.primary:hover {
+    background: var(--accent-blue);
+    color: var(--ink-on-accent);
+    opacity: 0.9;
+}
+
+.btn-card-action:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+@media (max-width: 64em) {
+    .provider-menu {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
 .standing-goal-badge.paused {
     background: color-mix(in srgb, var(--accent-amber) 18%, transparent);
     color: var(--accent-amber);

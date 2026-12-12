@@ -1493,6 +1493,13 @@
         </div>
         <button type="button" class="close-icon-small" id="btn-cancel-provider-editor">✕</button>
     </div>
+    <div class="form-group">
+        <label for="add-provider-preset">Preset</label>
+        <select id="add-provider-preset" class="form-input">
+            <option value="">Custom OpenAI-compatible endpoint</option>
+        </select>
+        <span class="form-hint">Pick a service to prefill the URL and model, or fill the fields yourself.</span>
+    </div>
     <div class="form-grid">
         <div class="form-group">
             <label for="add-provider-name">Display Name</label>
@@ -1512,6 +1519,13 @@
             <label for="add-provider-model">Default Model</label>
             <input type="text" id="add-provider-model" class="form-input" placeholder="e.g. gpt-4o">
         </div>
+    </div>
+    <!-- Verify before storing, the same contract the wizard teaches. The test
+         runs against the real fields, and Add asks before saving an untested
+         remote provider. -->
+    <div class="provider-add-test-row">
+        <button type="button" class="btn-card-action" id="btn-test-new-provider">⚡ Test</button>
+        <span class="form-hint" id="add-provider-test-status" role="status">Test the URL and key before saving.</span>
     </div>
     <div class="editor-actions">
         <div class="editor-save-group">

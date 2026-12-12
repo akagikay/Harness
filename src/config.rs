@@ -1672,7 +1672,7 @@ pub fn has_usable_provider(conf: &HarnessConfig) -> bool {
     let custom = conf
         .custom_providers
         .iter()
-        .any(|p| !p.api_key.trim().is_empty() || p.api_base.contains("localhost"));
+        .any(|p| !p.api_key.trim().is_empty() || is_local_provider_endpoint(&p.api_base));
     if custom {
         return true;
     }

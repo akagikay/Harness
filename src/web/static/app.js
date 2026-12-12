@@ -3584,6 +3584,15 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnDismissProviderEditor) btnDismissProviderEditor.addEventListener('click', hideAddProviderCard);
     const btnSaveNewProvider = document.getElementById('btn-save-new-provider');
     if (btnSaveNewProvider) btnSaveNewProvider.addEventListener('click', saveNewProvider);
+    const addProviderPreset = document.getElementById('add-provider-preset');
+    if (addProviderPreset) addProviderPreset.addEventListener('change', addProviderPresetChanged);
+    const btnTestNewProvider = document.getElementById('btn-test-new-provider');
+    if (btnTestNewProvider) btnTestNewProvider.addEventListener('click', testNewProvider);
+    // A changed URL or key invalidates the last test's verdict.
+    ['add-provider-base', 'add-provider-key'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('input', resetAddProviderTestStatus);
+    });
     const btnSaveCustomProvider = document.getElementById('btn-save-custom-provider');
     if (btnSaveCustomProvider) btnSaveCustomProvider.addEventListener('click', saveSelectedProvider);
     const btnDeleteSelectedProvider = document.getElementById('btn-delete-selected-provider');
@@ -3595,6 +3604,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (ev.target.closest('[data-provider-action]')) return;
         const row = ev.target.closest('.provider-menu-row');
         if (row && row.dataset.providerId) selectProvider(row.dataset.providerId);
+    });
+    // The row is a div with a tab stop (renderConfiguredProviders), so Enter and
+    // Space must select it exactly like a click - otherwise the tab stop leads
+    // nowhere. Action buttons inside the row keep their own keys.
+    if (configuredProvidersContainer) configuredProvidersContainer.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        if (ev.target.closest('[data-provider-action]')) return;
+        const row = ev.target.closest('.provider-menu-row');
+        if (!row || !row.dataset.providerId) return;
+        ev.preventDefault();
+        selectProvider(row.dataset.providerId);
     });
     // NOT `saveCustomProvider`: this button is already wired to `saveSelectedProvider`
     // above, and the old modal-era name no longer exists. The second registration
@@ -3631,9 +3651,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (pGit) pGit.addEventListener('click', () => applyMcpPreset('git'));
     const pFetch = document.getElementById('preset-mcp-fetch');
     if (pFetch) pFetch.addEventListener('click', () => applyMcpPreset('fetch'));
-    // Provider template chips carry `data-preset`; the delegated click handler
-    // at the bottom of this file wires them (no inline handler attributes, so
-    // the page ships with a `script-src 'self'` CSP).
 
     if (editMcpTransport) {
         editMcpTransport.addEventListener('change', () => {
@@ -13074,6 +13091,10 @@ function renderConfiguredProviders() {
         const isSelected = p.id === selectedProviderId;
         const isInUse = Boolean(p.id) && p.id === inForce;
         card.className = `provider-card-item provider-menu-row${isSelected ? ' selected' : ''}${isInUse ? ' active' : ''}`;
+        // A div is only mouse-clickable; give the row a tab stop and a key so
+        // selection works from the keyboard too (Enter/Space, wired below).
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
         const local = isLocalProviderUrl(p.api_base);
         const keyState = local ? ' · local' : (p.api_key ? '' : ' · no API key');
         const models = providerModelCount(p.id);
@@ -13241,6 +13262,7 @@ function showAddProviderCard() {
     card.classList.remove('hidden');
     selectedProviderId = null;
     renderConfiguredProviders();
+    loadAddProviderPresets();
     const nameEl = document.getElementById('add-provider-name');
     if (nameEl) nameEl.focus();
 }
@@ -13248,6 +13270,130 @@ function showAddProviderCard() {
 function hideAddProviderCard() {
     const card = document.getElementById('provider-add-card');
     if (card) card.classList.add('hidden');
+}
+
+/// The server's preset catalog, fetched once for the add card.
+///
+/// This card used to carry its own hardcoded copy of the catalog while nothing
+/// rendered it, so the two could drift apart unnoticed. The server is the one
+/// source (GET /api/providers/presets, the same list the native UI uses).
+let addProviderPresetCatalog = null;
+
+async function loadAddProviderPresets() {
+    const sel = document.getElementById('add-provider-preset');
+    if (!sel) return;
+    if (!addProviderPresetCatalog) {
+        try {
+            const res = await fetch('/api/providers/presets');
+            if (!res.ok) return;
+            const data = await res.json();
+            addProviderPresetCatalog = Array.isArray(data.presets) ? data.presets : [];
+        } catch (_) {
+            // Offline: the card still works as raw fields.
+            return;
+        }
+    }
+    const groups = [
+        ['popular', 'Popular cloud providers'],
+        ['local', 'Local servers (no key needed)'],
+        ['custom', 'Custom']
+    ];
+    sel.innerHTML = '<option value="">Custom OpenAI-compatible endpoint</option>';
+    groups.forEach(([category, label]) => {
+        const specs = addProviderPresetCatalog.filter(p => p.category === category);
+        if (specs.length === 0) return;
+        const og = document.createElement('optgroup');
+        og.label = label;
+        specs.forEach(p => {
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = p.name;
+            og.appendChild(opt);
+        });
+        sel.appendChild(og);
+    });
+}
+
+function addProviderPresetChanged() {
+    const sel = document.getElementById('add-provider-preset');
+    const spec = (addProviderPresetCatalog || []).find(p => p.id === (sel && sel.value));
+    if (!spec) return;
+    const nameEl = document.getElementById('add-provider-name');
+    const baseEl = document.getElementById('add-provider-base');
+    const keyEl = document.getElementById('add-provider-key');
+    const modelEl = document.getElementById('add-provider-model');
+    if (nameEl) nameEl.value = spec.name;
+    if (baseEl) baseEl.value = spec.api_base;
+    if (keyEl) keyEl.placeholder = spec.key_placeholder || 'sk-...';
+    if (modelEl) modelEl.value = spec.default_model || '';
+    resetAddProviderTestStatus();
+}
+
+/// What the add card's last successful test covered, so a save can tell
+/// whether the current URL and key were actually verified.
+let addProviderTested = null;
+
+function setAddProviderTestStatus(message, state) {
+    const el = document.getElementById('add-provider-test-status');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.remove('error', 'success');
+    if (state) el.classList.add(state);
+}
+
+function resetAddProviderTestStatus() {
+    addProviderTested = null;
+    const btn = document.getElementById('btn-test-new-provider');
+    if (btn && !btn.disabled) btn.textContent = '⚡ Test';
+    setAddProviderTestStatus('Test the URL and key before saving.', null);
+}
+
+async function testNewProvider() {
+    const base = (document.getElementById('add-provider-base')?.value || '').trim();
+    const key = (document.getElementById('add-provider-key')?.value || '').trim();
+    const name = (document.getElementById('add-provider-name')?.value || '').trim();
+    const btn = document.getElementById('btn-test-new-provider');
+    if (!base) {
+        setAddProviderTestStatus('Enter an API Base URL first.', 'error');
+        return false;
+    }
+    const originalLabel = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+    setAddProviderTestStatus(`Probing ${base} ...`, null);
+    try {
+        const res = await fetch('/api/providers/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_base: base, api_key: key, provider_name: name || undefined })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.ok) {
+            addProviderTested = { base, key };
+            const models = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            setAddProviderTestStatus(
+                `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${models.length} models)`}`,
+                'success'
+            );
+            const modelEl = document.getElementById('add-provider-model');
+            if (modelEl && !modelEl.value && models.length > 0) modelEl.value = models[0].id;
+            if (btn) btn.textContent = `✓ ${data.latency_ms}ms`;
+            return true;
+        }
+        addProviderTested = null;
+        setAddProviderTestStatus(`✕ ${data.hint || 'Connection failed'}`, 'error');
+        if (btn) btn.textContent = 'Test failed';
+        return false;
+    } catch (e) {
+        addProviderTested = null;
+        setAddProviderTestStatus(`✕ Connection failed: ${e.message}`, 'error');
+        if (btn) btn.textContent = 'Test failed';
+        return false;
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            if (btn.textContent === 'Testing...') btn.textContent = originalLabel;
+        }
+    }
 }
 
 async function saveNewProvider() {
@@ -13258,6 +13404,18 @@ async function saveNewProvider() {
     if (!name || !base) {
         showToast('A display name and an API base URL are required.', 'warning');
         return;
+    }
+    // A remote provider that was never tested is allowed, but only after an
+    // explicit confirmation: a typo in the key otherwise surfaces on the first
+    // chat. A passing test of THIS url and key skips the question, and local
+    // endpoints need no key to be valid.
+    const tested = addProviderTested && addProviderTested.base === base && addProviderTested.key === key;
+    if (!isLocalProviderUrl(base) && !tested) {
+        const proceed = await uiConfirm('This provider has not been tested. Add it anyway?', {
+            title: 'Add untested provider',
+            confirmText: 'Add anyway'
+        });
+        if (!proceed) return;
     }
     try {
         const res = await fetch('/api/providers', {
@@ -13331,25 +13489,6 @@ configuredProvidersContainer.addEventListener('click', (ev) => {
         case 'delete': deleteCustomProvider(id); break;
     }
 });
-
-const PROVIDER_INTEGRATION_CATALOG = [
-    { id: 'openai', name: 'OpenAI', category: 'popular', badge: 'OpenAI', api_base: 'https://api.openai.com/v1', default_model: 'gpt-4o', requires_key: true, key_placeholder: 'sk-...' },
-    { id: 'anthropic', name: 'Anthropic', category: 'popular', badge: 'Claude', api_base: 'https://api.anthropic.com/v1', default_model: 'claude-sonnet-4-20250514', requires_key: true, key_placeholder: 'sk-ant-...' },
-    { id: 'google', name: 'Google Gemini', category: 'popular', badge: 'Gemini', api_base: 'https://generativelanguage.googleapis.com/v1beta/openai', default_model: 'gemini-2.5-flash', requires_key: true, key_placeholder: 'AIza...' },
-    { id: 'deepseek', name: 'DeepSeek', category: 'popular', badge: 'DeepSeek', api_base: 'https://api.deepseek.com/v1', default_model: 'deepseek-chat', requires_key: true, key_placeholder: 'sk-...' },
-    { id: 'openrouter', name: 'OpenRouter', category: 'popular', badge: 'Router', api_base: 'https://openrouter.ai/api/v1', default_model: 'deepseek/deepseek-r1', requires_key: true, key_placeholder: 'sk-or-v1-...' },
-    { id: 'groq', name: 'Groq', category: 'popular', badge: 'Groq', api_base: 'https://api.groq.com/openai/v1', default_model: 'llama-3.3-70b-versatile', requires_key: true, key_placeholder: 'gsk_...' },
-    { id: 'mistral', name: 'Mistral AI', category: 'popular', badge: 'Mistral', api_base: 'https://api.mistral.ai/v1', default_model: 'mistral-large-latest', requires_key: true, key_placeholder: 'API key...' },
-    { id: 'xai', name: 'xAI (Grok)', category: 'popular', badge: 'xAI', api_base: 'https://api.x.ai/v1', default_model: 'grok-3', requires_key: true, key_placeholder: 'xai-...' },
-    { id: 'nvidia', name: 'NVIDIA NIM', category: 'popular', badge: 'Nvidia', api_base: 'https://integrate.api.nvidia.com/v1', default_model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', requires_key: true, key_placeholder: 'nvapi-...' },
-    { id: 'together', name: 'Together AI', category: 'popular', badge: 'Together', api_base: 'https://api.together.xyz/v1', default_model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', requires_key: true, key_placeholder: 'API key...' },
-    { id: 'fireworks', name: 'Fireworks AI', category: 'popular', badge: 'Fireworks', api_base: 'https://api.fireworks.ai/inference/v1', default_model: 'accounts/fireworks/models/deepseek-v3', requires_key: true, key_placeholder: 'fw_...' },
-    { id: 'github-copilot', name: 'GitHub Models', category: 'popular', badge: 'GitHub', api_base: 'https://models.inference.ai.azure.com', default_model: 'gpt-4o', requires_key: true, key_placeholder: 'ghp_...' },
-    { id: 'ollama', name: 'Ollama (Local)', category: 'local', badge: 'Local', api_base: 'http://localhost:11434/v1', default_model: 'qwen2.5-coder:14b', requires_key: false, key_placeholder: 'Optional for local Ollama' },
-    { id: 'lm-studio', name: 'LM Studio (Local)', category: 'local', badge: 'Local', api_base: 'http://localhost:1234/v1', default_model: 'local-model', requires_key: false, key_placeholder: 'Optional for LM Studio' },
-    { id: 'vllm', name: 'vLLM / SGLang (Local)', category: 'local', badge: 'Local', api_base: 'http://localhost:8000/v1', default_model: 'default', requires_key: false, key_placeholder: 'Optional for local server' },
-    { id: 'custom-openai', name: 'Custom OpenAI Compatible', category: 'custom', badge: 'Custom', api_base: 'https://api.example.com/v1', default_model: '', requires_key: true, key_placeholder: 'sk-... (optional for localhost)' }
-];
 
 let editingProviderId = null;
 let providerAutoProbeTimer = null;
@@ -13538,26 +13677,6 @@ async function testProviderConnection() {
         btnTestProviderConnection.textContent = "Test Failed";
     }
 }
-
-window.applyProviderPreset = function(type) {
-    editingProviderId = null;
-    const match = PROVIDER_INTEGRATION_CATALOG.find(p => p.id === type);
-    if (match) {
-        editProviderName.value = match.name;
-        editProviderId.value = match.id;
-        editProviderBase.value = match.api_base;
-        editProviderKey.value = '';
-        editProviderKey.placeholder = match.key_placeholder || 'sk-...';
-        editProviderModel.value = match.default_model;
-        if (!match.requires_key) {
-            // Auto-probe local servers (Ollama / LM Studio / vLLM) immediately!
-            testProviderConnection();
-        } else if (editProviderKey) {
-            editProviderKey.focus();
-        }
-        return;
-    }
-};
 
 window.testSpecificProvider = async function(base, key, providerId, providerName) {
     try {
@@ -17910,6 +18029,11 @@ function openOnboarding() {
 
 /// Focus the first enabled control of the current step so keyboard users do not
 /// have to hunt for it (the wizard used to open with focus on nothing).
+///
+/// Step 1 has no form controls, so the fallback used to land on the first
+/// enabled button in the modal - the header's Skip. One Enter on the welcome
+/// screen then dismissed the wizard for good. The fallback now prefers
+/// Continue and never picks Skip or the close button.
 function focusOnboardingFirstControl() {
     const modal = document.getElementById('onboarding-modal');
     if (!modal || modal.classList.contains('hidden')) return;
@@ -17917,7 +18041,8 @@ function focusOnboardingFirstControl() {
     const host = step || modal;
     const target =
         host.querySelector('input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])') ||
-        modal.querySelector('button:not([disabled])');
+        modal.querySelector('#btn-onboarding-next:not([disabled])') ||
+        modal.querySelector('button:not([disabled]):not(#btn-onboarding-skip):not(.close-btn)');
     if (target && typeof target.focus === 'function') target.focus();
 }
 
@@ -17952,6 +18077,13 @@ function renderOnboardingStep() {
     }
 }
 
+// The model id the wizard last filled in by itself (preset change or a
+// successful Test key). A preset switch may replace its OWN stale default, but
+// must never overwrite a value the user typed or picked from the fetched list:
+// DeepSeek (deepseek-chat) -> OpenAI used to keep deepseek-chat and save it as
+// the first model of a provider that does not serve it.
+let lastAutoModel = '';
+
 function onboardingPresetChanged() {
     const sel = document.getElementById('onboarding-preset');
     if (!sel) return;
@@ -17961,7 +18093,12 @@ function onboardingPresetChanged() {
     const modelEl = document.getElementById('onboarding-model');
     const keyEl = document.getElementById('onboarding-api-key');
     if (baseEl) baseEl.value = preset.base;
-    if (modelEl && !modelEl.value) modelEl.value = preset.model;
+    if (modelEl) {
+        const current = (modelEl.value || '').trim();
+        if (!current || current === lastAutoModel) modelEl.value = preset.model;
+        lastAutoModel = preset.model;
+        refreshOnboardingReasoningUi();
+    }
     if (keyEl) keyEl.placeholder = preset.keyLabel;
 }
 
@@ -17976,7 +18113,16 @@ async function onboardingNext() {
             // A remote provider with no key cannot work, and a wrong key only
             // fails on the user's first prompt. Verify it before the wizard
             // stores it, so a typo is fixed here rather than post-onboarding.
-            const isLocal = base.includes('localhost') || base.includes('127.0.0.1');
+            const isLocal = isLocalProviderUrl(base);
+            if (!isLocal && !key) {
+                // The snapshot save accepts this, but the composer then refuses
+                // to send and the wizard has already said "You are all set."
+                if (status) {
+                    status.textContent = 'API Key is required for a remote provider - leave blank only for local endpoints.';
+                    status.style.color = 'var(--accent-red)';
+                }
+                return;
+            }
             if (key && !isLocal) {
                 const works = await onboardingTestKey();
                 if (!works) return; // stay on this step
@@ -18002,11 +18148,25 @@ async function onboardingNext() {
                 const result = await saveCurrentConfig();
                 if (result.ok) {
                     if (status) { status.textContent = 'Provider saved.'; status.style.color = '#3fb950'; }
+                } else {
+                    // saveCurrentConfig returns {ok:false} (and toasts why) on a
+                    // refusal - it does not throw. The success-only branch used
+                    // to fall through to the next step on a failed save.
+                    if (status) { status.textContent = 'Could not save the provider - see the message above.'; status.style.color = 'var(--accent-red)'; }
+                    return; // stay on this step so the user can fix it
                 }
             } catch (e) {
                 if (status) { status.textContent = 'Could not save provider: ' + e.message; status.style.color = '#f85149'; }
                 return; // stay on this step so the user can fix it
             }
+        } else {
+            // Nothing entered is not "nothing to do": this door used to advance
+            // to Finish and say "You are all set." with zero providers stored.
+            if (status) {
+                status.textContent = 'Enter an API Base URL, or skip to add a provider later in Settings.';
+                status.style.color = 'var(--accent-red)';
+            }
+            return;
         }
     }
 
@@ -18157,6 +18317,11 @@ function refreshOnboardingReasoningUi() {
 async function loadOnboardingModelChoices({ force = false, silent = false } = {}) {
     const { base, key } = onboardingProviderDraft();
     const hint = document.getElementById('onboarding-model-hint');
+    // This used to reference `modelEl` without declaring it - the only
+    // `modelEl` in scope was onboardingPresetChanged's - so every successful
+    // fetch threw a ReferenceError that its own catch reported as "Could not
+    // list models". Same local binding the Settings editor uses.
+    const modelEl = document.getElementById('onboarding-model');
     if (!base) {
         if (!silent && hint) {
             hint.textContent = 'Enter an API Base URL first - then the models it offers can be listed.';
@@ -18173,8 +18338,8 @@ async function loadOnboardingModelChoices({ force = false, silent = false } = {}
             body: JSON.stringify({ api_base: base, api_key: key })
         });
         if (!res.ok) {
-            const detail = await res.text().catch(() => '');
-            throw new Error(detail || `Status ${res.status}`);
+            // The server's own sentence, not the raw {"error": ...} envelope.
+            throw new Error(await serverErrorText(res, 'the provider gave no reason'));
         }
         const models = await res.json();
         onboardingModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
@@ -18189,6 +18354,7 @@ async function loadOnboardingModelChoices({ force = false, silent = false } = {}
             const stillListed = onboardingModelChoices.some(m => m.id === presetValue);
             if (presetValue && !stillListed) {
                 modelEl.value = '';
+                lastAutoModel = '';
                 modelEl.dispatchEvent(new Event('input', { bubbles: true }));
             }
         }
@@ -18202,7 +18368,8 @@ async function loadOnboardingModelChoices({ force = false, silent = false } = {}
     } catch (e) {
         onboardingModelChoices = [];
         if (hint) {
-            hint.textContent = `Could not list models (${e.message}). You can still type the model name.`;
+            const detail = String(e.message || '').replace(/\.$/, '');
+            hint.textContent = `Could not list models (${detail}). You can still type the model name.`;
         }
         return [];
     } finally {
@@ -18237,8 +18404,8 @@ async function onboardingTestKey() {
             body: JSON.stringify({ api_base: base, api_key: key })
         });
         if (!res.ok) {
-            const detail = await res.text().catch(() => '');
-            throw new Error(detail || `Status ${res.status}`);
+            // The server's own sentence, not the raw {"error": ...} envelope.
+            throw new Error(await serverErrorText(res, 'the provider gave no reason'));
         }
         const models = await res.json();
         const count = Array.isArray(models) ? models.length : 0;
@@ -18257,10 +18424,14 @@ async function onboardingTestKey() {
                 : 'This provider listed no models - type the model name you want.';
         }
         // Adopt the first available model when the user left the field empty,
-        // exactly like the Settings card does.
+        // exactly like the Settings card does. Remembered as auto-filled so a
+        // later preset switch can replace it.
         if (count > 0 && !model) {
             const modelEl = document.getElementById('onboarding-model');
-            if (modelEl) modelEl.value = models[0].id;
+            if (modelEl) {
+                modelEl.value = models[0].id;
+                lastAutoModel = models[0].id;
+            }
         }
         refreshOnboardingReasoningUi();
         return true;
@@ -18552,11 +18723,6 @@ document.addEventListener('click', (ev) => {
         ev.preventDefault();
         openPathInSidebar(pathOpen.getAttribute('data-open-path'));
         return;
-    }
-    const presetBtn = ev.target.closest?.('button[data-preset]');
-    if (presetBtn && typeof applyProviderPreset === 'function') {
-        const preset = presetBtn.getAttribute('data-preset');
-        if (preset) applyProviderPreset(preset);
     }
 });
 
