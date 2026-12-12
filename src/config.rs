@@ -58,7 +58,15 @@ impl PermissionMode {
     }
 }
 
+/// Every field falls back to [`Default`] when the stored JSON predates it.
+///
+/// The struct has grown a policy field at least once (`web_policy`), and a
+/// required field here fails the WHOLE config row's parse - which the loader
+/// treats as a corrupt row and recovers from defaults, silently losing the
+/// operator's saved settings. A missing policy is a policy that was never
+/// configured, so the shipped default is the only honest answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PermissionsConfig {
     #[serde(default)]
     pub mode: PermissionMode,
@@ -199,11 +207,38 @@ impl PermissionsConfig {
                     ToolPermission::HighRisk => PermissionLevel::Ask,
                 },
             },
-            PermissionMode::Auto => match default_perm {
-                ToolPermission::ReadOnly
-                | ToolPermission::WorkspaceWrite
-                | ToolPermission::Meta => PermissionLevel::Allow,
-                ToolPermission::ShellOrNetwork | ToolPermission::HighRisk => PermissionLevel::Ask,
+            // Auto is the tier-driven mode, but a `deny` group policy is an
+            // explicit operator refusal and must not be downgraded to `ask`:
+            // a denial that can be approved by a human is not a denial. The
+            // named tools are the only ones whose group is knowable, so they
+            // are checked first - exactly as Autonomous does. With the shipped
+            // defaults (nothing denied) every answer is the tier answer,
+            // unchanged.
+            PermissionMode::Auto => match tool_name {
+                "bash" if self.bash_policy == PermissionLevel::Deny => PermissionLevel::Deny,
+                "write_file" | "edit_file" | "create_artifact"
+                    if self.file_write_policy == PermissionLevel::Deny =>
+                {
+                    PermissionLevel::Deny
+                }
+                "read_file" | "list_dir" | "grep_search" | "sys_info"
+                    if self.file_read_policy == PermissionLevel::Deny =>
+                {
+                    PermissionLevel::Deny
+                }
+                "web_search" | "web_fetch" | "browser_ui"
+                    if self.web_policy == PermissionLevel::Deny =>
+                {
+                    PermissionLevel::Deny
+                }
+                _ => match default_perm {
+                    ToolPermission::ReadOnly
+                    | ToolPermission::WorkspaceWrite
+                    | ToolPermission::Meta => PermissionLevel::Allow,
+                    ToolPermission::ShellOrNetwork | ToolPermission::HighRisk => {
+                        PermissionLevel::Ask
+                    }
+                },
             },
             PermissionMode::ReadOnly => match default_perm {
                 ToolPermission::ReadOnly | ToolPermission::Meta => {
@@ -354,9 +389,11 @@ pub fn is_redaction_marker(value: &str) -> bool {
     value.trim() == crate::secret_redaction::SECRET_REDACTED
 }
 
-/// Endpoints that run on the local machine, where there is no credential to
-/// protect and a short placeholder key is normal (Ollama/vLLM accept anything).
-pub const REDACTED_SECRET_MARKER: &str = "__harness_redacted__";
+/// The redaction marker, under the name config callers use.
+///
+/// [`crate::secret_redaction::SECRET_REDACTED`] is the one definition; this is
+/// an alias so the two literals can never disagree about what "redacted" is.
+pub const REDACTED_SECRET_MARKER: &str = crate::secret_redaction::SECRET_REDACTED;
 
 /// The hostnames that ARE the local machine, compared EXACTLY.
 ///
@@ -775,9 +812,10 @@ pub fn validate_subagent_definition_input(id: &str, name: &str) -> Result<(), St
     }
     if id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':' || c == '.')) {
         return Err(
-            "id may contain only letters, digits, '-', '_' and '.'. It is matched \
-             case-insensitively against `specialist` and `role` at spawn time, so \
-             anything else makes two definitions indistinguishable."
+            "id may contain only letters, digits, '-', '_', ':' and '.'. It is \
+             matched case-insensitively against `specialist` and `role` at spawn \
+             time, so two definitions whose ids differ only in case are the same \
+             definition."
                 .to_string(),
         );
     }
@@ -1105,7 +1143,7 @@ impl Default for SearchConfig {
             tavily_api_key: String::new(),
             brave_api_key: String::new(),
             searxng_url: String::new(),
-            max_results: 5,
+            max_results: default_max_results(),
         }
     }
 }
@@ -1476,7 +1514,7 @@ pub struct HarnessConfig {
     pub api_key: String,
     pub model: String,
     #[serde(default = "default_reasoning_effort")]
-    pub reasoning_effort: String, // "low", "medium", "high", "none"
+    pub reasoning_effort: String, // one of REASONING_LEVELS, or a provider-specific label
     #[serde(default = "default_display_verbosity")]
     pub display_verbosity: String, // "compact", "balanced", "verbose"
     #[serde(default = "default_ui_motion")]
@@ -1676,10 +1714,6 @@ pub struct HarnessConfig {
     /// install whose config row predates the field must still parse, which is
     /// what `skill_router_fields_deserialize_from_partial_json` asserts. Without
     /// it the field is REQUIRED and every existing database fails to load.
-    /// `#[serde(default)]` is the whole reason this is safe to add at all: an
-    /// install whose config row predates the field must still parse, which is
-    /// what `skill_router_fields_deserialize_from_partial_json` asserts. Without
-    /// it the field is REQUIRED and every existing database fails to load.
     ///
     /// Persisted in the config rather than a session, because the point of a goal
     /// is that it outlives a conversation: an operator states it once and every
@@ -1723,8 +1757,8 @@ fn env_truthy(name: &str) -> bool {
 
 /// Read a numeric env override, falling back when it is absent or unparseable
 /// (an unparseable value is never allowed to become 0 and silently disable a
-/// feature). `min` guards the lower bound so a typo cannot produce an
-/// out-of-range value.
+/// feature). A negative or non-finite value is refused too, so a typo cannot
+/// arm a retry with a nonsense delay.
 fn env_f64(name: &str, default: f64) -> f64 {
     match std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()) {
         Some(v) if v.is_finite() && v >= 0.0 => v,
@@ -1751,12 +1785,14 @@ pub fn has_usable_provider(conf: &HarnessConfig) -> bool {
         return true;
     }
     let base = conf.api_base.trim();
-    let local_base = base.contains("localhost") || base.contains("127.0.0.1");
-    // A saved custom provider with a key or a local endpoint.
-    let custom = conf
-        .custom_providers
-        .iter()
-        .any(|p| !p.api_key.trim().is_empty() || is_local_provider_endpoint(&p.api_base));
+    // The exact-host check, not a substring: `https://localhost.evil.com/v1`
+    // is not a local endpoint, and answering "local" for it is how a keyless
+    // remote endpoint gets treated as ready to serve.
+    let local_base = is_local_provider_endpoint(base);
+    // A saved custom provider that can actually serve a turn. `is_usable` is
+    // the same predicate the router applies, so "configured" here means
+    // exactly what it means there - a row with no base is not a provider.
+    let custom = conf.custom_providers.iter().any(|p| p.is_usable());
     if custom {
         return true;
     }
@@ -1785,11 +1821,11 @@ impl Default for HarnessConfig {
             api_base: std::env::var("MODEL_API_BASE").unwrap_or_default(),
             api_key: std::env::var("MODEL_API_KEY").unwrap_or_default(),
             model: std::env::var("MODEL_NAME").unwrap_or_default(),
-            reasoning_effort: "high".to_string(),
+            reasoning_effort: default_reasoning_effort(),
             display_verbosity: default_display_verbosity(),
             ui_motion: default_ui_motion(),
             send_mode: default_send_mode(),
-        theme: default_theme(),
+            theme: default_theme(),
             custom_themes: HashMap::new(),
             voice_activity_detection: false,
             tinyfish_api_key: std::env::var("TINYFISH_API_KEY")
@@ -2051,9 +2087,13 @@ impl HarnessConfig {
             _ => None,
         };
         // Only dropped when there is something better to fall back to: with no
-        // account provider the hint is left alone and resolves exactly as it
-        // always did.
-        if self.account_provider.is_some() && trimmed.is_some_and(|h| self.hint_is_install_wide_default(h)) {
+        // (usable) account provider the hint is left alone and resolves exactly
+        // as it always did. An account row that is unusable is NOT a fallback -
+        // dropping the hint for it would skip the explicit-provider arm of
+        // `resolve_provider_credentials` for nothing.
+        if self.uses_account_provider()
+            && trimmed.is_some_and(|h| self.hint_is_install_wide_default(h))
+        {
             return None;
         }
         trimmed
@@ -2316,7 +2356,14 @@ fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String, Vec<
                     } else if key == "description" && !val.is_empty() {
                         description = val;
                     } else if key == "privileged" {
-                        privileged = matches!(val.as_str(), "1" | "true" | "yes" | "on");
+                        // Case-insensitive: YAML spells a boolean `True` or
+                        // `TRUE` as often as `true`, and this flag is what
+                        // keeps a harness-changing skill out of the auto
+                        // router - a capital letter must not silently
+                        // downgrade it to an ordinary skill.
+                        let normalized = val.to_ascii_lowercase();
+                        privileged =
+                            matches!(normalized.as_str(), "1" | "true" | "yes" | "on");
                     } else if key == "triggers" || key == "aliases" {
                         let raw_list = v.trim();
                         if raw_list.is_empty() {
@@ -2665,7 +2712,12 @@ mod subagent_effort_tests {
     fn the_default_project_follows_the_operators_sandbox() {
         let defaults = HarnessConfig::default();
         let exe_project = crate::config::default_project_path();
-        let workspace = PathBuf::from("/tmp/harness-reloc-workspace");
+        // A real directory under the OS temp dir and removed at the end: the
+        // relocation CREATES `<sandbox>/Project`, so a hard-coded path would
+        // leave a stray tree behind (on Windows, `/tmp` is `C:\tmp`).
+        let workspace =
+            std::env::temp_dir().join(format!("harness-reloc-workspace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
 
         let mut db_config = defaults.clone();
         db_config.projects = vec![Project {
@@ -2685,13 +2737,16 @@ mod subagent_effort_tests {
 
         db_config.apply_operator_overrides(&incoming, &defaults);
 
-        let moved = db_config
+        let moved_path = db_config
             .projects
             .iter()
             .find(|p| p.id == "project")
-            .expect("the default project survives");
+            .expect("the default project survives")
+            .path
+            .clone();
+        let _ = std::fs::remove_dir_all(&workspace);
         assert_eq!(
-            moved.path,
+            moved_path,
             workspace.join("Project"),
             "the default project must live inside the workspace the operator named"
         );
@@ -2765,6 +2820,46 @@ mod permission_policy_tests {
             perms.policy_for_contract("brand_new_fetcher", &ToolPermission::ShellOrNetwork),
             PermissionLevel::Deny
         );
+    }
+
+    /// Auto is tier-driven, but a `deny` group policy is an explicit refusal:
+    /// it must not be downgraded to `ask` (which a human could then approve).
+    /// With the shipped defaults nothing is denied, so the tier answers stand.
+    #[test]
+    fn auto_honours_an_explicit_deny_and_keeps_the_tier_defaults() {
+        let auto = PermissionsConfig {
+            mode: PermissionMode::Auto,
+            ..Default::default()
+        };
+        assert_eq!(
+            auto.policy_for_contract("bash", &ToolPermission::ShellOrNetwork),
+            PermissionLevel::Ask
+        );
+        assert_eq!(
+            auto.policy_for_contract("brand_new_reader", &ToolPermission::ReadOnly),
+            PermissionLevel::Allow
+        );
+
+        let denied = PermissionsConfig {
+            mode: PermissionMode::Auto,
+            bash_policy: PermissionLevel::Deny,
+            file_write_policy: PermissionLevel::Deny,
+            file_read_policy: PermissionLevel::Deny,
+            web_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        for (tool, tier) in [
+            ("bash", ToolPermission::ShellOrNetwork),
+            ("write_file", ToolPermission::WorkspaceWrite),
+            ("read_file", ToolPermission::ReadOnly),
+            ("web_fetch", ToolPermission::ShellOrNetwork),
+        ] {
+            assert_eq!(
+                denied.policy_for_contract(tool, &tier),
+                PermissionLevel::Deny,
+                "Auto must not turn an explicit deny for {tool} into an approvable ask"
+            );
+        }
     }
 
     /// A per-tool rule beats every mode, including yolo - that is the point of
@@ -3064,6 +3159,31 @@ mod account_provider_tests {
         assert_eq!(defaulted.model, "personal-model");
     }
 
+    /// The echoed install-wide default is only dropped when there is a usable
+    /// account provider to fall back to. An unusable row is not a fallback, so
+    /// the hint must keep resolving exactly as it did before.
+    #[test]
+    fn w1_an_unusable_account_row_does_not_swallow_the_hint() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(AccountProvider {
+            api_key: String::new(),
+            ..own_provider("acct-8")
+        });
+        assert!(!cfg.uses_account_provider());
+        assert_eq!(
+            cfg.effective_provider_hint(Some("shared")),
+            Some("shared"),
+            "nothing better exists, so the hint is still what the caller asked"
+        );
+
+        cfg.account_provider = Some(own_provider("acct-8"));
+        assert_eq!(
+            cfg.effective_provider_hint(Some("shared")),
+            None,
+            "a usable account provider is the better choice the echo defers to"
+        );
+    }
+
     /// Requirement 5: a POST whose key is the redaction marker is refused, with a
     /// message that NAMES it. This is the trap that cost an hour of live
     /// verification, pinned as a test.
@@ -3327,5 +3447,130 @@ mod verifier_and_rsi_swarm_tests {
         assert!(validate_subagent_model_choice("", "p", "").is_ok());
         // Control characters are a paste accident, not an id.
         assert!(validate_subagent_model_choice("bad\nmodel", "", "").is_err());
+    }
+}
+
+/// Serde compatibility of the config structs, and the defaults that decide
+/// whether an endpoint counts as ready.
+#[cfg(test)]
+mod config_compat_tests {
+    use super::*;
+
+    /// A policy field added after an install was set up must not make the whole
+    /// stored row unparseable - the loader treats a parse error as a corrupt row
+    /// and silently runs from defaults instead.
+    #[test]
+    fn a_permissions_block_missing_a_policy_field_still_parses() {
+        let perms: PermissionsConfig =
+            serde_json::from_str(r#"{"bash_policy":"deny"}"#).expect("partial permissions parse");
+        assert_eq!(perms.bash_policy, PermissionLevel::Deny);
+        assert_eq!(perms.mode, PermissionMode::Safe);
+        assert_eq!(perms.file_write_policy, PermissionLevel::Allow);
+        assert_eq!(perms.file_read_policy, PermissionLevel::Allow);
+        assert_eq!(perms.web_policy, PermissionLevel::Allow);
+        assert!(perms.rules.is_empty());
+
+        // The whole config row, as an older build saved it (web_policy was not
+        // always a field).
+        let mut value = serde_json::to_value(HarnessConfig::default()).expect("serializes");
+        value["permissions"]
+            .as_object_mut()
+            .expect("permissions object")
+            .remove("web_policy");
+        let cfg: HarnessConfig =
+            serde_json::from_value(value).expect("a config saved before web_policy must load");
+        assert_eq!(cfg.permissions.web_policy, PermissionLevel::Allow);
+    }
+
+    /// `has_usable_provider` is the readiness gate, so a lookalike host must not
+    /// pass for a local (keyless) endpoint.
+    #[test]
+    fn has_usable_provider_matches_local_hosts_exactly() {
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = false;
+        cfg.custom_providers.clear();
+        cfg.api_key.clear();
+        cfg.model = "some-ordinary-model".to_string();
+
+        cfg.api_base = "https://localhost.evil.com/v1".to_string();
+        assert!(
+            !has_usable_provider(&cfg),
+            "a lookalike host is remote and needs a key"
+        );
+
+        cfg.api_base = "http://127.0.0.1:11434/v1".to_string();
+        assert!(
+            has_usable_provider(&cfg),
+            "a real local endpoint needs no key"
+        );
+    }
+
+    /// A custom provider with a key but no base can never serve a turn, so it
+    /// must not tell the wizard that a provider is configured.
+    #[test]
+    fn has_usable_provider_ignores_a_base_less_custom_provider() {
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = false;
+        cfg.api_key.clear();
+        cfg.api_base.clear();
+        cfg.model.clear();
+        cfg.custom_providers = vec![CustomProvider {
+            id: "acme".to_string(),
+            name: "Acme".to_string(),
+            api_base: String::new(),
+            api_key: "sk-a-real-credential".to_string(),
+            default_model: "m".to_string(),
+            is_active: true,
+            enabled: true,
+        }];
+        assert!(!has_usable_provider(&cfg));
+
+        cfg.custom_providers[0].api_base = "https://acme.example/v1".to_string();
+        assert!(has_usable_provider(&cfg));
+    }
+
+    /// `privileged` withholds a skill from the auto router. YAML booleans are
+    /// spelled `True`/`TRUE` as often as `true`, and a capital letter must not
+    /// turn the flag off.
+    #[test]
+    fn the_skill_privileged_flag_is_case_insensitive() {
+        for raw in [
+            "---\nname: p\ndescription: d\nprivileged: true\n---\nbody",
+            "---\nname: p\ndescription: d\nprivileged: TRUE\n---\nbody",
+            "---\nname: p\ndescription: d\nprivileged: Yes\n---\nbody",
+        ] {
+            let (_, _, _, _, privileged) = parse_skill_markdown(raw, "fallback");
+            assert!(privileged, "privileged must be true for: {raw}");
+        }
+        let (_, _, _, _, privileged) =
+            parse_skill_markdown("---\nname: p\ndescription: d\n---\nbody", "fallback");
+        assert!(!privileged);
+    }
+
+    #[test]
+    fn provider_base_urls_are_normalized() {
+        assert_eq!(
+            normalize_provider_base_url("  https://api.example.com/v1/  "),
+            "https://api.example.com/v1"
+        );
+        // The endpoint path an operator copy-pastes is not part of the base.
+        assert_eq!(
+            normalize_provider_base_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_provider_base_url("https://api.example.com/v1/models"),
+            "https://api.example.com/v1"
+        );
+        // A bare host gets a scheme - http only for a local one.
+        assert_eq!(
+            normalize_provider_base_url("api.example.com"),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url("localhost:11434"),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(normalize_provider_base_url("   "), "");
     }
 }
