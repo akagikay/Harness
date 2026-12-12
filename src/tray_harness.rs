@@ -1952,6 +1952,17 @@ mod tests {
             b.theme().tokens.bg_card,
             crate::ui_infra::ThemeTokens::LIGHT.bg_card
         );
+
+        // A glass theme still paints its opaque card here: the console has no
+        // compositor, so the honest mirror is the palette and the ink contract
+        // (the test below measures the glass composite), not a fake frost.
+        let mut c = Painter::new(780, 480, 1.0);
+        c.set_theme(crate::ui_infra::Theme::by_name("slate-glass"));
+        c.paint(&frame);
+        assert!(
+            c.count_rgb(crate::ui_infra::ThemeTokens::SLATE_GLASS.bg_card) > 780 * 480 / 2,
+            "the console follows a glass theme's palette even without its blur"
+        );
     }
 
     /// A font colour that would be invisible on the palette is not the palette's
@@ -1987,8 +1998,36 @@ mod tests {
             (hi + 0.05) / (lo + 0.05)
         }
 
+        /// The canvas a theme really shows. Under `glass` the console's card is
+        /// a translucent pane over the base, so the ink is measured against the
+        /// worst composite rather than the nominal colour. The console itself
+        /// has no compositor and paints the palette opaque - it mirrors what it
+        /// can, and readability is the part that matters.
+        fn effective_canvas(
+            slug: &str,
+            tokens: &crate::ui_infra::ThemeTokens,
+            field: &str,
+            flat: [u8; 3],
+        ) -> [u8; 3] {
+            let alpha = crate::ui_infra::builtin_design(slug)
+                .surface_style
+                .surface_alpha(field);
+            if alpha >= 255 {
+                return flat;
+            }
+            let a = f64::from(alpha) / 255.0;
+            let over = |fg: u8, bg: u8| {
+                (f64::from(fg) * a + f64::from(bg) * (1.0 - a)).round() as u8
+            };
+            [
+                over(flat[0], tokens.bg_base[0]),
+                over(flat[1], tokens.bg_base[1]),
+                over(flat[2], tokens.bg_base[2]),
+            ]
+        }
+
         for (slug, label, tokens) in crate::ui_infra::BUILTIN_THEMES {
-            let canvas = tokens.bg_card;
+            let canvas = effective_canvas(slug, &tokens, "bg_card", tokens.bg_card);
             let checked = [
                 ("body ink", tokens.text_primary),
                 ("field labels", tokens.accent_green),

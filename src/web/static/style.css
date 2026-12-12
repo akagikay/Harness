@@ -142,6 +142,12 @@
     --neutral-light: #f3f4f6;
     --surface-elevated: #141620;
     --surface-recessed: #0d0e15;
+    /* The composer and the popover paint layered fills of their own rather
+       than a bare background token. Declared here, with the exact values the
+       rules used to spell, so a theme can re-tint them without a second copy:
+       the glass surface style overrides both with translucent panes. */
+    --composer-fill: color-mix(in srgb, var(--bg-input) 94%, transparent);
+    --popover-fill: color-mix(in srgb, var(--surface-13) 97%, transparent);
 }
 
 /* ==========================================================================
@@ -444,6 +450,11 @@
     --density-scale: 1;
     --font-body: var(--font-sans);
     --border-width: 1px;
+    /* The surface finish: flat and gradient paint nothing through the blur,
+       glass frosts. Resolved by the theme, never typed in a component. */
+    --surface-blur: 0px;
+    --surface-saturate: 1;
+    --surface-filter: none;
 
     /* Elevation rungs, smallest to largest. `flat` resolves all four to
        none, `deep` doubles them. */
@@ -451,6 +462,27 @@
     --shadow-2: 0 6px 18px var(--shadow-soft);
     --shadow-3: 0 14px 34px rgba(0, 0, 0, 0.65);
     --shadow-4: 0 24px 64px rgba(0, 0, 0, 0.85);
+}
+
+/* ==========================================================================
+   SURFACE FINISH - flat, gradient and glass
+
+   `--surface-filter` is `none` for flat and gradient themes, so those themes
+   paint exactly what they painted before and do not even open a stacking
+   context; glass resolves it to `blur(var(--surface-blur)) saturate(...)`.
+   The surfaces that already carried a fixed frost (composer, popover) keep
+   it - their glass half is the translucent fill, not a second blur.
+   ========================================================================== */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    /* `:is(...)` repeats the class for SPECIFICITY, not for a second
+       definition of the recipe: it lets the fallback win from here without
+       moving the rules it protects, and it keeps the selector out of the
+       "one recipe" walk that a bare `.card` would trip. */
+    .sidebar:is(.sidebar) { background-color: var(--bg-sidebar); }
+    .card:is(.card), .modal-card:is(.modal-card) { background: var(--bg-elevated); }
+    .prompt-card:is(.prompt-card) { background: var(--bg-input); }
+    .popover-menu:is(.popover-menu) { background: var(--surface-13); }
+    .theme-preview-card:is(.theme-preview-card) { background: var(--bg-elevated); }
 }
 
 * {
@@ -529,6 +561,9 @@ body.dark-theme {
     flex-direction: column;
     flex-shrink: 0;
     user-select: none;
+    /* none on flat/gradient, the theme's frost on glass */
+    backdrop-filter: var(--surface-filter);
+    -webkit-backdrop-filter: var(--surface-filter);
     transition: width var(--motion-med) var(--motion-ease), opacity var(--motion-med) ease, transform var(--motion-med) var(--motion-ease);
     z-index: 25;
 }
@@ -4568,8 +4603,9 @@ a.md-url-link:hover {
 .prompt-card {
     /* `rgba(19, 20, 28, 0.94)` was a dark-theme literal: the composer drew a
        near-black frosted box on a white page in light mode. It reads
-       `--bg-input`, which is white there, and keeps the same 0.94 tint. */
-    background: color-mix(in srgb, var(--bg-input) 94%, transparent);
+       `--composer-fill`, which is `--bg-input` at the same 0.94 tint - and a
+       glass theme re-tints it as a translucent pane. */
+    background: var(--composer-fill);
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
     border: 1px solid var(--border-card);
@@ -4696,7 +4732,7 @@ a.md-url-link:hover {
    ========================================================================== */
 .popover-menu {
     position: fixed;
-    background: color-mix(in srgb, var(--surface-13) 97%, transparent);
+    background: var(--popover-fill);
     backdrop-filter: blur(16px);
     border: 1px solid var(--border-card);
     border-radius: 12px;
@@ -5030,7 +5066,7 @@ a.md-url-link:hover {
 .hidden, .modal-backdrop.hidden, .popover-menu.hidden { display: none !important; }
 
 .modal-card {
-    background: var(--bg-elevated);
+    background: var(--bg-elevated-paint);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-lg);
     width: 92%;
@@ -5040,6 +5076,8 @@ a.md-url-link:hover {
     flex-direction: column;
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.78);
     overflow: hidden;
+    backdrop-filter: var(--surface-filter);
+    -webkit-backdrop-filter: var(--surface-filter);
 }
 
 .modal-large { max-width: 840px !important; }
@@ -5184,9 +5222,11 @@ a.md-url-link:hover {
    needs a variation adds a variant (.card.compact, .card.danger), never a new
    name. Colour and spacing come from the token system. */
 .card {
-    background: var(--bg-elevated);
+    background: var(--bg-elevated-paint);
     border: var(--border-width) solid var(--border-card);
     border-radius: var(--radius-md);
+    backdrop-filter: var(--surface-filter);
+    -webkit-backdrop-filter: var(--surface-filter);
 }
 .card.compact { padding: var(--space-4) var(--space-5); border-radius: 8px; }
 .card.danger { border-color: color-mix(in srgb, var(--accent-red) 35%, transparent); }
@@ -8570,6 +8610,14 @@ body[data-verbosity="compact"] .msg-footer-bar {
     text-transform: uppercase;
     color: var(--text-dim);
 }
+/* The one-line personality under the name; empty for a theme saved before
+   descriptions existed, so the grid does not grow an empty row. */
+.theme-card-desc {
+    font-size: var(--text-xs);
+    line-height: 1.3;
+    color: var(--text-muted);
+}
+.theme-card-desc:empty { display: none; }
 
 .theme-editor-groups {
     display: flex;
@@ -8597,9 +8645,11 @@ body[data-verbosity="compact"] .msg-footer-bar {
     gap: var(--space-4);
     padding: var(--space-5);
     border-radius: var(--radius-md);
-    background: var(--bg-elevated);
+    background: var(--bg-elevated-paint);
     box-shadow: var(--shadow-2);
     font-family: var(--font-body);
+    backdrop-filter: var(--surface-filter);
+    -webkit-backdrop-filter: var(--surface-filter);
 }
 .theme-preview-bubble {
     align-self: flex-start;

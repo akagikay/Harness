@@ -944,6 +944,11 @@ pub enum WorkspaceUpdate {
     /// picker is fed from, so the two surfaces cannot drift apart on which
     /// commands exist.
     SlashOptions(Vec<SlashOption>),
+    /// The resolved design half of the live theme, from `/api/ui/tokens`.
+    /// The palette already arrives through the config; this is the shape,
+    /// rhythm, voice, elevation and surface finish the browser got, so the
+    /// window cannot paint a different design than the page.
+    Design(crate::ui_infra::ThemeDesign),
     /// The model the SERVER accepted, after a switch.
     ModelApplied(String),
     SessionOpened {
@@ -2164,6 +2169,16 @@ async fn fetch_slash_options(
                 })
                 .unwrap_or_default();
             emit(WorkspaceUpdate::SlashOptions(opts));
+            // The same manifest carries the resolved design. It is the
+            // browser's answer for the live theme, so applying it here is
+            // what keeps the native window on the same shape and surface
+            // finish rather than only the same colours.
+            if let Some(design) = val
+                .get("design")
+                .and_then(|d| serde_json::from_value::<crate::ui_infra::ThemeDesign>(d.clone()).ok())
+            {
+                emit(WorkspaceUpdate::Design(design));
+            }
         }
     }
 }
@@ -2700,6 +2715,13 @@ impl WorkspaceApp {
                 }
                 WorkspaceUpdate::SlashOptions(opts) => {
                     self.slash_options = opts;
+                    self.dirty = true;
+                }
+                WorkspaceUpdate::Design(design) => {
+                    // The manifest's design is the live theme's, resolved by
+                    // the same function the browser reads. Keep the palette
+                    // from the config and take only the design half.
+                    self.theme.design = design;
                     self.dirty = true;
                 }
                 WorkspaceUpdate::ConfigSnapshot {
@@ -5477,6 +5499,22 @@ WsHit::RenameSave => {
         self.dirty = true;
     }
 
+    /// The alpha a themed surface paints at: opaque for flat and gradient
+    /// themes, the glass pane alpha for glass. The base is always the opaque
+    /// backdrop; only the surfaces stacked on it turn translucent.
+    fn surface_rgba(&self, field: &str, rgb: crate::ui_infra::Rgb) -> crate::ui_infra::Rgba {
+        ThemeTokens::rgba(rgb, self.theme.surface_alpha(field))
+    }
+
+    /// One of the theme's four radius rungs, in px.
+    ///
+    /// Radius is the design property the CPU painter can honour exactly: it
+    /// has no shadow primitive, and no serif face (`FontKind` is sans/mono),
+    /// so elevation and voice stay web-only rather than being faked here.
+    fn design_radius(&self, rung: usize) -> f32 {
+        f32::from(self.theme.design.radius.rungs()[rung.min(3)])
+    }
+
     /// Apply the shipped theme at this index of the catalog, locally and persisted.
     ///
     /// The local write means the window repaints this frame rather than waiting
@@ -5509,10 +5547,10 @@ WsHit::RenameSave => {
         let h = (painter.height() as f32 / painter.scale()).max(200.0);
         self.size = (w, h);
         self.hits.clear();
-        if let Some(gradient) = self.theme.gradients.get("bg_base") {
+        if let Some(gradient) = self.theme.gradient_for("bg_base") {
             // Band it over the whole window: this is the largest surface, and
             // it is where a gradient actually reads as depth.
-            paint_vertical_gradient(painter, crate::tray::Rect { x: 0.0, y: 0.0, w, h }, gradient);
+            paint_vertical_gradient(painter, crate::tray::Rect { x: 0.0, y: 0.0, w, h }, &gradient);
         } else {
             painter.clear_rgb(self.theme.bg_base);
         }
@@ -5657,10 +5695,18 @@ WsHit::RenameSave => {
             w: L.sidebar_w,
             h,
         };
-        if let Some(gradient) = self.theme.gradients.get("bg_sidebar") {
-            paint_vertical_gradient(painter, sb_rect, gradient);
+        if let Some(gradient) = self.theme.gradient_for("bg_sidebar") {
+            paint_vertical_gradient(painter, sb_rect, &gradient);
         } else {
-            painter.fill_rect_pub(sb_rect, self.theme.bg_sidebar);
+            let alpha = self.theme.surface_alpha("bg_sidebar");
+            if alpha < 255 {
+                // Glass: a pane over the base. The software painter has no
+                // backdrop blur - that is a compositor feature - so this is
+                // translucency only, honestly, not a smeared fake of a blur.
+                painter.fill_rect_alpha_pub(sb_rect, self.theme.bg_sidebar, alpha);
+            } else {
+                painter.fill_rect_pub(sb_rect, self.theme.bg_sidebar);
+            }
         }
         // The same edge the web draws as `.sidebar { border-right }`.
         paint_hairline(
@@ -6065,7 +6111,12 @@ WsHit::RenameSave => {
             w: shell_w,
             h: L.top_nav_h,
         };
-        painter.fill_rect_pub(nav_rect, self.theme.bg_nav);
+        let nav_alpha = self.theme.surface_alpha("bg_nav");
+        if nav_alpha < 255 {
+            painter.fill_rect_alpha_pub(nav_rect, self.theme.bg_nav, nav_alpha);
+        } else {
+            painter.fill_rect_pub(nav_rect, self.theme.bg_nav);
+        }
         paint_hairline(
             painter,
             Rect { x: shell_x, y: L.top_nav_h - 1.0, w: shell_w, h: 1.0 },
@@ -7639,10 +7690,18 @@ WsHit::RenameSave => {
         let dock_x = shell_x + (center_w - dock_w) * 0.5;
         let card = Rect { x: dock_x, y, w: dock_w, h };
 
-        painter.fill_round_rect_rgba_pub(card, L.radius_xl, ThemeTokens::rgba(self.theme.bg_input, 255), None);
+        // The composer's corner is the theme's, not a layout constant: a
+        // rounded theme and a sharp one must read differently here first.
+        let card_radius = self.design_radius(3);
+        painter.fill_round_rect_rgba_pub(
+            card,
+            card_radius,
+            self.surface_rgba("bg_input", self.theme.bg_input),
+            None,
+        );
         painter.stroke_round_rect_rgba_pub(
             card,
-            L.radius_xl,
+            card_radius,
             if self.focus == WsFocus::Composer { self.theme.border_focus } else { self.theme.border_card },
             None,
         );
@@ -8010,10 +8069,15 @@ WsHit::RenameSave => {
         area: Rect,
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) {
-        if let Some(gradient) = self.theme.gradients.get("bg_inspector") {
-            paint_vertical_gradient(painter, area, gradient);
+        if let Some(gradient) = self.theme.gradient_for("bg_inspector") {
+            paint_vertical_gradient(painter, area, &gradient);
         } else {
-            painter.fill_rect_pub(area, self.theme.bg_inspector);
+            let alpha = self.theme.surface_alpha("bg_inspector");
+            if alpha < 255 {
+                painter.fill_rect_alpha_pub(area, self.theme.bg_inspector, alpha);
+            } else {
+                painter.fill_rect_pub(area, self.theme.bg_inspector);
+            }
         }
         // The drawer's seam against the canvas: the web opens the
         // inspector with the same subtle edge.
@@ -9230,13 +9294,22 @@ WsHit::RenameSave => {
                 let list_top = mr.y + 70.0;
                 let list_bottom = mr.y + mh - 14.0;
                 let max_rows = ((list_bottom - list_top) / row_h).floor().max(1.0) as usize;
-                let n = crate::ui_infra::BUILTIN_THEMES.len().min(max_rows);
-                for i in 0..n {
-                    let (slug, label, tokens) = crate::ui_infra::BUILTIN_THEMES[i];
+                let total = crate::ui_infra::BUILTIN_THEMES.len();
+                let visible = total.min(max_rows);
+                // The catalog outgrew the window: keep the highlighted row in
+                // view instead of painting the first N and letting the
+                // keyboard walk off-screen.
+                let first = self
+                    .theme_picker_idx
+                    .saturating_sub(visible.saturating_sub(1))
+                    .min(total - visible);
+                for i in 0..visible {
+                    let idx = first + i;
+                    let (slug, label, tokens) = crate::ui_infra::BUILTIN_THEMES[idx];
                     let row = Rect { x: mr.x + 14.0, y: list_top + i as f32 * row_h, w: mw - 28.0, h: row_h - 4.0 };
                     let active = self.theme_name == slug;
-                    let highlighted = self.theme_picker_idx == i;
-                    let hovered = is_hovered(&WsHit::PickTheme(i));
+                    let highlighted = self.theme_picker_idx == idx;
+                    let hovered = is_hovered(&WsHit::PickTheme(idx));
                     if active || highlighted || hovered {
                         painter.fill_round_rect_rgba_pub(
                             row,
@@ -9285,7 +9358,12 @@ WsHit::RenameSave => {
                     });
                     texts.push(StyledTextDraw {
                         rect: Rect { x: row.x + 96.0, y: row.y + 18.0, w: row.w - 130.0, h: 13.0 },
-                        text: if active { "active  ·  click to re-apply".into() } else { "click to apply".into() },
+                        text: if active {
+                            "active  ·  click to re-apply".into()
+                        } else {
+                            let d = crate::ui_infra::builtin_description(slug);
+                            if d.is_empty() { "click to apply".into() } else { d.into() }
+                        },
                         rgb: if active { self.theme.accent_green } else { self.theme.text_dim },
                         centred: false,
                         left_pad: 0.0,
@@ -9297,7 +9375,7 @@ WsHit::RenameSave => {
                         wrap: false,
                         clip: None,
                     });
-                    self.hits.push((row, WsHit::PickTheme(i)));
+                    self.hits.push((row, WsHit::PickTheme(idx)));
                 }
                 // Keyboard hint: the arrows and Enter are the same control.
                 texts.push(StyledTextDraw {
@@ -13105,6 +13183,119 @@ mod tests {
         assert_eq!(painter.count_rgb(ThemeTokens::DARK.bg_base), 0, "the flat base must be gone");
     }
 
+    /// A `gradient` surface style needs no stored gradient entry: the style
+    /// derives the wash from base and card, and the native painter honours it
+    /// through the same `gradient_for` the web twin reads. Painting the same
+    /// palette flat and gradient must not produce the same pixels.
+    #[test]
+    fn a_gradient_surface_style_paints_bands_without_a_stored_gradient() {
+        let theme = Theme::by_name("neon-dusk");
+        assert!(theme.gradients.is_empty(), "a builtin stores no gradient entry");
+        let g = theme.gradient_for("bg_base").expect("the style derives one");
+        assert_eq!(g.from, ThemeTokens::NEON_DUSK.bg_base);
+        assert_eq!(g.to, ThemeTokens::NEON_DUSK.bg_card);
+
+        let mut flat = sample_app();
+        flat.theme = theme.clone();
+        flat.theme.design.surface_style = crate::ui_infra::SurfaceStyle::Flat;
+        let mut gradated = sample_app();
+        gradated.theme = theme;
+
+        let mut a = Painter::new(640, 480, 1.0);
+        flat.paint(&mut a);
+        let mut b = Painter::new(640, 480, 1.0);
+        gradated.paint(&mut b);
+        assert_ne!(
+            a.pixels(),
+            b.pixels(),
+            "the gradient surface style must change what the window paints"
+        );
+    }
+
+    /// `glass` paints translucent panes over the base on the native side.
+    ///
+    /// The software painter has no backdrop blur, so this is an alpha blend
+    /// and nothing more - the test measures the blend, not a frost that does
+    /// not exist. The nominal sidebar colour must not survive opaque.
+    #[test]
+    fn a_glass_surface_style_blends_panes_over_the_base() {
+        let theme = Theme::by_name("slate-glass");
+        assert_eq!(theme.design.surface_style, crate::ui_infra::SurfaceStyle::Glass);
+        let mut app = sample_app();
+        app.theme = theme.clone();
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+
+        let base = ThemeTokens::SLATE_GLASS.bg_base;
+        let pane = ThemeTokens::SLATE_GLASS.bg_sidebar;
+        let alpha = theme.surface_alpha("bg_sidebar");
+        assert!(alpha < 255, "the sidebar is supposed to be a pane");
+        // The painter's alpha blend is integer arithmetic with a truncating
+        // divide (tray.rs `fill_rect_alpha`), so the expectation is the same
+        // arithmetic rather than a float rounding that could differ by one.
+        let expected = [0, 1, 2].map(|i| {
+            ((u32::from(pane[i]) * u32::from(alpha)
+                + u32::from(base[i]) * u32::from(255 - alpha))
+                / 255) as u8
+        });
+        assert!(
+            painter.count_rgb(expected) > 0,
+            "the sidebar never painted its blend {expected:?}"
+        );
+        let opaque = painter.count_rgb(pane);
+        assert!(
+            opaque < 264,
+            "the sidebar painted opaque - the glass personality was dropped ({opaque} px)"
+        );
+        // The base stays the opaque backdrop behind every pane.
+        assert!(
+            painter.pixels().chunks_exact(4).all(|p| p[3] == 255),
+            "a glass pane must composite onto the opaque base, not leave holes"
+        );
+    }
+
+    /// The theme's radius reaches the native painter: the composer corner is
+    /// read from `ThemeDesign`, not from the fixed layout constant.
+    #[test]
+    fn the_native_window_reads_the_themes_radius() {
+        let mut sharp = sample_app();
+        sharp.theme.design.radius = crate::ui_infra::RadiusStyle::Sharp;
+        let mut round = sample_app();
+        round.theme.design.radius = crate::ui_infra::RadiusStyle::Round;
+        let mut a = Painter::new(900, 600, 1.0);
+        sharp.paint(&mut a);
+        let mut b = Painter::new(900, 600, 1.0);
+        round.paint(&mut b);
+        assert_ne!(
+            a.pixels(),
+            b.pixels(),
+            "two radius styles must not paint the same corners"
+        );
+    }
+
+    /// The design the manifest resolves is applied to the live theme - the
+    /// native half of "both surfaces read one answer".
+    #[test]
+    fn the_manifest_design_reaches_the_live_theme() {
+        let mut app = sample_app();
+        assert_eq!(app.theme.design, crate::ui_infra::ThemeDesign::default());
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::Design(crate::ui_infra::ThemeDesign {
+                radius: crate::ui_infra::RadiusStyle::Sharp,
+                surface_style: crate::ui_infra::SurfaceStyle::Glass,
+                ..crate::ui_infra::ThemeDesign::default()
+            }))
+            .expect("queue the design");
+        app.drain_updates();
+        assert_eq!(app.theme.design.radius, crate::ui_infra::RadiusStyle::Sharp);
+        assert_eq!(
+            app.theme.design.surface_style,
+            crate::ui_infra::SurfaceStyle::Glass
+        );
+    }
+
     /// The theme picker: a click applies AND persists, and the keyboard is the
     /// same control. This is the native half of Appearance parity.
     #[test]
@@ -13123,10 +13314,18 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // The catalog is longer than the picker's window, so the visible rows
+        // are one contiguous slice - but every one of them is a real hit region
+        // for its OWN catalog index, and the keyboard can reach the rest.
+        assert!(!rows.is_empty(), "the picker paints at least one theme row");
+        assert!(
+            rows.len() <= crate::ui_infra::BUILTIN_THEMES.len(),
+            "the window cannot paint more rows than the catalog"
+        );
         assert_eq!(
-            rows.len(),
-            crate::ui_infra::BUILTIN_THEMES.len(),
-            "every shipped theme must have its own hit region"
+            rows,
+            (rows[0]..rows[0] + rows.len()).collect::<Vec<_>>(),
+            "the visible rows must be a contiguous window of catalog indices"
         );
 
         // Click the second row (sepia).
@@ -13183,6 +13382,32 @@ mod tests {
             "Enter must persist the highlighted theme"
         );
         assert_eq!(app.composer, "typed behind the picker", "the keys must not reach the composer");
+    }
+
+    /// The window follows the keyboard: with more themes than rows, walking
+    /// to the last one must paint it (and give it a hit region), not leave the
+    /// highlight off-screen.
+    #[test]
+    fn the_theme_picker_window_follows_the_keyboard() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::ThemePicker;
+        app.theme_picker_idx = 0;
+        let last = crate::ui_infra::BUILTIN_THEMES.len() - 1;
+        for _ in 0..last {
+            app.handle_key(None, Some(NamedKey::ArrowDown));
+        }
+        assert_eq!(app.theme_picker_idx, last);
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, h)| matches!(h, WsHit::PickTheme(i) if *i == last)),
+            "the highlighted last row must be painted and clickable"
+        );
+        assert!(
+            !app.hits.iter().any(|(_, h)| matches!(h, WsHit::PickTheme(0))),
+            "the first row must have scrolled out of the window"
+        );
     }
 
     /// Settings must expose the door: a picker with no way in is a feature

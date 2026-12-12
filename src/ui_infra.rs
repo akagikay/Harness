@@ -19,9 +19,15 @@ use std::collections::BTreeMap;
 ///
 /// Dark first because it is the default and what every existing install is
 /// showing. The rest are ordered by feel rather than alphabetically: warm
-/// sepia, the two cool darks, solarized daylight, maximum contrast, and the
-/// white daylight theme.
-pub const BUILTIN_THEMES: [(&str, &str, ThemeTokens); 7] = [
+/// sepia, the two cool darks, solarized daylight, maximum contrast, the
+/// white daylight theme, and then the personalities - the frosted slate, the
+/// warm paper, the neon dusk, the muted linen and the green terminal.
+///
+/// This stays a tuple of `(slug, label, tokens)` because the catalog endpoint
+/// and the native picker destructure it that way. The non-colour half of each
+/// theme lives in `BUILTIN_PERSONALITIES`, keyed by the same slug, and a test
+/// pins the two tables to one another.
+pub const BUILTIN_THEMES: [(&str, &str, ThemeTokens); 12] = [
     ("dark", "Midnight", ThemeTokens::DARK),
     ("sepia", "Amber Sepia", ThemeTokens::SEPIA),
     ("indigo", "Midnight Indigo", ThemeTokens::INDIGO),
@@ -29,6 +35,11 @@ pub const BUILTIN_THEMES: [(&str, &str, ThemeTokens); 7] = [
     ("solar", "Solarized Daylight", ThemeTokens::SOLAR),
     ("contrast", "High Contrast", ThemeTokens::CONTRAST),
     ("light", "Daylight", ThemeTokens::LIGHT),
+    ("slate-glass", "Slate Glass", ThemeTokens::SLATE_GLASS),
+    ("paper", "Paper", ThemeTokens::PAPER),
+    ("neon-dusk", "Neon Dusk", ThemeTokens::NEON_DUSK),
+    ("linen", "Linen", ThemeTokens::LINEN),
+    ("terminal", "Terminal Green", ThemeTokens::TERMINAL),
 ];
 
 /// Single source of truth for the Harness dark theme (`src/web/static/style.css` `:root`).
@@ -308,6 +319,167 @@ impl ThemeTokens {
         accent_red: [0xff, 0x75, 0x75],
     };
 
+    /// A cool blue-grey dark theme for frosted-pane work: the palette is
+    /// deliberately close-ranged (base to card is a few steps) because the
+    /// glass surface layer supplies the depth, and a wide palette under
+    /// translucency reads as mud.
+    pub const SLATE_GLASS: Self = Self {
+        bg_base: [0x0b, 0x12, 0x20],
+        bg_sidebar: [0x10, 0x1a, 0x2c],
+        bg_nav: [0x0d, 0x15, 0x24],
+        bg_card: [0x16, 0x21, 0x33],
+        bg_card_hover: [0x1c, 0x2a, 0x40],
+        bg_input: [0x13, 0x1d, 0x2e],
+        bg_elevated: [0x1d, 0x2b, 0x42],
+        bg_inspector: [0x12, 0x1c, 0x2d],
+
+        border_subtle: [0xd6, 0xe6, 0xff, 30],
+        border_card: [0xd6, 0xe6, 0xff, 38],
+        border_focus: [0x5a, 0xa7, 0xff, 140],
+        border_hover: [0xd6, 0xe6, 0xff, 58],
+
+        text_primary: [0xe8, 0xee, 0xf8],
+        text_secondary: [0xaa, 0xb8, 0xcc],
+        text_muted: [0x9b, 0xab, 0xc2],
+        text_dim: [0x7d, 0x8e, 0xa6],
+        text_dark: [0x07, 0x10, 0x1e],
+
+        accent_blue: [0x5a, 0xa7, 0xff],
+        accent_cyan: [0x3f, 0xd0, 0xd8],
+        accent_purple: [0xa7, 0x8b, 0xfa],
+        accent_green: [0x4a, 0xde, 0x80],
+        accent_amber: [0xf5, 0xb8, 0x4a],
+        accent_red: [0xf2, 0x72, 0x72],
+    };
+
+    /// A warm, ink-on-paper LIGHT theme: cream rather than white, with a
+    /// serif voice and generous rhythm. It is the daylight reading theme,
+    /// not a second dark one.
+    pub const PAPER: Self = Self {
+        bg_base: [0xf4, 0xef, 0xe4],
+        bg_sidebar: [0xfa, 0xf6, 0xec],
+        bg_nav: [0xec, 0xe5, 0xd6],
+        bg_card: [0xff, 0xfd, 0xf7],
+        bg_card_hover: [0xf6, 0xf0, 0xe3],
+        bg_input: [0xff, 0xfd, 0xf7],
+        bg_elevated: [0xff, 0xfd, 0xf7],
+        bg_inspector: [0xf2, 0xec, 0xdf],
+
+        border_subtle: [0x2a, 0x24, 0x18, 30],
+        border_card: [0x2a, 0x24, 0x18, 40],
+        border_focus: [0x2f, 0x5f, 0x8f, 140],
+        border_hover: [0x2a, 0x24, 0x18, 61],
+
+        text_primary: [0x2a, 0x24, 0x18],
+        text_secondary: [0x5a, 0x51, 0x40],
+        text_muted: [0x66, 0x5c, 0x48],
+        text_dim: [0x7a, 0x70, 0x58],
+        text_dark: [0xff, 0xfd, 0xf7],
+
+        accent_blue: [0x2f, 0x5f, 0x8f],
+        accent_cyan: [0x12, 0x6a, 0x6a],
+        accent_purple: [0x6b, 0x4a, 0x8c],
+        accent_green: [0x4f, 0x6b, 0x2a],
+        accent_amber: [0x8a, 0x5a, 0x12],
+        accent_red: [0x9c, 0x34, 0x28],
+    };
+
+    /// A deep violet night theme with glowing accents, meant to be read with
+    /// the gradient surface on: base and card are close enough that the wash
+    /// is depth, not a stripe.
+    pub const NEON_DUSK: Self = Self {
+        bg_base: [0x12, 0x0a, 0x1f],
+        bg_sidebar: [0x18, 0x0d, 0x29],
+        bg_nav: [0x0f, 0x08, 0x1b],
+        bg_card: [0x1e, 0x12, 0x33],
+        bg_card_hover: [0x28, 0x18, 0x45],
+        bg_input: [0x1a, 0x0f, 0x2d],
+        bg_elevated: [0x2a, 0x1a, 0x47],
+        bg_inspector: [0x17, 0x0d, 0x28],
+
+        border_subtle: [0xf0, 0xe9, 0xff, 34],
+        border_card: [0xf0, 0xe9, 0xff, 42],
+        border_focus: [0xc0, 0x84, 0xfc, 150],
+        border_hover: [0xf0, 0xe9, 0xff, 63],
+
+        text_primary: [0xf0, 0xe9, 0xff],
+        text_secondary: [0xbc, 0xab, 0xda],
+        text_muted: [0xa9, 0x96, 0xcc],
+        text_dim: [0x8a, 0x76, 0xb0],
+        text_dark: [0x0d, 0x06, 0x18],
+
+        accent_blue: [0x63, 0xa8, 0xff],
+        accent_cyan: [0x3e, 0xe6, 0xd8],
+        accent_purple: [0xc0, 0x84, 0xfc],
+        accent_green: [0x6e, 0xe7, 0xa0],
+        accent_amber: [0xfb, 0xbf, 0x4a],
+        accent_red: [0xfb, 0x71, 0x85],
+    };
+
+    /// A muted warm-grey LIGHT theme - the quiet cream one, without the sun.
+    /// Same family as PAPER, cooler and flatter, for people who want the
+    /// warmth without the yellow.
+    pub const LINEN: Self = Self {
+        bg_base: [0xef, 0xe9, 0xdf],
+        bg_sidebar: [0xf6, 0xf1, 0xe8],
+        bg_nav: [0xe7, 0xe0, 0xd4],
+        bg_card: [0xf9, 0xf5, 0xee],
+        bg_card_hover: [0xf1, 0xeb, 0xe0],
+        bg_input: [0xfb, 0xf8, 0xf2],
+        bg_elevated: [0xfb, 0xf8, 0xf2],
+        bg_inspector: [0xec, 0xe5, 0xd9],
+
+        border_subtle: [0x33, 0x30, 0x2a, 28],
+        border_card: [0x33, 0x30, 0x2a, 38],
+        border_focus: [0x3c, 0x64, 0x8c, 140],
+        border_hover: [0x33, 0x30, 0x2a, 60],
+
+        text_primary: [0x33, 0x30, 0x2a],
+        text_secondary: [0x5f, 0x59, 0x4e],
+        text_muted: [0x6a, 0x63, 0x57],
+        text_dim: [0x7d, 0x75, 0x67],
+        text_dark: [0xfb, 0xf8, 0xf2],
+
+        accent_blue: [0x3c, 0x64, 0x8c],
+        accent_cyan: [0x2a, 0x6f, 0x6b],
+        accent_purple: [0x79, 0x55, 0x8f],
+        accent_green: [0x5b, 0x6f, 0x3a],
+        accent_amber: [0x94, 0x64, 0x1f],
+        accent_red: [0xa3, 0x47, 0x36],
+    };
+
+    /// A green-on-black terminal theme: monospace voice, sharp corners, bold
+    /// borders and flat elevation. Built for maximum legibility of logs and
+    /// code, not for decoration.
+    pub const TERMINAL: Self = Self {
+        bg_base: [0x05, 0x0a, 0x05],
+        bg_sidebar: [0x08, 0x10, 0x08],
+        bg_nav: [0x04, 0x08, 0x04],
+        bg_card: [0x0a, 0x12, 0x0a],
+        bg_card_hover: [0x10, 0x1a, 0x10],
+        bg_input: [0x0b, 0x14, 0x0b],
+        bg_elevated: [0x12, 0x20, 0x12],
+        bg_inspector: [0x09, 0x11, 0x09],
+
+        border_subtle: [0xd8, 0xf5, 0xd0, 30],
+        border_card: [0xd8, 0xf5, 0xd0, 38],
+        border_focus: [0x5e, 0xe0, 0x7a, 150],
+        border_hover: [0xd8, 0xf5, 0xd0, 58],
+
+        text_primary: [0xd8, 0xf5, 0xd0],
+        text_secondary: [0xa8, 0xd6, 0xa0],
+        text_muted: [0x97, 0xc7, 0x8f],
+        text_dim: [0x7a, 0xa6, 0x72],
+        text_dark: [0x04, 0x10, 0x04],
+
+        accent_blue: [0x6f, 0xb7, 0xff],
+        accent_cyan: [0x4f, 0xe0, 0xc8],
+        accent_purple: [0xc9, 0xa0, 0xff],
+        accent_green: [0x5e, 0xe0, 0x7a],
+        accent_amber: [0xe8, 0xc8, 0x4a],
+        accent_red: [0xff, 0x7b, 0x6b],
+    };
+
     /// Pick a theme by the name the config carries.
     ///
     /// Delegates to `Theme::by_name` so the palette half and the full
@@ -325,7 +497,7 @@ impl ThemeTokens {
     }
 
     /// The other of the dark/light pair, for a two-state toggle. It is not a
-    /// cycle through the seven builtins - a picker is the control for that.
+    /// cycle through the twelve builtins - a picker is the control for that.
     pub fn toggled(&self) -> Self {
         if *self == Self::LIGHT {
             Self::DARK
@@ -413,6 +585,66 @@ impl RadiusStyle {
             Self::Sharp => [2, 4, 6, 8],
             Self::Soft => [6, 10, 14, 18],
             Self::Round => [10, 16, 22, 28],
+        }
+    }
+}
+
+/// How a theme's surfaces are finished: flat paint, a two-stop gradient, or
+/// translucent panes over the base.
+///
+/// This is a THEME property, not an operator setting: a frosted theme is a
+/// different product from the same palette painted flat. The web turns it into
+/// custom properties (`--surface-blur`, translucent `-paint` twins); the native
+/// window reads the same `Theme` and paints the gradient or the alpha blend.
+/// The software painter has no backdrop blur - that is a compositor feature -
+/// so glass on the native side is translucency only, honestly, not a faked
+/// blur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceStyle {
+    #[default]
+    Flat,
+    Gradient,
+    Glass,
+}
+
+impl SurfaceStyle {
+    /// Backdrop blur in pixels: none unless the surface is glass.
+    pub const fn blur_px(self) -> u8 {
+        match self {
+            Self::Glass => 18,
+            Self::Flat | Self::Gradient => 0,
+        }
+    }
+
+    /// The `saturate()` factor that goes with the blur. 1 is a no-op, so a
+    /// non-glass theme composites exactly as it did.
+    pub const fn saturate(self) -> &'static str {
+        match self {
+            Self::Glass => "1.35",
+            Self::Flat | Self::Gradient => "1",
+        }
+    }
+
+    /// Alpha (0-255) a background token paints at.
+    ///
+    /// The base is the backdrop and stays opaque; every surface stacked on it
+    /// becomes a pane. A flat or gradient theme paints every surface opaque,
+    /// which is what keeps the dark theme pixel-identical.
+    pub fn surface_alpha(self, field: &str) -> u8 {
+        if self != Self::Glass {
+            return 255;
+        }
+        match field {
+            "bg_base" => 255,
+            "bg_sidebar" => 235,
+            "bg_nav" => 220,
+            "bg_card" => 217,
+            "bg_card_hover" => 230,
+            "bg_input" => 209,
+            "bg_elevated" => 235,
+            "bg_inspector" => 224,
+            _ => 255,
         }
     }
 }
@@ -522,6 +754,10 @@ pub struct ThemeDesign {
     /// 1 or 2; anything else is refused by the parser.
     #[serde(default = "default_border_weight")]
     pub border_weight: u8,
+    /// Flat paint, a derived two-stop gradient, or translucent panes. Old
+    /// themes have no key and load as `flat`, which is what they were.
+    #[serde(default)]
+    pub surface_style: SurfaceStyle,
 }
 
 fn default_border_weight() -> u8 {
@@ -538,6 +774,7 @@ impl Default for ThemeDesign {
             font_family: FontFamily::default(),
             shadow: ShadowStyle::default(),
             border_weight: default_border_weight(),
+            surface_style: SurfaceStyle::default(),
         }
     }
 }
@@ -545,8 +782,14 @@ impl Default for ThemeDesign {
 impl ThemeDesign {
     /// The design property names, in the order the editor shows them. Also the
     /// list the flat JSON parser accepts as known keys.
-    pub const FIELDS: [&'static str; 5] =
-        ["radius", "density", "font_family", "shadow", "border_weight"];
+    pub const FIELDS: [&'static str; 6] = [
+        "radius",
+        "density",
+        "font_family",
+        "shadow",
+        "border_weight",
+        "surface_style",
+    ];
 
     /// The CSS custom properties this design resolves to. This is the design
     /// half of the ONE resolution point (`Theme::css_variables`); nothing
@@ -561,6 +804,27 @@ impl ThemeDesign {
             ("--density-scale".to_string(), self.density.scale().to_string()),
             ("--font-body".to_string(), self.font_family.stack().to_string()),
             ("--border-width".to_string(), format!("{}px", self.border_weight)),
+            (
+                "--surface-blur".to_string(),
+                format!("{}px", self.surface_style.blur_px()),
+            ),
+            (
+                "--surface-saturate".to_string(),
+                self.surface_style.saturate().to_string(),
+            ),
+            (
+                // The whole filter as one value: `none` for flat and gradient
+                // keeps the surfaces exactly as they painted before (and does
+                // not open a stacking context), while glass composes the two
+                // tokens above.
+                "--surface-filter".to_string(),
+                match self.surface_style {
+                    SurfaceStyle::Glass => {
+                        "blur(var(--surface-blur)) saturate(var(--surface-saturate))".to_string()
+                    }
+                    SurfaceStyle::Flat | SurfaceStyle::Gradient => "none".to_string(),
+                },
+            ),
         ];
         for (i, rung) in self.shadow.rungs().iter().enumerate() {
             out.push((format!("--shadow-{}", i + 1), rung.to_string()));
@@ -568,7 +832,7 @@ impl ThemeDesign {
         out
     }
 
-    /// Parse the five optional keys out of a flat theme object.
+    /// Parse the six optional keys out of a flat theme object.
     ///
     /// Absent means default; present but wrong is an error NAMING the field,
     /// the same contract the colour fields have - a half-applied theme fails
@@ -604,20 +868,114 @@ impl ThemeDesign {
                 _ => return Err("border_weight: expected 1 or 2".to_string()),
             },
         };
-        Ok(Self { radius, density, font_family, shadow, border_weight })
+        let surface_style = match obj.get("surface_style") {
+            None => SurfaceStyle::default(),
+            Some(v) => serde_json::from_value::<SurfaceStyle>(v.clone())
+                .map_err(|e| format!("surface_style: {e}"))?,
+        };
+        Ok(Self { radius, density, font_family, shadow, border_weight, surface_style })
     }
 
     /// The flat JSON entries `to_value` writes back, so export -> edit ->
     /// import is a fixed point for the design fields too.
-    pub fn to_value_entries(&self) -> [(&'static str, serde_json::Value); 5] {
+    pub fn to_value_entries(&self) -> [(&'static str, serde_json::Value); 6] {
         [
             ("radius", serde_json::json!(self.radius)),
             ("density", serde_json::json!(self.density)),
             ("font_family", serde_json::json!(self.font_family)),
             ("shadow", serde_json::json!(self.shadow)),
             ("border_weight", serde_json::json!(self.border_weight)),
+            ("surface_style", serde_json::json!(self.surface_style)),
         ]
     }
+}
+
+/// Build a `ThemeDesign` in a const table without spelling out six defaults.
+const fn design(
+    radius: RadiusStyle,
+    density: Density,
+    font_family: FontFamily,
+    shadow: ShadowStyle,
+    border_weight: u8,
+    surface_style: SurfaceStyle,
+) -> ThemeDesign {
+    ThemeDesign {
+        radius,
+        density,
+        font_family,
+        shadow,
+        border_weight,
+        surface_style,
+    }
+}
+
+/// The non-colour personality of each builtin: a one-line description and the
+/// design it resolves to, keyed by the same slug as `BUILTIN_THEMES`.
+///
+/// Parallel to that table rather than merged into it: `BUILTIN_THEMES` is the
+/// tuple shape the catalog endpoint and the native picker destructure, and its
+/// element type is a wire contract outside this module. A test pins the two to
+/// the same slugs in the same order, so they cannot drift apart silently.
+///
+/// The first seven keep the default design - they shipped before the design
+/// system existed and the dark theme must stay pixel-identical. The five
+/// personalities after them each move at least two properties, which is the
+/// half of `ThemeDesign` that was never exercised by a shipped theme.
+pub const BUILTIN_PERSONALITIES: [(&str, &str, ThemeDesign); 12] = [
+    ("dark", "The shipped near-black console.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("sepia", "Warm paper tones under a lamp.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("indigo", "Deep navy with one amber signal.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("forest", "Moss, sage and clay - easy on long logs.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("solar", "Solarized daylight with readable accents.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("contrast", "Maximum contrast for glare and low vision.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("light", "Clean white daylight.", design(
+        RadiusStyle::Soft, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Soft, 1, SurfaceStyle::Flat)),
+    ("slate-glass", "Frosted blue-slate panes over a deep base.", design(
+        RadiusStyle::Round, Density::Compact, FontFamily::Sans,
+        ShadowStyle::Deep, 1, SurfaceStyle::Glass)),
+    ("paper", "Cream paper, serif voice, generous rhythm.", design(
+        RadiusStyle::Soft, Density::Roomy, FontFamily::Serif,
+        ShadowStyle::Flat, 1, SurfaceStyle::Flat)),
+    ("neon-dusk", "Violet night with a gradient wash and glowing accents.", design(
+        RadiusStyle::Sharp, Density::Comfortable, FontFamily::Sans,
+        ShadowStyle::Deep, 2, SurfaceStyle::Gradient)),
+    ("linen", "Muted warm linen - quiet, flat and soft.", design(
+        RadiusStyle::Round, Density::Roomy, FontFamily::Sans,
+        ShadowStyle::Flat, 1, SurfaceStyle::Flat)),
+    ("terminal", "Green-on-black terminal: mono, sharp, high legibility.", design(
+        RadiusStyle::Sharp, Density::Compact, FontFamily::Mono,
+        ShadowStyle::Flat, 2, SurfaceStyle::Flat)),
+];
+
+/// The design a builtin slug resolves to; unknown slugs get the default.
+pub fn builtin_design(slug: &str) -> ThemeDesign {
+    BUILTIN_PERSONALITIES
+        .iter()
+        .find(|(s, _, _)| *s == slug)
+        .map(|(_, _, d)| *d)
+        .unwrap_or_default()
+}
+
+/// The one-line description of a builtin slug; empty for unknown slugs.
+pub fn builtin_description(slug: &str) -> &'static str {
+    BUILTIN_PERSONALITIES
+        .iter()
+        .find(|(s, _, _)| *s == slug)
+        .map(|(_, d, _)| *d)
+        .unwrap_or("")
 }
 
 /// One gradient painted behind a surface, for themes that want one.
@@ -661,8 +1019,11 @@ impl ThemeGradient {
 pub struct Theme {
     pub slug: String,
     pub label: String,
+    /// One line shown under the name in a picker. Empty is allowed: a theme
+    /// pasted before this field existed has nothing to say and loads as "".
+    pub description: String,
     pub tokens: ThemeTokens,
-    /// Shape, rhythm, voice, elevation and border weight. Defaulted on load,
+    /// Shape, rhythm, voice, elevation and surface finish. Defaulted on load,
     /// so a colours-only theme from before this wave is unchanged.
     pub design: ThemeDesign,
     /// Keyed by token field name (`bg_base`, `bg_sidebar`, ...). A background
@@ -714,12 +1075,20 @@ impl std::ops::Deref for Theme {
 }
 
 impl Theme {
+    /// A theme from a slug, a label and a palette.
+    ///
+    /// The personality - design and description - is looked up by slug, so a
+    /// caller that only has the tuple from `BUILTIN_THEMES` (the catalog
+    /// endpoint, the native picker) still gets the whole theme. An unknown
+    /// slug is the default design with no description, which is what a custom
+    /// theme with no saved design is.
     pub fn builtin(slug: &str, label: &str, tokens: ThemeTokens) -> Self {
         Self {
             slug: slug.to_string(),
             label: label.to_string(),
+            description: builtin_description(slug).to_string(),
             tokens,
-            design: ThemeDesign::default(),
+            design: builtin_design(slug),
             gradients: BTreeMap::new(),
         }
     }
@@ -752,6 +1121,42 @@ impl Theme {
             }
         }
         Self::builtin("dark", "Midnight", ThemeTokens::DARK)
+    }
+
+    /// The gradient painted behind a background field, if any.
+    ///
+    /// An explicitly stored gradient always wins. Otherwise a `gradient`
+    /// surface style derives a two-stop wash from the theme's own base and
+    /// card surfaces - no new colour fields, and the same derivation on both
+    /// surfaces because both call this one function. A flat or glass theme
+    /// derives nothing.
+    pub fn gradient_for(&self, field: &str) -> Option<ThemeGradient> {
+        if let Some(g) = self.gradients.get(field) {
+            return Some(*g);
+        }
+        if self.design.surface_style != SurfaceStyle::Gradient {
+            return None;
+        }
+        let t = &self.tokens;
+        match field {
+            "bg_base" => Some(ThemeGradient {
+                from: t.bg_base,
+                to: t.bg_card,
+                angle_deg: 180,
+            }),
+            "bg_sidebar" => Some(ThemeGradient {
+                from: t.bg_sidebar,
+                to: t.bg_card,
+                angle_deg: 180,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Alpha (0-255) a background token paints at under this theme's surface
+    /// style. Opaque for everything but glass; the base stays the backdrop.
+    pub fn surface_alpha(&self, field: &str) -> u8 {
+        self.design.surface_style.surface_alpha(field)
     }
 
     /// The `:root` custom properties this theme paints, as name/value pairs.
@@ -801,13 +1206,52 @@ impl Theme {
                 "bg_elevated" => t.bg_elevated,
                 _ => t.bg_inspector,
             };
-            let paint = self
-                .gradients
-                .get(field)
-                .map(|g| g.css())
-                .unwrap_or_else(|| ThemeTokens::hex(flat));
+            // Explicit gradient, then a derived one, then the glass pane, then
+            // the flat colour. Glass comes after gradients because a theme is
+            // one surface style, and an explicit gradient on a glass theme is
+            // still a gradient the author asked for.
+            let paint = if let Some(g) = self.gradient_for(field) {
+                g.css()
+            } else {
+                let alpha = self.surface_alpha(field);
+                if alpha < 255 {
+                    rgba_css([flat[0], flat[1], flat[2], alpha])
+                } else {
+                    ThemeTokens::hex(flat)
+                }
+            };
             out.push((format!("{name}-paint"), paint));
         }
+        // The composer and the popover paint their own layered fills rather
+        // than a bare background token. Both are emitted for EVERY theme, not
+        // only glass: a custom property injected by the previous theme stays on
+        // :root until something overwrites it, so switching glass -> flat has to
+        // write the flat answer back. The non-glass strings are the exact
+        // expressions style.css declares, so dark resolves to the same pixels.
+        let glass = self.design.surface_style == SurfaceStyle::Glass;
+        let input = self.tokens.bg_input;
+        out.push((
+            "--composer-fill".to_string(),
+            if glass {
+                rgba_css([input[0], input[1], input[2], self.surface_alpha("bg_input")])
+            } else {
+                "color-mix(in srgb, var(--bg-input) 94%, transparent)".to_string()
+            },
+        ));
+        let elevated = self.tokens.bg_elevated;
+        out.push((
+            "--popover-fill".to_string(),
+            if glass {
+                rgba_css([
+                    elevated[0],
+                    elevated[1],
+                    elevated[2],
+                    self.surface_alpha("bg_elevated"),
+                ])
+            } else {
+                "color-mix(in srgb, var(--surface-13) 97%, transparent)".to_string()
+            },
+        ));
         out.extend(self.design.css_variables());
         out
     }
@@ -830,10 +1274,10 @@ impl Theme {
     // Accepted shape (flat, one JSON object). Any of the 19 hex colour fields
     // (3, 6 or 8 hex digits, hash-prefixed). The 4 border fields additionally
     // accept rgba(r, g, b, a). Optional <bg_field>_gradient objects with
-    // from, to and angle_deg (defaults 180). Optional label and slug. Optional
-    // design properties (radius, density, font_family, shadow, border_weight),
-    // each defaulted when absent so a 23-colour theme from before the design
-    // system still loads as itself.
+    // from, to and angle_deg (defaults 180). Optional label, slug and
+    // description. Optional design properties (radius, density, font_family,
+    // shadow, border_weight, surface_style), each defaulted when absent so a
+    // 23-colour theme from before the design system still loads as itself.
     //
     // Unknown keys are rejected so a typo in a hand-written theme cannot smuggle
     // a field the renderer ignores while the author believes it is applied.
@@ -846,9 +1290,10 @@ impl Theme {
         let mut gradients: BTreeMap<String, ThemeGradient> = BTreeMap::new();
         let mut label: Option<String> = None;
         let mut slug: Option<String> = None;
+        let mut description: Option<String> = None;
 
         for key in obj.keys() {
-            if key == "label" || key == "slug" {
+            if key == "label" || key == "slug" || key == "description" {
                 continue;
             }
             if let Some(bg) = key.strip_suffix("_gradient") {
@@ -936,10 +1381,19 @@ impl Theme {
                     .to_ascii_lowercase(),
             );
         }
+        if let Some(v) = obj.get("description") {
+            description = Some(
+                v.as_str()
+                    .ok_or_else(|| "description must be a string".to_string())?
+                    .trim()
+                    .to_string(),
+            );
+        }
 
         Ok(Self {
             slug: slug.unwrap_or_else(|| "custom".to_string()),
             label: label.unwrap_or_else(|| "Custom theme".to_string()),
+            description: description.unwrap_or_default(),
             tokens: ThemeTokens {
                 bg_base: rgb("bg_base")?,
                 bg_sidebar: rgb("bg_sidebar")?,
@@ -977,6 +1431,12 @@ impl Theme {
         let mut map = serde_json::Map::new();
         map.insert("slug".into(), serde_json::Value::String(self.slug.clone()));
         map.insert("label".into(), serde_json::Value::String(self.label.clone()));
+        if !self.description.is_empty() {
+            map.insert(
+                "description".into(),
+                serde_json::Value::String(self.description.clone()),
+            );
+        }
         for (field, value) in [
             ("bg_base", t.bg_base), ("bg_sidebar", t.bg_sidebar), ("bg_nav", t.bg_nav),
             ("bg_card", t.bg_card), ("bg_card_hover", t.bg_card_hover), ("bg_input", t.bg_input),
@@ -1957,14 +2417,41 @@ mod tests {
         ]
     }
 
+    /// The colour a surface actually shows.
+    ///
+    /// Under `glass` a surface is a translucent pane over the base, so the
+    /// nominal token is never what the operator sees. Contrast is measured
+    /// against this composite - the worst reading is included because every
+    /// pane is walked, and the base under it is the darkest/densest backdrop
+    /// the ink can land on. Flat and gradient themes paint opaque and are
+    /// returned unchanged.
+    fn effective_bg(t: &ThemeTokens, d: &ThemeDesign, field: &str, flat: Rgb) -> Rgb {
+        let alpha = d.surface_style.surface_alpha(field);
+        if alpha >= 255 {
+            return flat;
+        }
+        let a = f64::from(alpha) / 255.0;
+        let over = |fg: u8, bg: u8| (f64::from(fg) * a + f64::from(bg) * (1.0 - a)).round() as u8;
+        [
+            over(flat[0], t.bg_base[0]),
+            over(flat[1], t.bg_base[1]),
+            over(flat[2], t.bg_base[2]),
+        ]
+    }
+
     /// Every builtin theme must clear the same contrast floors, or shipping it
     /// is shipping a theme nobody can read. These are the numbers the design
     /// review measured by hand; here they are enforced, so a future palette
     /// edit cannot drift a theme out of readable territory silently.
+    ///
+    /// Glass is measured on its composite, not its nominal colour: a pane that
+    /// reads 7:1 as a solid can fall under 4.5:1 once the base shows through.
     #[test]
     fn every_builtin_theme_meets_its_contrast_floors() {
         for (slug, _label, tokens) in BUILTIN_THEMES {
+            let design = builtin_design(slug);
             for (name, bg) in bg_pairs(&tokens) {
+                let bg = effective_bg(&tokens, &design, name, bg);
                 let ratio = |text: Rgb| contrast(text, bg);
                 assert!(
                     ratio(tokens.text_primary) >= 4.5,
@@ -2045,11 +2532,11 @@ mod tests {
 
         // `--ink-on-accent` is the other half of that pair: the ink painted ON
         // an accent fill (primary buttons, the stop circle, a checked switch's
-        // thumb). It was a literal `#ffffff` for all seven themes, which is
+        // thumb). It was a literal `#ffffff` for every theme, which is
         // 2.15:1 on the dark theme's amber and 3.68:1 on its blue - under the
         // 4.5:1 floor the loop above already pins `text_dark` to. The token
         // lives only in the stylesheet, so read it there and walk the same
-        // seven themes: every accent fill it can land on must clear 4.5:1.
+        // every theme: every accent fill it can land on must clear 4.5:1.
         // A plain fn rather than a closure: the returned borrow is the block's,
         // and a closure would have to spell that lifetime out.
         fn declared(block: &str) -> &str {
@@ -2063,7 +2550,7 @@ mod tests {
         // An alias resolves per theme - `--text-dark` is near-black on dark and
         // white on light, and the five themes in between get theirs from the
         // server-injected canonical tokens - so one declaration covers all
-        // seven. A literal hex would be one value for all seven, which is the
+        // theme. A literal hex would be one value for all of them, which is the
         // shape that failed, so it is measured rather than trusted.
         let resolve = |decl: &str, tokens: &ThemeTokens| -> Rgb {
             match decl {
@@ -2200,7 +2687,7 @@ mod tests {
             let resolved = Theme::by_name(slug);
             assert_eq!(resolved.slug, slug, "round-trip through by_name");
         }
-        assert_eq!(BUILTIN_THEMES.len(), 7);
+        assert_eq!(BUILTIN_THEMES.len(), 12);
         // The aliases the old config accepted still hold.
         assert_eq!(Theme::by_name("day").slug, "light");
         assert_eq!(Theme::by_name("Midnight").slug, "dark");
@@ -2308,6 +2795,7 @@ mod tests {
             font_family: FontFamily::Serif,
             shadow: ShadowStyle::Deep,
             border_weight: 2,
+            surface_style: SurfaceStyle::Glass,
         };
         let again = Theme::from_json("styled", &styled.to_json()).expect("the export parses");
         assert_eq!(again, styled);
@@ -2325,6 +2813,7 @@ mod tests {
             ("font_family", serde_json::json!("comic")),
             ("shadow", serde_json::json!("glow")),
             ("border_weight", serde_json::json!(3)),
+            ("surface_style", serde_json::json!("frosted")),
         ] {
             let mut v = base.clone();
             v.as_object_mut().expect("an object").insert(key.to_string(), value);
@@ -2334,8 +2823,8 @@ mod tests {
     }
 
     /// Every shipped theme resolves every design property to a value the
-    /// stylesheet can consume - the non-colour half of "all 7 builtins stay
-    /// legible". A palette is not a design system if one of the seven has no
+    /// stylesheet can consume - the non-colour half of "every builtin stays
+    /// legible". A palette is not a design system if one of them has no
     /// shape, rhythm or voice.
     #[test]
     fn every_builtin_theme_resolves_every_design_property() {
@@ -2358,6 +2847,139 @@ mod tests {
                 "{slug}: border width {}",
                 vars["--border-width"]
             );
+            let blur = vars
+                .get("--surface-blur")
+                .unwrap_or_else(|| panic!("{slug} has no --surface-blur"));
+            assert!(blur.ends_with("px"), "{slug}: --surface-blur is not a length: {blur}");
+            let saturate: f32 = vars["--surface-saturate"].parse().expect("a numeric saturate");
+            assert!((1.0..=2.0).contains(&saturate), "{slug}: saturate {saturate}");
+        }
+    }
+
+    /// The personality table is real: every builtin has a description, it is
+    /// aligned with the palette table, and the five new themes each move at
+    /// least two design properties off the default. That last half is what
+    /// finally exercises `ThemeDesign`'s non-default variants - before this,
+    /// every shipped theme was the default design and the enums were only
+    /// tested by hand-built structs.
+    #[test]
+    fn every_builtin_has_a_personality_and_the_new_themes_move_the_design() {
+        assert_eq!(
+            BUILTIN_PERSONALITIES.len(),
+            BUILTIN_THEMES.len(),
+            "the personality table must cover the palette table"
+        );
+        for (i, ((slug, _label, _tokens), (pslug, desc, design))) in
+            BUILTIN_THEMES.iter().zip(BUILTIN_PERSONALITIES).enumerate()
+        {
+            assert_eq!(*slug, pslug, "personality {i} is for the wrong theme");
+            assert!(!desc.trim().is_empty(), "{slug} has no description");
+            assert_eq!(Theme::by_name(slug).description, desc, "{slug}: by_name lost its description");
+            assert_eq!(Theme::by_name(slug).design, design, "{slug}: by_name lost its design");
+        }
+        let default = ThemeDesign::default();
+        for slug in ["slate-glass", "paper", "neon-dusk", "linen", "terminal"] {
+            let d = builtin_design(slug);
+            let moved = [
+                d.radius != default.radius,
+                d.density != default.density,
+                d.font_family != default.font_family,
+                d.shadow != default.shadow,
+                d.border_weight != default.border_weight,
+                d.surface_style != default.surface_style,
+            ]
+            .into_iter()
+            .filter(|m| *m)
+            .count();
+            assert!(moved >= 2, "{slug} moves only {moved} design propert(ies)");
+        }
+        // The dark theme is the one that must not move: it is the default.
+        assert_eq!(builtin_design("dark"), default);
+    }
+
+    /// A `gradient` surface style derives its wash from the theme's own base
+    /// and card, and an explicit gradient still wins over the derivation.
+    #[test]
+    fn a_gradient_surface_derives_its_paint_from_base_and_card() {
+        let t = Theme::by_name("neon-dusk");
+        assert_eq!(t.design.surface_style, SurfaceStyle::Gradient);
+        let g = t.gradient_for("bg_base").expect("a gradient theme derives a base wash");
+        assert_eq!(g.from, ThemeTokens::NEON_DUSK.bg_base);
+        assert_eq!(g.to, ThemeTokens::NEON_DUSK.bg_card);
+        let vars: std::collections::HashMap<String, String> =
+            t.css_variables().into_iter().collect();
+        assert!(
+            vars["--bg-base-paint"].starts_with("linear-gradient(180deg, "),
+            "the derived gradient never reached the CSS twin: {}",
+            vars["--bg-base-paint"]
+        );
+
+        // Explicit beats derived.
+        let mut t = t;
+        t.gradients.insert(
+            "bg_base".to_string(),
+            ThemeGradient { from: [1, 2, 3], to: [4, 5, 6], angle_deg: 90 },
+        );
+        assert_eq!(t.gradient_for("bg_base").unwrap().from, [1, 2, 3]);
+        // A flat theme derives nothing.
+        assert!(Theme::by_name("paper").gradient_for("bg_base").is_none());
+    }
+
+    /// A `glass` surface style makes the surfaces translucent, emits a blur
+    /// token, and leaves the base opaque as the backdrop.
+    #[test]
+    fn a_glass_surface_derives_translucent_paints_and_a_blur() {
+        let t = Theme::by_name("slate-glass");
+        assert_eq!(t.design.surface_style, SurfaceStyle::Glass);
+        let vars: std::collections::HashMap<String, String> =
+            t.css_variables().into_iter().collect();
+        assert_eq!(vars["--surface-blur"], "18px");
+        assert!(vars["--surface-filter"].contains("blur(var(--surface-blur))"));
+        assert!(vars["--bg-card-paint"].starts_with("rgba("), "the card pane is not translucent");
+        assert!(vars["--bg-sidebar-paint"].starts_with("rgba("));
+        assert_eq!(vars["--bg-base-paint"], "#0b1220", "the base is the opaque backdrop");
+        assert!(vars.contains_key("--composer-fill"));
+        assert!(vars.contains_key("--popover-fill"));
+
+        // The composite really is between the pane and the base - the check
+        // the contrast test relies on would be vacuous otherwise.
+        let nominal = ThemeTokens::SLATE_GLASS.bg_card;
+        let composite = effective_bg(&t.tokens, &t.design, "bg_card", nominal);
+        assert_ne!(composite, nominal);
+        let base = ThemeTokens::SLATE_GLASS.bg_base;
+        for i in 0..3 {
+            let (lo, hi) = (nominal[i].min(base[i]), nominal[i].max(base[i]));
+            assert!(composite[i] >= lo && composite[i] <= hi, "the composite left its two ends");
+        }
+        // A flat theme keeps every surface opaque.
+        let flat = Theme::by_name("paper");
+        assert_eq!(flat.surface_alpha("bg_card"), 255);
+        assert_eq!(
+            flat.css_variables().into_iter().collect::<std::collections::HashMap<_, _>>()["--surface-blur"],
+            "0px"
+        );
+    }
+
+    /// An old theme JSON has no surface key and loads as flat; a theme saved
+    /// with one round-trips it. This is the backward-compatibility contract
+    /// for every custom theme already on disk.
+    #[test]
+    fn an_old_theme_json_loads_as_flat_and_a_saved_surface_round_trips() {
+        let mut old = Theme::builtin("dark", "Midnight", ThemeTokens::DARK).to_value();
+        old.as_object_mut()
+            .expect("an object")
+            .remove("surface_style")
+            .expect("a fresh export carries it");
+        let back = Theme::from_json("old", &old.to_string()).expect("an old theme loads");
+        assert_eq!(back.design.surface_style, SurfaceStyle::Flat);
+
+        for style in [SurfaceStyle::Flat, SurfaceStyle::Gradient, SurfaceStyle::Glass] {
+            let mut t = Theme::by_name("slate-glass");
+            t.slug = "mine".into();
+            t.design.surface_style = style;
+            let again = Theme::from_json("mine", &t.to_json()).expect("the export parses");
+            assert_eq!(again, t, "{style:?} did not survive export -> import");
+            assert_eq!(again.design.surface_style, style);
         }
     }
 
@@ -2375,6 +2997,7 @@ mod tests {
             Theme {
                 slug: "mine".into(),
                 label: "Mine".into(),
+                description: String::new(),
                 tokens: ThemeTokens::FOREST,
                 design: ThemeDesign { radius: RadiusStyle::Round, ..Default::default() },
                 gradients: std::collections::BTreeMap::new(),
@@ -2397,7 +3020,7 @@ mod tests {
     fn the_default_design_matches_what_the_stylesheet_paints() {
         let css = include_str!("web/static/style.css");
         let defaults = ThemeDesign::default().css_variables();
-        assert_eq!(defaults.len(), 11, "the design resolves to its full token set");
+        assert_eq!(defaults.len(), 14, "the design resolves to its full token set");
         let dark: std::collections::HashMap<String, String> =
             Theme::by_name("dark").css_variables().into_iter().collect();
         for (name, value) in &defaults {

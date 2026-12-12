@@ -4258,6 +4258,7 @@ const THEME_DESIGN_FIELDS = [
     ['font_family', 'Body font', [['sans', 'Sans'], ['serif', 'Serif'], ['mono', 'Mono']], 'sans'],
     ['shadow', 'Elevation', [['flat', 'Flat'], ['soft', 'Soft'], ['deep', 'Deep']], 'soft'],
     ['border_weight', 'Border weight', [[1, 'Thin'], [2, 'Bold']], 1],
+    ['surface_style', 'Surface', [['flat', 'Flat'], ['gradient', 'Gradient'], ['glass', 'Glass']], 'flat'],
 ];
 
 let themeCatalog = [];
@@ -4329,11 +4330,21 @@ function themeToCss(theme) {
             if (theme[field] != null) css[themeCssVar(field)] = theme[field];
         }
     }
+    // Glass panes are derived by the server from the surface style and the
+    // base colour; the flat draft has no alpha to reproduce them. The gradient
+    // style's base/sidebar wash is derived the same way. So the draft leaves
+    // those `-paint` twins alone unless it has an explicit gradient to paint -
+    // the server preview owns the derived answer.
+    const surface = theme.surface_style || 'flat';
+    const glass = surface === 'glass';
+    const derives = (field) => surface === 'gradient' && (field === 'bg_base' || field === 'bg_sidebar');
     for (const [field] of THEME_BG_FIELDS) {
         const grad = theme[`${field}_gradient`];
-        css[`${themeCssVar(field)}-paint`] = grad
-            ? `linear-gradient(${grad.angle_deg ?? 180}deg, ${grad.from}, ${grad.to})`
-            : (theme[field] || '');
+        if (grad) {
+            css[`${themeCssVar(field)}-paint`] = `linear-gradient(${grad.angle_deg ?? 180}deg, ${grad.from}, ${grad.to})`;
+        } else if (!glass && !derives(field)) {
+            css[`${themeCssVar(field)}-paint`] = theme[field] || '';
+        }
     }
     return css;
 }
@@ -4412,7 +4423,10 @@ function resetThemeDraft() {
     themeSlug = entry && entry.kind === 'custom' ? entry.slug : '';
     if (themeCustomSlug) themeCustomSlug.value = themeSlug || '';
     renderThemeEditor();
-    if (themeDraft) applyThemeCss(themeToCss(themeDraft));
+    // Prefer the server-resolved CSS: it carries the gradient twins, glass
+    // panes and the design scale, which the flat draft fields do not spell.
+    if (entry && entry.css) applyThemeCss(entry.css);
+    else if (themeDraft) applyThemeCss(themeToCss(themeDraft));
 }
 
 function persistActiveTheme(slug) {
@@ -4458,10 +4472,13 @@ function renderThemeGrid() {
         btn.setAttribute('role', 'radio');
         btn.setAttribute('aria-checked', 'false');
         const swatches = [tokens.bg_base, tokens.bg_card, tokens.accent_blue, tokens.accent_amber];
+        const surface = tokens.surface_style || 'flat';
+        btn.dataset.surface = surface;
         btn.innerHTML = `
             <span class="theme-card-swatches">${swatches.map((c) => `<span style="background:${escapeHtml(c || '#000')}"></span>`).join('')}</span>
             <span class="theme-card-name">${escapeHtml(t.label || t.slug)}</span>
-            <span class="theme-card-kind">${t.kind === 'custom' ? 'Custom' : 'Built-in'}</span>
+            <span class="theme-card-desc">${escapeHtml(tokens.description || '')}</span>
+            <span class="theme-card-kind">${t.kind === 'custom' ? 'Custom' : 'Built-in'} · ${escapeHtml(surface)}</span>
         `;
         btn.addEventListener('click', () => {
             setTheme(t.slug, true);
