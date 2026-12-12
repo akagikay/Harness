@@ -204,6 +204,17 @@ fn canonical_json_sorts_keys() {
     assert_eq!(super::canonical_json(&value), r#"{"a":{"b":3,"y":2},"z":1}"#);
 }
 
+#[test]
+fn the_eval_hash_is_the_crate_sha256() {
+    // The canonical SHA-256 vector: sharing crypto::sha256_hex must not have
+    // changed the digest every stored manifest hash was computed with.
+    assert_eq!(
+        super::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(super::sha256_hex(b"abc"), crate::crypto::sha256_hex(b"abc"));
+}
+
 // ---------------------------------------------------------------- shuffle ---
 
 #[test]
@@ -216,6 +227,10 @@ fn the_seeded_shuffle_is_reproducible() {
     tasks::seeded_shuffle(&mut c, 43);
     assert_eq!(a, b, "same seed, same order");
     assert_ne!(a, c, "a different seed must be a different schedule");
+    // The exact order is pinned, as the doc comment promises: a new mixer or
+    // shuffle that stays "deterministic" would otherwise silently reorder
+    // every stored run's schedule. Cross-checked with an independent splitmix64.
+    assert_eq!(a, vec![4, 3, 2, 0, 7, 6, 1, 5]);
     let mut sorted = a.clone();
     sorted.sort();
     assert_eq!(sorted, (0..8).collect::<Vec<_>>(), "a shuffle is a permutation");
@@ -228,7 +243,12 @@ fn the_schedule_covers_every_task_and_repeat() {
     let mut seen = plan.clone();
     seen.sort();
     assert_eq!(seen, vec![(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]);
-    // One shuffle over the whole schedule, so the same seed is the same plan.
+    // One shuffle over the whole schedule, so the same seed is the same plan -
+    // and the exact plan is pinned so a mixer change is a deliberate act.
+    assert_eq!(
+        plan,
+        vec![(2, 1), (1, 1), (1, 0), (0, 1), (0, 0), (2, 0)]
+    );
     assert_eq!(plan, tasks::schedule(3, 2, 7));
 }
 
@@ -360,6 +380,58 @@ fn a_faster_run_at_equal_quality_is_the_win() {
     assert_eq!(cmp.verdict, Verdict::FasterAtEqualQuality);
     assert_eq!(cmp.exit_code(), 0);
     assert!(cmp.total_wall_seconds_delta < 0.0);
+}
+
+#[test]
+fn an_unknown_cost_is_never_a_cost_win() {
+    // A failed cost fetch leaves 0.0 behind: equal quality and wall time must
+    // not turn that absence into "faster at equal quality".
+    let before = run_of(vec![task("a", 1, 1, 1.0, 0.1)]);
+    let mut after = run_of(vec![task("a", 1, 1, 1.0, 0.0)]);
+    after.totals.cost_unknown = true;
+    let cmp = compare::compare(&before, &after);
+    assert_eq!(cmp.verdict, Verdict::Unchanged);
+    assert!(
+        compare::render(&cmp).contains("cost unknown"),
+        "the report must say the USD is a lower bound"
+    );
+}
+
+#[test]
+fn quality_up_does_not_hide_a_task_that_collapsed() {
+    // Overall 3/9 -> 6/9, but task 'a' went 3/3 -> 0/3. A clean "quality up"
+    // would report the wave as a win while one task regressed completely.
+    let before = run_at(
+        vec![
+            task("a", 3, 3, 1.0, 0.1),
+            task("b", 0, 3, 1.0, 0.1),
+            task("c", 0, 3, 1.0, 0.1),
+        ],
+        3,
+    );
+    let after = run_at(
+        vec![
+            task("a", 0, 3, 1.0, 0.1),
+            task("b", 3, 3, 1.0, 0.1),
+            task("c", 3, 3, 1.0, 0.1),
+        ],
+        3,
+    );
+    let cmp = compare::compare(&before, &after);
+    assert_eq!(cmp.verdict, Verdict::Mixed);
+    assert_eq!(cmp.exit_code(), 0, "mixed is reported, not fatal");
+}
+
+#[test]
+fn the_time_and_cost_lines_are_after_minus_before() {
+    // Same sign convention as the pass rate and the token deltas: positive is
+    // more, never "saved". The old negation made a slower run print -2.000s.
+    let before = run_of(vec![task("a", 1, 1, 1.0, 0.1)]);
+    let after = run_of(vec![task("a", 1, 1, 3.0, 0.3)]);
+    let rendered = compare::render(&compare::compare(&before, &after));
+    assert!(rendered.contains("median +2.000s"), "{rendered}");
+    assert!(rendered.contains("total wall +2.000s"), "{rendered}");
+    assert!(rendered.contains("cost    : +0.200000 USD"), "{rendered}");
 }
 
 // ------------------------------------------------------------- gate flags ---
@@ -553,6 +625,7 @@ fn the_ledger_only_appends() {
         cached_tokens: 0,
         tokens: 15,
         estimated_cost_usd: 0.001,
+        cost_unknown: false,
         wall_seconds: 1.5,
         timestamp: "2026-12-12T00:00:00+00:00".to_string(),
         note: note.to_string(),
@@ -567,6 +640,52 @@ fn the_ledger_only_appends() {
     );
     assert_eq!(both.lines().count(), 2);
     assert!(both.lines().nth(1).unwrap().contains("\"note\":\"second\""));
+
+    // The USD on the line is a lower bound when any attempt's fetch failed:
+    // the marker must ride the line, or the RSI loop reads it as the bill.
+    ledger::append(
+        &path,
+        &LedgerEntry {
+            cost_unknown: true,
+            ..entry("unknown")
+        },
+    )
+    .unwrap();
+    let all = std::fs::read_to_string(&path).unwrap();
+    assert!(all.lines().last().unwrap().contains("\"cost_unknown\":true"));
+
+    // A line written before the marker existed still loads, as a complete cost.
+    let mut old = serde_json::to_value(entry("old")).unwrap();
+    old.as_object_mut().unwrap().remove("cost_unknown");
+    let loaded: LedgerEntry = serde_json::from_value(old).unwrap();
+    assert!(!loaded.cost_unknown);
+}
+
+#[test]
+fn a_sandbox_that_cannot_be_cleared_fails_instead_of_being_reused() {
+    let dir = temp_dir("sandbox-clean");
+    let sandbox = dir.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::write(sandbox.join("stale.txt"), "from an earlier attempt").unwrap();
+
+    runner::prepare_sandbox(&sandbox).unwrap();
+    assert!(sandbox.is_dir());
+    assert!(
+        !sandbox.join("stale.txt").exists(),
+        "an earlier attempt's files must not survive into this one"
+    );
+
+    // A path that is a file can never be cleared: that must be an error, not a
+    // swallowed failure that leaves the old directory for the check to grade.
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let err = runner::prepare_sandbox(&blocked).unwrap_err();
+    assert!(
+        err.contains("cannot clear") || err.contains("cannot create"),
+        "got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------- one mock-server run ---
@@ -784,5 +903,176 @@ async fn a_hung_poll_is_cut_off_at_the_deadline() {
     assert!(
         elapsed < Duration::from_secs(60),
         "the poll must be bounded by the deadline, not the 120s HTTP cap: {elapsed:?}"
+    );
+}
+
+// The start request is the one request that can create a turn the runner has no
+// id for. If its answer never arrives, the server may still be running one, so
+// the sandbox must be treated as unsafe rather than silently reused.
+#[tokio::test]
+async fn a_start_that_times_out_is_not_assumed_stopped() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    let app = Router::new().route(
+        "/api/sessions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Json(serde_json::json!({"session_id": "never"}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = crate::api::HarnessClient::new(format!("http://{addr}")).unwrap();
+
+    let dir = temp_dir("start-timeout");
+    let sandbox = dir.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let task = tasks::TaskSpec {
+        id: "t".to_string(),
+        prompt: "p".to_string(),
+        check: "exit 0".to_string(),
+    };
+    let deadline = Duration::from_millis(300);
+    let (attempt, stop_confirmed) = runner::run_attempt(
+        &client,
+        &task,
+        0,
+        &sandbox,
+        deadline,
+        Duration::from_secs(60),
+    )
+    .await;
+    handle.abort();
+
+    assert!(attempt.timed_out);
+    assert!(!attempt.passed);
+    assert!(
+        !stop_confirmed,
+        "a start that timed out may have left a live turn: the sandbox must not be reused"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A timed-out turn is already a failure; the operator's check cannot change
+// that, so it must not spend the check timeout past the deadline (or grade a
+// sandbox the turn may still be writing to).
+#[tokio::test]
+async fn a_timed_out_turn_skips_the_operator_check() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let app = Router::new()
+        .route(
+            "/api/sessions",
+            post(|| async { Json(serde_json::json!({"session_id": "s1"})) }).get({
+                let stopped = stopped.clone();
+                move || {
+                    let stopped = stopped.clone();
+                    async move {
+                        let status = if stopped.load(Ordering::SeqCst) {
+                            "stopped"
+                        } else {
+                            "running"
+                        };
+                        Json(serde_json::json!([{"id": "s1", "status": status}]))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/:id/stop",
+            post({
+                let stopped = stopped.clone();
+                move || {
+                    let stopped = stopped.clone();
+                    async move {
+                        stopped.store(true, Ordering::SeqCst);
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = crate::api::HarnessClient::new(format!("http://{addr}")).unwrap();
+
+    let dir = temp_dir("skip-check");
+    let sandbox = dir.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let task = tasks::TaskSpec {
+        id: "t".to_string(),
+        prompt: "p".to_string(),
+        // Would pass if it ran: the assertion is that it did not run.
+        check: "exit 0".to_string(),
+    };
+    let deadline = Duration::from_millis(300);
+    let (attempt, stop_confirmed) = runner::run_attempt(
+        &client,
+        &task,
+        0,
+        &sandbox,
+        deadline,
+        Duration::from_secs(60),
+    )
+    .await;
+    handle.abort();
+
+    assert!(attempt.timed_out);
+    assert!(stop_confirmed);
+    assert_eq!(
+        attempt.check_exit, None,
+        "the check cannot rescue a timed-out attempt, so it must not run"
+    );
+    assert_eq!(attempt.check_seconds, 0.0);
+    assert!(attempt.check_output.contains("not run"), "{attempt:?}");
+    assert!(
+        attempt.cost_unknown,
+        "the cost fetch is past the deadline and must be marked, not recorded as $0.00"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The readiness wait has its own bound; a server that accepts the connection
+// but never answers must not stretch it to the client's 120 s HTTP cap.
+#[tokio::test]
+async fn a_hung_readiness_poll_is_bounded_by_the_readiness_deadline() {
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    let app = Router::new().route(
+        "/api/sessions",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Json(serde_json::json!([]))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let started = std::time::Instant::now();
+    let err = server::wait_until_ready(&format!("http://{addr}"), Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    handle.abort();
+
+    assert!(err.contains("GET /api/sessions"), "{err}");
+    assert!(err.contains(&addr.to_string()), "the error must name the URL: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bounded by the readiness deadline, not the HTTP cap: {:?}",
+        started.elapsed()
     );
 }

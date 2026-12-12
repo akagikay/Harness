@@ -182,7 +182,12 @@ impl EvalServer {
             .await;
         });
         let base_url = format!("http://{addr}");
-        wait_until_ready(&base_url, READY_TIMEOUT).await?;
+        if let Err(e) = wait_until_ready(&base_url, READY_TIMEOUT).await {
+            // The accept loop would otherwise outlive this failed bootstrap
+            // (dropping a JoinHandle detaches, it does not abort).
+            handle.abort();
+            return Err(e);
+        }
         Ok(Self {
             base_url,
             addr,
@@ -208,15 +213,21 @@ impl Drop for EvalServer {
 /// The message names the URL, the endpoint and the timeout: "server did not
 /// start" is unactionable, and the H1 lesson is that every wait says what it
 /// waited for and for how long.
-async fn wait_until_ready(base_url: &str, timeout: Duration) -> Result<(), String> {
+pub(crate) async fn wait_until_ready(base_url: &str, timeout: Duration) -> Result<(), String> {
     let client = HarnessClient::new(base_url)
         .map_err(|e| format!("cannot build a client for the eval server at {base_url}: {e}"))?;
     let started = std::time::Instant::now();
     let mut last_error = String::new();
     while started.elapsed() < timeout {
-        match client.list_sessions().await {
-            Ok(_) => return Ok(()),
-            Err(e) => last_error = e.to_string(),
+        // Each call is raced against what is left of the readiness bound: the
+        // client's own 120 s cap must not turn a 10 s wait into a 120 s one.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match tokio::time::timeout(remaining, client.list_sessions()).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => last_error = e.to_string(),
+            Err(_) => {
+                last_error = format!("no answer within the {}s readiness bound", timeout.as_secs())
+            }
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

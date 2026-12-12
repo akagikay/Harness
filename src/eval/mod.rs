@@ -35,8 +35,6 @@
 //! Everything here is offline tooling: nothing in this module is on a turn's
 //! hot path, and nothing in it is fed back into a conversation.
 
-use sha2::{Digest, Sha256};
-
 pub mod commands;
 pub mod compare;
 pub mod ledger;
@@ -54,9 +52,10 @@ mod tests;
 /// Content hashes rather than mtimes or sizes: a skill that was re-saved with
 /// one word changed must move the manifest hash, and a file that was merely
 /// touched must not.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
+///
+/// One implementation for the whole crate: `crypto::sha256_hex` is the same
+/// digest, and two copies would be two chances to drift.
+pub use crate::crypto::sha256_hex;
 
 /// The canonical JSON form the eval hashes and stores: compact, and with keys
 /// in sorted order.

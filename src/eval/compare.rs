@@ -43,7 +43,8 @@ pub const MIN_GATE_REPEATS: usize = 3;
 /// What the comparison concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Pass rate strictly up (overall, or per task with nothing down).
+    /// Pass rate up overall with no task down beyond the noise band, or a task
+    /// up with nothing down.
     QualityUp,
     /// Pass rate strictly down (overall, or a task down with nothing up).
     QualityDown,
@@ -212,6 +213,10 @@ pub struct Comparison {
     pub completion_tokens_delta: i64,
     pub cached_tokens_delta: i64,
     pub cost_usd_delta: f64,
+    /// Either side's USD is a lower bound: the cost delta cannot be read as a
+    /// saving or a spend.
+    pub before_cost_unknown: bool,
+    pub after_cost_unknown: bool,
     pub tasks: Vec<TaskDelta>,
     pub manifest_changed: bool,
     pub task_set_changed: bool,
@@ -295,6 +300,9 @@ pub fn compare_with_gates(before: &RunResults, after: &RunResults, gates: &Gates
     let ar = after.totals.pass_rate;
     let wall_delta = after.totals.total_wall_seconds - before.totals.total_wall_seconds;
     let cost_delta = after.totals.estimated_cost_usd - before.totals.estimated_cost_usd;
+    // A missing cost fetch leaves a zero behind: a lower USD total is only a
+    // saving when both sides are actual measurements.
+    let cost_comparable = !before.totals.cost_unknown && !after.totals.cost_unknown;
 
     // One attempt's worth of loss is the noise band: at repeats=1 a task is 0
     // or 1, so a single flaky check is exactly this size.
@@ -329,10 +337,18 @@ pub fn compare_with_gates(before: &RunResults, after: &RunResults, gates: &Gates
     } else if raw_down {
         (Verdict::QualityDown, None)
     } else if raw_up {
-        (Verdict::QualityUp, None)
+        // Overall up, but a task that lost more than the noise band is a real
+        // per-task regression: a clean "quality up" would hide it.
+        if any_down && worst_drop > 1 {
+            (Verdict::Mixed, None)
+        } else {
+            (Verdict::QualityUp, None)
+        }
     } else if any_up && any_down {
         (Verdict::Mixed, None)
-    } else if wall_delta < -EPS || (wall_delta.abs() <= EPS && cost_delta < -EPS) {
+    } else if wall_delta < -EPS
+        || (wall_delta.abs() <= EPS && cost_comparable && cost_delta < -EPS)
+    {
         (Verdict::FasterAtEqualQuality, None)
     } else if wall_delta > EPS {
         (Verdict::Slower, None)
@@ -365,6 +381,8 @@ pub fn compare_with_gates(before: &RunResults, after: &RunResults, gates: &Gates
         ),
         cached_tokens_delta: signed_i64(after.totals.cached_tokens, before.totals.cached_tokens),
         cost_usd_delta: cost_delta,
+        before_cost_unknown: before.totals.cost_unknown,
+        after_cost_unknown: after.totals.cost_unknown,
         tasks,
         manifest_changed: before.manifest_hash != after.manifest_hash,
         task_set_changed: before.task_set_hash != after.task_set_hash,
@@ -429,15 +447,26 @@ pub fn render(cmp: &Comparison) -> String {
         "  quality : pass rate {:.3} -> {:.3}  ({:+.3})\n",
         cmp.before_pass_rate, cmp.after_pass_rate, cmp.pass_rate_delta
     ));
+    // Every delta is after - before, like the pass rate and the tokens: a
+    // positive time or cost is more of it, never "saved".
     out.push_str(&format!(
         "  time    : median {:+.3}s; total wall {:+.3}s\n",
-        -cmp.median_seconds_delta, -cmp.total_wall_seconds_delta
+        cmp.median_seconds_delta, cmp.total_wall_seconds_delta
     ));
     out.push_str(&format!(
         "  tokens  : prompt {}, completion {}, cached {}\n",
         cmp.prompt_tokens_delta, cmp.completion_tokens_delta, cmp.cached_tokens_delta
     ));
-    out.push_str(&format!("  cost    : {:+.6} USD\n", -cmp.cost_usd_delta));
+    let cost_marks = match (cmp.before_cost_unknown, cmp.after_cost_unknown) {
+        (false, false) => "",
+        (true, false) => " (before is a lower bound: cost unknown)",
+        (false, true) => " (after is a lower bound: cost unknown)",
+        (true, true) => " (both sides are lower bounds: cost unknown)",
+    };
+    out.push_str(&format!(
+        "  cost    : {:+.6} USD{cost_marks}\n",
+        cmp.cost_usd_delta
+    ));
     if cmp.manifest_changed {
         out.push_str(&format!(
             "  manifest: CHANGED ({} -> {})\n",

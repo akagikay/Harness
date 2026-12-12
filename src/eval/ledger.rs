@@ -34,6 +34,11 @@ pub struct LedgerEntry {
     /// Prompt + completion; kept flat because it is the number a human reads.
     pub tokens: u64,
     pub estimated_cost_usd: f64,
+    /// At least one attempt's cost could not be fetched: `estimated_cost_usd`
+    /// is a lower bound, not the bill. `#[serde(default)]` keeps lines written
+    /// before the marker loadable (they were all complete fetches).
+    #[serde(default)]
+    pub cost_unknown: bool,
     /// Summed per-attempt wall clock, in seconds.
     pub wall_seconds: f64,
     /// Wall clock, deliberately outside every hash.

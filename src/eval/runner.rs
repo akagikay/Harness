@@ -9,13 +9,15 @@
 //!
 //! Every wait is bounded and says what it waited for: the turn deadline names
 //! the task, the attempt and the seconds; the check timeout names the command.
-//! The deadline is a budget for the WHOLE attempt, checked before and after
-//! every request and handed to each request as its timeout - a hung poll cannot
-//! stretch an attempt to the client's 120 s HTTP cap past the deadline. After a
-//! timeout the session is stopped and the runner waits until it SEES the
-//! session leave `running` before the next attempt may reuse the sandbox: the
-//! sandbox is resolved from the shared eval project on every tool call, so a
-//! zombie turn would otherwise write into the next attempt's fresh directory.
+//! The deadline is a budget for the harness TURN (start, polls, cost), checked
+//! before and after every request and handed to each request as its timeout -
+//! a hung poll cannot stretch an attempt to the client's 120 s HTTP cap past
+//! the deadline. The check is post-turn grading with its own timeout, and is
+//! skipped once the turn timed out. After a timeout the session is stopped and
+//! the runner waits until it SEES the session leave `running` before the next
+//! attempt may reuse the sandbox: the sandbox is resolved from the shared eval
+//! project on every tool call, so a zombie turn would otherwise write into the
+//! next attempt's fresh directory.
 //!
 //! A hung wait is the failure mode the harness has paid for before, so none of
 //! them is an unbounded `await`.
@@ -164,6 +166,9 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
         )
     })?;
 
+    // Before the server boot: elapsed_seconds is the real elapsed time of the
+    // run, and the boot is part of it.
+    let started = Instant::now();
     let server = EvalServer::start(config).await?;
     let client = HarnessClient::new(&server.base_url)
         .map_err(|e| format!("cannot build the eval client for {}: {e}", server.base_url))?;
@@ -179,7 +184,6 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
         server.base_url
     );
 
-    let started = Instant::now();
     let mut attempts: Vec<AttemptResult> = Vec::with_capacity(plan.len());
     for (index, (task_index, repeat)) in plan.iter().enumerate() {
         let task = &tasks[*task_index];
@@ -187,10 +191,7 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
             .join("sandboxes")
             .join(sandbox_name(&task.id))
             .join(format!("r{repeat}"));
-        let _ = std::fs::remove_dir_all(&sandbox);
-        std::fs::create_dir_all(&sandbox).map_err(|e| {
-            format!("cannot create the attempt sandbox {}: {e}", sandbox.display())
-        })?;
+        prepare_sandbox(&sandbox)?;
         server::point_project_at(&server.state, &sandbox).await;
 
         let (attempt, stop_confirmed) = run_attempt(
@@ -270,6 +271,7 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
             cached_tokens: totals.cached_tokens,
             tokens: totals.total_tokens,
             estimated_cost_usd: totals.estimated_cost_usd,
+            cost_unknown: totals.cost_unknown,
             wall_seconds: totals.total_wall_seconds,
             timestamp: super::now_rfc3339(),
             note: opts.note.clone(),
@@ -307,6 +309,25 @@ pub async fn run(opts: RunOptions) -> Result<RunOutcome, String> {
         exit_code,
         results_path,
     })
+}
+
+/// Clear and recreate one attempt's sandbox.
+///
+/// The clear is not best-effort: a directory left over from an earlier attempt
+/// (a file still locked on Windows is the usual way) would let the operator's
+/// check grade artifacts this turn never produced. Failing the run is the
+/// honest outcome; silently reusing the directory is a false pass.
+pub(crate) fn prepare_sandbox(sandbox: &Path) -> Result<(), String> {
+    if sandbox.exists() {
+        std::fs::remove_dir_all(sandbox).map_err(|e| {
+            format!(
+                "cannot clear the attempt sandbox {}: {e}",
+                sandbox.display()
+            )
+        })?;
+    }
+    std::fs::create_dir_all(sandbox)
+        .map_err(|e| format!("cannot create the attempt sandbox {}: {e}", sandbox.display()))
 }
 
 /// Keep a task id a safe single path component on every OS.
@@ -369,7 +390,7 @@ impl AttemptClock {
 ///
 /// The bool is `stop_confirmed`: true unless the turn timed out and its stop
 /// could not be observed, in which case the caller must not reuse the sandbox.
-async fn run_attempt(
+pub(crate) async fn run_attempt(
     client: &HarnessClient,
     task: &TaskSpec,
     repeat: usize,
@@ -435,7 +456,13 @@ async fn run_attempt(
                     cost_unknown: false,
                     model_turns: 0,
                 },
-                true,
+                // A start that TIMED OUT may still have created a session and
+                // begun a turn (the request reached the server; only the answer
+                // was late), and there is no id to stop it with. Claiming the
+                // sandbox is safe would let that turn write into the next
+                // attempt's directory, so refuse instead - the same rule as a
+                // stop that could not be observed.
+                !start_timed_out,
             );
         }
     };
@@ -465,10 +492,19 @@ async fn run_attempt(
         }
     };
 
-    let check = run_check(&task.check, sandbox, check_timeout).await;
-    // A timed-out turn is a failure even if the check would pass: the harness
-    // did not finish the job, and counting a late artifact as a win would make
-    // the deadline meaningless.
+    // A timed-out turn is a failure even if the check would pass, so the check
+    // is not run for it: it cannot change the result, it can spend the whole
+    // check timeout past the deadline, and the turn may still be writing to
+    // the sandbox it would grade.
+    let check = if wait.timed_out {
+        CheckOutcome {
+            exit: None,
+            output: "not run: the turn hit the attempt deadline".to_string(),
+            seconds: 0.0,
+        }
+    } else {
+        run_check(&task.check, sandbox, check_timeout).await
+    };
     let passed = !wait.timed_out && check.exit == Some(0);
 
     (
