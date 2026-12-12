@@ -105,10 +105,13 @@ mod oneshot {
     use deepseek_harness_rs::db::HarnessDb;
     use deepseek_harness_rs::state::AppState;
     use deepseek_harness_rs::web;
+    use futures_util::StreamExt;
     use std::io::{Read, Write};
     use std::net::SocketAddr;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use tokio::sync::Mutex;
 
     /// The per-task deadline when the caller names none: 30 minutes. A real
     /// task may legitimately run long; a stream that trickles forever may not
@@ -118,6 +121,12 @@ mod oneshot {
     /// How often the session status is asked. Small enough that a fast turn is
     /// not held back, large enough that a long turn is not a busy loop.
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+    /// How long the event stream may still deliver a terminal event after the
+    /// poll loop has seen the session go terminal. The fatal `Error` is
+    /// broadcast AFTER the status flip, so without this the stream could be
+    /// stopped a heartbeat before the one event that says why the turn failed.
+    const EVENT_GRACE: Duration = Duration::from_secs(2);
 
     const USAGE: &str = "\
 harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|safe|autonomous>]
@@ -421,19 +430,78 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
         };
         report.session_id = session_id.clone();
 
+        let outcome = drive_turn(&client, &session_id, deadline).await;
+        if outcome.timed_out {
+            eprintln!(
+                "[harness run] deadline of {}s exceeded: session {session_id} was still '{}' and has been abandoned",
+                opts.deadline.as_secs(),
+                outcome.status
+            );
+            return report.finish("timeout", exit_code_for("timeout", ""), started);
+        }
+        let report = report.finish_turn(outcome, started);
+        if let Some(why) =
+            failure_reason(&report.status, &report.answer, report.last_error.as_deref())
+        {
+            eprintln!(
+                "[harness run] session {session_id} ended as '{}'{why}",
+                report.status
+            );
+        }
+        report
+    }
+
+    /// One waited turn, before it is folded into the JSON report.
+    struct TurnOutcome {
+        status: String,
+        timed_out: bool,
+        answer: String,
+        steps: usize,
+        last_error: Option<String>,
+        cost: serde_json::Value,
+    }
+
+    /// What the event stream knows that the polled status and the persisted
+    /// history might not: the last fatal `Error` and a terminal
+    /// `SessionCompleted` the poll loop raced past.
+    #[derive(Default)]
+    struct StreamTail {
+        last_error: Option<String>,
+        completed: Option<(String, usize)>,
+    }
+
+    /// Wait for one turn to end, keeping its event stream open in the
+    /// background, and return everything the JSON report needs.
+    ///
+    /// The poll loop alone cannot see WHY a turn failed: `spawn_session_turn`
+    /// broadcasts the terminal `Error` to the event stream after flipping the
+    /// status, and never writes it to the history. So the stream runs beside
+    /// the poll, gets a short grace once the status goes terminal (the Error is
+    /// broadcast a heartbeat later), and is aborted before this returns - no
+    /// stream outlives the turn, and none outlives the deadline.
+    async fn drive_turn(
+        client: &HarnessClient,
+        session_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> TurnOutcome {
+        let tail = Arc::new(Mutex::new(StreamTail::default()));
+        let mut events = tokio::spawn(follow_events(
+            client.base_url().to_string(),
+            session_id.to_string(),
+            tail.clone(),
+        ));
+
         let mut status = "running".to_string();
+        let mut timed_out = false;
         loop {
             if tokio::time::Instant::now() >= deadline {
-                eprintln!(
-                    "[harness run] deadline of {}s exceeded: session {session_id} was still '{status}' and has been abandoned",
-                    opts.deadline.as_secs()
-                );
-                return report.finish("timeout", exit_code_for("timeout", ""), started);
+                timed_out = true;
+                break;
             }
             if let Ok(list) = client.list_sessions().await {
-                let found = list.as_array().and_then(|arr| {
-                    arr.iter().find(|s| s["id"].as_str() == Some(session_id.as_str()))
-                });
+                let found = list
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(session_id)));
                 if let Some(session) = found {
                     status = session["status"].as_str().unwrap_or("running").to_string();
                     // The same definition of "active" the server uses for
@@ -451,39 +519,179 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
             tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
         }
 
-        let (answer, steps, last_error) = match client.history(&session_id).await {
+        // Give the stream what is left of the deadline - capped at a short
+        // grace - to deliver the terminal events, then stop it. `abort` is a
+        // no-op when it already ended on its own.
+        let grace = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(EVENT_GRACE);
+        let _ = tokio::time::timeout(grace, &mut events).await;
+        events.abort();
+
+        if timed_out {
+            // The deadline path used to return before reading the history or
+            // the cost, and a server slow enough to blow the deadline must not
+            // get two more requests on the way out.
+            return TurnOutcome {
+                status,
+                timed_out,
+                answer: String::new(),
+                steps: 0,
+                last_error: None,
+                cost: serde_json::Value::Null,
+            };
+        }
+
+        let (stream_error, stream_completed) = {
+            let tail = tail.lock().await;
+            (tail.last_error.clone(), tail.completed.clone())
+        };
+        let (mut answer, mut steps, history_error) = match client.history(session_id).await {
             Ok(history) => summarize_history(&history),
             Err(e) => {
                 eprintln!("[harness run] could not read the session history: {e}");
                 (String::new(), 0, None)
             }
         };
+        // The stream is preferred over history: it replays history and then
+        // delivers the live events, so its last Error is at least as new, and
+        // it is the only source for a terminal Error history never stores.
+        let last_error = stream_error.or(history_error);
+        if let Some((stream_answer, stream_steps)) = stream_completed {
+            if answer.trim().is_empty() {
+                answer = stream_answer;
+            }
+            steps = steps.max(stream_steps);
+        }
         let cost = client
-            .session_cost(&session_id)
+            .session_cost(session_id)
             .await
             .unwrap_or(serde_json::Value::Null);
-
-        report.answer = answer;
-        report.steps = steps;
-        report.prompt_tokens = usize_field(&cost, "prompt_tokens");
-        report.completion_tokens = usize_field(&cost, "completion_tokens");
-        report.total_tokens = usize_field(&cost, "total_tokens");
-        report.cached_tokens = usize_field(&cost, "cached_tokens");
-        report.model_turns = usize_field(&cost, "model_turns");
-        report.estimated_cost_usd = cost["estimated_cost_usd"].as_f64().unwrap_or(0.0);
-
-        let code = exit_code_for(&status, &report.answer);
-        if code != 0 {
-            let why = match last_error {
-                Some(message) => format!(": {message}"),
-                None if report.answer.trim().is_empty() => {
-                    ": no final answer was produced".to_string()
-                }
-                None => String::new(),
-            };
-            eprintln!("[harness run] session {session_id} ended as '{status}'{why}");
+        TurnOutcome {
+            status,
+            timed_out,
+            answer,
+            steps,
+            last_error,
+            cost,
         }
-        report.finish(&status, code, started)
+    }
+
+    /// Consume one session's SSE stream until the server closes it, keeping the
+    /// terminal facts in `tail`.
+    ///
+    /// Deliberately not `HarnessClient::session_events_sse`: that buffers the
+    /// whole response and rides the API client's 120s per-request timeout, while
+    /// a real turn may stream for the whole deadline. This request has no total
+    /// timeout because the caller aborts the task when the turn ends, and a
+    /// failure here is never fatal - the poll loop and the history still decide
+    /// the outcome, the stream only adds the reason.
+    async fn follow_events(base: String, session_id: String, tail: Arc<Mutex<StreamTail>>) {
+        let client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => return,
+        };
+        let res = match client
+            .get(format!("{base}/api/sessions/{session_id}/events"))
+            .send()
+            .await
+        {
+            Ok(res) if res.status().is_success() => res,
+            Ok(res) => {
+                eprintln!(
+                    "[harness run] the session event stream answered {}; falling back to polling",
+                    res.status()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[harness run] the session event stream is unavailable ({e}); falling back to polling"
+                );
+                return;
+            }
+        };
+        let mut body = res.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        while let Some(chunk) = body.next().await {
+            let Ok(chunk) = chunk else { return };
+            buffer.extend_from_slice(&chunk);
+            while let Some(end) = sse_frame_end(&buffer) {
+                let frame: Vec<u8> = buffer.drain(..end).collect();
+                let mut guard = tail.lock().await;
+                apply_sse_frame(&frame, &mut guard);
+            }
+        }
+        // A stream that closes right after its last data line still has that
+        // line to say; a half-written frame simply fails to parse.
+        if !buffer.is_empty() {
+            let mut guard = tail.lock().await;
+            apply_sse_frame(&buffer, &mut guard);
+        }
+    }
+
+    /// The byte length of the first complete SSE frame in `buffer`, if any.
+    /// Frames end with a blank line; both line endings are accepted because a
+    /// proxy may rewrite what the server wrote.
+    fn sse_frame_end(buffer: &[u8]) -> Option<usize> {
+        buffer
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .map(|i| i + 2)
+            .or_else(|| {
+                buffer
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4)
+            })
+    }
+
+    /// Fold one raw SSE frame into the tail. Only `data:` lines matter; a
+    /// comment (the keep-alive) or an unparseable payload is ignored.
+    fn apply_sse_frame(frame: &[u8], tail: &mut StreamTail) {
+        let text = String::from_utf8_lossy(frame);
+        let mut data = String::new();
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+            apply_stream_event(&value, tail);
+        }
+    }
+
+    /// Keep the last Error message and the terminal completion from one event.
+    ///
+    /// Replayed history is wrapped as `{"__replay": true, "event": ...}` by the
+    /// stream handler, live events are the event itself - both shapes are read
+    /// here so attaching mid-turn sees the same facts as attaching at the start.
+    fn apply_stream_event(value: &serde_json::Value, tail: &mut StreamTail) {
+        let event = if value["__replay"].as_bool().unwrap_or(false) {
+            &value["event"]
+        } else {
+            value
+        };
+        match event["type"].as_str().unwrap_or_default() {
+            "Error" => {
+                if let Some(message) = event["data"]["message"].as_str() {
+                    tail.last_error = Some(message.to_string());
+                }
+            }
+            "SessionCompleted" => {
+                let answer = event["data"]["final_answer"].as_str().unwrap_or_default();
+                let steps = event["data"]["total_steps"].as_u64().unwrap_or(0) as usize;
+                tail.completed = Some((answer.to_string(), steps));
+            }
+            _ => {}
+        }
     }
 
     /// The adapter's contract, in one place: 0 only for a completed turn that
@@ -495,6 +703,19 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
             "completed" if !answer.trim().is_empty() => 0,
             _ => 3,
         }
+    }
+
+    /// Why a turn that did not exit 0 ended, in words: the captured error when
+    /// there is one, otherwise the fact that nothing was answered.
+    fn failure_reason(status: &str, answer: &str, last_error: Option<&str>) -> Option<String> {
+        if exit_code_for(status, answer) == 0 {
+            return None;
+        }
+        Some(match last_error {
+            Some(message) => format!(": {message}"),
+            None if answer.trim().is_empty() => ": no final answer was produced".to_string(),
+            None => String::new(),
+        })
     }
 
     /// Read the last turn's terminal record out of the session history.
@@ -546,6 +767,8 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
         cached_tokens: usize,
         model_turns: usize,
         estimated_cost_usd: f64,
+        /// The last fatal reason in words, or None when the turn gave none.
+        last_error: Option<String>,
         exit_code: i32,
     }
 
@@ -559,6 +782,22 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
             // matters for a run; a raw f64 prints seventeen digits of noise.
             self.duration_secs = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
             self
+        }
+
+        /// Fold one waited turn into the report: the answer, the step count,
+        /// the usage the cost endpoint kept, and the reason the turn failed.
+        fn finish_turn(mut self, outcome: TurnOutcome, started: Instant) -> Self {
+            self.answer = outcome.answer;
+            self.steps = outcome.steps;
+            self.prompt_tokens = usize_field(&outcome.cost, "prompt_tokens");
+            self.completion_tokens = usize_field(&outcome.cost, "completion_tokens");
+            self.total_tokens = usize_field(&outcome.cost, "total_tokens");
+            self.cached_tokens = usize_field(&outcome.cost, "cached_tokens");
+            self.model_turns = usize_field(&outcome.cost, "model_turns");
+            self.estimated_cost_usd = outcome.cost["estimated_cost_usd"].as_f64().unwrap_or(0.0);
+            self.last_error = outcome.last_error;
+            let code = exit_code_for(&outcome.status, &self.answer);
+            self.finish(&outcome.status, code, started)
         }
 
         fn to_json(&self) -> serde_json::Value {
@@ -576,6 +815,7 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
                     "model_turns": self.model_turns,
                     "estimated_cost_usd": self.estimated_cost_usd,
                 },
+                "last_error": self.last_error,
                 "exit_code": self.exit_code,
             })
         }
@@ -641,6 +881,7 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
                 cached_tokens: 2,
                 model_turns: 3,
                 estimated_cost_usd: 0.001,
+                last_error: Some("the provider refused".into()),
                 exit_code: 0,
             };
             let v = report.to_json();
@@ -654,7 +895,158 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
             assert_eq!(v["tokens"]["total_tokens"], 15);
             assert_eq!(v["tokens"]["cached_tokens"], 2);
             assert_eq!(v["tokens"]["model_turns"], 3);
+            assert_eq!(v["last_error"], "the provider refused");
             assert_eq!(v["exit_code"], 0);
+            // A run with nothing to say still carries the key, as null: the
+            // adapter reads one shape whether or not the turn failed.
+            assert!(RunReport::default().to_json()["last_error"].is_null());
+        }
+
+        #[test]
+        fn the_event_stream_keeps_the_last_error_and_completion() {
+            let mut tail = StreamTail::default();
+            apply_sse_frame(
+                b"data: {\"type\":\"IterationStep\",\"data\":{\"step\":1,\"max_steps\":0}}\n\n",
+                &mut tail,
+            );
+            assert!(tail.last_error.is_none(), "progress is not a failure");
+
+            // The last Error wins: an earlier one is superseded, not averaged.
+            apply_sse_frame(
+                b"data: {\"type\":\"Error\",\"data\":{\"message\":\"first\",\"fatal\":false}}\n\n",
+                &mut tail,
+            );
+            apply_sse_frame(
+                b"data: {\"type\":\"Error\",\"data\":{\"message\":\"second\",\"fatal\":true}}\n\n",
+                &mut tail,
+            );
+            assert_eq!(tail.last_error.as_deref(), Some("second"));
+
+            // Replayed history is wrapped, live events are not - both read the same.
+            apply_sse_frame(
+                b"data: {\"__replay\":true,\"event\":{\"type\":\"SessionCompleted\",\"data\":{\"session_id\":\"s\",\"final_answer\":\"done\",\"total_steps\":7,\"duration_secs\":1.0}}}\n\n",
+                &mut tail,
+            );
+            assert_eq!(tail.completed, Some(("done".to_string(), 7)));
+
+            // A keep-alive comment and a frame split across chunks change nothing.
+            apply_sse_frame(b": keep-alive\n\n", &mut tail);
+            assert_eq!(tail.last_error.as_deref(), Some("second"));
+            assert_eq!(sse_frame_end(b"data: {\"a\":1}\n\nrest"), Some(15));
+            assert_eq!(
+                sse_frame_end(b"data: {\"a\":1}\n"),
+                None,
+                "a frame needs its blank line"
+            );
+        }
+
+        const MOCK_SESSION: &str = "ses_mock";
+
+        /// Serve the four endpoints `drive_turn` touches, with `sse` as the
+        /// event stream body and `history` as the persisted history.
+        async fn spawn_mock_harness(
+            status: &'static str,
+            sse: &'static str,
+            history: serde_json::Value,
+        ) -> String {
+            let app = axum::Router::new()
+                .route(
+                    "/api/sessions",
+                    axum::routing::get(move || async move {
+                        axum::Json(serde_json::json!([{ "id": MOCK_SESSION, "status": status }]))
+                    }),
+                )
+                .route(
+                    "/api/sessions/:id/events",
+                    axum::routing::get(move || async move {
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/api/sessions/:id/history",
+                    axum::routing::get(move || async move { axum::Json(history) }),
+                )
+                .route(
+                    "/api/sessions/:id/cost",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!({ "total_tokens": 5, "model_turns": 1 }))
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+
+        #[tokio::test]
+        async fn the_event_stream_error_reaches_the_json_when_history_has_none() {
+            // The bug, exactly: the turn fails with a reason that only the
+            // event stream carries - the history has no Error at all.
+            let sse = concat!(
+                "data: {\"type\":\"IterationStep\",\"data\":{\"step\":2,\"max_steps\":0}}\n\n",
+                "data: {\"type\":\"Error\",\"data\":{\"message\":\"provider exploded\",\"fatal\":true}}\n\n",
+            );
+            let history = serde_json::json!([
+                {"type": "SessionStarted", "data": {"session_id": MOCK_SESSION, "task": "t"}},
+                {"type": "IterationStep", "data": {"step": 2, "max_steps": 0}}
+            ]);
+            let client =
+                HarnessClient::new(spawn_mock_harness("failed", sse, history).await).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+            let report = RunReport::default().finish_turn(
+                drive_turn(&client, MOCK_SESSION, deadline).await,
+                Instant::now(),
+            );
+
+            assert_eq!(report.status, "failed");
+            assert_eq!(report.exit_code, 3);
+            assert_eq!(report.last_error.as_deref(), Some("provider exploded"));
+            let json = report.to_json();
+            assert_eq!(json["last_error"], "provider exploded");
+            assert_eq!(json["exit_code"], 3);
+            // The stderr line carries the same reason, not just the exit code.
+            assert_eq!(
+                failure_reason(&report.status, &report.answer, report.last_error.as_deref())
+                    .as_deref(),
+                Some(": provider exploded")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_turn_without_an_error_event_keeps_last_error_null() {
+            // The unchanged path: the stream carries only progress and the
+            // history has no Error, so there is nothing to invent.
+            let sse = concat!(
+                "data: {\"type\":\"IterationStep\",\"data\":{\"step\":1,\"max_steps\":0}}\n\n",
+                "data: {\"type\":\"MessageDelta\",\"data\":{\"delta\":\"partial\"}}\n\n",
+            );
+            let history = serde_json::json!([
+                {"type": "IterationStep", "data": {"step": 1, "max_steps": 0}}
+            ]);
+            let client =
+                HarnessClient::new(spawn_mock_harness("failed", sse, history).await).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+            let report = RunReport::default().finish_turn(
+                drive_turn(&client, MOCK_SESSION, deadline).await,
+                Instant::now(),
+            );
+
+            assert_eq!(report.status, "failed");
+            assert_eq!(report.exit_code, 3);
+            assert!(report.last_error.is_none());
+            assert!(report.to_json()["last_error"].is_null());
+            assert_eq!(
+                failure_reason(&report.status, &report.answer, report.last_error.as_deref())
+                    .as_deref(),
+                Some(": no final answer was produced")
+            );
         }
 
         #[test]
