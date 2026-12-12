@@ -154,6 +154,18 @@ pub struct CompactionReport {
     pub after_tokens: usize,
     pub messages_folded: usize,
     pub pruned_outputs: usize,
+    /// For an index in the PRE-fold vector, where that message lives in the
+    /// post-fold one (or `None` when the fold removed it). One extra sentinel
+    /// entry maps `old_len` to `new_len`, so a checkpoint recorded at the very
+    /// end of a turn has a home too.
+    ///
+    /// Empty when nothing was rebuilt (pruning and tombstoning keep every
+    /// index). The checkpoint list is the only thing that remembers where a
+    /// turn began, and it indexes `llm_messages` - the vector this fold
+    /// rewrites. Without the map, Undo after a folded turn truncates at a
+    /// stale offset: it can keep the summary of the very turns being undone,
+    /// or cut an assistant call away from its tool replies.
+    pub kept_index_map: Vec<Option<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +264,16 @@ impl ConversationContext {
         self.run_compaction(false, extra_tokens)
     }
 
+    /// [`compact_if_needed_with_extra_tokens`], holding `pins` out of the fold
+    /// (see [`compact_messages_with_extra_and_pins`]).
+    pub fn compact_if_needed_with_extra_tokens_and_pins(
+        &mut self,
+        extra_tokens: usize,
+        pins: &[usize],
+    ) -> Option<CompactionReport> {
+        self.run_compaction_with_pins(false, extra_tokens, pins)
+    }
+
     /// Force two-tier compaction (used by manual compact endpoint or explicit memory pressure handling).
     pub fn force_compact(&mut self) -> Option<CompactionReport> {
         self.run_compaction(true, 0)
@@ -263,6 +285,15 @@ impl ConversationContext {
         extra_tokens: usize,
     ) -> Option<CompactionReport> {
         self.run_compaction(true, extra_tokens)
+    }
+
+    /// [`force_compact_with_extra_tokens`], holding `pins` out of the fold.
+    pub fn force_compact_with_extra_tokens_and_pins(
+        &mut self,
+        extra_tokens: usize,
+        pins: &[usize],
+    ) -> Option<CompactionReport> {
+        self.run_compaction_with_pins(true, extra_tokens, pins)
     }
 
     /// Update the token estimator calibration factor from an observed provider `prompt_tokens`
@@ -280,6 +311,15 @@ impl ConversationContext {
     }
 
     fn run_compaction(&mut self, force: bool, extra_tokens: usize) -> Option<CompactionReport> {
+        self.run_compaction_with_pins(force, extra_tokens, &[])
+    }
+
+    fn run_compaction_with_pins(
+        &mut self,
+        force: bool,
+        extra_tokens: usize,
+        pins: &[usize],
+    ) -> Option<CompactionReport> {
         // Scale extra_tokens and budget check using our calibrated ratio when > 1.0
         // so code-heavy conversations don't under-estimate and overshoot the provider window.
         let scale = self.token_calibration.clamp(0.75, 1.60);
@@ -290,11 +330,12 @@ impl ConversationContext {
         } else {
             extra_tokens
         };
-        let report = compact_messages_with_extra(
+        let report = compact_messages_with_extra_and_pins(
             &mut self.messages,
             &self.memory_config,
             force,
             effective_extra,
+            pins,
         );
         if report.is_some() {
             self.compactions_count += 1;
@@ -446,6 +487,28 @@ pub fn compact_messages_with_extra(
     force: bool,
     extra_tokens: usize,
 ) -> Option<CompactionReport> {
+    compact_messages_with_extra_and_pins(messages, memory_config, force, extra_tokens, &[])
+}
+
+/// [`compact_messages_with_extra`], holding `pin_indices` out of the fold.
+///
+/// A pin is a message the caller knows the run cannot lose - the CURRENT
+/// turn's request. The first user request and the newest RSI directive are
+/// already held out; the turn's own request was not, so once enough tool
+/// traffic pushed it past the recent window a fold summarized it away and
+/// the model kept working from a paraphrase of what it was asked.
+///
+/// Pins are re-emitted between the summary and the unfolded tail (so the
+/// summary stays in front of them and an Undo at the request keeps it), and
+/// they are removed from the atomic groups, so no group can fold them
+/// together with a neighbouring tool pair.
+pub fn compact_messages_with_extra_and_pins(
+    messages: &mut Vec<ChatMessage>,
+    memory_config: &MemoryConfig,
+    force: bool,
+    extra_tokens: usize,
+    pin_indices: &[usize],
+) -> Option<CompactionReport> {
         // A fold is the single most expensive thing this engine does and the
         // one a crash is most likely to be inside, so it is recorded.
         crate::crash_report::note_event(format!(
@@ -559,13 +622,53 @@ pub fn compact_messages_with_extra(
         .rev()
         .find(|&i| is_rsi_directive_msg(&messages[i]));
 
-    // The held-out originals, as a concrete list rather than a slice.
-    let held_out: Vec<ChatMessage> = messages[start_idx..middle_start]
-        .iter()
-        .filter(|m| !is_working_memory_msg(m))
-        .cloned()
+    // The caller's pins (the current turn's request) join the hold-out list.
+    // Only messages the fold could actually reach are pinned - a pin already
+    // in the held-out prefix or the recent window is kept anyway - and a
+    // working-memory block is never pinned: it is merged into the new block,
+    // and pinning it too would leave two summaries in one conversation.
+    let mut turn_pin_idx: Vec<usize> = Vec::new();
+    for &i in pin_indices {
+        if i >= middle_start
+            && i < recent_start
+            && Some(i) != rsi_pin_idx
+            && !turn_pin_idx.contains(&i)
+            && !is_working_memory_msg(&messages[i])
+        {
+            turn_pin_idx.push(i);
+        }
+    }
+    turn_pin_idx.sort_unstable();
+    // A pin must never split a pair. The only caller pins a user request, but
+    // the helper is public: a pinned assistant call takes its replies with it.
+    let mut scan = 0usize;
+    while scan < turn_pin_idx.len() {
+        let idx = turn_pin_idx[scan];
+        if messages[idx].role == "assistant"
+            && messages[idx]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|t| !t.is_empty())
+        {
+            let mut j = idx + 1;
+            while j < recent_start && messages[j].role == "tool" {
+                if !turn_pin_idx.contains(&j) {
+                    turn_pin_idx.push(j);
+                }
+                j += 1;
+            }
+        }
+        scan += 1;
+    }
+    turn_pin_idx.sort_unstable();
+    let is_pinned = |i: usize| Some(i) == rsi_pin_idx || turn_pin_idx.contains(&i);
+
+    // The held-out originals, by index, so the rebuild can also record where
+    // each of them lands (a checkpoint may point at one).
+    let held_out_idx: Vec<usize> = (start_idx..middle_start)
+        .filter(|&i| !is_working_memory_msg(&messages[i]))
         .collect();
-    let held_sum: usize = held_out.iter().map(estimate_message_tokens).sum();
+    let held_sum: usize = held_out_idx.iter().map(|&i| per_msg[i]).sum();
 
     let mut pruned_outputs = 0usize;
     let prune_limit = memory_config.prune_tool_outputs_over_bytes;
@@ -720,6 +823,7 @@ pub fn compact_messages_with_extra(
     // which is bounded by WORKING_MEMORY_MAX_CHARS on output).
     let suffix_len = messages.len().saturating_sub(recent_start);
     let mut existing_wms: Vec<String> = Vec::new();
+    let mut existing_wm_idx: Vec<usize> = Vec::new();
     let mut middle_idx: Vec<usize> = Vec::new();
     // Collect any EXISTING working-memory summary from the whole prunable range,
     // starting at `start_idx` and not `middle_start`: the held-out region is
@@ -730,15 +834,19 @@ pub fn compact_messages_with_extra(
         if is_working_memory_msg(&messages[i]) {
             if let Some(ref c) = messages[i].content {
                 existing_wms.push(c.clone());
+                existing_wm_idx.push(i);
             }
-        } else if i >= middle_start && Some(i) != rsi_pin_idx {
+        } else if i >= middle_start && !is_pinned(i) {
             middle_idx.push(i);
         }
     }
 
-    // The held-out RSI directive, by index so it is cloned only on rebuild.
-    let pinned: Vec<usize> = rsi_pin_idx.into_iter().collect();
-    let pinned_sum: usize = pinned.iter().map(|&i| per_msg[i]).sum();
+    let rsi_pin: Vec<usize> = rsi_pin_idx.into_iter().collect();
+    let pinned_sum: usize = rsi_pin
+        .iter()
+        .chain(turn_pin_idx.iter())
+        .map(|&i| per_msg[i])
+        .sum();
 
     let merged_existing_wm = if existing_wms.is_empty() {
         None
@@ -763,6 +871,9 @@ pub fn compact_messages_with_extra(
     // existing summary message - history the operator never asked to drop.
     let should_merge_redundant_wm =
         memory_config.enable_working_memory && existing_wms.len() > 1;
+
+    // Where every old index went, filled by whichever rebuild runs below.
+    let mut kept_index_map: Vec<Option<usize>> = Vec::new();
 
     if should_fold {
         let min_fold = if force && groups.len() > 2 {
@@ -842,10 +953,29 @@ pub fn compact_messages_with_extra(
 
         messages_folded = groups[..fold_count].iter().map(|&(ga, gb)| gb - ga).sum();
 
+        // The rebuild is also the only moment where the OLD index of every
+        // surviving message is known. Record it: the checkpoint list indexes
+        // this vector, and a fold that is not reflected there is an Undo that
+        // truncates at a boundary which no longer means what it meant.
         let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
-        rebuilt.extend_from_slice(&messages[..start_idx]);rebuilt.extend(held_out.iter().cloned());
-        rebuilt.extend(pinned.iter().map(|&i| messages[i].clone()));
+        let mut map: Vec<Option<usize>> = vec![None; messages.len() + 1];
+        for i in 0..start_idx {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        for &i in held_out_idx.iter() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        for &i in rsi_pin.iter() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
         if memory_config.enable_working_memory {
+            let wm_new_idx = rebuilt.len();
+            for &i in existing_wm_idx.iter() {
+                map[i] = Some(wm_new_idx);
+            }
             match candidate {
                 Some(wm) => rebuilt.push(wm),
                 None => {
@@ -865,33 +995,71 @@ pub fn compact_messages_with_extra(
             // No summary is produced in this mode, so an earlier one must not
             // be folded away: it is the only record of history that is already
             // gone. Keep the blocks verbatim instead of deleting them.
-            for wm in &existing_wms {
+            for (wm, &i) in existing_wms.iter().zip(existing_wm_idx.iter()) {
+                map[i] = Some(rebuilt.len());
                 rebuilt.push(ChatMessage::user(wm.clone()));
             }
         }
+        // The turn's own request sits after the summary on purpose: an Undo at
+        // this checkpoint must keep the summary (the goal, the open file) and
+        // drop the turn.
+        for &i in turn_pin_idx.iter() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
         for &(ga, gb) in groups[fold_count..].iter() {
             for &mi in middle_idx[ga..gb].iter() {
+                map[mi] = Some(rebuilt.len());
                 rebuilt.push(messages[mi].clone());
             }
         }
-        rebuilt.extend_from_slice(&messages[recent_start..]);
+        for i in recent_start..messages.len() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        // A checkpoint recorded at the very end of the vector has a home too.
+        map[messages.len()] = Some(rebuilt.len());
         *messages = rebuilt;
+        kept_index_map = map;
     } else if should_merge_redundant_wm {
         let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
-        rebuilt.extend_from_slice(&messages[..start_idx]);rebuilt.extend(held_out.iter().cloned());
-        rebuilt.extend(pinned.iter().map(|&i| messages[i].clone()));
-        if memory_config.enable_working_memory {
-            rebuilt.push(ChatMessage::user(build_working_memory_block(
-                merged_existing_wm.as_deref(),
-                &[],
-                memory_config.summarize_compacted_turns,
-            )));
+        let mut map: Vec<Option<usize>> = vec![None; messages.len() + 1];
+        for i in 0..start_idx {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        for &i in held_out_idx.iter() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        for &i in rsi_pin.iter() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        let wm_new_idx = rebuilt.len();
+        for &i in existing_wm_idx.iter() {
+            map[i] = Some(wm_new_idx);
+        }
+        rebuilt.push(ChatMessage::user(build_working_memory_block(
+            merged_existing_wm.as_deref(),
+            &[],
+            memory_config.summarize_compacted_turns,
+        )));
+        for &i in turn_pin_idx.iter() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
         }
         for &mi in middle_idx.iter() {
+            map[mi] = Some(rebuilt.len());
             rebuilt.push(messages[mi].clone());
         }
-        rebuilt.extend_from_slice(&messages[recent_start..]);
+        for i in recent_start..messages.len() {
+            map[i] = Some(rebuilt.len());
+            rebuilt.push(messages[i].clone());
+        }
+        map[messages.len()] = Some(rebuilt.len());
         *messages = rebuilt;
+        kept_index_map = map;
     }
 
     let mut after_tokens: usize = if should_fold || should_merge_redundant_wm {
@@ -936,6 +1104,7 @@ pub fn compact_messages_with_extra(
             after_tokens,
             messages_folded,
             pruned_outputs,
+            kept_index_map,
         })
     } else {
         None
@@ -1038,6 +1207,12 @@ fn is_working_memory_msg(msg: &ChatMessage) -> bool {
     msg.content.as_deref().is_some_and(|c| {
         c.starts_with(WORKING_MEMORY_PREFIX) || c.starts_with(ALT_WORKING_MEMORY_PREFIX)
     })
+}
+
+/// Whether `msg` is a working-memory summary block (public form of
+/// [`is_working_memory_msg`], for the state layer that owns checkpoints).
+pub fn is_working_memory_message(msg: &ChatMessage) -> bool {
+    is_working_memory_msg(msg)
 }
 
 /// The RSI directive is a run's standing instruction and its safety stop, not a
@@ -1465,6 +1640,21 @@ fn working_memory_fold_line(count: usize, summarize_turns: bool) -> String {
     }
 }
 
+/// Per-section character budgets for the working-memory block.
+///
+/// The block used to be assembled and then cut to `WORKING_MEMORY_MAX_CHARS`
+/// from the tail, so a busy `Files`/`Tools` list silently truncated whatever
+/// came last - the newest decisions, the open questions, the next step. Each
+/// section now has its own cap and their sum stays under the block cap, so the
+/// skeleton is stable across folds and nothing important is cut mid-section.
+const WM_GOALS_CAP: usize = 560;
+const WM_CONSTRAINTS_CAP: usize = 400;
+const WM_DECISIONS_CAP: usize = 400;
+const WM_FILES_CAP: usize = 400;
+const WM_TOOLS_CAP: usize = 220;
+const WM_OPEN_CAP: usize = 520;
+const WM_NEXT_CAP: usize = 260;
+
 fn build_working_memory_block(
     existing_wm: Option<&str>,
     folded: &[&ChatMessage],
@@ -1481,129 +1671,169 @@ fn build_working_memory_block(
     }
 
     let mut goals: Vec<String> = Vec::new();
+    let mut constraints: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
     let mut decisions: Vec<String> = Vec::new();
     let mut open_context: Vec<String> = Vec::new();
+    let mut next_step: Vec<String> = Vec::new();
 
     if let Some(prev) = existing_wm {
         parse_existing_working_memory(
             prev,
             &mut goals,
+            &mut constraints,
             &mut files,
             &mut tools,
             &mut decisions,
             &mut open_context,
+            &mut next_step,
         );
     }
 
+    // The last thing the run was doing, so the summary says where to resume
+    // rather than only what happened.
+    let mut last_state_note: Option<String> = None;
+
     for msg in folded {
         match msg.role.as_str() {
-                "user" => {
-                    if let Some(ref c) = msg.content {
-                        let clean = collapse_ws(c);
-                        if !clean.is_empty()
-                            && !clean.starts_with(WORKING_MEMORY_PREFIX)
-                            && !clean.starts_with(ALT_WORKING_MEMORY_PREFIX)
+            "user" => {
+                if let Some(ref c) = msg.content {
+                    let clean = collapse_ws(c);
+                    if !clean.is_empty()
+                        && !clean.starts_with(WORKING_MEMORY_PREFIX)
+                        && !clean.starts_with(ALT_WORKING_MEMORY_PREFIX)
+                    {
+                        if looks_like_constraint(&clean) {
+                            push_unique(&mut constraints, cap_chars(&clean, 160));
+                        }
+                        push_unique(&mut goals, cap_chars(&clean, 200));
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        if let Some(file_entry) =
+                            extract_file_activity(&tc.function.name, &tc.function.arguments)
                         {
-                            push_unique(&mut goals, cap_chars(&clean, 200));
+                            push_unique(&mut files, file_entry);
                         }
+                        let arg_hint = extract_tool_arg_hint(&tc.function.arguments);
+                        let entry = if arg_hint.is_empty() {
+                            tc.function.name.clone()
+                        } else {
+                            format!("{}({})", tc.function.name, arg_hint)
+                        };
+                        push_unique(&mut tools, entry);
                     }
                 }
-                "assistant" => {
-                    if let Some(ref tcs) = msg.tool_calls {
-                        for tc in tcs {
-                            if let Some(file_entry) = extract_file_activity(&tc.function.name, &tc.function.arguments) {
-                                push_unique(&mut files, file_entry);
-                            }
-                            let arg_hint = extract_tool_arg_hint(&tc.function.arguments);
-                            let entry = if arg_hint.is_empty() {
-                                tc.function.name.clone()
-                            } else {
-                                format!("{}({})", tc.function.name, arg_hint)
-                            };
-                            push_unique(&mut tools, entry);
+                if let Some(ref c) = msg.content {
+                    let clean = collapse_ws(c);
+                    if !clean.is_empty() {
+                        if is_decision_or_outcome(&clean) {
+                            push_unique(&mut decisions, cap_chars(&clean, 160));
+                        } else {
+                            push_unique(&mut open_context, cap_chars(&clean, 180));
                         }
-                    }
-                    if let Some(ref c) = msg.content {
-                        let clean = collapse_ws(c);
-                        if !clean.is_empty() {
-                            if is_decision_or_outcome(&clean) {
-                                push_unique(&mut decisions, cap_chars(&clean, 160));
-                            } else {
-                                push_unique(&mut open_context, cap_chars(&clean, 180));
-                            }
-                        }
+                        last_state_note = Some(cap_chars(&clean, 160));
                     }
                 }
-                "tool" => {
-                    if let Some(ref c) = msg.content {
-                        let clean = collapse_ws(c);
-                        if !clean.is_empty()
-                            && clean != SUPERSEDED_TOMBSTONE
-                            && clean != MODIFIED_READ_TOMBSTONE
-                            && !clean.starts_with(EVICTED_READ_PREFIX)
-                            && !is_low_signal_tool_ack(&clean)
-                        {
-                            if is_decision_or_outcome(&clean) {
-                                push_unique(&mut decisions, cap_chars(&clean, 160));
-                            } else {
-                                push_unique(&mut open_context, cap_chars(&clean, 180));
-                            }
+            }
+            "tool" => {
+                if let Some(ref c) = msg.content {
+                    let clean = collapse_ws(c);
+                    if !clean.is_empty()
+                        && clean != SUPERSEDED_TOMBSTONE
+                        && clean != MODIFIED_READ_TOMBSTONE
+                        && !clean.starts_with(EVICTED_READ_PREFIX)
+                        && !is_low_signal_tool_ack(&clean)
+                    {
+                        if is_decision_or_outcome(&clean) {
+                            push_unique(&mut decisions, cap_chars(&clean, 160));
+                        } else {
+                            push_unique(&mut open_context, cap_chars(&clean, 180));
                         }
+                        last_state_note = Some(cap_chars(&clean, 140));
                     }
                 }
-                "system" => {
-                    if let Some(ref c) = msg.content {
-                        let clean = collapse_ws(c);
-                        if clean.starts_with("[STANDING GOAL]") {
-                            push_unique(&mut goals, cap_chars(&clean, 240));
-                        } else if clean.starts_with("[SYSTEM COMMAND DIRECTIVE") {
-                            let header = clean.split(']').next().unwrap_or(&clean);
-                            push_unique(&mut decisions, format!("{}]", cap_chars(header, 120)));
-                        }
+            }
+            "system" => {
+                if let Some(ref c) = msg.content {
+                    let clean = collapse_ws(c);
+                    if clean.starts_with("[STANDING GOAL]") {
+                        push_unique(&mut goals, cap_chars(&clean, 240));
+                    } else if clean.starts_with("[SYSTEM COMMAND DIRECTIVE") {
+                        let header = clean.split(']').next().unwrap_or(&clean);
+                        push_unique(&mut decisions, format!("{}]", cap_chars(header, 120)));
                     }
                 }
-                _ => {}
+            }
+            _ => {}
         }
     }
 
+    if let Some(note) = last_state_note {
+        push_unique(&mut next_step, note);
+    }
+
     trim_bucket_keep_origin(&mut goals, 4);
+    trim_bucket_keep_origin(&mut constraints, 4);
     trim_bucket_keep_origin(&mut files, 10);
-    trim_bucket_keep_origin(&mut tools, 10);
+    trim_bucket_keep_origin(&mut tools, 8);
     trim_vec_tail(&mut decisions, 6);
     trim_vec_tail(&mut open_context, 8);
+    trim_vec_tail(&mut next_step, 2);
 
-    if !goals.is_empty() {
-        out.push_str("\nGoals: ");
-        out.push_str(&goals.join(" | "));
-    }
-    if !files.is_empty() {
-        out.push_str("\nFiles: ");
-        out.push_str(&files.join(", "));
-    }
+    // A fixed skeleton, in a fixed order: every fold re-parses the previous
+    // block and re-emits it, so a section that only appears when it has items
+    // makes the block (and the model's idea of the contract) change shape from
+    // fold to fold. The six contract-bearing sections are always present.
+    push_wm_section(&mut out, "Goals", &goals, " | ", WM_GOALS_CAP);
+    push_wm_section(&mut out, "Constraints", &constraints, " | ", WM_CONSTRAINTS_CAP);
+    push_wm_section(&mut out, "Decisions", &decisions, " | ", WM_DECISIONS_CAP);
+    push_wm_section(&mut out, "Files", &files, ", ", WM_FILES_CAP);
     if !tools.is_empty() {
-        out.push_str("\nTools: ");
-        out.push_str(&tools.join(", "));
+        push_wm_section(&mut out, "Tools", &tools, ", ", WM_TOOLS_CAP);
     }
-    if !decisions.is_empty() {
-        out.push_str("\nDecisions: ");
-        out.push_str(&decisions.join(" | "));
-    }
-    if !open_context.is_empty() {
-        out.push_str("\nOpen Context: ");
-        out.push_str(&open_context.join(" | "));
-    }
-    if goals.is_empty()
-        && files.is_empty()
-        && tools.is_empty()
-        && decisions.is_empty()
-        && open_context.is_empty()
-    {
-        out.push_str("\n(no goals, files, tools or results were captured from the folded turns)");
-    }
+    push_wm_section(&mut out, "Open Context", &open_context, " | ", WM_OPEN_CAP);
+    push_wm_section(&mut out, "Next", &next_step, " | ", WM_NEXT_CAP);
 
     cap_chars(&out, WORKING_MEMORY_MAX_CHARS)
+}
+
+/// Append one labelled section, capped on its own so it cannot push a later
+/// section out of the block.
+fn push_wm_section(out: &mut String, label: &str, items: &[String], sep: &str, cap: usize) {
+    out.push('\n');
+    out.push_str(label);
+    out.push(':');
+    if !items.is_empty() {
+        out.push(' ');
+        out.push_str(&cap_chars(&items.join(sep), cap));
+    }
+}
+
+/// Whether a user line reads like a standing constraint rather than a task
+/// statement. The `Goals` bucket keeps the task; this one exists so "never
+/// delete the ledger" is still visible fifty folds later instead of competing
+/// with every ordinary note for the tail of `Open Context`.
+fn looks_like_constraint(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    [
+        "must",
+        "never",
+        "do not",
+        "don't",
+        "only ",
+        "required",
+        "constraint",
+        "at most",
+        "no more than",
+        "avoid ",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
 }
 
 fn extract_file_activity(tool_name: &str, raw_args: &str) -> Option<String> {
@@ -1625,13 +1855,16 @@ fn extract_file_activity(tool_name: &str, raw_args: &str) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_existing_working_memory(
     prev: &str,
     goals: &mut Vec<String>,
+    constraints: &mut Vec<String>,
     files: &mut Vec<String>,
     tools: &mut Vec<String>,
     decisions: &mut Vec<String>,
     open_context: &mut Vec<String>,
+    next_step: &mut Vec<String>,
 ) {
     for line in prev.lines() {
         let t = line.trim();
@@ -1646,11 +1879,20 @@ fn parse_existing_working_memory(
         if t.starts_with(WM_FOLD_LINE_PREFIX) {
             continue;
         }
-        if let Some(rest) = t.strip_prefix("Goals:") {
+        // Every section is accepted under its current label and its historical
+        // one: a block written by an older build is still in a live session.
+        if let Some(rest) = t.strip_prefix("Goals:").or_else(|| t.strip_prefix("Goal:")) {
             for item in rest.split(" | ") {
                 let s = item.trim();
                 if !s.is_empty() {
                     push_unique(goals, s.to_string());
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("Constraints:") {
+            for item in rest.split(" | ") {
+                let s = item.trim();
+                if !s.is_empty() {
+                    push_unique(constraints, s.to_string());
                 }
             }
         } else if let Some(rest) = t.strip_prefix("Files:") {
@@ -1675,7 +1917,18 @@ fn parse_existing_working_memory(
                 }
             }
         } else if let Some(rest) = t
+            .strip_prefix("Next:")
+            .or_else(|| t.strip_prefix("Next step:"))
+        {
+            for item in rest.split(" | ") {
+                let s = item.trim();
+                if !s.is_empty() {
+                    push_unique(next_step, s.to_string());
+                }
+            }
+        } else if let Some(rest) = t
             .strip_prefix("Open Context:")
+            .or_else(|| t.strip_prefix("Open Questions:"))
             .or_else(|| t.strip_prefix("Results:"))
         {
             for item in rest.split(" | ") {
@@ -2619,8 +2872,7 @@ mod tests {
     /// A path eviction names a path, not any string that ends with it:
     /// "lib.rs" must not evict the result of "src/mylib.rs".
     #[test]
-    fn path_eviction_matches_a_path_not_a_suffix_of_a_different_one() {
-        let mut ctx = ConversationContext::new(4096);
+    fn path_eviction_matches_a_path_not_a_suffix_of_a_different_one() {        let mut ctx = ConversationContext::new(4096);
         for (id, path) in [("c_lib", "src/lib.rs"), ("c_mylib", "src/mylib.rs")] {
             ctx.messages.push(ChatMessage::assistant(
                 None,
@@ -2654,5 +2906,326 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with(EVICTED_READ_PREFIX));
+    }
+
+    // ===================================================================
+    // Long-horizon memory: pins, the checkpoint index map, and the
+    // working-memory skeleton.
+    // ===================================================================
+
+    /// `rounds` of read/tool/assistant traffic with fat outputs, so a fold
+    /// actually has something to reclaim.
+    fn long_conversation(rounds: usize, start: usize) -> Vec<ChatMessage> {
+        let mut msgs = Vec::new();
+        for i in start..start + rounds {
+            msgs.push(ChatMessage::user(format!("follow-up {i}: keep auditing")));
+            msgs.push(ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc(
+                    &format!("c{i}"),
+                    "read_file",
+                    &format!(r#"{{"path":"src/mod{i}.rs"}}"#),
+                )]),
+            ));
+            msgs.push(ChatMessage::tool(
+                format!("c{i}"),
+                format!("read result {i} ").repeat(40),
+            ));
+            msgs.push(ChatMessage::assistant(
+                Some(format!("inspected mod{i}")),
+                None,
+                None,
+            ));
+        }
+        msgs
+    }
+
+    /// The current turn's request is an instruction, not chatter: once tool
+    /// traffic pushes it out of the recent window the fold used to summarize it
+    /// away, and the model kept working from a paraphrase of what it was asked.
+    /// Pinned, it survives verbatim.
+    #[test]
+    fn the_current_turn_request_is_never_folded_once_it_leaves_the_recent_window() {
+        const TURN_REQUEST: &str =
+            "CURRENT TURN: patch only src/engine/context.rs and re-run the memory tests";
+        let mut base = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("ORIGIN: audit the memory system"),
+        ];
+        base.extend(long_conversation(14, 0));
+        base.push(ChatMessage::user(TURN_REQUEST));
+        base.extend(long_conversation(10, 100));
+
+        let cfg = MemoryConfig {
+            max_context_tokens: 600,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 4,
+            prune_tool_outputs_over_bytes: 4096,
+            summarize_compacted_turns: true,
+            enable_working_memory: true,
+            ..MemoryConfig::default()
+        };
+
+        // Control: without the pin the fold reaches the request. This is the
+        // behaviour the pin exists to prevent, asserted so the test would not
+        // pass for a fold that simply never got there.
+        let mut unpinned = base.clone();
+        compact_messages_with_config(&mut unpinned, &cfg, true).expect("must fold");
+        assert!(
+            !unpinned
+                .iter()
+                .any(|m| !is_working_memory_msg(m) && m.content.as_deref() == Some(TURN_REQUEST)),
+            "control: the unpinned request is folded away"
+        );
+
+        let mut pinned = base;
+        let pin = pinned
+            .iter()
+            .rposition(|m| m.content.as_deref() == Some(TURN_REQUEST))
+            .expect("the request is in the conversation");
+        compact_messages_with_extra_and_pins(&mut pinned, &cfg, true, 0, &[pin])
+            .expect("must fold");
+        assert!(
+            pinned
+                .iter()
+                .any(|m| !is_working_memory_msg(m) && m.content.as_deref() == Some(TURN_REQUEST)),
+            "the turn's request must survive the fold verbatim: {pinned:?}"
+        );
+        assert_tool_pairs_intact(&pinned);
+
+        // A pinned assistant call keeps its replies: a pin must never be able
+        // to split a pair, even though the only caller pins a user message.
+        let mut pair_msgs = vec![ChatMessage::system("system prompt")];
+        pair_msgs.push(ChatMessage::user("ORIGIN: start"));
+        for i in 0..6 {
+            pair_msgs.push(ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc(&format!("p{i}"), "read_file", r#"{"path":"a.rs"}"#)]),
+            ));
+            pair_msgs.push(ChatMessage::tool(format!("p{i}"), "payload ".repeat(80)));
+            pair_msgs.push(ChatMessage::assistant(Some(format!("note {i}")), None, None));
+        }
+        let assistant_pin = pair_msgs
+            .iter()
+            .position(|m| {
+                m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
+            })
+            .unwrap();
+        compact_messages_with_extra_and_pins(&mut pair_msgs, &cfg, true, 0, &[assistant_pin])
+            .expect("must fold");
+        assert_tool_pairs_intact(&pair_msgs);
+    }
+
+    /// The rebuild is the only moment the old index of every survivor is
+    /// known. The map it reports must be exact - the checkpoint remap trusts
+    /// it to move Undo boundaries - and injective, since two old messages can
+    /// never become one new message.
+    #[test]
+    fn a_fold_reports_where_every_surviving_message_moved() {
+        let mut msgs = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("ORIGIN: keep this"),
+        ];
+        msgs.extend(long_conversation(12, 0));
+        let old = msgs.clone();
+        let cfg = MemoryConfig {
+            // Big enough that the progressive phase-2 pruner does not touch
+            // anything: every surviving message must come back BYTE-IDENTICAL,
+            // so the map can be checked exactly. `force` still folds.
+            max_context_tokens: 200_000,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 3,
+            prune_tool_outputs_over_bytes: 1_000_000,
+            summarize_compacted_turns: true,
+            enable_working_memory: true,
+            ..MemoryConfig::default()
+        };
+        let rep = compact_messages_with_config(&mut msgs, &cfg, true).expect("must fold");
+
+        assert_eq!(
+            rep.kept_index_map.len(),
+            old.len() + 1,
+            "one entry per old message plus the end sentinel"
+        );
+        assert_eq!(
+            rep.kept_index_map[old.len()],
+            Some(msgs.len()),
+            "the end sentinel maps to the new end"
+        );
+
+        let mut seen = std::collections::HashSet::new();
+        let mut none_count = 0;
+        for (i, slot) in rep.kept_index_map.iter().enumerate().take(old.len()) {
+            match slot {
+                Some(j) => {
+                    assert!(*j < msgs.len(), "index {i} mapped out of range");
+                    assert!(seen.insert(*j), "index {j} is claimed by two old messages");
+                    assert_eq!(
+                        serde_json::to_string(&msgs[*j]).unwrap(),
+                        serde_json::to_string(&old[i]).unwrap(),
+                        "message {i} was reported at {j} but that slot holds a different message"
+                    );
+                }
+                None => none_count += 1,
+            }
+        }
+        assert!(none_count > 0, "this conversation must have folded something");
+    }
+
+    /// The block is the only thing that outlives a fold, and it is re-parsed
+    /// and re-emitted by every later fold. It must keep a stable skeleton -
+    /// goal, constraints, decisions, files, open questions, next step - or a
+    /// 300-turn run slowly loses its contract one re-parse at a time.
+    #[test]
+    fn the_working_memory_keeps_its_skeleton_and_contract_across_many_folds() {
+        const ORIGIN: &str = "ORIGIN GOAL: reconcile the ledger and write found.txt";
+        const CONSTRAINT: &str = "CONSTRAINT: never delete the ledger file; only append to it";
+        const OPEN_FILE: &str = "src/ledger_core.rs";
+        let mut msgs = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user(ORIGIN),
+            ChatMessage::user(CONSTRAINT),
+            ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc(
+                    "c_open",
+                    "read_file",
+                    &format!(r#"{{"path":"{OPEN_FILE}"}}"#),
+                )]),
+            ),
+            ChatMessage::tool("c_open", "ledger contents ".repeat(60)),
+        ];
+        msgs.extend(long_conversation(16, 0));
+        msgs.push(ChatMessage::assistant(
+            Some("Next I will verify the ledger checksum".into()),
+            None,
+            None,
+        ));
+
+        let cfg = MemoryConfig {
+            max_context_tokens: 700,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 4,
+            prune_tool_outputs_over_bytes: 4096,
+            summarize_compacted_turns: true,
+            enable_working_memory: true,
+            ..MemoryConfig::default()
+        };
+
+        for round in 0..4 {
+            // Each round adds fresh conversation, so every round must fold
+            // again - the point is the re-parse/re-emit cycle, not one fold.
+            msgs.extend(long_conversation(6, 1000 + round * 10));
+            let rep = compact_messages_with_config(&mut msgs, &cfg, true)
+                .unwrap_or_else(|| panic!("round {round} must fold"));
+            assert!(rep.messages_folded > 0);
+
+            // The origin request is held live, byte for byte, every time.
+            assert!(
+                msgs.iter()
+                    .any(|m| !is_working_memory_msg(m) && m.content.as_deref() == Some(ORIGIN)),
+                "round {round}: the origin goal was folded away: {msgs:?}"
+            );
+
+            let wm = is_working_memory_msg_index(&msgs)
+                .and_then(|i| msgs[i].content.clone())
+                .unwrap_or_default();
+            // The constraint and the first-opened file survive the re-parse.
+            assert!(
+                wm.contains("never delete the ledger"),
+                "round {round}: the constraint was lost, got:\n{wm}"
+            );
+            assert!(
+                wm.contains(OPEN_FILE),
+                "round {round}: the open file was lost, got:\n{wm}"
+            );
+            // The skeleton is complete and in a fixed order.
+            let labels = [
+                "Goals:",
+                "Constraints:",
+                "Decisions:",
+                "Files:",
+                "Open Context:",
+                "Next:",
+            ];
+            let mut last = 0usize;
+            for label in labels {
+                let needle = format!("\n{label}");
+                let pos = wm
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("round {round}: missing {label} in:\n{wm}"));
+                assert!(
+                    pos >= last,
+                    "round {round}: {label} moved out of the skeleton's order"
+                );
+                last = pos;
+            }
+            // The next step is carried forward, not silently emptied.
+            assert!(
+                wm.lines()
+                    .any(|l| l.starts_with("Next: ") && l.len() > "Next: ".len()),
+                "round {round}: no next step, got:\n{wm}"
+            );
+            // And the block stays bounded, with its bookkeeping line emitted once.
+            assert!(wm.chars().count() <= WORKING_MEMORY_MAX_CHARS);
+            assert_eq!(
+                wm.lines()
+                    .filter(|l| l.trim_start().starts_with(WM_FOLD_LINE_PREFIX))
+                    .count(),
+                1,
+                "round {round}: the fold line must not accumulate"
+            );
+        }
+    }
+
+    /// A section is capped on its own so it cannot push a later section out of
+    /// the block: the old block was assembled whole and cut from the tail,
+    /// which is exactly where the newest decisions and the next step live.
+    #[test]
+    fn a_busy_section_does_not_truncate_the_sections_after_it() {
+        let mut folded: Vec<ChatMessage> = Vec::new();
+        // Every bucket filled past the point where their sum exceeds the block
+        // cap, so the old tail cut would land inside the open context.
+        for i in 0..12 {
+            folded.push(ChatMessage::user(format!(
+                "goal {i} {}",
+                "scope ".repeat(50)
+            )));
+            folded.push(ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![tc(
+                    &format!("f{i}"),
+                    "read_file",
+                    &format!(r#"{{"path":"src/very/deep/module_{i}.rs"}}"#),
+                )]),
+            ));
+            folded.push(ChatMessage::assistant(
+                Some(format!("fixed {i} {}", "outcome ".repeat(40))),
+                None,
+                None,
+            ));
+            folded.push(ChatMessage::assistant(
+                Some(format!("note {i} {}", "context ".repeat(40))),
+                None,
+                None,
+            ));
+        }
+        folded.push(ChatMessage::assistant(
+            Some("FINAL NEXT STEP: re-run the ledger checksum".into()),
+            None,
+            None,
+        ));
+        let refs: Vec<&ChatMessage> = folded.iter().collect();
+        let block = build_working_memory_block(None, &refs, true);
+        assert!(
+            block.contains("FINAL NEXT STEP"),
+            "the newest note was cut off the tail of the block:\n{block}"
+        );
+        assert!(block.contains("\nNext: "));
+        assert!(block.chars().count() <= WORKING_MEMORY_MAX_CHARS);
     }
 }

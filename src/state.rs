@@ -1266,6 +1266,73 @@ fn cap_history_events(history: &mut Vec<HarnessEvent>, checkpoints: &mut Vec<Tur
     }
 }
 
+/// Move every checkpoint onto the message it used to point at after a fold.
+///
+/// `kept` is [`crate::engine::context::CompactionReport::kept_index_map`]:
+/// entry `i` is where old message `i` lives now, `None` when the fold removed
+/// it. A checkpoint whose boundary was removed cannot be honoured any more -
+/// truncating at the old offset would keep the summary of the very turns being
+/// undone, or cut an assistant call away from its tool replies - so it is
+/// dropped, the same way a checkpoint whose events the history cap evicted is.
+/// A surviving boundary is also walked back off a `tool` message, so an Undo
+/// can never leave an orphaned tool result.
+fn remap_checkpoints_after_fold(
+    checkpoints: &mut Vec<TurnCheckpoint>,
+    kept: &[Option<usize>],
+    messages: &[ChatMessage],
+) {
+    if kept.is_empty() {
+        return;
+    }
+    let old_len = kept.len().saturating_sub(1);
+    let new_len = messages.len();
+    // A summary is the thing that can carry folded turns forward past an Undo.
+    // Without one, a removed message is simply gone and the boundary is still
+    // the honest cut.
+    let has_summary = messages
+        .iter()
+        .any(crate::engine::context::is_working_memory_message);
+    checkpoints.retain_mut(|cp| {
+        if cp.llm_msg_start_idx == 0 {
+            return true;
+        }
+        // Anything after this boundary that the fold swallowed may now be
+        // summarized in the block that sits BEFORE the surviving boundary.
+        let folded_after =
+            has_summary && (cp.llm_msg_start_idx + 1..old_len).any(|i| kept[i].is_none());
+        let Some(mut idx) = kept.get(cp.llm_msg_start_idx).copied().flatten() else {
+            return false;
+        };
+        if folded_after {
+            return false;
+        }
+        idx = idx.min(new_len);
+        while idx > 0 && idx < new_len && messages[idx].role == "tool" {
+            idx -= 1;
+        }
+        cp.llm_msg_start_idx = idx;
+        true
+    });
+}
+
+/// Where an Undo may safely cut, given the live message vector.
+///
+/// `None` when the boundary is past the end - the vector was rewritten under
+/// the checkpoint - because truncating at a stale offset is how Undo kept the
+/// summary of the turns it was undoing. A boundary that lands on a `tool`
+/// message is walked back to the assistant that owns it, so the truncation
+/// removes the whole pair instead of orphaning a result.
+fn validated_undo_boundary(messages: &[ChatMessage], idx: usize) -> Option<usize> {
+    if idx > messages.len() {
+        return None;
+    }
+    let mut idx = idx;
+    while idx > 0 && idx < messages.len() && messages[idx].role == "tool" {
+        idx -= 1;
+    }
+    Some(idx)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<HarnessConfig>>,
@@ -1281,6 +1348,17 @@ pub struct AppState {
     /// Folders a session was granted access to through an approved
     /// request_path_access call. Session-scoped, never persisted to config.
     pub session_path_grants: Arc<RwLock<HashMap<String, Vec<std::path::PathBuf>>>>,
+    /// Swarm-board read cursor per `(session, agent)`, keyed by
+    /// [`swarm_inbox_cursor_key`].
+    ///
+    /// The agent loop used to carry this as a run-local variable that started
+    /// at the board's latest seq, so a worker result posted BETWEEN two turns -
+    /// the common case for an asynchronous subagent - was skipped forever. The
+    /// board itself lives in memory for the life of the session, so the cursor
+    /// lives exactly as long: no longer (a restart recreates both) and no
+    /// shorter (a new turn on the same session continues where the last read
+    /// stopped).
+    pub swarm_inbox_cursors: Arc<RwLock<HashMap<String, usize>>>,
     pub remote_perm_routes: Arc<RwLock<HashMap<String, String>>>,
     pub server_runs: Arc<RwLock<HashMap<String, ServerRunHandle>>>,
     pub active_remote_runs: Arc<RwLock<HashMap<String, (crate::config::ServerNodeConfig, String)>>>,
@@ -1358,6 +1436,15 @@ struct TurnPreamble {
     rsi_auto_swarm: bool,
 }
 
+/// Key of one agent's swarm-board read cursor in
+/// [`AppState::swarm_inbox_cursors`].
+///
+/// The unit separator cannot appear in a session id or an agent id, so two
+/// different `(session, agent)` pairs can never collide on one key.
+fn swarm_inbox_cursor_key(session_id: &str, agent_id: &str) -> String {
+    format!("{session_id}\u{1f}{agent_id}")
+}
+
 impl AppState {
     pub fn new(config: HarnessConfig) -> Self {
         let registry = PluginRegistry::new(&config);
@@ -1370,6 +1457,7 @@ impl AppState {
             pending_permission_meta: Arc::new(RwLock::new(HashMap::new())),
             session_tool_allowlist: Arc::new(RwLock::new(HashMap::new())),
             session_path_grants: Arc::new(RwLock::new(HashMap::new())),
+            swarm_inbox_cursors: Arc::new(RwLock::new(HashMap::new())),
             remote_perm_routes: Arc::new(RwLock::new(HashMap::new())),
             server_runs: Arc::new(RwLock::new(HashMap::new())),
             active_remote_runs: Arc::new(RwLock::new(HashMap::new())),
@@ -1541,6 +1629,7 @@ if !saved_conf.onboarded {
             pending_permission_meta: Arc::new(RwLock::new(HashMap::new())),
             session_tool_allowlist: Arc::new(RwLock::new(HashMap::new())),
             session_path_grants: Arc::new(RwLock::new(HashMap::new())),
+            swarm_inbox_cursors: Arc::new(RwLock::new(HashMap::new())),
             remote_perm_routes: Arc::new(RwLock::new(HashMap::new())),
             server_runs: Arc::new(RwLock::new(HashMap::new())),
             active_remote_runs: Arc::new(RwLock::new(HashMap::new())),
@@ -2668,9 +2757,40 @@ if !saved_conf.onboarded {
     pub async fn forget_session_scoped_state(&self, session_id: &str) {
         self.clear_tool_allowlist(session_id).await;
         self.clear_session_path_grants(session_id).await;
+        self.clear_swarm_inbox_cursors(session_id).await;
         // The auto-continue budget is per-session too: left behind it is one
         // forever-growing map entry per session that ever failed.
         self.auto_continue_attempts.write().await.remove(session_id);
+        // And the persist serialization lock: an entry per session that ever
+        // wrote a snapshot, kept after the session is gone.
+        self.persist_locks.lock().await.remove(session_id);
+    }
+
+    /// The swarm-board read cursor for one agent in one session, if a read has
+    /// happened yet.
+    pub async fn swarm_inbox_cursor(&self, session_id: &str, agent_id: &str) -> Option<usize> {
+        self.swarm_inbox_cursors
+            .read()
+            .await
+            .get(&swarm_inbox_cursor_key(session_id, agent_id))
+            .copied()
+    }
+
+    /// Record how far an agent has read its session's swarm board.
+    pub async fn set_swarm_inbox_cursor(&self, session_id: &str, agent_id: &str, seq: usize) {
+        self.swarm_inbox_cursors
+            .write()
+            .await
+            .insert(swarm_inbox_cursor_key(session_id, agent_id), seq);
+    }
+
+    /// Drop every swarm read cursor for a session (delete / eviction).
+    pub async fn clear_swarm_inbox_cursors(&self, session_id: &str) {
+        let prefix = format!("{session_id}\u{1f}");
+        self.swarm_inbox_cursors
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
     }
 
     /// Drop a session's granted folders (e.g. on delete).
@@ -3064,7 +3184,28 @@ if !saved_conf.onboarded {
         // runs before the injection below, so the current turn's directives are
         // never touched, and an explicit `/skill` directive has a different
         // header so it stays.
-        session.llm_messages.retain(|m| !is_auto_routed_skill_directive(m));
+        //
+        // The removal shifts every index into this vector, and the turn
+        // checkpoints ARE indices into it: unadjusted, an Undo truncates N
+        // messages late and keeps the tail of the turn it is undoing. Each
+        // boundary moves down by exactly the removed messages in front of it.
+        let routed_idx: Vec<usize> = session
+            .llm_messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| is_auto_routed_skill_directive(m))
+            .map(|(i, _)| i)
+            .collect();
+        if !routed_idx.is_empty() {
+            session.llm_messages.retain(|m| !is_auto_routed_skill_directive(m));
+            for cp in &mut session.checkpoints {
+                let removed_before = routed_idx
+                    .iter()
+                    .filter(|&&i| i < cp.llm_msg_start_idx)
+                    .count();
+                cp.llm_msg_start_idx = cp.llm_msg_start_idx.saturating_sub(removed_before);
+            }
+        }
         for (command, label, directive) in preamble.auto_skill_directives.clone() {
             let header = format!("[SYSTEM COMMAND DIRECTIVE /{}]", command);
             let already_present = session.llm_messages.iter().any(|m| {
@@ -3305,6 +3446,31 @@ if !saved_conf.onboarded {
         live
     }
 
+    /// Apply a fold's old-to-new index map to a session's checkpoints.
+    ///
+    /// The runner folds its own copy of the conversation in place, and the
+    /// checkpoint list is the only record of where each turn began - indexing
+    /// that same vector. Left stale, an Undo after a folded turn truncates at an
+    /// offset that no longer means the turn's start: it keeps the summary of the
+    /// turns being undone, or cuts an assistant call away from its tool replies.
+    /// `messages` is the folded vector, used to refuse a boundary that would
+    /// land mid tool pair.
+    pub async fn apply_fold_to_checkpoints(
+        &self,
+        session_id: &str,
+        kept_index_map: &[Option<usize>],
+        messages: &[ChatMessage],
+    ) {
+        if kept_index_map.is_empty() {
+            return;
+        }
+        let mut lock = self.sessions.write().await;
+        let Some(session) = lock.get_mut(session_id) else {
+            return;
+        };
+        remap_checkpoints_after_fold(&mut session.checkpoints, kept_index_map, messages);
+    }
+
     /// Append a prompt to the session's FIFO queue, returning `(item, 1_based_position, full_queue)`.
     #[allow(dead_code)]
     pub async fn enqueue_prompt(
@@ -3471,11 +3637,16 @@ if !saved_conf.onboarded {
         let cp = {
             let lock = self.sessions.read().await;
             let session = lock.get(session_id)?;
-            session
+            let cp = session
                 .checkpoints
                 .iter()
                 .find(|c| c.turn_id == turn_id)
-                .cloned()?
+                .cloned()?;
+            // Validate BEFORE stopping anything: a boundary a fold rewrote out
+            // from under the checkpoint is not restorable, and half an undo is
+            // worse than a refused one.
+            validated_undo_boundary(&session.llm_messages, cp.llm_msg_start_idx)?;
+            cp
         };
 
         self.stop_session(session_id).await;
@@ -3489,8 +3660,10 @@ if !saved_conf.onboarded {
                 .find(|c| c.turn_id == turn_id)
                 .cloned()?;
 
+            let boundary = validated_undo_boundary(&session.llm_messages, cp.llm_msg_start_idx)?;
+
             session.history.truncate(cp.history_index);
-            session.llm_messages.truncate(cp.llm_msg_start_idx);
+            session.llm_messages.truncate(boundary);
             session.checkpoints.retain(|c| c.turn_id < turn_id);
             session.next_turn_id = session.checkpoints.last().map(|c| c.turn_id).unwrap_or(0);
             session.queued_prompts.clear();
@@ -3895,37 +4068,25 @@ if !saved_conf.onboarded {
             let after_tokens = ctx.estimate_tokens();
             let messages_folded = report.as_ref().map(|r| r.messages_folded).unwrap_or(0);
 
-            if report.is_some() {
-                let orig_llm_len = session.llm_messages.len();
+            if let Some(ref report) = report {
                 session.llm_messages = ctx.messages;
-                let new_llm_len = session.llm_messages.len();
-                let llm_delta = orig_llm_len.saturating_sub(new_llm_len);
-
-                let has_sys = session
-                    .llm_messages
-                    .first()
-                    .is_some_and(|m| m.role == "system");
-                let has_wm = session
-                    .llm_messages
-                    .get(usize::from(has_sys))
-                    .is_some_and(|m| {
-                        m.content.as_deref().is_some_and(|c| {
-                            c.starts_with("[COMPRESSED WORKING MEMORY]")
-                                || c.starts_with("[COMPACTED WORKING MEMORY]")
-                        })
-                    });
-                let min_llm_idx = (usize::from(has_sys) + usize::from(has_wm)).min(new_llm_len);
-
-                for cp in &mut session.checkpoints {
-                    if cp.llm_msg_start_idx == 0 {
-                        continue;
+                if !report.kept_index_map.is_empty() {
+                    // The fold rebuilt the vector; every checkpoint moves with
+                    // it or is dropped. The old code guessed from the LENGTH
+                    // difference alone, so a checkpoint could land on a tool
+                    // reply - or keep the summary of the turns it was undoing.
+                    remap_checkpoints_after_fold(
+                        &mut session.checkpoints,
+                        &report.kept_index_map,
+                        &session.llm_messages,
+                    );
+                } else {
+                    // Pruning only: no index moved, but never let one point past
+                    // the end of the vector it indexes.
+                    let new_llm_len = session.llm_messages.len();
+                    for cp in &mut session.checkpoints {
+                        cp.llm_msg_start_idx = cp.llm_msg_start_idx.min(new_llm_len);
                     }
-                    if cp.llm_msg_start_idx >= llm_delta + min_llm_idx {
-                        cp.llm_msg_start_idx -= llm_delta;
-                    } else {
-                        cp.llm_msg_start_idx = min_llm_idx;
-                    }
-                    cp.llm_msg_start_idx = cp.llm_msg_start_idx.min(new_llm_len);
                 }
             }
 
@@ -4409,6 +4570,395 @@ async fn undo_swaps_the_cancellation_token_so_a_stale_snapshot_is_dropped() {
     assert!(
         !state.is_live_turn(&id, &turn_cancel).await,
         "undo must hand the session a fresh token, so a stale snapshot is dropped"
+    );
+}
+
+/// Fold a session's live context for real (auto or forced), remap its
+/// checkpoints from the fold's own index map, and install the folded vector the
+/// way the runner's checkpoint sink does.
+async fn fold_session(
+    state: &AppState,
+    id: &str,
+    turn_cancel: &Arc<tokio::sync::Notify>,
+    force: bool,
+    pin: Option<usize>,
+) -> Option<crate::engine::context::CompactionReport> {
+    let mem = state.config.read().await.memory.clone();
+    let mut ctx = {
+        let lock = state.sessions.read().await;
+        let s = lock.get(id)?;
+        ConversationContext::from_messages(s.llm_messages.clone(), 4096)
+            .with_memory_config(mem)
+    };
+    let pins: Vec<usize> = pin.into_iter().collect();
+    let report = if force {
+        ctx.force_compact_with_extra_tokens_and_pins(0, &pins)
+    } else {
+        ctx.compact_if_needed_with_extra_tokens_and_pins(0, &pins)
+    }?;
+    state
+        .apply_fold_to_checkpoints(id, &report.kept_index_map, &ctx.messages)
+        .await;
+    assert!(
+        state
+            .checkpoint_turn_messages(id, turn_cancel, ctx.messages, false)
+            .await,
+        "the live-turn guard must accept the snapshot"
+    );
+    Some(report)
+}
+
+/// A fold's index map can name a `tool` reply as a boundary; the remap must
+/// walk back to the owning assistant so Undo truncates a whole pair, and a
+/// checkpoint whose later messages were folded into the summary must be
+/// dropped rather than left to keep that summary after an Undo.
+#[test]
+fn a_fold_remap_never_leaves_a_checkpoint_mid_pair() {
+    let messages = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("[COMPRESSED WORKING MEMORY]\nGoals: keep me"),
+        ChatMessage::user("turn request"),
+        ChatMessage::assistant(
+            None,
+            None,
+            Some(vec![crate::engine::context::ToolCall {
+                id: "c1".into(),
+                r#type: "function".into(),
+                function: crate::engine::context::ToolFunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                },
+            }]),
+        ),
+        ChatMessage::tool("c1", "result"),
+        ChatMessage::user("next turn"),
+    ];
+    let mk = |turn_id: usize, idx: usize| TurnCheckpoint {
+        turn_id,
+        prompt: format!("turn {turn_id}"),
+        history_index: 0,
+        llm_msg_start_idx: idx,
+        timestamp: "t".to_string(),
+    };
+
+    // Nothing after the boundary was folded: old 4 (the tool reply) survives
+    // at 4 and is walked back to the assistant that owns it.
+    let kept = vec![
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+    ];
+    let mut cps = vec![mk(1, 0), mk(2, 4), mk(3, 5)];
+    remap_checkpoints_after_fold(&mut cps, &kept, &messages);
+    assert_eq!(cps.len(), 3);
+    assert_eq!(cps[1].llm_msg_start_idx, 3, "a tool boundary walks back to its assistant");
+    assert_eq!(cps[2].llm_msg_start_idx, 5, "a surviving boundary keeps its exact message");
+
+    // Now old 5 was folded into the summary: a checkpoint at 4 would keep the
+    // summary of the turns after it, so it cannot be restored either.
+    let kept = vec![
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        None,
+        Some(5),
+    ];
+    let mut cps = vec![mk(1, 0), mk(2, 4), mk(3, 5)];
+    remap_checkpoints_after_fold(&mut cps, &kept, &messages);
+    assert_eq!(cps.len(), 1, "boundaries at or after a folded message are not restorable: {cps:?}");
+    assert_eq!(cps[0].turn_id, 1);
+}
+
+/// End-to-end memory behaviour over a long conversation: several real folds,
+/// a checkpoint recorded before the last one, and an Undo after it. The origin
+/// goal, the first-opened file and the constraint survive in the working
+/// memory, and the Undo lands on a turn boundary - never inside a tool pair,
+/// never keeping the summary of the turn it is undoing.
+#[tokio::test]
+async fn undo_after_a_fold_lands_on_a_turn_boundary_and_keeps_the_contract() {
+    const ORIGIN: &str = "ORIGIN GOAL: reconcile the ledger and write found.txt";
+    const CONSTRAINT: &str = "CONSTRAINT: never delete the ledger; only append to it";
+    const OPEN_FILE: &str = "src/ledger_core.rs";
+    const TURN2: &str = "TURN TWO: verify the ledger checksum and report";
+
+    let db = HarnessDb::open_in_memory().expect("open in-memory db");
+    let mut cfg = HarnessConfig::default();
+    cfg.auto_skill_router = false;
+    cfg.memory = crate::config::MemoryConfig {
+        max_context_tokens: 20_000,
+        auto_compact_threshold_pct: 50,
+        preserve_recent_messages: 4,
+        // Large enough that the tier-1/2 pruners do not shrink the one huge
+        // read the auto fold is meant to stop after.
+        prune_tool_outputs_over_bytes: 1_000_000,
+        summarize_compacted_turns: true,
+        enable_working_memory: true,
+        ..Default::default()
+    };
+    let state = AppState::with_db(cfg, db);
+    let id = "ses_long_horizon".to_string();
+    state
+        .create_session_with_options(id.clone(), "long".into(), "harness".into(), None, None, None, "running")
+        .await;
+    let (_t1, _prior, _steer) = state
+        .begin_turn_with_command(&id, ORIGIN, None, None)
+        .await
+        .expect("turn 1 starts");
+    let turn_cancel = {
+        let lock = state.sessions.read().await;
+        lock.get(&id).unwrap().cancel_notify.clone()
+    };
+
+    let read_call = |call_id: &str, path: &str| {
+        ChatMessage::assistant(
+            None,
+            None,
+            Some(vec![crate::engine::context::ToolCall {
+                id: call_id.into(),
+                r#type: "function".into(),
+                function: crate::engine::context::ToolFunctionCall {
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"path":"{path}"}}"#),
+                },
+            }]),
+        )
+    };
+
+    let mut msgs = vec![
+        ChatMessage::system("system prompt"),
+        ChatMessage::user(ORIGIN),
+        ChatMessage::user(CONSTRAINT),
+        read_call("open", OPEN_FILE),
+        ChatMessage::tool("open", "ledger body ".repeat(90)),
+    ];
+    for i in 0..30 {
+        msgs.push(ChatMessage::user(format!("step {i}: continue")));
+        msgs.push(read_call(&format!("c{i}"), &format!("src/mod{i}.rs")));
+        msgs.push(ChatMessage::tool(format!("c{i}"), format!("read {i} ").repeat(90)));
+        msgs.push(ChatMessage::assistant(Some(format!("inspected {i}")), None, None));
+    }
+    state
+        .checkpoint_turn_messages(&id, &turn_cancel, msgs, false)
+        .await;
+
+    // Fold #1: forced, before any checkpoint can be inside the foldable zone.
+    fold_session(&state, &id, &turn_cancel, true, None)
+        .await
+        .expect("fold 1");
+
+    // Grow again, opening one huge file first: the later auto fold will stop
+    // after it instead of walking on into turn two's messages.
+    let mut more = {
+        let lock = state.sessions.read().await;
+        lock.get(&id).unwrap().llm_messages.clone()
+    };
+    more.push(read_call("big", "src/big.rs"));
+    more.push(ChatMessage::tool("big", "big file line \n".repeat(4000)));
+    for i in 100..130 {
+        more.push(ChatMessage::user(format!("extra {i}")));
+        more.push(read_call(&format!("e{i}"), &format!("src/extra{i}.rs")));
+        more.push(ChatMessage::tool(format!("e{i}"), format!("extra {i} ").repeat(60)));
+    }
+    state
+        .checkpoint_turn_messages(&id, &turn_cancel, more, false)
+        .await;
+
+    // Fold #2: forced again, so the working memory has merged twice.
+    fold_session(&state, &id, &turn_cancel, true, None)
+        .await
+        .expect("fold 2");
+
+    // Grow one more time after fold 2. The bulk is prose, not tool output:
+    // the progressive phase-2 pruner only shortens `tool` messages, so this
+    // stays over the trigger and the auto fold below really runs.
+    let mut more2 = {
+        let lock = state.sessions.read().await;
+        lock.get(&id).unwrap().llm_messages.clone()
+    };
+    for i in 200..360 {
+        more2.push(ChatMessage::assistant(
+            Some(format!("analysis {i} {}", "finding ".repeat(30))),
+            None,
+            None,
+        ));
+        more2.push(ChatMessage::user(format!("operator note {i}")));
+    }
+    state
+        .checkpoint_turn_messages(&id, &turn_cancel, more2, false)
+        .await;
+
+    // Turn 2: a checkpoint at a non-zero boundary, then exactly enough work
+    // that the request sits just outside the recent window and no group can
+    // follow it.
+    let (turn2, _prior2, _steer2) = state
+        .begin_turn_with_command(&id, TURN2, None, None)
+        .await
+        .expect("turn 2 starts");
+    let mut turn2_msgs = {
+        let lock = state.sessions.read().await;
+        lock.get(&id).unwrap().llm_messages.clone()
+    };
+    turn2_msgs.push(read_call("t2_a", "src/t2.rs"));
+    turn2_msgs.push(ChatMessage::tool("t2_a", "t2 result ".repeat(30)));
+    turn2_msgs.push(ChatMessage::assistant(Some("t2 note".into()), None, None));
+    turn2_msgs.push(ChatMessage::user("carry on"));
+    turn2_msgs.push(ChatMessage::assistant(Some("t2 final note".into()), None, None));
+    state
+        .checkpoint_turn_messages(&id, &turn_cancel, turn2_msgs.clone(), false)
+        .await;
+
+    let pin = turn2_msgs
+        .iter()
+        .rposition(|m| m.content.as_deref() == Some(TURN2))
+        .expect("turn 2's request is in the conversation");
+    assert!(
+        turn2_msgs.len() - pin > 4,
+        "the request must have left the recent window for this to test anything"
+    );
+    let rep = fold_session(&state, &id, &turn_cancel, false, Some(pin))
+        .await
+        .expect("fold 3 must trigger");
+    assert!(
+        rep.messages_folded > 0,
+        "fold 3 must actually fold: before={} after={} folded={} pruned={}",
+        rep.before_tokens,
+        rep.after_tokens,
+        rep.messages_folded,
+        rep.pruned_outputs
+    );
+
+    // The checkpoint survived and now points at the request, not at a stale offset.
+    let (cp2_idx, folded) = {
+        let lock = state.sessions.read().await;
+        let s = lock.get(&id).unwrap();
+        (
+            s.checkpoints
+                .iter()
+                .find(|c| c.turn_id == turn2)
+                .expect("turn 2's checkpoint must survive a fold that did not reach it")
+                .llm_msg_start_idx,
+            s.llm_messages.clone(),
+        )
+    };
+    assert_eq!(
+        folded[cp2_idx].content.as_deref(),
+        Some(TURN2),
+        "the remapped boundary is the turn's own request"
+    );
+    assert_ne!(folded[cp2_idx].role, "tool", "never a tool reply");
+
+    // And the Undo itself lands there.
+    let (_prompt, _history) = state
+        .undo_to_turn(&id, turn2)
+        .await
+        .expect("undo must restore");
+    let after = {
+        let lock = state.sessions.read().await;
+        lock.get(&id).unwrap().llm_messages.clone()
+    };
+    assert_eq!(after.len(), cp2_idx, "undo truncates exactly at the boundary");
+    assert_ne!(
+        after.last().map(|m| m.role.as_str()),
+        Some("tool"),
+        "undo must never leave an orphaned tool reply"
+    );
+    assert!(
+        after.iter().any(|m| {
+            !crate::engine::context::is_working_memory_message(m)
+                && m.content.as_deref() == Some(ORIGIN)
+        }),
+        "the origin goal must survive the undo: {after:?}"
+    );
+    let wm = after
+        .iter()
+        .find(|m| crate::engine::context::is_working_memory_message(m))
+        .and_then(|m| m.content.clone())
+        .unwrap_or_default();
+    assert!(wm.contains(OPEN_FILE), "the open file must survive: {wm}");
+    assert!(
+        wm.contains("never delete the ledger"),
+        "the constraint must survive: {wm}"
+    );
+}
+
+/// The swarm read cursor is per session and is dropped with the session's other
+/// scoped state, so nothing survives a session switch.
+#[tokio::test]
+async fn the_swarm_inbox_cursor_is_session_scoped_and_forgotten() {
+    let state = AppState::new(HarnessConfig::default());
+    assert_eq!(state.swarm_inbox_cursor("ses_a", "coordinator").await, None);
+    state.set_swarm_inbox_cursor("ses_a", "coordinator", 7).await;
+    state.set_swarm_inbox_cursor("ses_a", "sub_1", 3).await;
+    state.set_swarm_inbox_cursor("ses_b", "coordinator", 9).await;
+    assert_eq!(state.swarm_inbox_cursor("ses_a", "coordinator").await, Some(7));
+    assert_eq!(state.swarm_inbox_cursor("ses_b", "coordinator").await, Some(9));
+
+    state.forget_session_scoped_state("ses_a").await;
+    assert_eq!(state.swarm_inbox_cursor("ses_a", "coordinator").await, None);
+    assert_eq!(state.swarm_inbox_cursor("ses_a", "sub_1").await, None);
+    assert_eq!(
+        state.swarm_inbox_cursor("ses_b", "coordinator").await,
+        Some(9),
+        "another session's cursor is untouched"
+    );
+}
+
+/// Retiring an earlier turn's auto-routed skill directive REMOVES a message,
+/// so every checkpoint after it must move down by one: an unadjusted boundary
+/// makes Undo truncate late and keep the tail of the turn it is undoing.
+#[tokio::test]
+async fn retiring_a_routed_skill_directive_shifts_checkpoint_boundaries() {
+    let mut cfg = HarnessConfig::default();
+    cfg.auto_skill_router = false;
+    let state = AppState::new(cfg);
+    let id = "ses_routed_shift";
+    state
+        .create_session_with_options(id.into(), "r".into(), "project".into(), None, None, None, "idle")
+        .await;
+    state
+        .save_llm_messages(
+            id,
+            vec![
+                ChatMessage::system("sys"),
+                ChatMessage::user("earlier request"),
+                ChatMessage::system(
+                    "[SYSTEM COMMAND DIRECTIVE /skill_x] Auto-routed skill: x\nbody",
+                ),
+                ChatMessage::assistant(Some("reply".into()), None, None),
+            ],
+        )
+        .await;
+
+    // The next turn records its checkpoint at index 4, then the retirement
+    // removes index 2 and the turn's prompt is appended.
+    state
+        .begin_turn_with_command(id, "next", None, None)
+        .await
+        .expect("turn starts");
+
+    let (cp_idx, messages) = {
+        let lock = state.sessions.read().await;
+        let s = lock.get(id).unwrap();
+        (s.checkpoints.last().unwrap().llm_msg_start_idx, s.llm_messages.clone())
+    };
+    assert_eq!(
+        cp_idx, 3,
+        "the boundary must move down with the removed directive: {messages:?}"
+    );
+    assert_eq!(
+        messages[cp_idx].content.as_deref(),
+        Some("next"),
+        "the boundary must point at the turn's own prompt, not past it"
+    );
+    assert!(
+        !messages.iter().any(is_auto_routed_skill_directive),
+        "the earlier turn's routed directive is retired"
     );
 }
 

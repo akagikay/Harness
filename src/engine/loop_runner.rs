@@ -135,12 +135,51 @@ fn retry_wait_within(backoff: Duration, deadline: Instant) -> Option<Duration> {
     }
 }
 
+/// Marker for a model call cut off by its own total deadline.
+///
+/// Deliberately refused by [`plan_model_retry`]: the call may already have
+/// streamed part of an answer into the transcript, and a retry would re-stream
+/// the whole prefix into the same bubble. A deadline is a bound, not a hiccup.
+const MODEL_DEADLINE_ERROR: &str = "Model call deadline exceeded";
+
+/// One model call under the shared deadline.
+///
+/// `MODEL_CALL_DEADLINE_AT` only lets the CLIENT clamp its own retry sleeps; a
+/// stream that stalls without erroring had no bound in the runner at all, so
+/// the "one total deadline" was enforced on the paths that cooperated and
+/// hoped for the rest. The timeout here is the bound itself.
+async fn stream_with_deadline(
+    model: &dyn ModelAdapter,
+    messages: &[ChatMessage],
+    tools: &serde_json::Value,
+    event_tx: &mpsc::Sender<HarnessEvent>,
+    deadline: Instant,
+) -> Result<crate::models::ModelTurnResult, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(MODEL_DEADLINE_ERROR.to_string());
+    }
+    match tokio::time::timeout(
+        remaining,
+        MODEL_CALL_DEADLINE_AT.scope(deadline, model.stream_completion(messages, tools, event_tx)),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "{} after {}s without a completed reply",
+            MODEL_DEADLINE_ERROR,
+            MODEL_CALL_DEADLINE.as_secs()
+        )),
+    }
+}
+
 /// Decide the next model retry: the attempt number about to start and how long
 /// to wait for it. `None` means fail now.
 ///
 /// One place decides, so every refusal reason is enforced together: a partial
-/// stream (a retry would duplicate the answer), a non-transient error, spent
-/// attempts, or a spent deadline. The deadline case used to be
+/// stream (a retry would duplicate the answer), a spent deadline, a
+/// non-transient error, or spent attempts. The deadline case used to be
 /// `unwrap_or_default()`, which announced "retrying in 0.0s" and a
 /// `ModelRetryScheduled` event and then failed at the top of the loop anyway.
 fn plan_model_retry(
@@ -149,7 +188,11 @@ fn plan_model_retry(
     err: &str,
     deadline: Instant,
 ) -> Option<(usize, Duration)> {
-    if attempt >= max_retries || is_partial_stream_error(err) || !is_transient_model_error(err) {
+    if err.starts_with(MODEL_DEADLINE_ERROR)
+        || attempt >= max_retries
+        || is_partial_stream_error(err)
+        || !is_transient_model_error(err)
+    {
         return None;
     }
     let next = attempt + 1;
@@ -207,6 +250,28 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     } else {
         "unknown panic".to_string()
     }
+}
+
+/// The index of the current turn's request in `messages`, if it is still there.
+///
+/// The request is the user message the turn started with - same text, same
+/// attachments - and it must stay out of the fold once enough tool traffic
+/// pushes it past the recent window. Newest match wins (a later steer message
+/// that repeats the words is more current than the original), and `None` means
+/// it is already gone, so there is nothing to pin.
+fn turn_request_pin(
+    messages: &[ChatMessage],
+    task: &str,
+    attachments: &[ChatAttachment],
+) -> Option<usize> {
+    if task.trim().is_empty() && attachments.is_empty() {
+        return None;
+    }
+    messages.iter().rposition(|m| {
+        m.role == "user"
+            && m.content.as_deref() == Some(task)
+            && m.attachments.as_slice() == attachments
+    })
 }
 
 fn is_transient_model_error(err: &str) -> bool {
@@ -518,6 +583,19 @@ impl AgentLoopRunner {
     fn checkpoint_context(&self, context: &ConversationContext) {
         if let Some(ref sink) = self.context_checkpoint {
             sink(sanitize_checkpoint_messages(&context.messages));
+        }
+    }
+
+    /// Persist the swarm read cursor once the context that consumed the
+    /// messages has been checkpointed.
+    ///
+    /// Persisting at READ time would mark a message read before it survives
+    /// anywhere: a turn that then fails would lose it for good. Saving after
+    /// the checkpoint means a failed turn redelivers it instead.
+    async fn persist_board_cursor(&self, seq: usize) {
+        if let Some(ref st) = self.state {
+            st.set_swarm_inbox_cursor(&self.session_id, &self.agent_id, seq)
+                .await;
         }
     }
 
@@ -982,7 +1060,19 @@ impl AgentLoopRunner {
         let mut session_prompt_tokens = 0usize;
         let mut session_completion_tokens = 0usize;
         let mut session_cached_tokens = 0usize;
-        let mut board_inbox_seq = swarm.as_ref().map(|s| s.latest_seq()).unwrap_or(0usize);
+        // The board cursor is per (session, agent), not per run. It used to be
+        // a run-local variable seeded at the board's latest seq, so a worker
+        // result posted between two turns - the normal shape of an async
+        // subagent - was skipped forever. A cursor the CURRENT board could not
+        // have produced (the board was recreated, seqs start over) is ignored.
+        let mut board_inbox_seq = match &self.state {
+            Some(st) => {
+                let persisted = st.swarm_inbox_cursor(&self.session_id, &self.agent_id).await;
+                let latest = swarm.as_ref().map(|s| s.latest_seq()).unwrap_or(0);
+                persisted.filter(|c| *c <= latest).unwrap_or(0)
+            }
+            None => swarm.as_ref().map(|s| s.latest_seq()).unwrap_or(0),
+        };
 
         // System monitor for live lightweight metrics (throttled so Windows process queries
         // don't add multi-ms syscall overhead on every rapid tool-call step).
@@ -1083,7 +1173,43 @@ impl AgentLoopRunner {
                     })
                     .await;
             }
-            if let Some(report) = context.compact_if_needed_with_extra_tokens(tools_schema_tokens) {
+            let turn_pins: Vec<usize> = turn_request_pin(
+                &context.messages,
+                &self.task,
+                &self.task_attachments,
+            )
+            .into_iter()
+            .collect();
+            if let Some(report) = context
+                .compact_if_needed_with_extra_tokens_and_pins(tools_schema_tokens, &turn_pins)
+            {
+                // A fold rewrote the vector the turn checkpoints index. Move
+                // them with it now, while the old-to-new map is in hand: an
+                // Undo after this turn must not keep the summary of the turns
+                // it is undoing, or cut a tool pair in half.
+                if !report.kept_index_map.is_empty() {
+                    if let Some(ref st) = self.state {
+                        st.apply_fold_to_checkpoints(
+                            &self.session_id,
+                            &report.kept_index_map,
+                            &context.messages,
+                        )
+                        .await;
+                        // The checkpoints now index the FOLDED vector, so the
+                        // session's copy has to be the folded one too: an Undo
+                        // landing before the next checkpoint would otherwise
+                        // truncate the pre-fold vector at a folded offset.
+                        // Sanitizing is unnecessary - a fold never splits a
+                        // pair - and the DB write stays debounced.
+                        st.checkpoint_turn_messages(
+                            &self.session_id,
+                            &self.cancel_notify,
+                            context.messages.clone(),
+                            false,
+                        )
+                        .await;
+                    }
+                }
                 // If compaction ran and the request is STILL over the configured
                 // window once the schemas are counted, the limit is unreachable
                 // rather than merely exceeded: the system prompt and the tool
@@ -1191,9 +1317,12 @@ impl AgentLoopRunner {
                         }).await;
                         return Ok(("(Session stopped by user)".to_string(), context.messages));
                     }
-                    res = MODEL_CALL_DEADLINE_AT.scope(
+                    res = stream_with_deadline(
+                        self.model.as_ref(),
+                        &context.messages,
+                        &tools_schema,
+                        &event_tx,
                         model_deadline,
-                        self.model.stream_completion(&context.messages, &tools_schema, &event_tx),
                     ) => res,
                 };
 
@@ -1290,6 +1419,7 @@ impl AgentLoopRunner {
             // anyway, and the post-tool checkpoint at the end of the round saves the complete pair.
             if turn_result.tool_calls.is_empty() {
                 self.checkpoint_context(&context);
+                self.persist_board_cursor(board_inbox_seq).await;
             }
 
             if let Some(ref c) = turn_result.content {
@@ -1343,7 +1473,13 @@ impl AgentLoopRunner {
             session_cached_tokens += turn_cached;
 
             let total_session_tokens = session_prompt_tokens + session_completion_tokens;
-            let current_ctx = context.estimate_tokens();
+            // What the request actually carries: the conversation PLUS the tool
+            // schemas that ride every call. The meter used to show the
+            // conversation alone, so the number a user compares against the
+            // window was short by the whole tool surface.
+            let current_ctx = context
+                .estimate_tokens()
+                .saturating_add(tools_schema_tokens);
             let max_ctx = effective_mem.max_context_tokens.max(1);
             let cache_hit_rate = if session_prompt_tokens > 0 {
                 (((session_cached_tokens as f32) / (session_prompt_tokens as f32)) * 100.0)
@@ -1567,6 +1703,7 @@ impl AgentLoopRunner {
                     duration_secs,
                 }).await;
                 self.checkpoint_context(&context);
+                self.persist_board_cursor(board_inbox_seq).await;
                 return Ok((final_answer, context.messages));
             }
 
@@ -2188,6 +2325,7 @@ impl AgentLoopRunner {
             // turn that dies on the NEXT round still leaves a resumable history
             // (the sanitizer is idempotent, so emitting twice is harmless).
             self.checkpoint_context(&context);
+            self.persist_board_cursor(board_inbox_seq).await;
         }
     }
 }
@@ -3215,6 +3353,35 @@ mod turn_input_tests {
         push_turn_task(&mut messages, "hello", &[attachment("a.txt")]);
         assert_eq!(messages.len(), 2);
     }
+
+    /// The pin is what keeps the turn's request out of the fold, so it must
+    /// name the NEWEST copy - a steer message repeating the words is more
+    /// current than the turn's opening message - and must not fire for an
+    /// empty turn.
+    #[test]
+    fn the_turn_request_pin_finds_the_newest_matching_message() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("same request"),
+            ChatMessage::assistant(Some("a".into()), None, None),
+            ChatMessage::user("same request"),
+            ChatMessage::assistant(Some("b".into()), None, None),
+        ];
+        assert_eq!(turn_request_pin(&messages, "same request", &[]), Some(3));
+        assert_eq!(turn_request_pin(&messages, "not there", &[]), None);
+        assert_eq!(turn_request_pin(&messages, "", &[]), None);
+
+        // Attachments are part of the identity: same words, different files.
+        let with_file = vec![ChatMessage::user_with_attachments(
+            "look",
+            vec![attachment("a.txt")],
+        )];
+        assert_eq!(turn_request_pin(&with_file, "look", &[]), None);
+        assert_eq!(
+            turn_request_pin(&with_file, "look", &[attachment("a.txt")]),
+            Some(0)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3444,6 +3611,266 @@ mod swarm_guard_tests {
         assert_eq!(
             occurrences, 1,
             "the guard note already carried the message; the inbox must not repeat it"
+        );
+    }
+
+    /// A model that records exactly what went on the wire and answers once.
+    #[derive(Default)]
+    struct OneShotModel {
+        calls: Mutex<Vec<(Vec<ChatMessage>, serde_json::Value)>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for OneShotModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((messages.to_vec(), tools.clone()));
+            Ok(ModelTurnResult {
+                content: Some("done".to_string()),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Run one turn on an EXISTING state, so two runs can share a session.
+    async fn run_turn_on(
+        state: &crate::state::AppState,
+        session_id: &str,
+        model: Arc<dyn ModelAdapter>,
+    ) -> Vec<ChatMessage> {
+        let registry = state.get_registry_snapshot().await;
+        let cfg = state.config.read().await.clone();
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(session_id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let (tx, _rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            session_id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            model,
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        let (_answer, msgs) = runner.run_with_messages(tx).await.expect("turn completes");
+        msgs
+    }
+
+    fn first_request_has(model: &OneShotModel, needle: &str) -> bool {
+        model.calls.lock().unwrap()[0]
+            .0
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c.contains(needle))
+    }
+
+    /// The board read cursor used to be run-local, seeded at the board's
+    /// latest seq. A worker that finishes BETWEEN two turns - the normal shape
+    /// of an async subagent - was therefore skipped forever. It is per session
+    /// now, so the next run starts where the last read stopped.
+    #[tokio::test]
+    async fn a_worker_result_posted_between_runs_reaches_the_next_run() {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg);
+        let id = "ses_guard_cursor";
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "guard".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let swarm = state.get_or_create_swarm(id).await;
+
+        // Run 1 sees nothing.
+        let m1 = Arc::new(OneShotModel::default());
+        run_turn_on(&state, id, m1.clone()).await;
+        assert!(!first_request_has(&m1, "WORKER RESULT"), "nothing posted yet");
+
+        // The worker finishes after the turn ended.
+        swarm
+            .post_message("sub_1", Some("coordinator".into()), "WORKER RESULT: 42")
+            .await;
+
+        // Run 2 starts a fresh runner: it must still see the result.
+        let m2 = Arc::new(OneShotModel::default());
+        run_turn_on(&state, id, m2.clone()).await;
+        assert!(
+            first_request_has(&m2, "WORKER RESULT: 42"),
+            "a result posted between turns must reach the next run: {:?}",
+            m2.calls.lock().unwrap()[0].0
+        );
+
+        // And once read it is not delivered a third time.
+        let m3 = Arc::new(OneShotModel::default());
+        run_turn_on(&state, id, m3.clone()).await;
+        assert!(
+            !first_request_has(&m3, "WORKER RESULT: 42"),
+            "read once, delivered once"
+        );
+    }
+}
+
+#[cfg(test)]
+mod context_meter_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    /// Records exactly what went on the wire, then answers with fixed text.
+    struct WireModel {
+        calls: Mutex<Vec<(Vec<ChatMessage>, serde_json::Value)>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for WireModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((messages.to_vec(), tools.clone()));
+            Ok(ModelTurnResult {
+                content: Some("done".to_string()),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The meter shows what the request carries. It used to show the
+    /// conversation alone, short by the whole tool surface - the one part a
+    /// fold can never reclaim.
+    #[tokio::test]
+    async fn the_context_meter_counts_the_tool_schemas_it_sends() {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        let id = "ses_meter_schema";
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "meter".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let model = Arc::new(WireModel {
+            calls: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            model.clone(),
+            Some(state),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        runner.run_with_messages(tx).await.expect("turn completes");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let reported = events
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::TokenUsageUpdate {
+                    current_context_tokens,
+                    ..
+                } => Some(*current_context_tokens),
+                _ => None,
+            })
+            .expect("the loop reports usage every step");
+
+        let calls = model.calls.lock().unwrap();
+        let (sent, tools) = &calls[0];
+        // What the meter measured: the request, plus the reply it just got.
+        let mut after = sent.clone();
+        after.push(ChatMessage::assistant(Some("done".to_string()), None, None));
+        let expected = ConversationContext::from_messages(after, 4096).estimate_tokens()
+            + crate::engine::context::estimate_tool_schema_tools(tools);
+        assert_eq!(
+            reported, expected,
+            "the meter must count the conversation AND the tool schemas"
+        );
+    }
+
+    /// A stalled stream is a wait with no bound unless the runner imposes one:
+    /// `MODEL_CALL_DEADLINE_AT` only clamps the client's own retry sleeps.
+    struct HangingModel;
+
+    #[async_trait]
+    impl ModelAdapter for HangingModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(ModelTurnResult::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_model_call_is_cut_at_its_deadline_and_never_retried() {
+        let (tx, _rx) = mpsc::channel(8);
+        let started = Instant::now();
+        let err = stream_with_deadline(
+            &HangingModel,
+            &[],
+            &serde_json::json!([]),
+            &tx,
+            Instant::now() + Duration::from_millis(60),
+        )
+        .await
+        .expect_err("a stalled stream must be cut");
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait is bounded");
+        assert!(err.starts_with(MODEL_DEADLINE_ERROR), "unexpected error: {err}");
+        assert_eq!(
+            plan_model_retry(
+                0,
+                MAX_MODEL_RETRIES,
+                &err,
+                Instant::now() + Duration::from_secs(60)
+            ),
+            None,
+            "a deadline cut is never retried: the stream may already have emitted part of an answer"
         );
     }
 }
