@@ -187,14 +187,19 @@ pub const BUILTIN_SLASH_OPTIONS: &[SlashOptionSpec] = &[
     SlashOptionSpec { name: "/continue", label: "Continue Task",                desc: "Carry an interrupted task forward", icon: "plan" },
 ];
 
-/// How many `/rsi` waves one turn may run before it must stop and report.
+/// The per-conversation SAFETY STOP for `/rsi`, not its target.
 ///
-/// The directive used to say "keep going until the user says stop", which is an
-/// instruction to a model with no ceiling: `max_iterations` defaults to `0`,
-/// which DISABLES the only step bound the engine has. A single `/rsi` therefore
-/// ran model round-trip after round-trip - each one re-sending the full tool
-/// schema - until the model chose to answer. The number is stated to the model
-/// so it can plan its budget, and it is the same number the UI advertises.
+/// The goal is the loop's termination condition: RSI keeps running waves until
+/// the stated (or standing, or self-selected) goal is SATISFIED and verified, or
+/// the operator stops it. A goal may be unbounded, which is why this number is a
+/// guard rather than a finish line: `max_iterations` defaults to `0`, which
+/// DISABLES the engine's only step bound, and without a stated ceiling a single
+/// `/rsi` ran model round-trip after round-trip - each one re-sending the full
+/// tool schema - until the model chose to answer.
+///
+/// It is enforced by the directive (prompt text), not by the engine: the model
+/// is told to stop and report at the cap. Reaching it with the goal unmet is a
+/// partial result to report, never a claim that the goal is done.
 pub const RSI_MAX_WAVES: u32 = 10;
 
 /// True when an argument passed to `/goal` explicitly asks to clear it.
@@ -686,10 +691,11 @@ pub fn build_slash_command_directive(
             "Swarm Orchestration".to_string(),
             format!(
                 "[SYSTEM COMMAND DIRECTIVE /swarm] Activate multi-agent Background Swarm Orchestration mode. \
+                 You are the SOLE ORCHESTRATOR: you plan, decompose, assign and integrate - you do NOT implement while the swarm runs. \
                  1) Call `swarm_board{{action:\"set_title\", title:\"...\"}}` with a concise title for this swarm. \
                  2) Create `(job)` tags (`swarm_board{{action:\"create_job\"}}`) and `(member specialist)` tags (`swarm_board{{action:\"create_specialist\"}}`). \
-                 3) Delegate parallel work using `invoke_subagent` (all workers execute asynchronously in the background by default with `wait: false`; pass `job_tag` and `specialist`), including the independent `verifier` specialist (`specialist:\"verifier\"`, read-only). \
-                 4) Monitor progress by sleeping zero-CPU with `swarm_board{{action:\"wait\", since:<seq>}}` — NEVER busy-poll with repeated `status`/`read`. Update finished jobs to `done` and write your final summary only after all background workers finish.{}",
+                 3) Split the work into disjoint slices and assign each one to a worker with `invoke_subagent` (workers execute asynchronously in the background by default with `wait: false`; pass `job_tag`, `specialist`, explicit file ownership and acceptance criteria). Workers implement or investigate; the read-only `verifier` specialist (`specialist:\"verifier\"`) is the acceptance check on a finished slice, not a peer worker. \
+                 4) Monitor progress by sleeping zero-CPU with `swarm_board{{action:\"wait\", since:<seq>}}` — NEVER busy-poll with repeated `status`/`read`. Workers report through `swarm_board{{action:\"send_message\", target:\"coordinator\"|<peer_id>}}`; you integrate their results (inspect the actual changes), update finished jobs to `done`, and write your final summary only after all background workers finish.{}",
                 args_suffix
             ),
         ),
@@ -748,10 +754,6 @@ pub fn build_slash_command_directive(
                 args_suffix
             ),
         ),
-        // Recursive self-improvement. The directive is deliberately explicit
-        // about the loop mechanics - pick ONE wave, finish it, CLEAN UP, then
-        // report - because an unrolled RSI drift leaves the tree dirty and the
-        // next wave starts from a half-finished state.
         // Resume a turn that ended abnormally. No user message is added: it is
         // invoked with an empty prompt, so `begin_turn_*` skips the UserMessage
         // event entirely and the transcript gains a directive, not a fake turn.
@@ -868,6 +870,12 @@ pub fn build_slash_command_directive(
                 )
             }
         }
+        // Recursive self-improvement. The directive is deliberately explicit
+        // about the loop mechanics - one wave at a time, each finished and
+        // CLEANED UP before the next - because an unrolled RSI drift leaves the
+        // tree dirty and the next wave starts from a half-finished state. The
+        // goal, not the wave count, decides when the loop ends; the count is
+        // only the safety stop (see RSI_MAX_WAVES).
         "rsi" => {
             let wave_hint = trimmed_args
                 .split_whitespace()
@@ -878,7 +886,7 @@ pub fn build_slash_command_directive(
                     "\nPinned wave {n}: execute THAT wave number cleanly."
                 ),
                 None if !trimmed_args.is_empty() => {
-                    format!("\nFocus: {}", trimmed_args)
+                    format!("\nOperator goal/focus: {}", trimmed_args)
                 }
                 None => String::new(),
             };
@@ -886,16 +894,13 @@ pub fn build_slash_command_directive(
                 "rsi".to_string(),
                 "Recursive Self-Improvement".to_string(),
                 format!(
-                    "[SYSTEM COMMAND DIRECTIVE /rsi] MANDATORY ORCHESTRATOR + SWARM MODE enabled.\n\n\
-                     Lenses: UI / UX | red team & security | new features & capability gaps | \
-                     architecture | end-to-end QA | code quality | speed & performance | \
-                     resource usage (memory, CPU, disk) | database & I/O | test coverage.\n\
-                     Choose the ONE highest-leverage lens and state why in 1 sentence.{wave_line}\n\n\
-                     WAVE BUDGET: run AT MOST {max_waves} waves in this turn. Delegate disjoint survey, \
-                     implementation, and verification tasks to parallel subagents via `invoke_subagent` \
-                     (route the acceptance check to the read-only `verifier` specialist with `specialist:\"verifier\"`) \
-                     and coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, \
-                     `send_message`, `wait` with `wait_all:true`, `complete_job`).\n\n\
+                    "[SYSTEM COMMAND DIRECTIVE /rsi] MANDATORY ORCHESTRATOR + SWARM MODE: you are the SOLE ORCHESTRATOR.\n\n\
+                     GOAL FIRST - the goal is the end condition:\n\
+                     - A goal stated in the arguments, or a standing goal, is the goal.\n\
+                     - If the goal is AMBIGUOUS (two readings that would change what you fix), ask ONE clarifying question and STOP until it is answered; never guess.\n\
+                     - If no goal is stated, choose the ONE highest-leverage lens yourself and state why in 1 sentence: UI / UX | red team & security | new features & capability gaps | architecture | end-to-end QA | code quality | speed & performance | resource usage (memory, CPU, disk) | database & I/O | test coverage.\n\
+                     - A goal can be unbounded: keep running waves until it is SATISFIED (verified), or the operator stops you. {max_waves} waves is the SAFETY STOP for one turn, not the target - at the cap with the goal unmet, stop and report exactly what remains.{wave_line}\n\n\
+                     SWARM: you plan, decompose, assign and integrate; workers execute the slices. Do NOT implement while a swarm runs. Give every worker a clear role and disjoint file ownership. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the goal against the acceptance criteria. Coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, `send_message`, `wait` with `wait_all:true`, `complete_job`) and `invoke_subagent` with `wait:false`.\n\n\
                      Per wave: 1. SURVEY via parallel `read_only:true` scouts (`file:line` + baseline numbers) -> \
                      2. FIX root causes cleanly in disjoint files (`undo_read` stale reads) -> \
                      3. VERIFY live + `cargo test` -> 4. CLEAN UP scratch files (`git status` clean) -> \
@@ -5883,18 +5888,17 @@ mod auto_skill_router_tests {
         // recursive rather than one-shot.
         assert!(directive.contains("CLEAN UP"), "a wave must clean up after itself");
         assert!(directive.contains("git status"), "cleanup is defined by a clean tree");
-        // A bounded loop, not an open one. The directive used to say "run the
-        // NEXT wave yourself and keep going until the user says stop", which with
-        // the engine's default `max_iterations: 0` meant NO ceiling at all. The
-        // budget is now stated to the model so it can plan, and stated to the test
-        // so a silent removal fails here.
+        // The count is a guard, not the finish line: the goal ends the run, and
+        // the cap is stated so one turn cannot run away. With the engine's
+        // default `max_iterations: 0` there is no other step bound, so the
+        // directive itself is what enforces the stop.
         assert!(
-            directive.contains("WAVE BUDGET"),
-            "the wave budget must be stated, or a turn can run unbounded"
+            directive.contains("SAFETY STOP"),
+            "the wave cap must be named a safety stop, not a budget to spend"
         );
         assert!(
-            directive.contains(&format!("AT MOST {}", RSI_MAX_WAVES)),
-            "the budget must be a real number, not a vibe"
+            directive.contains(&RSI_MAX_WAVES.to_string()),
+            "the safety stop must be a real number, not a vibe"
         );
         // Every wave must report a METRIC. The old report was prose, so "faster"
         // and "fewer reads" were unfalsifiable.
@@ -5919,12 +5923,97 @@ mod auto_skill_router_tests {
         let (_kind, _label, directive) =
             build_slash_command_directive(&conf, std::path::Path::new("."), "rsi", "  ");
         assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
-        assert!(!directive.contains("User's focus for this wave"), "an empty focus must not add the line");
+        assert!(
+            directive.contains("choose the ONE highest-leverage lens"),
+            "with no goal the model selects the lens itself"
+        );
+        assert!(!directive.contains("Operator goal/focus"), "an empty goal must not add the line");
+    }
+
+    /// The goal, not the wave count, is what ends an RSI run. An ambiguous goal
+    /// is a question that stops the loop, a stated goal is carried verbatim, and
+    /// a standing goal counts as stated. The cap is only the safety stop.
+    #[test]
+    fn the_rsi_directive_is_goal_driven_not_wave_counted() {
+        let conf = default_conf();
+        let (_kind, _label, directive) = build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "rsi",
+            "ship the release",
+        );
+        assert!(
+            directive.contains("the goal is the end condition"),
+            "the goal must be named the termination condition: {directive}"
+        );
+        assert!(
+            directive.contains("AMBIGUOUS") && directive.contains("ONE clarifying question"),
+            "an ambiguous goal is one question, not a guess"
+        );
+        assert!(directive.contains("STOP"), "the loop must stop until the question is answered");
+        assert!(
+            directive.contains("ship the release"),
+            "the operator's goal must reach the model verbatim"
+        );
+        assert!(
+            directive.contains("can be unbounded"),
+            "an unbounded goal is legitimate; only the safety stop bounds a turn"
+        );
+        assert!(directive.contains("SATISFIED"), "the goal ends the run when satisfied");
+
+        // A standing goal is a goal source even with no arguments.
+        let mut conf = default_conf();
+        conf.goal = "Cut p95 latency in half".to_string();
+        conf.goal_status = "active".to_string();
+        let (_kind, _label, directive) =
+            build_slash_command_directive(&conf, std::path::Path::new("."), "rsi", "");
+        assert!(
+            directive.contains("standing goal"),
+            "a standing goal must be treated as the stated goal"
+        );
+        assert!(directive.contains(&RSI_MAX_WAVES.to_string()));
+    }
+
+    /// Swarm is a sole-orchestrator model: the main agent plans, assigns and
+    /// integrates while workers execute; the verifier is the acceptance check,
+    /// not a peer in a review fan-out (that is `/swarm-review`).
+    #[test]
+    fn the_swarm_and_rsi_directives_make_the_main_agent_the_sole_orchestrator() {
+        let conf = default_conf();
+        for cmd in ["swarm", "rsi"] {
+            let (_kind, _label, directive) =
+                build_slash_command_directive(&conf, std::path::Path::new("."), cmd, "");
+            let lower = directive.to_ascii_lowercase();
+            assert!(
+                lower.contains("sole orchestrator"),
+                "/{cmd} must say who orchestrates: {directive}"
+            );
+            assert!(
+                lower.contains("do not implement"),
+                "/{cmd} must keep the orchestrator out of the implementation: {directive}"
+            );
+            assert!(
+                directive.contains("acceptance check"),
+                "/{cmd}: the verifier is the acceptance check"
+            );
+            assert!(
+                lower.contains("file ownership"),
+                "/{cmd}: workers need explicit file ownership"
+            );
+            // The review fan-out vocabulary belongs to /swarm-review, not to
+            // the work-delegation directives.
+            for banned in ["second opinion", "reviewers", "independent verifier"] {
+                assert!(
+                    !lower.contains(banned),
+                    "/{cmd} must not describe itself as a review fan-out: {banned}"
+                );
+            }
+        }
     }
 
     /// Both swarm directives must name the verifier PROFILE, not just the idea
-    /// of verification: a specialist is chosen by id, so "an independent
-    /// verifier" without the id is a role the model invents instead.
+    /// of verification: a specialist is chosen by id, so "the verifier" without
+    /// the id is a role the model invents instead.
     #[test]
     fn the_swarm_and_rsi_directives_name_the_verifier_profile() {
         let conf = default_conf();
