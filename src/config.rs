@@ -91,61 +91,112 @@ impl Default for PermissionsConfig {
     }
 }
 
+/// The name groups a tool can belong to.
+///
+/// ONE table, [`group_for_tool`], is the authority on membership. Both the
+/// contract path ([`PermissionsConfig::policy_for_contract`]) and the
+/// no-contract fallback ([`PermissionsConfig::for_tool`]) read it, because they
+/// used to carry their own copies of these lists and drifted: Auto answered
+/// `Allow` for a tool that the other path asked about. A group is a fact about
+/// the tool, not about the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolGroup {
+    /// Runs commands on the machine.
+    Bash,
+    /// Mutates files in the workspace.
+    FileWrite,
+    /// Reads files, or the machine.
+    FileRead,
+    /// Reaches the network.
+    Web,
+}
+
+/// The group a tool name belongs to, or `None` when no table knows it.
+///
+/// This is the ONLY list of tool names in the permission code: a new builtin is
+/// added here once and every mode sees it.
+fn group_for_tool(tool: &str) -> Option<ToolGroup> {
+    match tool {
+        "bash" => Some(ToolGroup::Bash),
+        "write_file" | "edit_file" | "create_artifact" => Some(ToolGroup::FileWrite),
+        "read_file" | "list_dir" | "grep_search" | "sys_info" => Some(ToolGroup::FileRead),
+        "web_search" | "web_fetch" | "browser_ui" => Some(ToolGroup::Web),
+        _ => None,
+    }
+}
+
 impl PermissionsConfig {
+    /// The policy field that governs one group.
+    fn group_policy(&self, group: ToolGroup) -> PermissionLevel {
+        match group {
+            ToolGroup::Bash => self.bash_policy,
+            ToolGroup::FileWrite => self.file_write_policy,
+            ToolGroup::FileRead => self.file_read_policy,
+            ToolGroup::Web => self.web_policy,
+        }
+    }
+
+    /// Resolve a tool's permission WITHOUT a declared contract.
+    ///
+    /// This is the fallback `loop_runner` uses only when the registry has no
+    /// contract for the name, so the tool's capabilities are unknown. It
+    /// therefore fails CLOSED: a name no group knows asks for approval in every
+    /// mode (a per-tool rule can still allow it), because pre-approving
+    /// something nobody described is exactly the fail-open this path used to
+    /// have. Known names keep their mode's answers.
     pub fn for_tool(&self, tool: &str) -> PermissionLevel {
         if let Some(&override_level) = self.rules.get(tool) {
             return override_level;
         }
+        let Some(group) = group_for_tool(tool) else {
+            return PermissionLevel::Ask;
+        };
         match self.mode {
             PermissionMode::Yolo => PermissionLevel::Allow,
-            PermissionMode::ReadOnly => {
-                match tool {
-                    "bash" | "write_file" | "edit_file" | "create_artifact" => PermissionLevel::Deny,
-                    _ => PermissionLevel::Allow,
+            PermissionMode::ReadOnly => match group {
+                // The mutating local tools are refused outright, as before.
+                ToolGroup::Bash | ToolGroup::FileWrite => PermissionLevel::Deny,
+                // A web tool is not read-only in the sense this mode can check
+                // without a contract: `browser_ui` acts on the outside world.
+                // `web_search`/`web_fetch` are contract-ReadOnly and the
+                // contract path allows them; with no contract a human decides,
+                // which is the fail-closed answer.
+                ToolGroup::Web => PermissionLevel::Ask,
+                ToolGroup::FileRead => {
+                    if self.file_read_policy == PermissionLevel::Deny {
+                        PermissionLevel::Deny
+                    } else {
+                        PermissionLevel::Allow
+                    }
                 }
-            }
-            PermissionMode::Auto => {
-                match tool {
-                    "bash" => {
-                        if self.bash_policy == PermissionLevel::Deny {
-                            PermissionLevel::Deny
-                        } else {
-                            PermissionLevel::Ask
-                        }
+            },
+            PermissionMode::Auto => match group {
+                ToolGroup::Bash | ToolGroup::Web => {
+                    if self.group_policy(group) == PermissionLevel::Deny {
+                        PermissionLevel::Deny
+                    } else {
+                        PermissionLevel::Ask
                     }
-                    "web_search" | "web_fetch" | "browser_ui" => {
-                        if self.web_policy == PermissionLevel::Deny {
-                            PermissionLevel::Deny
-                        } else {
-                            PermissionLevel::Ask
-                        }
-                    }
-                    "write_file" | "edit_file" | "create_artifact" => {
-                        if self.file_write_policy == PermissionLevel::Deny {
-                            PermissionLevel::Deny
-                        } else {
-                            PermissionLevel::Allow
-                        }
-                    }
-                    _ => PermissionLevel::Allow,
                 }
-            }
+                ToolGroup::FileWrite | ToolGroup::FileRead => {
+                    if self.group_policy(group) == PermissionLevel::Deny {
+                        PermissionLevel::Deny
+                    } else {
+                        PermissionLevel::Allow
+                    }
+                }
+            },
+            // Autonomous is hands-free for what it knows, but a `deny` on a
+            // group is still an explicit refusal - exactly as on the contract
+            // path.
             PermissionMode::Autonomous => {
-                match tool {
-                    "bash" => if self.bash_policy == PermissionLevel::Deny { PermissionLevel::Deny } else { PermissionLevel::Allow },
-                    "write_file" | "edit_file" | "create_artifact" => if self.file_write_policy == PermissionLevel::Deny { PermissionLevel::Deny } else { PermissionLevel::Allow },
-                    _ => PermissionLevel::Allow,
+                if self.group_policy(group) == PermissionLevel::Deny {
+                    PermissionLevel::Deny
+                } else {
+                    PermissionLevel::Allow
                 }
             }
-            PermissionMode::Safe => {
-                match tool {
-                    "bash" => self.bash_policy,
-                    "write_file" | "edit_file" | "create_artifact" => self.file_write_policy,
-                    "read_file" | "list_dir" | "grep_search" | "sys_info" => self.file_read_policy,
-                    "web_search" | "web_fetch" | "browser_ui" => self.web_policy,
-                    _ => PermissionLevel::Allow,
-                }
-            }
+            PermissionMode::Safe => self.group_policy(group),
         }
     }
 
@@ -160,35 +211,26 @@ impl PermissionsConfig {
         if let Some(&override_level) = self.rules.get(tool_name) {
             return override_level;
         }
+        let group = group_for_tool(tool_name);
 
         match self.mode {
             PermissionMode::Yolo => PermissionLevel::Allow,
-            PermissionMode::Autonomous => match tool_name {
-                "bash" if self.bash_policy == PermissionLevel::Deny => PermissionLevel::Deny,
-                "write_file" | "edit_file" | "create_artifact"
-                    if self.file_write_policy == PermissionLevel::Deny =>
-                {
-                    PermissionLevel::Deny
+            // A `deny` on a named group is an explicit operator refusal in both
+            // modes that check it, and must not be downgraded to `ask`: a denial
+            // that can be approved by a human is not a denial. The group table
+            // knows which tools a policy governs; everything else is the tier's.
+            //
+            // Autonomous used to answer `Allow` for anything outside the four
+            // groups, which was a fail-open: adding a HighRisk tool (a new MCP
+            // server, a custom tool, a future builtin) silently granted it
+            // hands-free execution while the mode's own documentation promised
+            // "auto-approve safe and configured operations". A tool nobody
+            // thought about is precisely the one that should not be pre-approved.
+            PermissionMode::Autonomous => {
+                if group.is_some_and(|g| self.group_policy(g) == PermissionLevel::Deny) {
+                    return PermissionLevel::Deny;
                 }
-                "read_file" | "list_dir" | "grep_search" | "sys_info"
-                    if self.file_read_policy == PermissionLevel::Deny =>
-                {
-                    PermissionLevel::Deny
-                }
-                "web_search" | "web_fetch" | "browser_ui"
-                    if self.web_policy == PermissionLevel::Deny =>
-                {
-                    PermissionLevel::Deny
-                }
-                // An UNNAMED tool falls back to its declared tier, not to Allow.
-                //
-                // Autonomous used to answer `Allow` for anything outside the four
-                // groups above, which is a fail-open: adding a HighRisk tool (a new
-                // MCP server, a custom tool, a future builtin) silently granted it
-                // hands-free execution while the mode's own documentation promised
-                // "auto-approve safe and configured operations". A tool nobody
-                // thought about is precisely the one that should not be pre-approved.
-                _ => match default_perm {
+                match default_perm {
                     ToolPermission::ReadOnly | ToolPermission::Meta => PermissionLevel::Allow,
                     ToolPermission::WorkspaceWrite => {
                         if self.file_write_policy == PermissionLevel::Deny {
@@ -205,47 +247,27 @@ impl PermissionsConfig {
                         }
                     }
                     ToolPermission::HighRisk => PermissionLevel::Ask,
-                },
-            },
-            // Auto is the tier-driven mode, but a `deny` group policy is an
-            // explicit operator refusal and must not be downgraded to `ask`:
-            // a denial that can be approved by a human is not a denial. The
-            // named tools are the only ones whose group is knowable, so they
-            // are checked first - exactly as Autonomous does. With the shipped
-            // defaults (nothing denied) every answer is the tier answer,
-            // unchanged.
-            PermissionMode::Auto => match tool_name {
-                "bash" if self.bash_policy == PermissionLevel::Deny => PermissionLevel::Deny,
-                "write_file" | "edit_file" | "create_artifact"
-                    if self.file_write_policy == PermissionLevel::Deny =>
-                {
-                    PermissionLevel::Deny
                 }
-                "read_file" | "list_dir" | "grep_search" | "sys_info"
-                    if self.file_read_policy == PermissionLevel::Deny =>
-                {
-                    PermissionLevel::Deny
+            }
+            // Auto is the tier-driven mode; with the shipped defaults (nothing
+            // denied) every answer is the tier answer, unchanged.
+            PermissionMode::Auto => {
+                if group.is_some_and(|g| self.group_policy(g) == PermissionLevel::Deny) {
+                    return PermissionLevel::Deny;
                 }
-                "web_search" | "web_fetch" | "browser_ui"
-                    if self.web_policy == PermissionLevel::Deny =>
-                {
-                    PermissionLevel::Deny
-                }
-                _ => match default_perm {
+                match default_perm {
                     ToolPermission::ReadOnly
                     | ToolPermission::WorkspaceWrite
                     | ToolPermission::Meta => PermissionLevel::Allow,
                     ToolPermission::ShellOrNetwork | ToolPermission::HighRisk => {
                         PermissionLevel::Ask
                     }
-                },
-            },
+                }
+            }
             PermissionMode::ReadOnly => match default_perm {
                 ToolPermission::ReadOnly | ToolPermission::Meta => {
-                    if matches!(
-                        tool_name,
-                        "read_file" | "list_dir" | "grep_search" | "sys_info"
-                    ) && self.file_read_policy == PermissionLevel::Deny
+                    if group == Some(ToolGroup::FileRead)
+                        && self.file_read_policy == PermissionLevel::Deny
                     {
                         PermissionLevel::Deny
                     } else {
@@ -256,12 +278,9 @@ impl PermissionsConfig {
                 | ToolPermission::ShellOrNetwork
                 | ToolPermission::HighRisk => PermissionLevel::Deny,
             },
-            PermissionMode::Safe => match tool_name {
-                "bash" => self.bash_policy,
-                "write_file" | "edit_file" | "create_artifact" => self.file_write_policy,
-                "read_file" | "list_dir" | "grep_search" | "sys_info" => self.file_read_policy,
-                "web_search" | "web_fetch" | "browser_ui" => self.web_policy,
-                _ => match default_perm {
+            PermissionMode::Safe => match group {
+                Some(group) => self.group_policy(group),
+                None => match default_perm {
                     ToolPermission::ReadOnly | ToolPermission::Meta => PermissionLevel::Allow,
                     ToolPermission::WorkspaceWrite
                     | ToolPermission::ShellOrNetwork
@@ -1438,17 +1457,71 @@ impl HarnessConfig {
     /// every file the agent wrote landed in the build-output tree. Called from
     /// `main.rs` once the flags are known, and again when a persisted config is
     /// loaded, so both paths agree.
+    ///
+    /// An install that already ran has its default project inside the sandbox of
+    /// the LAST launch, so a changed `--sandbox` used to leave it behind. The
+    /// previous sandbox is recognised too (`relocate_default_project_from`), and
+    /// the folder itself is carried over when it exists, so the pointer never
+    /// abandons the project's files. When that move cannot be made - the
+    /// destination already has content, or a cross-volume rename fails - the
+    /// project stays where it is rather than being stranded.
     pub fn relocate_default_project_into_sandbox(&mut self) {
+        self.relocate_default_project_from(None);
+    }
+
+    /// Relocate the default project, recognising the seeded path beside the
+    /// executable AND the seeded path inside `previous_sandbox` (the sandbox this
+    /// config used before an operator override replaced it).
+    ///
+    /// Only the project with the seeded id is touched, and only when its path is
+    /// one of the two seeded locations: a project the operator chose is never
+    /// moved by a `--sandbox` flag. The destination must also be empty of the
+    /// project, so pointing there cannot silently merge two trees (or abandon
+    /// the old one).
+    fn relocate_default_project_from(&mut self, previous_sandbox: Option<&Path>) {
         let seeded = default_project_path();
-        if let Some(proj) = self
-            .projects
-            .iter_mut()
-            .find(|p| p.id == "project" && p.path == seeded)
-        {
-            let moved = self.sandbox_root.join("Project");
-            let _ = std::fs::create_dir_all(&moved);
-            proj.path = moved;
+        let target = self.sandbox_root.join("Project");
+        let Some(proj) = self.projects.iter_mut().find(|p| p.id == "project") else {
+            return;
+        };
+        let old = proj.path.clone();
+        if old == target {
+            return;
         }
+        let was_seeded = old == seeded
+            || previous_sandbox.is_some_and(|previous| old == previous.join("Project"));
+        if !was_seeded {
+            return;
+        }
+        if target.exists() {
+            let empty = std::fs::read_dir(&target)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if !empty {
+                return;
+            }
+        }
+        if old.is_dir() {
+            // Carry the folder with the pointer. The destination was just shown
+            // to be empty, so removing it removes an empty directory; a failed
+            // rename (e.g. across volumes) leaves everything in place. The
+            // sandbox root itself may not exist yet, and rename does not
+            // create it.
+            if let Some(parent) = target.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    return;
+                }
+            }
+            if target.exists() {
+                let _ = std::fs::remove_dir(&target);
+            }
+            if std::fs::rename(&old, &target).is_err() {
+                return;
+            }
+        } else if std::fs::create_dir_all(&target).is_err() {
+            return;
+        }
+        proj.path = target;
     }
 }
 
@@ -1914,35 +1987,53 @@ impl Default for HarnessConfig {
 
 
 
-impl HarnessConfig {
-    /// Fields carrying operator-provided CLI/env values that must take precedence over a
-    /// DB-persisted config when the operator explicitly set them at startup. A field is
-    /// considered operator-provided when it differs from `HarnessConfig::default()`
-    /// (defaults read the same env vars in-process, so unset env values compare equal).
-    pub const OPERATOR_OVERRIDE_FIELDS: &'static [&'static str] = &[
-        "sandbox_root",
-        "model",
-        "api_key",
-        "api_base",
-        "provider",
-        // Server-owned security surfaces seeded from the CLI/env. Without these
-        // two, `--remote-allow` / `--update-pin` were a no-op on every machine
-        // that had ever run once: the DB row replaced the whole config and the
-        // operator's flag evaporated - and an over-broad allowlist entry the
-        // operator had tried to remove could never be taken back out.
-        "remote_root_allowlist",
-        "update_pin_version",
-    ];
+/// The operator values that were EXPLICITLY set on this launch.
+///
+/// The snapshot-based [`HarnessConfig::apply_operator_overrides`] detects
+/// explicitness by comparing values against defaults, which cannot represent
+/// "explicitly set to the default value". This type can: `Some` means the
+/// operator said so (a flag or env var that was actually present), and `None`
+/// means defer to the persisted config.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OperatorOverrides {
+    pub sandbox_root: Option<PathBuf>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub api_base: Option<String>,
+    pub provider: Option<String>,
+    /// Additive ([`AllowlistOverride::Merge`]) or a full replacement
+    /// ([`AllowlistOverride::Replace`], where an empty list removes every
+    /// persisted root).
+    pub remote_root_allowlist: Option<AllowlistOverride>,
+    pub update_pin_version: Option<String>,
+}
 
+/// How an explicit operator allowlist override combines with the persisted one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistOverride {
+    /// Add these roots to the persisted list - what `--remote-allow` means.
+    Merge(Vec<PathBuf>),
+    /// Use exactly these roots, dropping every persisted one. The empty vec is
+    /// an explicit removal of all persisted roots, which the union-merge path
+    /// cannot express: a CLI flag could otherwise only ever add.
+    Replace(Vec<PathBuf>),
+}
+
+impl HarnessConfig {
     /// Merge operator-provided (CLI/env) values from `incoming` over the DB-persisted `base`.
-    /// `defaults` is a `HarnessConfig::default()` snapshot used to detect which `incoming`
+    /// `defaults` is a `HarnessConfig::default()` snapshot used to GUESS which `incoming`
     /// fields were explicitly set (they differ from the default) versus left at their default.
+    ///
+    /// LIMITATION, by construction: a guess from values cannot tell an explicit
+    /// choice from an unset field when the two are equal. `--model X` on a
+    /// machine whose `MODEL_NAME` is also `X` compares equal to the default, so
+    /// this function leaves the persisted model in place even though the
+    /// operator asked for `X`. A caller that knows what was actually passed
+    /// must use [`Self::apply_operator_overrides_explicit`] instead; this
+    /// snapshot path remains for callers that only have a config value.
     pub fn apply_operator_overrides(&mut self, incoming: &HarnessConfig, defaults: &HarnessConfig) {
         if incoming.sandbox_root != defaults.sandbox_root {
-            self.sandbox_root = incoming.sandbox_root.clone();
-            // The operator asked for a workspace: see
-            // `relocate_default_project_into_sandbox` for why this matters.
-            self.relocate_default_project_into_sandbox();
+            self.apply_sandbox_override(incoming.sandbox_root.clone());
         }
         if incoming.model != defaults.model {
             self.model = incoming.model.clone();
@@ -1956,20 +2047,63 @@ impl HarnessConfig {
         if incoming.provider != defaults.provider {
             self.provider = incoming.provider.clone();
         }
-        // Union, not replace: the operator's flag ADDS a root the server may grant
-        // a client-dispatched run. It never silently drops a root the operator
-        // saved through the API, and an explicit override always wins.
         if incoming.remote_root_allowlist != defaults.remote_root_allowlist {
-            let mut merged = incoming.remote_root_allowlist.clone();
-            for root in &self.remote_root_allowlist {
-                if !merged.iter().any(|r| r == root) {
-                    merged.push(root.clone());
-                }
-            }
-            self.remote_root_allowlist = merged;
+            self.merge_remote_root_allowlist(&incoming.remote_root_allowlist);
         }
         if incoming.update_pin_version != defaults.update_pin_version {
             self.update_pin_version = incoming.update_pin_version.clone();
+        }
+    }
+
+    /// Apply the operator values that were EXPLICITLY set on this launch.
+    ///
+    /// Unlike [`Self::apply_operator_overrides`], nothing is guessed from a
+    /// snapshot: a `Some` override applies even when it equals the default,
+    /// and a `None` leaves the persisted value alone.
+    pub fn apply_operator_overrides_explicit(&mut self, overrides: &OperatorOverrides) {
+        if let Some(root) = &overrides.sandbox_root {
+            self.apply_sandbox_override(root.clone());
+        }
+        if let Some(model) = &overrides.model {
+            self.model = model.clone();
+        }
+        if let Some(key) = &overrides.api_key {
+            self.api_key = key.clone();
+        }
+        if let Some(base) = &overrides.api_base {
+            self.api_base = base.clone();
+        }
+        if let Some(provider) = &overrides.provider {
+            self.provider = provider.clone();
+        }
+        match &overrides.remote_root_allowlist {
+            Some(AllowlistOverride::Merge(roots)) => self.merge_remote_root_allowlist(roots),
+            Some(AllowlistOverride::Replace(roots)) => {
+                self.remote_root_allowlist = roots.clone()
+            }
+            None => {}
+        }
+        if let Some(pin) = &overrides.update_pin_version {
+            self.update_pin_version = pin.clone();
+        }
+    }
+
+    /// Point the sandbox at `root`, taking the default project with it.
+    fn apply_sandbox_override(&mut self, root: PathBuf) {
+        let previous = std::mem::replace(&mut self.sandbox_root, root);
+        self.relocate_default_project_from(Some(&previous));
+    }
+
+    /// Add roots to the persisted allowlist, never dropping one.
+    ///
+    /// The CLI flag only ever ADDS, and a root the operator saved through the
+    /// API must not disappear because they passed one flag. A caller that
+    /// wants to remove a root uses [`AllowlistOverride::Replace`] instead.
+    fn merge_remote_root_allowlist(&mut self, roots: &[PathBuf]) {
+        for root in roots {
+            if !self.remote_root_allowlist.iter().any(|r| r == root) {
+                self.remote_root_allowlist.push(root.clone());
+            }
         }
     }
 
@@ -2482,6 +2616,166 @@ mod operator_override_tests {
         assert_eq!(db_config.api_base, "https://db.example/v1");
         assert_eq!(db_config.provider, "db-provider");
     }
+
+    /// The snapshot path cannot tell an explicit value from one that merely
+    /// equals the default; the explicit path can, and applies it anyway.
+    #[test]
+    fn an_explicit_override_equal_to_the_default_still_wins() {
+        let defaults = HarnessConfig::default();
+        let mut persisted = defaults.clone();
+        persisted.model = format!("{}-persisted", defaults.model);
+        persisted.api_key = format!("{}-persisted", defaults.api_key);
+
+        // The guess-based path sees "equal to default" and keeps the DB value.
+        persisted.apply_operator_overrides(&defaults, &defaults);
+        assert_eq!(persisted.model, format!("{}-persisted", defaults.model));
+        assert_eq!(persisted.api_key, format!("{}-persisted", defaults.api_key));
+
+        // The operator explicitly asked for the default value: it wins.
+        persisted.apply_operator_overrides_explicit(&OperatorOverrides {
+            model: Some(defaults.model.clone()),
+            api_key: Some(defaults.api_key.clone()),
+            ..Default::default()
+        });
+        assert_eq!(persisted.model, defaults.model);
+        assert_eq!(persisted.api_key, defaults.api_key);
+    }
+
+    /// The union merge can only add; the explicit path can also replace, which
+    /// is the only way a CLI caller could take a persisted root back out.
+    #[test]
+    fn an_explicit_allowlist_replace_can_remove_a_persisted_root() {
+        let mut cfg = HarnessConfig::default();
+        cfg.remote_root_allowlist = vec![PathBuf::from("/persisted/shared")];
+
+        cfg.apply_operator_overrides_explicit(&OperatorOverrides {
+            remote_root_allowlist: Some(AllowlistOverride::Merge(vec![PathBuf::from(
+                "/cli/extra",
+            )])),
+            ..Default::default()
+        });
+        assert!(cfg
+            .remote_root_allowlist
+            .contains(&PathBuf::from("/persisted/shared")));
+        assert!(cfg
+            .remote_root_allowlist
+            .contains(&PathBuf::from("/cli/extra")));
+
+        cfg.apply_operator_overrides_explicit(&OperatorOverrides {
+            remote_root_allowlist: Some(AllowlistOverride::Replace(Vec::new())),
+            ..Default::default()
+        });
+        assert!(
+            cfg.remote_root_allowlist.is_empty(),
+            "an explicit empty replace removes every persisted root"
+        );
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("harness-reloc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn project_path_of(cfg: &HarnessConfig) -> PathBuf {
+        cfg.projects
+            .iter()
+            .find(|p| p.id == "project")
+            .expect("the default project survives")
+            .path
+            .clone()
+    }
+
+    /// Changing `--sandbox` on an install that already ran must take the
+    /// default project with it: the old path is the seeded
+    /// `<old sandbox>/Project`, and the folder is carried over so its files
+    /// are not abandoned.
+    #[test]
+    fn changing_the_sandbox_moves_the_default_project_from_the_old_one() {
+        let defaults = HarnessConfig::default();
+        let old_workspace = temp_workspace("old");
+        let new_workspace = temp_workspace("new");
+        let old_project = old_workspace.join("Project");
+        std::fs::create_dir_all(&old_project).unwrap();
+        std::fs::write(old_project.join("note.md"), "operator data").unwrap();
+
+        let mut db_config = defaults.clone();
+        db_config.sandbox_root = old_workspace.clone();
+        db_config.projects[0].path = old_project;
+
+        let mut incoming = defaults.clone();
+        incoming.sandbox_root = new_workspace.clone();
+
+        db_config.apply_operator_overrides(&incoming, &defaults);
+
+        let moved = project_path_of(&db_config);
+        let carried = std::fs::read_to_string(new_workspace.join("Project").join("note.md")).ok();
+        let _ = std::fs::remove_dir_all(&old_workspace);
+        let _ = std::fs::remove_dir_all(&new_workspace);
+        assert_eq!(moved, new_workspace.join("Project"));
+        assert_eq!(
+            carried.as_deref(),
+            Some("operator data"),
+            "the project's files must move with the pointer"
+        );
+    }
+
+    /// A destination that already has content is the operator's: pointing at
+    /// it would silently merge two trees (and abandon the old one), so the
+    /// project stays where it is.
+    #[test]
+    fn a_non_empty_destination_is_never_taken_over() {
+        let defaults = HarnessConfig::default();
+        let old_workspace = temp_workspace("occupied-old");
+        let new_workspace = temp_workspace("occupied-new");
+        let old_project = old_workspace.join("Project");
+        std::fs::create_dir_all(&old_project).unwrap();
+        std::fs::write(old_project.join("old.md"), "old").unwrap();
+        let new_project = new_workspace.join("Project");
+        std::fs::create_dir_all(&new_project).unwrap();
+        std::fs::write(new_project.join("keep.md"), "keep").unwrap();
+
+        let mut db_config = defaults.clone();
+        db_config.sandbox_root = old_workspace.clone();
+        db_config.projects[0].path = old_project.clone();
+
+        let mut incoming = defaults.clone();
+        incoming.sandbox_root = new_workspace.clone();
+
+        db_config.apply_operator_overrides(&incoming, &defaults);
+
+        let kept = project_path_of(&db_config);
+        let old_note = old_project.join("old.md").exists();
+        let new_note = new_project.join("keep.md").exists();
+        let _ = std::fs::remove_dir_all(&old_workspace);
+        let _ = std::fs::remove_dir_all(&new_workspace);
+        assert_eq!(kept, old_project, "an occupied destination is not taken over");
+        assert!(old_note, "nothing is moved out of the old project");
+        assert!(new_note, "nothing in the destination is touched");
+    }
+
+    /// A project the operator chose is never moved by a `--sandbox` flag.
+    #[test]
+    fn a_project_the_operator_chose_is_not_moved_by_a_sandbox_change() {
+        let defaults = HarnessConfig::default();
+        let chosen = temp_workspace("chosen");
+        let new_workspace = temp_workspace("chosen-new");
+        std::fs::create_dir_all(&chosen).unwrap();
+
+        let mut db_config = defaults.clone();
+        db_config.sandbox_root = temp_workspace("chosen-old");
+        db_config.projects[0].path = chosen.clone();
+
+        let mut incoming = defaults.clone();
+        incoming.sandbox_root = new_workspace.clone();
+
+        db_config.apply_operator_overrides(&incoming, &defaults);
+
+        let kept = project_path_of(&db_config);
+        let _ = std::fs::remove_dir_all(&chosen);
+        let _ = std::fs::remove_dir_all(&new_workspace);
+        assert_eq!(kept, chosen, "only a seeded default project follows the sandbox");
+    }
 }
 
 
@@ -2973,6 +3267,142 @@ mod permission_policy_tests {
                 "{tier:?}: an unknown dangerous tool must ask, not run"
             );
         }
+    }
+
+    /// The ONE group table, pinned name by name. Moving a tool between groups
+    /// changes every mode at once, so it has to be a deliberate edit here.
+    #[test]
+    fn group_for_tool_is_the_one_table() {
+        for (group, names) in [
+            (ToolGroup::Bash, &["bash"][..]),
+            (
+                ToolGroup::FileWrite,
+                &["write_file", "edit_file", "create_artifact"][..],
+            ),
+            (
+                ToolGroup::FileRead,
+                &["read_file", "list_dir", "grep_search", "sys_info"][..],
+            ),
+            (
+                ToolGroup::Web,
+                &["web_search", "web_fetch", "browser_ui"][..],
+            ),
+        ] {
+            for name in names {
+                assert_eq!(group_for_tool(name), Some(group), "{name}");
+            }
+        }
+        // No table knows these: the fallback must not guess a group for them.
+        assert_eq!(group_for_tool("mcp_brand_new__delete_everything"), None);
+        assert_eq!(group_for_tool(""), None);
+    }
+
+    /// The no-contract fallback used to answer `Allow` for anything outside a
+    /// mode's hardcoded list - Auto for unknown names, ReadOnly for web tools,
+    /// Autonomous for everything unnamed. It now fails closed, while every
+    /// name the old tables knew keeps its answer under the shipped defaults.
+    #[test]
+    fn for_tool_keeps_the_known_answers_and_fails_closed() {
+        let defaults = PermissionsConfig::default();
+        let cases = [
+            // Yolo approves what it knows.
+            (PermissionMode::Yolo, "bash", PermissionLevel::Allow),
+            (PermissionMode::Yolo, "web_fetch", PermissionLevel::Allow),
+            // ReadOnly: local mutations refused, reads free, web asks.
+            (PermissionMode::ReadOnly, "bash", PermissionLevel::Deny),
+            (PermissionMode::ReadOnly, "write_file", PermissionLevel::Deny),
+            (PermissionMode::ReadOnly, "create_artifact", PermissionLevel::Deny),
+            (PermissionMode::ReadOnly, "read_file", PermissionLevel::Allow),
+            (PermissionMode::ReadOnly, "web_search", PermissionLevel::Ask),
+            (PermissionMode::ReadOnly, "browser_ui", PermissionLevel::Ask),
+            // Auto: the old answers for the names its table knew.
+            (PermissionMode::Auto, "bash", PermissionLevel::Ask),
+            (PermissionMode::Auto, "web_fetch", PermissionLevel::Ask),
+            (PermissionMode::Auto, "write_file", PermissionLevel::Allow),
+            (PermissionMode::Auto, "read_file", PermissionLevel::Allow),
+            // Autonomous: hands-free for the named groups.
+            (PermissionMode::Autonomous, "bash", PermissionLevel::Allow),
+            (PermissionMode::Autonomous, "write_file", PermissionLevel::Allow),
+            (PermissionMode::Autonomous, "web_fetch", PermissionLevel::Allow),
+            (PermissionMode::Autonomous, "read_file", PermissionLevel::Allow),
+            // Safe: the group policies are the answers.
+            (PermissionMode::Safe, "bash", PermissionLevel::Ask),
+            (PermissionMode::Safe, "write_file", PermissionLevel::Allow),
+            (PermissionMode::Safe, "read_file", PermissionLevel::Allow),
+            (PermissionMode::Safe, "web_fetch", PermissionLevel::Allow),
+        ];
+        for (mode, tool, expected) in cases {
+            let perms = PermissionsConfig {
+                mode,
+                ..defaults.clone()
+            };
+            assert_eq!(perms.for_tool(tool), expected, "{mode:?}/{tool}");
+        }
+        // A name no group knows asks in EVERY mode - never Allow.
+        for mode in [
+            PermissionMode::Yolo,
+            PermissionMode::ReadOnly,
+            PermissionMode::Auto,
+            PermissionMode::Autonomous,
+            PermissionMode::Safe,
+        ] {
+            let perms = PermissionsConfig {
+                mode,
+                ..defaults.clone()
+            };
+            assert_eq!(
+                perms.for_tool("mcp_brand_new__delete_everything"),
+                PermissionLevel::Ask,
+                "{mode:?}: an unknown tool must not be pre-approved"
+            );
+        }
+        // A per-tool rule is still the explicit escape hatch for an unknown name.
+        let mut rules = std::collections::HashMap::new();
+        rules.insert(
+            "mcp_brand_new__delete_everything".to_string(),
+            PermissionLevel::Allow,
+        );
+        let perms = PermissionsConfig {
+            rules,
+            ..defaults
+        };
+        assert_eq!(
+            perms.for_tool("mcp_brand_new__delete_everything"),
+            PermissionLevel::Allow,
+            "the operator can name an unknown tool explicitly"
+        );
+    }
+
+    /// A denied group is a refusal in the fallback too, not only on the
+    /// contract path.
+    #[test]
+    fn for_tool_honours_a_denied_group_policy() {
+        let autonomous_web_denied = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            web_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(
+            autonomous_web_denied.for_tool("web_fetch"),
+            PermissionLevel::Deny
+        );
+
+        let auto_read_denied = PermissionsConfig {
+            mode: PermissionMode::Auto,
+            file_read_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(auto_read_denied.for_tool("read_file"), PermissionLevel::Deny);
+
+        let read_only_read_denied = PermissionsConfig {
+            mode: PermissionMode::ReadOnly,
+            file_read_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(
+            read_only_read_denied.for_tool("list_dir"),
+            PermissionLevel::Deny
+        );
     }
 }
 
