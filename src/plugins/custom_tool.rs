@@ -633,7 +633,7 @@ async fn execute_shell_runner(
     // the job object is not used, so the process is killed explicitly below.
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
+        // `kill_on_drop` is inherent on tokio's Command; no CommandExt needed.
         cmd.kill_on_drop(true);
     }
     #[cfg(windows)]

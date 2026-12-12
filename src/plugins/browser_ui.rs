@@ -754,13 +754,16 @@ fn parse_file_url_path(raw_file_url: &str) -> Result<PathBuf, String> {
         }
     };
 
-    let mut decoded = percent_decode_str(path_part)?;
+    let decoded = percent_decode_str(path_part)?;
     if decoded.contains('\0') {
         return Err("Null byte is forbidden in file:// URL".to_string());
     }
 
+    // Windows-only normalization, shadowed so the binding is `mut` only there:
+    // on every other platform the path is used exactly as decoded.
     #[cfg(windows)]
-    {
+    let decoded = {
+        let mut decoded = decoded;
         let b = decoded.as_bytes();
         if b.len() >= 3
             && (b[0] == b'/' || b[0] == b'\\')
@@ -769,8 +772,8 @@ fn parse_file_url_path(raw_file_url: &str) -> Result<PathBuf, String> {
         {
             decoded.remove(0);
         }
-        decoded = decoded.replace('/', "\\");
-    }
+        decoded.replace('/', "\\")
+    };
 
     if decoded.is_empty() {
         return Err(format!("Invalid file:// URL '{}': empty path", raw_file_url));
