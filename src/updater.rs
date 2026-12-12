@@ -952,6 +952,7 @@ mod tests {
     /// then nothing - no restart log, no port line, no evidence the new binary
     /// had started. `None` here means "set no flag", which is exactly how a child
     /// inherits the console its parent is already writing to.
+    #[cfg(windows)]
     #[test]
     fn a_console_launch_inherits_the_operators_window() {
         assert_eq!(
@@ -966,6 +967,7 @@ mod tests {
     /// This is the other half of the same rule, and the reason the fix is a
     /// decision rather than a deletion of the flag: a GUI launch has nothing to
     /// inherit, and creating a console for it flashes an empty black box.
+    #[cfg(windows)]
     #[test]
     fn a_gui_launch_still_gets_no_phantom_window() {
         assert_eq!(console_flags(false), Some(CREATE_NO_WINDOW));
