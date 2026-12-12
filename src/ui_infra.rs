@@ -18,8 +18,9 @@ use std::collections::BTreeMap;
 /// The shipped palettes, in the order a picker shows them.
 ///
 /// Dark first because it is the default and what every existing install is
-/// showing; the accessibility theme last because it is the one an operator
-/// reaches for deliberately, not the one they browse past.
+/// showing. The rest are ordered by feel rather than alphabetically: warm
+/// sepia, the two cool darks, solarized daylight, maximum contrast, and the
+/// white daylight theme.
 pub const BUILTIN_THEMES: [(&str, &str, ThemeTokens); 7] = [
     ("dark", "Midnight", ThemeTokens::DARK),
     ("sepia", "Amber Sepia", ThemeTokens::SEPIA),
@@ -309,25 +310,22 @@ impl ThemeTokens {
 
     /// Pick a theme by the name the config carries.
     ///
-    /// `None` and unknown both answer `DARK`: dark is what every existing
-    /// install is using, so an absent key must not silently re-theme anyone.
+    /// Delegates to `Theme::by_name` so the palette half and the full
+    /// `Theme` half cannot disagree: this used to know only light and dark,
+    /// so `sepia` was SEPIA in a `Theme` and DARK here. `None` and unknown
+    /// still answer `DARK`: dark is what every existing install is using, so
+    /// an absent key must not silently re-theme anyone.
     pub fn by_name(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "light" | "day" => Self::LIGHT,
-            _ => Self::DARK,
-        }
+        Theme::by_name(name).tokens
     }
 
-    /// The canonical name of this theme, for writing back to the config.
+    /// The canonical slug of this palette, for writing back to the config.
     pub fn name(&self) -> &'static str {
-        if *self == Self::LIGHT {
-            "light"
-        } else {
-            "dark"
-        }
+        self.slug()
     }
 
-    /// The other theme, for a toggle control.
+    /// The other of the dark/light pair, for a two-state toggle. It is not a
+    /// cycle through the seven builtins - a picker is the control for that.
     pub fn toggled(&self) -> Self {
         if *self == Self::LIGHT {
             Self::DARK
@@ -868,9 +866,12 @@ impl Theme {
         }
 
         let str_field = |k: &str| -> Result<&str, String> {
-            obj.get(k)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("missing field {k}"))
+            match obj.get(k) {
+                None => Err(format!("missing field {k}")),
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| format!("{k}: expected a colour string")),
+            }
         };
         let rgb = |k: &str| -> Result<Rgb, String> {
             parse_color(str_field(k)?)
@@ -1035,9 +1036,9 @@ impl<'de> serde::Deserialize<'de> for Theme {
 }
 
 
-/// `rgba(r, g, b, a)` as a CSS string, with the alpha trimmed to at most two
-/// decimals so the emitted value reads like the hand-written palette in
-/// `style.css` rather than `0.06666667`.
+/// `rgba(r, g, b, a)` as a CSS string, with the alpha rounded to three
+/// decimals (then trailing zeros trimmed) so the emitted value stays a
+/// faithful round-trip of the `u8` alpha rather than `0.06666667`.
 pub fn rgba_css(c: Rgba) -> String {
     let a = (c[3] as f32 / 255.0 * 1000.0).round() / 1000.0;
     let alpha = format!("{a:.3}");
@@ -1103,8 +1104,10 @@ pub struct LayoutSpec {
 impl LayoutSpec {
     pub const WEB_PARITY: Self = Self {
         sidebar_w: 264.0,
-        inspector_w: 336.0,
-        top_nav_h: 48.0,
+        // The base `.inspector-pane` width; the sheet narrows it in media
+        // queries, which a fixed native panel cannot follow.
+        inspector_w: 420.0,
+        top_nav_h: 46.0,
         goal_banner_h: 34.0,
         stream_max_w: 820.0,
         composer_max_w: 820.0,
@@ -1438,6 +1441,10 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
     let mut blocks: Vec<MarkdownBlock> = Vec::new();
     let mut para_buf: Vec<String> = Vec::new();
     let mut in_code = false;
+    // The opening fence's backtick run. A close must be at least this long,
+    // so an agent writing a markdown sample inside a code block does not end
+    // it at the inner fence.
+    let mut fence_len = 0usize;
     let mut code_lang = String::new();
     let mut code_lines: Vec<String> = Vec::new();
 
@@ -1452,17 +1459,30 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
 
     for raw_line in normalized.lines() {
         let trimmed = raw_line.trim();
-        if let Some(fence) = trimmed.strip_prefix("```") {
+        let ticks = trimmed.chars().take_while(|c| *c == '`').count();
+        if ticks >= 3 {
+            // Backticks are one byte each, so `ticks` is also a byte index.
+            let info = trimmed[ticks..].trim();
             if in_code {
-                blocks.push(MarkdownBlock::CodeBlock {
-                    lang: std::mem::take(&mut code_lang),
-                    lines: std::mem::take(&mut code_lines),
-                });
-                in_code = false;
+                // CommonMark's close: at least as long as the opening run and
+                // nothing after it. ```` inside a ``` block is content, and a
+                // "```rust" line is content too - the old any-fence toggles
+                // split a nested sample into three empty blocks.
+                if ticks >= fence_len && info.is_empty() {
+                    blocks.push(MarkdownBlock::CodeBlock {
+                        lang: std::mem::take(&mut code_lang),
+                        lines: std::mem::take(&mut code_lines),
+                    });
+                    in_code = false;
+                    fence_len = 0;
+                } else {
+                    code_lines.push(raw_line.to_string());
+                }
             } else {
                 flush_para(&mut para_buf, &mut blocks);
                 in_code = true;
-                code_lang = fence.trim().to_string();
+                fence_len = ticks;
+                code_lang = info.to_string();
                 code_lines.clear();
             }
             continue;
@@ -1581,6 +1601,10 @@ mod tests {
     fn dark_theme_tokens_match_web_style_css_exactly() {
         let css = include_str!("web/static/style.css");
         let t = ThemeTokens::DARK;
+        // Scoped to the DEFAULT block: a palette that only exists under
+        // `[data-theme="dark"]` would leave a fresh page unstyled, and a
+        // whole-file `contains` cannot tell the difference.
+        let dark = css_block(css, ":root {");
         for (var, rgb) in [
             ("--bg-base", t.bg_base),
             ("--bg-sidebar", t.bg_sidebar),
@@ -1603,11 +1627,14 @@ mod tests {
         ] {
             let needle = format!("{var}: {};", ThemeTokens::hex(rgb));
             assert!(
-                css.contains(&needle),
+                dark.contains(&needle),
                 "Web style.css drifted from ThemeTokens::DARK for `{needle}`"
             );
         }
-        assert_border_matches(&css, ":root {", &t);
+        // The slice really is the whole block: the last accent sits ~6k
+        // characters in, so an empty or truncated slice cannot pass above.
+        assert!(dark.contains("--accent-red:"), "the :root slice is truncated");
+        assert_border_matches(dark, &t);
     }
 
     /// The border fields carry alpha, so they cannot be pinned with the hex
@@ -1615,11 +1642,7 @@ mod tests {
     /// "0.067" where the hand-written palette says 0.065), and a string compare
     /// would fail on a rounding difference rather than on a real drift. Channels
     /// must match exactly; alpha within one 1/255 step.
-    fn assert_border_matches(css: &str, block: &str, t: &crate::ui_infra::ThemeTokens) {
-        let block_css = css
-            .split_once(block)
-            .map(|(_, rest)| &rest[..rest.find('}').unwrap_or(rest.len())])
-            .unwrap_or_else(|| panic!("style.css has no {block}"));
+    fn assert_border_matches(block_css: &str, t: &crate::ui_infra::ThemeTokens) {
         for (var, rgba) in [
             ("--border-subtle", t.border_subtle),
             ("--border-card", t.border_card),
@@ -1629,7 +1652,7 @@ mod tests {
             let needle = format!("{var}: rgba({}, {}, {}, ", rgba[0], rgba[1], rgba[2]);
             assert!(
                 block_css.contains(&needle),
-                "style.css {block} drifted from ThemeTokens for {var}: \
+                "style.css drifted from ThemeTokens for {var}: \
                  expected a channel triple of ({}, {}, {})",
                 rgba[0], rgba[1], rgba[2]
             );
@@ -1653,7 +1676,7 @@ mod tests {
             let want = rgba[3] as f32 / 255.0;
             assert!(
                 (alpha - want).abs() <= 1.0 / 255.0,
-                "style.css {block} {var} alpha {alpha} disagrees with ThemeTokens' {want}"
+                "style.css {var} alpha {alpha} disagrees with ThemeTokens' {want}"
             );
         }
     }
@@ -1679,14 +1702,12 @@ mod tests {
         // AFTER the closing brace, where CSS ignores a bare declaration
         // entirely, so light mode silently kept the dark values while every
         // assertion here passed. A block is between its braces, not after them.
-        let open = css
-            .find(":root[data-theme=\"light\"] {")
-            .expect("style.css declares :root[data-theme=\"light\"] {");
-        let close = css[open..]
-            .find("\n}")
-            .map(|i| open + i)
-            .expect("the light block closes");
-        let light_block = &css[open..close];
+        let light_block = css_block(css, ":root[data-theme=\"light\"] {");
+        // The DEFAULT block, also sliced whole: the old leak check read only
+        // the first 200 characters after `:root {`, which is 3% of a 6k block,
+        // so a light value leaking in anywhere past the first two variables
+        // was invisible.
+        let dark_block = css_block(css, ":root {");
         for (var, rgb) in [
             ("--bg-base", t.bg_base),
             ("--bg-sidebar", t.bg_sidebar),
@@ -1715,19 +1736,21 @@ mod tests {
             );
             // And it must NOT be in the default `:root` block, or the light
             // palette would be the dark one.
-            let root_block = &css[..css.find(":root {").expect(":root exists") + 200];
             assert!(
-                !root_block.contains(&needle),
+                !dark_block.contains(&needle),
                 "light value {needle} leaked into the default palette"
             );
         }
-        assert_border_matches(&css, ":root[data-theme=\"light\"] {", &t);
+        // The dark block is the whole block, not a prefix: its last accent is
+        // far past where the old guard stopped looking.
+        assert!(dark_block.contains("--accent-red:"), "the :root slice is truncated");
+        assert_border_matches(light_block, &t);
 
         // The dark `--text-dark` (ink on an accent fill) stays in the default
         // block, and the light one overrides it - they must differ, or the
         // assertion above is vacuous.
         let dark_needle = format!("--text-dark: {};", ThemeTokens::hex(ThemeTokens::DARK.text_dark));
-        assert!(css.contains(&dark_needle), "the dark text-dark is missing");
+        assert!(dark_block.contains(&dark_needle), "the dark text-dark is missing");
         assert_ne!(ThemeTokens::DARK.text_dark, ThemeTokens::LIGHT.text_dark);
 
         // The mechanism the JS uses: `data-theme` on the DOCUMENT ELEMENT.
@@ -1792,11 +1815,54 @@ mod tests {
         assert_eq!(ThemeTokens::by_name(""), ThemeTokens::DARK);
         assert_eq!(ThemeTokens::by_name("midnight"), ThemeTokens::DARK);
         assert_eq!(ThemeTokens::by_name("neon"), ThemeTokens::DARK);
+        // Every shipped palette resolves through the one rule, and its slug
+        // resolves back to it - the two-theme version of this test passed
+        // while `by_name("sepia")` answered DARK.
+        for (slug, _label, tokens) in BUILTIN_THEMES {
+            assert_eq!(ThemeTokens::by_name(slug), tokens, "by_name misses {slug}");
+            assert_eq!(tokens.name(), slug, "name() of {slug} is not its slug");
+        }
         // Round-tripping through the name is stable.
         assert_eq!(ThemeTokens::DARK.toggled(), ThemeTokens::LIGHT);
         assert_eq!(ThemeTokens::LIGHT.toggled(), ThemeTokens::DARK);
         assert_eq!(ThemeTokens::by_name(ThemeTokens::LIGHT.name()), ThemeTokens::LIGHT);
         assert_eq!(ThemeTokens::by_name(ThemeTokens::DARK.name()), ThemeTokens::DARK);
+    }
+
+    /// `LayoutSpec` says it matches style.css, but nothing pinned it, and the
+    /// inspector width and top-nav height had already drifted (336 vs 420px,
+    /// 48 vs 46px) - the native window framed a different layout than the
+    /// browser it is meant to mirror. Each field is read back out of the rule
+    /// it came from, so the next drift fails here instead of shipping.
+    #[test]
+    fn layout_spec_matches_the_stylesheet() {
+        let css = include_str!("web/static/style.css");
+        fn px(block: &str, prop: &str) -> f32 {
+            let at = block
+                .find(&format!("{prop}:"))
+                .unwrap_or_else(|| panic!("no {prop} in the block"));
+            let value = block[at + prop.len() + 1..].trim_start();
+            let value = value.split(';').next().unwrap_or(value).trim();
+            value
+                .strip_suffix("px")
+                .unwrap_or_else(|| panic!("{prop} is not a px length: {value}"))
+                .parse()
+                .unwrap_or_else(|_| panic!("{prop} is not a number: {value}"))
+        }
+        let l = LayoutSpec::WEB_PARITY;
+        assert_eq!(px(css_block(css, ".sidebar {"), "width"), l.sidebar_w);
+        assert_eq!(px(css_block(css, ".inspector-pane {"), "width"), l.inspector_w);
+        assert_eq!(px(css_block(css, ".top-nav {"), "height"), l.top_nav_h);
+        assert_eq!(px(css_block(css, ".stream-content {"), "max-width"), l.stream_max_w);
+        assert_eq!(
+            px(css_block(css, ".prompt-dock-container {"), "max-width"),
+            l.composer_max_w
+        );
+        // The radius rungs are the design default's, not a second scale.
+        assert_eq!(
+            [l.radius_sm, l.radius_md, l.radius_lg, l.radius_xl],
+            ThemeDesign::default().radius.rungs().map(|n| n as f32)
+        );
     }
 
     #[test]
@@ -1808,6 +1874,53 @@ mod tests {
         assert!(matches!(blocks[1], MarkdownBlock::Bullet { ref text } if text == "Fixed root cause"));
         assert!(matches!(blocks[2], MarkdownBlock::CodeBlock { ref lang, ref lines } if lang == "rust" && lines == &["let x = 1;"]));
         assert!(matches!(blocks[3], MarkdownBlock::Paragraph { ref text } if text == "Done."));
+    }
+
+    /// A fence is a RUN of backticks, not a toggle on any line that starts
+    /// with three: an agent writing a markdown sample nests a shorter fence
+    /// inside a longer one, and a toggle ends the block at the first inner
+    /// line and loses the rest. Streaming is the same document, so an
+    /// unclosed trailing fence must still yield its block.
+    #[test]
+    fn markdown_block_parser_keeps_nested_fences_and_streaming_partials() {
+        let blocks = parse_markdown_blocks("````markdown\n```rust\nlet x = 1;\n```\n````");
+        assert_eq!(
+            blocks,
+            vec![MarkdownBlock::CodeBlock {
+                lang: "markdown".into(),
+                lines: vec!["```rust".into(), "let x = 1;".into(), "```".into()],
+            }]
+        );
+
+        // A fence line carrying an info string is content, not a close.
+        assert_eq!(
+            parse_markdown_blocks("```\n```rust\nstill code\n```"),
+            vec![MarkdownBlock::CodeBlock {
+                lang: String::new(),
+                lines: vec!["```rust".into(), "still code".into()],
+            }]
+        );
+
+        // Mid-stream: the closing fence has not arrived yet, and the block is
+        // emitted rather than dropped.
+        assert_eq!(
+            parse_markdown_blocks("```rust\nlet x = 1;"),
+            vec![MarkdownBlock::CodeBlock {
+                lang: "rust".into(),
+                lines: vec!["let x = 1;".into()],
+            }]
+        );
+        // A half-received fence is prose; it must not open an empty block.
+        assert_eq!(
+            parse_markdown_blocks("``"),
+            vec![MarkdownBlock::Paragraph { text: "``".into() }]
+        );
+
+        // CRLF mid-stream parses as the same document as LF.
+        assert_eq!(
+            parse_markdown_blocks("a\r\n\r\n- b\r\n"),
+            parse_markdown_blocks("a\n\n- b\n")
+        );
     }
 
     /// WCAG relative-luminance contrast, for the floor tests below. Implemented
@@ -1903,10 +2016,7 @@ mod tests {
             css.contains("--ink-white: #ffffff;"),
             "the dark surface ink is the strongest ink, #ffffff"
         );
-        let light = css
-            .split_once(":root[data-theme=\"light\"] {")
-            .map(|(_, rest)| &rest[..rest.find('}').unwrap_or(rest.len())])
-            .expect("style.css declares :root[data-theme=\"light\"]");
+        let light = css_block(css, ":root[data-theme=\"light\"] {");
         let ink = light
             .split("--ink-white:")
             .nth(1)
@@ -1940,11 +2050,6 @@ mod tests {
         // 4.5:1 floor the loop above already pins `text_dark` to. The token
         // lives only in the stylesheet, so read it there and walk the same
         // seven themes: every accent fill it can land on must clear 4.5:1.
-        let root_block = |selector: &str| -> String {
-            css.split_once(&format!("{selector} {{"))
-                .map(|(_, rest)| rest[..rest.find('}').unwrap_or(rest.len())].to_string())
-                .unwrap_or_else(|| panic!("style.css declares {selector}"))
-        };
         // A plain fn rather than a closure: the returned borrow is the block's,
         // and a closure would have to spell that lifetime out.
         fn declared(block: &str) -> &str {
@@ -1974,8 +2079,8 @@ mod tests {
                 }
             }
         };
-        let dark_block = root_block(":root");
-        let decl = declared(&dark_block);
+        let dark_block = css_block(css, ":root {");
+        let decl = declared(dark_block);
         for (slug, _label, tokens) in BUILTIN_THEMES {
             let ink = resolve(decl, &tokens);
             for accent in [
@@ -2173,6 +2278,10 @@ mod tests {
         let bad = full.replacen("0.065", "nope", 1);
         let err = Theme::from_json("t", &bad).unwrap_err();
         assert!(err.contains("border_subtle"), "{err}");
+        // A present field of the wrong type says so; it is not "missing".
+        let wrong = full.replacen("\"#090a0e\"", "5", 1);
+        let err = Theme::from_json("t", &wrong).unwrap_err();
+        assert!(err.contains("bg_base") && !err.contains("missing"), "{err}");
     }
 
     /// A theme saved before the design system existed is 23 colours, a slug
@@ -2252,6 +2361,35 @@ mod tests {
         }
     }
 
+    /// The manifest is the one answer both surfaces read for "what theme is
+    /// live": it must follow the config through the same normalise -> custom
+    /// lookup -> builtin path `get_index` uses, design half included.
+    #[test]
+    fn the_manifest_resolves_the_theme_the_config_names() {
+        let mut cfg = crate::config::HarnessConfig::default();
+        cfg.theme = "sepia".to_string();
+        assert_eq!(UiManifest::for_config(&cfg).theme, ThemeTokens::SEPIA);
+
+        cfg.custom_themes.insert(
+            "mine".into(),
+            Theme {
+                slug: "mine".into(),
+                label: "Mine".into(),
+                tokens: ThemeTokens::FOREST,
+                design: ThemeDesign { radius: RadiusStyle::Round, ..Default::default() },
+                gradients: std::collections::BTreeMap::new(),
+            },
+        );
+        cfg.theme = "mine".into();
+        let manifest = UiManifest::for_config(&cfg);
+        assert_eq!(manifest.theme, ThemeTokens::FOREST);
+        assert_eq!(manifest.design.radius, RadiusStyle::Round);
+
+        // A typo is what every install already has, never a guess.
+        cfg.theme = "no-such-theme".into();
+        assert_eq!(UiManifest::for_config(&cfg).theme, ThemeTokens::DARK);
+    }
+
     /// The default design IS what the stylesheet paints. If these drift, the
     /// dark theme stops being pixel-identical at default property values - the
     /// one rule this wave cannot break.
@@ -2285,7 +2423,9 @@ mod tests {
     fn radius_literals_stay_inside_the_census_scale() {
         use std::collections::BTreeMap;
         let css = include_str!("web/static/style.css");
-        const RUNGS: [&str; 4] = ["6px", "10px", "14px", "18px"];
+        // The rungs the design system actually resolves to, not a second copy
+        // of their numbers.
+        let rungs: Vec<String> = RadiusStyle::Soft.rungs().iter().map(|n| format!("{n}px")).collect();
         const CENSUS: [(&str, usize); 14] = [
             ("8px", 39),
             ("999px", 40),
@@ -2343,7 +2483,7 @@ mod tests {
                 let end = after.find([';', '}']).unwrap_or(after.len());
                 let value = after[..end].trim();
                 if !value.contains("var(") {
-                    if RUNGS.contains(&value) {
+                    if rungs.iter().any(|r| r == value) {
                         rungs_typed.push(format!("{}: {}", n + 1, raw.trim()));
                     } else {
                         *seen.entry(value.to_string()).or_insert(0) += 1;
@@ -2441,7 +2581,7 @@ mod tests {
         let js = include_str!("web/static/app.js");
         for field in ThemeDesign::FIELDS {
             assert!(
-                js.contains(&format!("'{field}'")),
+                js.contains(&format!("['{field}', ")),
                 "app.js never offers the {field} control"
             );
         }
@@ -2492,6 +2632,30 @@ mod tests {
         &rest[..end]
     }
 
+    /// The body of the FIRST rule for `opener` (a selector plus its `{`),
+    /// brace-matched to its own closing brace.
+    ///
+    /// `rule_block` stops at the first `}` and is fine for a leaf rule; a
+    /// `:root` block is thousands of characters and must be sliced whole, or
+    /// an assertion "this value is not in the block" passes for everything
+    /// past the cut.
+    fn css_block<'a>(css: &'a str, opener: &str) -> &'a str {
+        let at = css
+            .find(opener)
+            .unwrap_or_else(|| panic!("style.css has no {opener}"));
+        let body = &css[at + opener.len()..];
+        let mut depth = 0i32;
+        for (i, ch) in body.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' if depth == 0 => return &body[..i],
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        panic!("{opener} never closes");
+    }
+
     /// The browser's welcome chips are static HTML, painted before any fetch,
     /// and the native window paints the same four from `STARTER_PROMPTS`. Two
     /// copies of one list drift the moment somebody edits one, so the texts are
@@ -2507,7 +2671,54 @@ mod tests {
                  the browser and the native window would drift apart",
                 spec.tag
             );
+            // The visible label is the other half: the chip is the title the
+            // native card paints, and only the prompt used to be pinned.
+            let title = spec.title.replace('&', "&amp;");
+            assert!(
+                html.contains(&format!(">{title}</span>")),
+                "the web welcome canvas labels the {:?} chip differently from STARTER_PROMPTS",
+                spec.tag
+            );
         }
+    }
+
+    /// The provider catalog is rendered by BOTH surfaces (the web's Add
+    /// Provider list from `/api/providers/presets`, the native picker from the
+    /// same constant), so a duplicate id or an out-of-order group is one bug
+    /// shown twice. Order is part of the contract: the doc says popular, then
+    /// local, then custom.
+    #[test]
+    fn the_provider_catalog_is_unique_well_formed_and_grouped() {
+        let mut ids = std::collections::HashSet::new();
+        let rank = |category: &str| -> u8 {
+            match category {
+                "popular" => 0,
+                "local" => 1,
+                "custom" => 2,
+                other => panic!("unknown provider category {other}"),
+            }
+        };
+        let mut last = 0u8;
+        for p in PROVIDER_CATALOG {
+            assert!(ids.insert(p.id), "duplicate provider id {}", p.id);
+            assert!(!p.name.trim().is_empty(), "{} has no name", p.id);
+            assert!(!p.badge.trim().is_empty(), "{} has no badge", p.id);
+            assert!(
+                p.api_base.starts_with("http"),
+                "{} has a non-URL api_base: {}",
+                p.id,
+                p.api_base
+            );
+            assert!(!p.key_placeholder.trim().is_empty(), "{} has no key hint", p.id);
+            let r = rank(p.category);
+            assert!(r >= last, "{} is out of catalog order", p.id);
+            last = r;
+        }
+        // A local server is the no-key case; every cloud preset asks.
+        for p in PROVIDER_CATALOG.iter().filter(|p| p.category == "local") {
+            assert!(!p.requires_key, "{} is local but asks for a key", p.id);
+        }
+        assert!(PROVIDER_CATALOG.iter().any(|p| p.category == "custom"));
     }
 
     #[test]
@@ -2668,25 +2879,28 @@ mod tests {
     /// without a redesign, so the wave that introduced the rungs migrated the
     /// 778 that already sat on one and left the rest literal - and a literal
     /// nobody counted is how a stylesheet drifts back to 51 font sizes. This is
-    /// that count. It walks the same lines the colour guard walks (comments and
-    /// the `:root` blocks are skipped, because prose about `padding: 5px` is not
-    /// a declaration) and does two things with what it finds:
+    /// that count. It reads every DECLARATION (comments stripped first, so
+    /// prose about `padding: 5px` is not one) and does two things with what it
+    /// finds:
     ///
-    ///   1. fails when a rung is TYPED literally outside `:root`, because that
-    ///      is a migration undone - `node target/K4-mutate.mjs rung-typed`
-    ///      proves this half is not vacuous; and
+    ///   1. fails when a rung is TYPED literally, because that is a migration
+    ///      undone - `node target/K4-mutate.mjs rung-typed` proves this half is
+    ///      not vacuous; and
     ///   2. fails when the set of non-rung literals is not exactly the table
     ///      below - a NEW value outside the scale fails it, and so does a
     ///      migration that forgot to decrement the count it replaced, which is
     ///      what makes the table a measurement rather than a snapshot.
     ///
-    /// When a deliberate migration lands, re-run `node target/K4-census.mjs`
-    /// and paste its table over the one here; that is the contract, not a
-    /// workaround.
+    /// The walk is per declaration, not per line: this sheet writes hundreds of
+    /// rules on ONE line, and the line-leading scan this replaced saw none of
+    /// them (119 literal sites hid there). The old `node target/K4-census.mjs`
+    /// still implements the line-leading walk; re-run it only after porting it
+    /// to this rule, and paste its table over the one here. That is the
+    /// contract, not a workaround.
     #[test]
     fn spacing_and_type_literals_stay_inside_the_census_scale() {
         use std::collections::BTreeMap;
-        let css = include_str!("web/static/style.css");
+        let css = strip_css_comments(include_str!("web/static/style.css"));
 
         /// The rungs the `SPACING & TYPE SCALE` block in style.css defines.
         const RUNGS: [&str; 11] = [
@@ -2694,22 +2908,22 @@ mod tests {
             "0.78rem",
         ];
 
-        /// Every length literal on a scaled property outside `:root` that is
-        /// NOT a rung, and how many sites use it, as the scale wave left it.
-        const CENSUS: [(&str, usize); 61] = [
+        /// Every length literal on a scaled property that is NOT a rung, and
+        /// how many sites use it, as the scale wave left it.
+        const CENSUS: [(&str, usize); 66] = [
             // ---- spacing literals with no rung yet ----
             ("-4px", 1),
-            ("1px", 37),
-            ("3px", 31),
-            ("5px", 42),
-            ("7px", 51),
-            ("9px", 26),
+            ("1px", 49),
+            ("3px", 35),
+            ("5px", 59),
+            ("7px", 58),
+            ("9px", 28),
             ("11px", 13),
-            ("13px", 5),
-            ("14px", 31),
+            ("13px", 6),
+            ("14px", 34),
             ("15px", 5),
-            ("16px", 12),
-            ("18px", 3),
+            ("16px", 18),
+            ("18px", 4),
             ("20px", 7),
             ("22px", 2),
             ("24px", 2),
@@ -2724,42 +2938,47 @@ mod tests {
             ("190px", 1),
             // ---- type literals with no rung yet ----
             ("0.5rem", 1),
-            ("0.6rem", 1),
-            ("0.7rem", 14),
-            ("0.8rem", 13),
-            ("0.9rem", 5),
             ("0.55rem", 1),
+            ("0.6rem", 1),
             ("0.62rem", 2),
             ("0.63rem", 3),
             ("0.64rem", 3),
-            ("0.65rem", 8),
+            ("0.65rem", 20),
             ("0.66rem", 16),
-            ("0.67rem", 12),
-            ("0.69rem", 11),
-            ("0.71rem", 10),
-            ("0.73rem", 9),
-            ("0.76rem", 14),
-            ("0.77rem", 2),
+            ("0.67rem", 13),
+            ("0.69rem", 12),
+            ("0.7rem", 23),
+            ("0.71rem", 12),
+            ("0.73rem", 14),
+            ("0.76rem", 19),
+            ("0.77rem", 5),
             ("0.79rem", 4),
+            ("0.8rem", 19),
             ("0.80rem", 1),
             ("0.81rem", 4),
-            ("0.82rem", 14),
+            ("0.82rem", 15),
             ("0.83rem", 4),
-            ("0.84rem", 6),
-            ("0.85rem", 3),
-            ("0.86rem", 3),
+            ("0.84rem", 12),
+            ("0.85rem", 4),
+            ("0.86rem", 5),
+            ("0.87rem", 1),
+            ("0.88rem", 1),
+            ("0.9rem", 5),
             ("0.92rem", 1),
-            ("0.93rem", 1),
+            ("0.93rem", 2),
             ("0.94rem", 1),
             ("0.95rem", 3),
             ("0.96rem", 1),
             ("0.98rem", 1),
-            ("1.1rem", 1),
-            ("1.02rem", 1),
-            ("1.4rem", 1),
-            ("1.05rem", 1),
+            ("1.0rem", 1),
+            ("1rem", 5),
+            ("1.02rem", 2),
+            ("1.05rem", 3),
+            ("1.1rem", 2),
+            ("1.12rem", 1),
             ("1.15rem", 1),
-            ("1rem", 2),
+            ("1.28rem", 1),
+            ("1.4rem", 1),
         ];
 
         /// The properties whose lengths are on the scale: every padding, margin
@@ -2778,58 +2997,23 @@ mod tests {
 
         let mut outside_scale: BTreeMap<String, usize> = BTreeMap::new();
         let mut rungs_typed: Vec<String> = Vec::new();
-        let mut in_block = false;
-        let mut depth = 0i32;
-        let mut in_comment = false;
-
-        for (n, raw) in css.lines().enumerate() {
-            // The `:root` blocks DEFINE the rungs, so their literals are the
-            // scale itself and must not be counted against it.
-            if in_comment {
-                if raw.contains("*/") {
-                    in_comment = false;
-                }
+        // Every DECLARATION, wherever it sits: splitting on the three
+        // separators gives one chunk per `prop: value` even when a whole rule
+        // shares a line. The property is the text before the chunk's first
+        // colon; a selector chunk (`.x:hover`) simply is not a scale property.
+        for decl in css.split(|c: char| c == '{' || c == '}' || c == ';') {
+            let Some((prop, value)) = decl.split_once(':') else { continue };
+            let prop = prop.trim();
+            if !SCALE_PROPS.contains(&prop) {
                 continue;
             }
-            if raw.trim_start().starts_with("/*") {
-                if !raw.contains("*/") {
-                    in_comment = true;
-                }
-                continue;
-            }
-            if !in_block && raw.trim_start().starts_with(":root") {
-                in_block = true;
-                depth = 0;
-            }
-            if in_block {
-                for ch in raw.chars() {
-                    if ch == '{' {
-                        depth += 1;
-                    } else if ch == '}' {
-                        depth -= 1;
-                    }
-                }
-                if depth <= 0 {
-                    in_block = false;
-                }
-                continue;
-            }
-            let Some(colon) = raw.find(':') else { continue };
-            if !SCALE_PROPS.contains(&raw[..colon].trim()) {
-                continue;
-            }
-            // One declaration per line, which is how this file is written. A
-            // `padding:` split across two lines would be missed by this walk
-            // and by every other audit in this module alike.
-            let value = raw[colon + 1..].trim_end();
-            let value = value.strip_suffix(';').unwrap_or(value);
             for tok in value.split_whitespace() {
                 let tok = tok.strip_suffix(',').unwrap_or(tok);
                 if !is_length_literal(tok) {
                     continue;
                 }
                 if RUNGS.contains(&tok) {
-                    rungs_typed.push(format!("{}: {}", n + 1, raw.trim()));
+                    rungs_typed.push(format!("{prop}: {tok}"));
                 } else {
                     *outside_scale.entry(tok.to_string()).or_insert(0) += 1;
                 }
@@ -2854,7 +3038,7 @@ mod tests {
         assert_eq!(
             outside_scale, pinned,
             "the spacing/type census moved - every entry above must be a migration \
-             that landed; re-run `node target/K4-census.mjs` and paste its table here"
+             that landed; recount with this test's per-declaration rule and paste the table here"
         );
     }
 
@@ -3003,45 +3187,90 @@ mod tests {
     /// selector lists split - because a family is DEFINED by a rule, and a
     /// class named only in prose is not a button.
     fn standalone_class_selectors(css: &str) -> Vec<String> {
-        fn uncomment(css: &str) -> String {
-            let mut out = String::new();
-            let mut rest = css;
-            while let Some(i) = rest.find("/*") {
-                out.push_str(&rest[..i]);
-                match rest[i + 2..].find("*/") {
-                    Some(j) => rest = &rest[i + 2 + j + 2..],
-                    // An unterminated comment swallows the rest, as in CSS.
-                    None => return out,
-                }
-            }
-            out.push_str(rest);
-            out
-        }
-        let css = uncomment(css);
-        let mut out = Vec::new();
-        let mut rest = css.as_str();
-        while let Some(open) = rest.find('{') {
-            let head = &rest[..open];
-            let Some(close) = rest[open..].find('}') else { break };
-            let body = &rest[open + 1..open + close];
-            // A nested block (@media) has braces of its own in the body; its
-            // inner rules are visited on the next pass.
-            if !body.contains('{') {
-                for part in head.split(',') {
-                    let part = part.trim();
-                    let name = part.strip_prefix('.').unwrap_or("");
-                    if !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    {
-                        out.push(part.to_string());
+        fn walk(css: &str, out: &mut Vec<String>) {
+            let bytes = css.as_bytes();
+            let mut head_start = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'{' => {
+                        let head = css[head_start..i].trim();
+                        // Find the matching close, so a nested block is one
+                        // unit. Skipping to the FIRST `}` left a stray brace
+                        // glued to the next selector, and `strip_prefix('.')`
+                        // then dropped that selector - rules after a media
+                        // query were invisible to this walk.
+                        let mut depth = 1i32;
+                        let mut j = i + 1;
+                        while j < bytes.len() && depth > 0 {
+                            match bytes[j] {
+                                b'{' => depth += 1,
+                                b'}' => depth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        let body = &css[i + 1..j.saturating_sub(1)];
+                        for part in head.split(',') {
+                            let part = part.trim();
+                            let name = part.strip_prefix('.').unwrap_or("");
+                            if !name.is_empty()
+                                && name
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                            {
+                                out.push(part.to_string());
+                            }
+                        }
+                        // A media query's inner rules are rules too; the head
+                        // above ("@media ...") simply is not a class.
+                        if body.contains('{') {
+                            walk(body, out);
+                        }
+                        i = j;
+                        head_start = j;
+                        continue;
                     }
+                    b'}' => head_start = i + 1,
+                    _ => {}
                 }
+                i += 1;
             }
-            rest = &rest[open + close + 1..];
         }
+        let css = strip_css_comments(css);
+        let mut out = Vec::new();
+        walk(&css, &mut out);
         out
+    }
+
+    /// A stylesheet with its block comments removed, so a hex or a
+    /// declaration quoted in prose is not read as one. An unterminated
+    /// comment swallows the rest, as in CSS.
+    fn strip_css_comments(css: &str) -> String {
+        let mut out = String::with_capacity(css.len());
+        let mut rest = css;
+        while let Some(i) = rest.find("/*") {
+            out.push_str(&rest[..i]);
+            match rest[i + 2..].find("*/") {
+                Some(j) => rest = &rest[i + 2 + j + 2..],
+                None => return out,
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The walk behind the button and card guards must descend into @media:
+    /// the first version skipped to the first `}` of a nested block, so a
+    /// selector after a media query was glued to its stray brace and dropped.
+    /// A family defined only inside a media query would have been invisible.
+    #[test]
+    fn the_class_selector_walk_sees_rules_nested_in_media_queries() {
+        let css = "@media (max-width: 40em) {\n  .btn-evil, .btn-primary { color: red; }\n}\n.card { padding: 0; }";
+        let found = standalone_class_selectors(css);
+        for want in [".btn-evil", ".btn-primary", ".card"] {
+            assert!(found.iter().any(|s| s.as_str() == want), "{want} missing from {found:?}");
+        }
     }
 
     /// The button language is four families plus a size and a shape modifier.
