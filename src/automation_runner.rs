@@ -7,6 +7,7 @@
 //! automation's `last_status` / `run_count` bookkeeping.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,83 @@ use crate::state::AppState;
 /// lossy in a way the operator cannot see.
 const SCRIPT_OUTPUT_PROMPT_CAP: usize = 8_000;
 
+/// Bytes of each script stream kept from its start.
+const SCRIPT_OUTPUT_HEAD_BYTES: usize = 16 * 1024;
+
+/// Bytes of each script stream kept from its end.
+///
+/// The tail is what makes a capped capture useful for a failure: the exit
+/// reason is usually the last thing a chatty command prints, and a pure head
+/// cap would throw it away.
+const SCRIPT_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+
+/// Drain one child pipe to EOF, keeping only its head and a rolling tail.
+///
+/// The pipe must be read continuously - a script that outruns its reader
+/// blocks on a full pipe and then dies of the timeout - but holding all of it
+/// is how a chatty command spikes memory to gigabytes. Only `head_cap` bytes
+/// from the start and the last `tail_cap` bytes are kept; the returned total
+/// lets the caller say how much was dropped.
+async fn read_stream_capped<R>(
+    mut reader: R,
+    head_cap: usize,
+    tail_cap: usize,
+) -> (Vec<u8>, Vec<u8>, usize)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut total = 0usize;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                let bytes = &chunk[..n];
+                let head_take = head_cap.saturating_sub(head.len()).min(bytes.len());
+                head.extend_from_slice(&bytes[..head_take]);
+                if tail_cap > 0 {
+                    for &byte in &bytes[head_take..] {
+                        if tail.len() == tail_cap {
+                            tail.pop_front();
+                        }
+                        tail.push_back(byte);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (head, tail.into(), total)
+}
+
+/// Join a stream's head and tail, with a visible notice when bytes were dropped.
+fn render_stream_capped(head: &[u8], tail: &[u8], total: usize, label: &str) -> String {
+    if total <= head.len() + tail.len() {
+        let mut all = Vec::with_capacity(head.len() + tail.len());
+        all.extend_from_slice(head);
+        all.extend_from_slice(tail);
+        return String::from_utf8_lossy(&all).into_owned();
+    }
+    let dropped = total - head.len() - tail.len();
+    let mut text = String::from_utf8_lossy(head).into_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "[... truncated: {dropped} of {total} bytes of {label} dropped ...]"
+    ));
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(tail));
+    text
+}
+
 /// Run an automation script and return its combined output.
 ///
 /// The command is passed to the shell as ONE argv element - never through a
@@ -39,6 +117,9 @@ const SCRIPT_OUTPUT_PROMPT_CAP: usize = 8_000;
 ///
 /// The timeout is clamped to the bash tool's range so a script cannot stall a run
 /// forever, and a process that outlives it is killed rather than left running.
+///
+/// Output is drained as it arrives and kept to a bounded head+tail, so a chatty
+/// script costs the same memory as a quiet one.
 ///
 /// `sandbox_root` is the directory the command runs in. It is passed explicitly
 /// rather than read off a config so the caller cannot accidentally hand a
@@ -72,26 +153,68 @@ async fn run_automation_script(
         .stderr(std::process::Stdio::piped());
 
     let secs = script.timeout_secs.clamp(1, 600);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start the script: {e}"))?;
-    let out = tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output())
+    // Detach the pipes from the child: the reads must not borrow it, so the
+    // child stays killable and reapable when the timeout - or a Stop - drops
+    // this future.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let capture = async {
+        // Both pipes are drained concurrently: reading one to EOF first
+        // deadlocks as soon as the child fills the other.
+        let (stdout, stderr) = tokio::join!(
+            async {
+                match stdout_pipe {
+                    Some(pipe) => {
+                        let (head, tail, total) = read_stream_capped(
+                            pipe,
+                            SCRIPT_OUTPUT_HEAD_BYTES,
+                            SCRIPT_OUTPUT_TAIL_BYTES,
+                        )
+                        .await;
+                        render_stream_capped(&head, &tail, total, "stdout")
+                    }
+                    None => String::new(),
+                }
+            },
+            async {
+                match stderr_pipe {
+                    Some(pipe) => {
+                        let (head, tail, total) = read_stream_capped(
+                            pipe,
+                            SCRIPT_OUTPUT_HEAD_BYTES,
+                            SCRIPT_OUTPUT_TAIL_BYTES,
+                        )
+                        .await;
+                        render_stream_capped(&head, &tail, total, "stderr")
+                    }
+                    None => String::new(),
+                }
+            }
+        );
+        let status = child.wait().await;
+        (stdout, stderr, status)
+    };
+    let (stdout, stderr, status) = tokio::time::timeout(Duration::from_secs(secs), capture)
         .await
-        .map_err(|_| format!("the script timed out after {secs}s"))?
-        .map_err(|e| format!("the script failed: {e}"))?;
+        .map_err(|_| format!("the script timed out after {secs}s"))?;
+    let status = status.map_err(|e| format!("the script failed: {e}"))?;
 
     let mut text = String::new();
-    if !out.stdout.is_empty() {
-        text.push_str(&String::from_utf8_lossy(&out.stdout));
+    if !stdout.is_empty() {
+        text.push_str(&stdout);
     }
-    if !out.stderr.is_empty() {
+    if !stderr.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        text.push_str(&stderr);
     }
-    if !out.status.success() {
-        let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+    if !status.success() {
+        let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
         return Err(format!(
             "the script exited {code}. {}",
             truncate_for_prompt(text.trim())
@@ -319,6 +442,25 @@ pub struct AutomationLogUpdate {
     pub only_if_running: bool,
 }
 
+/// Process-wide suffix for run ids, so two runs started in the same
+/// millisecond cannot share an id.
+static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Build a run id: `auto-<automation_id>-<unix_ms>-<seq>`.
+///
+/// The `auto-` prefix is the historical conversation-id shape and the
+/// millisecond stamp keeps ids roughly sortable, but the stamp alone collides
+/// for a stop+restart inside one millisecond - and two runs sharing an id
+/// would share a log entry, a cancel token and a swarm board. The sequence is
+/// what makes the id unique; it never repeats within the process.
+fn new_run_id(automation_id: &str) -> String {
+    format!(
+        "auto-{automation_id}-{}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        RUN_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 impl AppState {
     /// Hydrate the in-memory log mirror from SQLite on first use.
     pub async fn ensure_automation_logs_loaded(&self) {
@@ -541,11 +683,7 @@ impl AppState {
         self.ensure_automation_logs_loaded().await;
 
         let started_at = chrono::Local::now().to_rfc3339();
-        let run_id = format!(
-            "auto-{}-{}",
-            automation.id,
-            chrono::Utc::now().timestamp_millis()
-        );
+        let run_id = new_run_id(&automation.id);
         let log = AutomationLog::start(&automation, run_id.clone(), trigger, started_at.clone());
         let cancel_notify = Arc::new(Notify::new());
         let (live_tx, _) = broadcast::channel::<HarnessEvent>(256);
@@ -619,7 +757,11 @@ impl AppState {
         cancel_notify: Arc<Notify>,
         live_tx: broadcast::Sender<HarnessEvent>,
     ) {
-        tokio::spawn(async move {
+        let guard_state = state.clone();
+        let guard_automation = automation.id.clone();
+        let guard_run = run_id.clone();
+        let guard_cancel = cancel_notify.clone();
+        let turn = tokio::spawn(async move {
             {
                 let mut conf = state.config.write().await;
                 if let Some(a) = conf.automations.iter_mut().find(|a| a.id == automation.id) {
@@ -694,8 +836,25 @@ impl AppState {
             let mut before_failed: Option<String> = None;
             if let Some(script) = automation.script() {
                 if script.when.includes(true) {
-                    match run_automation_script(script, &run_config.sandbox_root).await {
-                        Ok(out) => {
+                    // A `before` script can run for its whole timeout, and a
+                    // Stop must end it rather than queue behind it: race the
+                    // script against the run's cancel token. Dropping the
+                    // script future kills the child (`kill_on_drop`). Only the
+                    // before script is raced - the after script below still
+                    // runs, because a stop ends the turn, not the cleanup.
+                    let script_fut = run_automation_script(script, &run_config.sandbox_root);
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel_notify.notified() => {
+                            // `notified()` consumed the stop permit, and the
+                            // runner below must still see it: hand it back.
+                            cancel_notify.notify_one();
+                            None
+                        }
+                        out = script_fut => Some(out),
+                    };
+                    match outcome {
+                        Some(Ok(out)) => {
                             if script.feed_output {
                                 let trimmed = out.trim();
                                 if !trimmed.is_empty() {
@@ -708,7 +867,7 @@ impl AppState {
                                 }
                             }
                         }
-                        Err(err) => {
+                        Some(Err(err)) => {
                             // The script failed, and its failure is worth more to the
                             // agent than silence: the turn then decides whether the
                             // work still makes sense. The run is not aborted here,
@@ -717,6 +876,10 @@ impl AppState {
                             // knows which.
                             before_failed = Some(err);
                         }
+                        // Stopped during the script. The log already says
+                        // stopped and this run ends promptly; the re-armed stop
+                        // keeps the turn below from starting any work.
+                        None => {}
                     }
                 }
             }
@@ -945,16 +1108,59 @@ impl AppState {
                 }
             }
             state.persist_config().await;
-            // A detached run keys its SwarmBoard by the run id (there is no
-            // conversation). Without this, every scheduled run leaked one board
-            // (and its message history) for the life of the process.
-            state.remove_swarm_board(&run_id).await;
-            {
-                let mut runs = state.automation_runs.lock().await;
-                runs.release(&automation.id, &run_id);
-            }
         });
+        // The slot, the cancel token and the swarm board live outside the
+        // turn's own future: a panic inside it would skip their release and
+        // wedge the automation as "already running" for the life of the
+        // process. The guard task observes the turn and cleans up whether it
+        // returned or unwound.
+        tokio::spawn(finish_run_guarded(
+            guard_state,
+            guard_automation,
+            guard_run,
+            guard_cancel,
+            turn,
+        ));
     }
+}
+
+/// Await a detached turn and release everything it held even if it unwound.
+///
+/// The running slot, the cancel token and the SwarmBoard are keyed by the run
+/// id and live on `AppState`, not in the turn future. A panic inside the turn
+/// used to skip their release, so the automation stayed "already running"
+/// forever and its board (with the whole message history) was never removed.
+/// Observing the turn through its `JoinHandle` turns the unwind into a logged
+/// `failed` run instead.
+async fn finish_run_guarded(
+    state: AppState,
+    automation_id: String,
+    run_id: String,
+    cancel_notify: Arc<Notify>,
+    turn: tokio::task::JoinHandle<()>,
+) {
+    if let Err(join_err) = turn.await {
+        // A detached runner may still be alive after the unwind: ask it to
+        // stop before its cancel token is dropped with the slot.
+        cancel_notify.notify_one();
+        let message = format!("Automation run task failed: {join_err}");
+        state
+            .update_automation_log(
+                &run_id,
+                AutomationLogUpdate {
+                    status: Some(AutomationRunStatus::Failed),
+                    error: Some(message),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    // A detached run keys its SwarmBoard by the run id (there is no
+    // conversation). Without this, every scheduled run leaked one board (and
+    // its message history) for the life of the process.
+    state.remove_swarm_board(&run_id).await;
+    let mut runs = state.automation_runs.lock().await;
+    runs.release(&automation_id, &run_id);
 }
 
 /// Resolve the (model, provider) a run should use.
@@ -1575,6 +1781,48 @@ mod tests {
         );
     }
 
+    /// A chatty script must not be buffered whole: the executor drains both
+    /// pipes but keeps only a bounded head+tail, with a marker saying what was
+    /// dropped. The run still completes.
+    #[tokio::test]
+    async fn w_a_chatty_script_is_captured_capped_and_marked() {
+        let cfg = HarnessConfig::default();
+        let lines = 20_000usize;
+        let script = crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                format!("for ($i = 0; $i -lt {lines}; $i++) {{ Write-Output \"CAP-LINE-$i\" }}")
+            } else {
+                format!("i=0; while [ $i -lt {lines} ]; do echo CAP-LINE-$i; i=$((i+1)); done")
+            },
+            timeout_secs: 60,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let out = run_automation_script(&script, &cfg.sandbox_root)
+            .await
+            .expect("a chatty script still completes");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the run completes inside its timeout"
+        );
+        let cap = SCRIPT_OUTPUT_HEAD_BYTES + SCRIPT_OUTPUT_TAIL_BYTES;
+        assert!(
+            out.len() <= cap + 1024,
+            "captured output is bounded by the head+tail cap: {} bytes",
+            out.len()
+        );
+        assert!(
+            out.contains("truncated"),
+            "the dropped output is marked, not silently cut: {}",
+            out.chars().take(200).collect::<String>()
+        );
+        assert!(out.contains("CAP-LINE-0"), "the head of the output is kept");
+        assert!(
+            out.contains(&format!("CAP-LINE-{}", lines - 1)),
+            "the tail of the output is kept"
+        );
+    }
+
     #[tokio::test]
     async fn run_automation_in_mock_mode_logs_without_creating_a_session() {
         let (state, dir) = mock_state("mock-run");
@@ -1783,6 +2031,23 @@ mod tests {
         );
     }
 
+    /// Two runs started in the same millisecond must not share an id; the
+    /// atomic sequence, not the clock, is what makes it unique.
+    #[test]
+    fn run_ids_are_unique_within_one_millisecond() {
+        let first = new_run_id("watcher");
+        let second = new_run_id("watcher");
+        assert_ne!(first, second, "same automation, same millisecond, distinct runs");
+        for id in [&first, &second] {
+            assert!(id.starts_with("auto-watcher-"), "the prefix shape is kept: {id}");
+            let suffix = id.rsplit('-').next().unwrap();
+            assert!(
+                suffix.chars().all(|c| c.is_ascii_digit()),
+                "the sequence is the last field: {id}"
+            );
+        }
+    }
+
     /// Two callers can race the first hydration. The slower one must not
     /// overwrite an entry the faster one pushed after hydrating.
     #[test]
@@ -1894,6 +2159,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A panic inside the detached turn must not leak the running slot: the
+    /// guard records the failure and releases the slot anyway.
+    #[tokio::test]
+    async fn a_panicking_run_task_releases_its_slot() {
+        let (state, dir) = mock_state("panic-slot");
+        state
+            .record_automation_log_start(running_log("run-panic", "watcher"))
+            .await;
+        {
+            let mut runs = state.automation_runs.lock().await;
+            assert!(runs.insert_running("watcher"));
+            runs.cancel.insert("run-panic".into(), Arc::new(Notify::new()));
+        }
+        let turn = tokio::spawn(async { panic!("boom in the run task") });
+        finish_run_guarded(
+            state.clone(),
+            "watcher".into(),
+            "run-panic".into(),
+            Arc::new(Notify::new()),
+            turn,
+        )
+        .await;
+        assert!(
+            !state.automation_is_running("watcher").await,
+            "the slot is released after a panic"
+        );
+        let log = state.automation_log("run-panic").await.expect("entry survives");
+        assert_eq!(log.status, Status::Failed, "a panic is a failed run, not a running one");
+        let error = log.error.unwrap_or_default();
+        assert!(
+            error.contains("panicked") && error.contains("boom"),
+            "the panic is named on the log: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Stop issued right after start must find the run. The slot, the log
     /// entry and the cancel notifier are registered under one lock, so there is
     /// no window where the run exists but is not stoppable.
@@ -1936,6 +2237,59 @@ mod tests {
         assert!(released, "the stopped run must release its slot");
         let log = state.automation_log(&run_id).await.expect("entry survives");
         assert_eq!(log.status, Status::Stopped, "an explicit stop is preserved: {log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Stop must end a running `before` script, not wait behind it: the
+    /// script is raced against the run's cancel token and the slot is released
+    /// promptly.
+    #[tokio::test]
+    async fn w_stop_interrupts_a_running_before_script() {
+        let (state, dir) = mock_state("stop-before-script");
+        {
+            let mut conf = state.config.write().await;
+            conf.automations.push(sample_automation());
+        }
+        let mut automation = sample_automation();
+        automation.script = Some(crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                "Start-Sleep -Seconds 30".to_string()
+            } else {
+                "sleep 30".to_string()
+            },
+            when: crate::automation::AutomationScriptWhen::Before,
+            timeout_secs: 60,
+            feed_output: false,
+            ..Default::default()
+        });
+        let run_id = state.run_automation(automation).await.expect("the run starts");
+        // Let the script actually start.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        state
+            .stop_automation("watcher")
+            .await
+            .expect("the run is stoppable");
+
+        let mut released = false;
+        for _ in 0..200 {
+            if !state.automation_is_running("watcher").await {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(released, "a Stop must not wait out the before script's sleep");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "released promptly, took {:?}",
+            started.elapsed()
+        );
+        let log = state.automation_log(&run_id).await.expect("entry survives");
+        assert_eq!(
+            log.status, Status::Stopped,
+            "the log says stopped, and the run is: {log:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1992,6 +2346,41 @@ mod tests {
             "and not in the global workspace root {:?}",
             dir
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failing `after` script is not swallowed: its exit status is named on
+    /// the run's log, and a broken cleanup is not a green run.
+    #[tokio::test]
+    async fn w_a_failing_after_script_is_surfaced_on_the_log() {
+        let (state, dir) = mock_state("after-fail");
+        let mut automation = sample_automation();
+        automation.script = Some(crate::automation::AutomationScript {
+            command: "exit 7".to_string(),
+            when: crate::automation::AutomationScriptWhen::After,
+            timeout_secs: 20,
+            feed_output: false,
+            ..Default::default()
+        });
+        let run_id = state.run_automation(automation).await.expect("the run starts");
+        let mut finished = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match state.automation_log(&run_id).await {
+                Some(log) if log.status.is_terminal() => {
+                    finished = Some(log);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let log = finished.expect("the run finishes");
+        let error = log.error.expect("the after script's failure is on the log");
+        assert!(
+            error.contains("after-script") && error.contains("exited 7"),
+            "the exit status is named, not ignored: {error}"
+        );
+        assert_eq!(log.status, Status::Failed, "a broken cleanup is not a green run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
