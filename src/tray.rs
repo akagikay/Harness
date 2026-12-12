@@ -274,7 +274,10 @@ pub fn ui_layout(width: f32, height: f32) -> UiLayout {
     // both columns must stay positive so they tile the width exactly.
     let list_w = LIST_W
         .min((w * 0.35).max(LIST_MIN_W))
-        .min((w * 0.5).max(1.0));
+        .min((w * 0.5).max(1.0))
+        // ...but the detail column keeps at least one pixel, so the two tile
+        // the width EXACTLY even in a window narrower than two pixels.
+        .min((w - 1.0).max(0.0));
     let status_h = CONSOLE_LINE_HEIGHT;
     let wanted_log = LOG_ROWS as f32 * CONSOLE_LINE_HEIGHT;
     let tabs = Rect {
@@ -2243,42 +2246,50 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
     }
     // The scrollbar on the list's right edge: an up button, a grip, a down
     // button. The wheel scrolls the same list.
-    let scroll = Rect {
-        x: list.x + list.w - SCROLLBAR_W,
-        y: list.y,
-        w: SCROLLBAR_W,
-        h: list.h,
-    };
-    let up = Rect {
-        x: scroll.x,
-        y: scroll.y,
-        w: scroll.w,
-        h: SCROLLBAR_BUTTON_H,
-    };
-    let down = Rect {
-        x: scroll.x,
-        y: scroll.y + scroll.h - SCROLLBAR_BUTTON_H,
-        w: scroll.w,
-        h: SCROLLBAR_BUTTON_H,
-    };
-    let grip = Rect {
-        x: scroll.x,
-        y: up.y + up.h,
-        w: scroll.w,
-        h: (down.y - (up.y + up.h)).max(1.0),
-    };
-    hits.push(Hit {
-        rect: up,
-        id: HitId::ScrollUp,
-    });
-    hits.push(Hit {
-        rect: grip,
-        id: HitId::ScrollGrip,
-    });
-    hits.push(Hit {
-        rect: down,
-        id: HitId::ScrollDown,
-    });
+    //
+    // Only when it is DRAWN. The painter cuts the same figure under the same
+    // condition (`list.w > SCROLLBAR_W + 4` and room for both buttons), so a
+    // list too short for it used to answer clicks on three rectangles nobody
+    // could see. A hit rect for an invisible widget is worse than none: it
+    // scrolls the list from a click on empty space.
+    if list.w > SCROLLBAR_W + 4.0 && list.h >= SCROLLBAR_BUTTON_H * 2.0 {
+        let scroll = Rect {
+            x: list.x + list.w - SCROLLBAR_W,
+            y: list.y,
+            w: SCROLLBAR_W,
+            h: list.h,
+        };
+        let up = Rect {
+            x: scroll.x,
+            y: scroll.y,
+            w: scroll.w,
+            h: SCROLLBAR_BUTTON_H,
+        };
+        let down = Rect {
+            x: scroll.x,
+            y: scroll.y + scroll.h - SCROLLBAR_BUTTON_H,
+            w: scroll.w,
+            h: SCROLLBAR_BUTTON_H,
+        };
+        let grip = Rect {
+            x: scroll.x,
+            y: up.y + up.h,
+            w: scroll.w,
+            h: (down.y - (up.y + up.h)).max(1.0),
+        };
+        hits.push(Hit {
+            rect: up,
+            id: HitId::ScrollUp,
+        });
+        hits.push(Hit {
+            rect: grip,
+            id: HitId::ScrollGrip,
+        });
+        hits.push(Hit {
+            rect: down,
+            id: HitId::ScrollDown,
+        });
+    }
 
     // ---- the action row: compute dynamic wrapped height first so detail
     // lines never collide with wrapped buttons --------------------------------
@@ -2411,6 +2422,12 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
         // every field was a text box, and stopped being true the moment a field
         // could be a list of options.
         let mut line_at = 3.0f32;
+        // Where the body ends: the painter draws nothing past this line, so
+        // nothing past it may answer a click either. A window too short for the
+        // dialog's fields is the reachable case - a long option list, or three
+        // text fields on a 200-pixel window - and a hit rect below the buttons
+        // would steal a click from the log or the status line.
+        let buttons_top = dialog_button_slots(rect)[0].0.y - 4.0;
         for (index, field) in dialog.fields.iter().enumerate() {
             let focused = index == dialog.focus;
             // The focused field's LABEL is drawn in the focused colour, and its
@@ -2452,15 +2469,21 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
                             LineKind::Dim
                         },
                     });
-                    hits.push(Hit {
-                        rect: Rect {
-                            x: rect.x,
-                            y: rect.y + line_at * CONSOLE_LINE_HEIGHT,
-                            w: rect.w,
-                            h: CONSOLE_LINE_HEIGHT,
-                        },
-                        id: HitId::Choice { field: index, option: at },
-                    });
+                    // The same cut the painter makes: an option past the body
+                    // is not drawn, so it is not clickable.
+                    if rect.y + line_at * CONSOLE_LINE_HEIGHT + CONSOLE_LINE_HEIGHT
+                        <= buttons_top + 2.0
+                    {
+                        hits.push(Hit {
+                            rect: Rect {
+                                x: rect.x,
+                                y: rect.y + line_at * CONSOLE_LINE_HEIGHT,
+                                w: rect.w,
+                                h: CONSOLE_LINE_HEIGHT,
+                            },
+                            id: HitId::Choice { field: index, option: at },
+                        });
+                    }
                     line_at += 1.0;
                 }
             } else {
@@ -2470,15 +2493,21 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
                     text: fit_line(&format!("[ {} ]", field.shown_as_value()), inner),
                     kind: LineKind::Value,
                 });
-                hits.push(Hit {
-                    rect: Rect {
-                        x: rect.x,
-                        y: rect.y + line_at * CONSOLE_LINE_HEIGHT,
-                        w: rect.w,
-                        h: CONSOLE_LINE_HEIGHT * 2.0,
-                    },
-                    id: HitId::Field { index },
-                });
+                // The painter draws the box only while it has a box's height
+                // above the buttons (`box_h >= 12`); the hit is cut the same
+                // way, and never reaches past the buttons it was cut against.
+                let y = rect.y + line_at * CONSOLE_LINE_HEIGHT;
+                if buttons_top - (y + 2.0) >= 12.0 {
+                    hits.push(Hit {
+                        rect: Rect {
+                            x: rect.x,
+                            y,
+                            w: rect.w,
+                            h: (CONSOLE_LINE_HEIGHT * 2.0).min((buttons_top - y).max(0.0)),
+                        },
+                        id: HitId::Field { index },
+                    });
+                }
                 line_at += 2.0;
             }
         }
@@ -2499,6 +2528,24 @@ pub fn ui_frame(app: &TrayApp, width: f32, height: f32) -> UiFrame {
             });
         }
         lines.push(border(LineKind::Frame));
+    }
+
+    // A dialog is MODAL. The background is still drawn, dimmed, so the
+    // operator can see what they are covering - but it answers nothing. The
+    // background hits were pushed first and the dialog's own after them, so
+    // keeping only the dialog's is the whole rule; without it a click on a tab
+    // behind the box switched the area out from under the dialog, and a click
+    // on a button behind it could replace the dialog and lose what was typed.
+    if dialog_open {
+        hits.retain(|hit| {
+            matches!(
+                hit.id,
+                HitId::Field { .. }
+                    | HitId::Choice { .. }
+                    | HitId::Button(ButtonId::DialogOk)
+                    | HitId::Button(ButtonId::DialogCancel)
+            )
+        });
     }
 
     UiFrame {
@@ -3336,11 +3383,11 @@ fn mint_password() -> String {
 // is how the two surfaces agree (rule 1's stated exception).
 // ---------------------------------------------------------------------------
 
-/// The five menu items, with the separator before the last.
+/// The six menu items, with the separator before the last.
 ///
 /// The separator is a `PredefinedMenuItem::separator()` placed between
 /// `Open the Harness UI` and `Quit`, so the order the operator sees is exactly:
-/// generate, copy, admin console, open UI, ----, quit.
+/// generate, copy, workspace, admin console, open UI, ----, quit.
 ///
 /// # Errors
 ///
@@ -3462,10 +3509,12 @@ pub fn tray_requested(args: &[String], env_tray: Option<&str>) -> bool {
 /// words the test reads, and there is no tray launch code in either binary for
 /// any argument to reach.
 pub fn headless_tray_refusal(args: &[String], env_tray: Option<&str>) -> Option<String> {
-    // A `--ui-harness` run is headless BY DESIGN: it drives the console with no
-    // window and no tray and exits. It is not a tray request that a headless
-    // binary refuses - it is the ask, so it is answered rather than refused.
-    if args.iter().any(|a| a == "--ui-harness") {
+    // A `--ui-harness` or `--wgpu-harness` run is headless BY DESIGN: it drives
+    // the console with no window and no tray and exits. It is not a tray request
+    // that a headless binary refuses - it is the ask, so it is answered rather
+    // than refused. Both harness flags are checked, because `tray_requested`
+    // treats both as headless and the two answers must not disagree.
+    if args.iter().any(|a| a == "--ui-harness" || a == "--wgpu-harness") {
         return None;
     }
     if tray_explicitly_requested(args, env_tray) {
@@ -4170,9 +4219,9 @@ impl TrayApp {
                 // through the API answers this string in place of the key, so a
                 // copy-paste of it would otherwise POST a request that the server
                 // refuses by name - and the console would log that as a provider
-                // change.
-                const REDACTED: &str = "__harness_redacted__";
-                if key == REDACTED {
+                // change. The marker is the shared constant, not a copy of it:
+                // a copy would stop matching the day the marker changed.
+                if key == crate::secret_redaction::SECRET_REDACTED {
                     self.dialog = Some(dialog);
                     self.console.push_log(
                         "that is the redaction marker the API shows instead of a key, not a \
@@ -4261,8 +4310,7 @@ impl TrayApp {
                                    FRESH key - none of the three may be empty");
                     return;
                 }
-                const REDACTED: &str = "__harness_redacted__";
-                if key == REDACTED {
+                if key == crate::secret_redaction::SECRET_REDACTED {
                     self.dialog = Some(dialog);
                     self.console
                         .push_log("that is the redaction marker, not a key - paste the FRESH key");
@@ -4790,11 +4838,13 @@ impl TrayApp {
 
     /// Move the keyboard focus along the focusable set, wrapping.
     fn tab_focus(&mut self, backward: bool) {
-        let dialog = self.dialog.clone();
+        // Borrowed, not cloned: `focus_order` returns an owned list, so every
+        // borrow here ends before the focus is applied. Cloning the dialog on
+        // every Tab copied every option list for nothing.
         let order = focus_order(
             self.console.rows().len(),
             &ButtonId::for_area(self.console.area, self.console.selected_row()),
-            dialog.as_ref(),
+            self.dialog.as_ref(),
         );
         if order.is_empty() {
             return;
@@ -4869,11 +4919,19 @@ impl TrayApp {
         if self.dialog.is_some() {
             match self.focus {
                 Focus::Field(_) => {
-                    let submit = self
-                        .dialog
-                        .as_mut()
-                        .map(|dialog| dialog.enter())
-                        .unwrap_or(false);
+                    // Enter advances the dialog's own field cursor, so the
+                    // app's focus is synced to it afterwards: the caret, the
+                    // focus ring and the arrow keys all read one of the two,
+                    // and leaving them apart put the caret on a field the
+                    // keyboard had already left.
+                    let (submit, focus) = match self.dialog.as_mut() {
+                        Some(dialog) => {
+                            let submit = dialog.enter();
+                            (submit, dialog.focus)
+                        }
+                        None => (false, 0),
+                    };
+                    self.focus = Focus::Field(focus);
                     if submit {
                         self.submit_dialog();
                     }
@@ -4893,9 +4951,18 @@ impl TrayApp {
             }
             return;
         }
-        let target = match self.focus_target() {
-            Some(target) => target,
-            None => return,
+        // On the list, Enter means the row the list is ON - the selected one.
+        // `focus_target` answers `Row { index: 0 }` there because the focus ring
+        // carries one row entry, and taking that literally used to send Enter on
+        // row 5 back to row 1.
+        let target = match self.focus {
+            Focus::List => HitId::Row {
+                index: self.console.selected,
+            },
+            _ => match self.focus_target() {
+                Some(target) => target,
+                None => return,
+            },
         };
         activate(self, target);
     }
@@ -5879,9 +5946,10 @@ impl Painter {
         // Elevated surface palette. Every one of these used to be a module-literal
         // block that shadowed the theme, so the tab bar, the status bar, the
         // buttons and every rule in the console stayed dark on every palette.
-        // They are now reads of the live theme taken above: `CARD_RGBA` stays the
-        // primary canvas (it IS `bg_card`) and `SELECTED_FILL_RGBA` stays
-        // exclusive to the selected list row (it IS `accent_green`).
+        // They are now reads of the live theme taken above. The exported
+        // `*_FILL_RGBA` constants are the DARK theme's values, kept because the
+        // captures measure them; the painter itself never uses them, or a light
+        // theme would paint the dark fills.
         //
         // The two STROKE colours keep their alpha: `border_*` are `Rgba` because
         // a hairline is an alpha, not an opaque colour, and they are drawn
@@ -5918,7 +5986,7 @@ impl Painter {
             let is_hovered = !dialog_open && area_id.is_some() && hints.hover == area_id;
             let is_focused = !dialog_open && area_id.is_some() && hints.focus == area_id;
             if is_active {
-                self.fill_rect(rect, ACTIVE_TAB_FILL_RGBA);
+                self.fill_rect(rect, t.bg_elevated);
                 self.fill_rect(
                     Rect {
                         x: rect.x,
@@ -5999,7 +6067,9 @@ impl Painter {
                     .is_some_and(|h| hints.hover == Some(h.id));
             if line.kind == LineKind::Selected {
                 // Exact row fill for `step_the_selected_row_fill_is_one_row_tall`.
-                self.fill_rect(rect, SELECTED_FILL_RGBA);
+                // The live accent, not the dark constant: the capture measures
+                // the dark one, but the window may be wearing any theme.
+                self.fill_rect(rect, t.accent_blue);
             } else if is_hovered {
                 self.fill_rect(rect, hover_bg);
             }
@@ -6175,7 +6245,7 @@ impl Painter {
             if let Some(line) = action_lines.next() {
                 let is_hovered = !dialog_open && hints.hover == Some(hit.id);
                 let is_focused = !dialog_open && hints.focus == Some(hit.id);
-                let fill = if is_hovered { button_hover } else { BUTTON_FILL_RGBA };
+                let fill = if is_hovered { button_hover } else { t.bg_card_hover };
                 self.fill_rect(hit.rect, fill);
                 if !line.text.is_empty() {
                     let border = if is_focused {
@@ -6552,7 +6622,7 @@ impl Painter {
                 } else if is_hovered {
                     crate::ui_infra::ThemeTokens::rgba(button_hover, 255)
                 } else {
-                    crate::ui_infra::ThemeTokens::rgba(BUTTON_FILL_RGBA, 255)
+                    crate::ui_infra::ThemeTokens::rgba(t.bg_card_hover, 255)
                 };
                 self.fill_rect_rgba(slot, fill);
                 let border = if is_focused {
@@ -7592,6 +7662,22 @@ impl Painter {
     }
 }
 
+/// FNV-1a over a whole scanline, tail included.
+///
+/// The tail is the point: a scanline is `width * 4` bytes, which is only a
+/// multiple of eight when the width is even. Hashing `chunks_exact(8)` dropped
+/// the last pixel of an odd-width row, so a change confined to it looked like
+/// an unchanged row and never reached the texture.
+fn row_hash(row: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for chunk in row.chunks(8) {
+        let mut bytes = [0u8; 8];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        hash = (hash ^ u64::from_ne_bytes(bytes)).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 impl SurfaceState {
     /// Resize the frame, the pixels and the swap chain TOGETHER, to the size
     /// the window actually is.
@@ -7818,12 +7904,7 @@ impl SurfaceState {
         let mut max_y = 0usize;
         for y in 0..h {
             let row = &self.painter.pixels[y * row_bytes..(y + 1) * row_bytes];
-            let mut hash: u64 = 0xcbf29ce484222325;
-            // Sample u64 chunks quickly so row hashing is <0.05ms on 1080p
-            for chunk in row.chunks_exact(8) {
-                let v = u64::from_ne_bytes(chunk.try_into().unwrap_or([0; 8]));
-                hash = (hash ^ v).wrapping_mul(0x100000001b3);
-            }
+            let hash = row_hash(row);
             if need_full || self.uploaded_row_hashes[y] != hash {
                 self.uploaded_row_hashes[y] = hash;
                 min_y = min_y.min(y);
@@ -8668,6 +8749,10 @@ mod tests {
         assert!(headless_tray_refusal(&[], Some("0")).is_none());
         assert!(headless_tray_refusal(&[], None).is_none());
         assert!(headless_tray_refusal(&["--no-tray".to_string()], None).is_none());
+        // A harness run is headless by design too, so an explicit tray ask is
+        // answered, not refused - the same pair of flags `tray_requested` knows.
+        assert!(headless_tray_refusal(&["--wgpu-harness".to_string()], Some("1")).is_none());
+        assert!(headless_tray_refusal(&["--ui-harness".to_string()], Some("1")).is_none());
         // The refusal names the flag it is refusing, so the operator knows what
         // to drop.
         let words = headless_tray_refusal(&["--tray".to_string()], None).expect("a refusal");
@@ -9228,6 +9313,17 @@ mod tests {
         assert_eq!(narrow.status.y + narrow.status.h, 140.0);
         assert!(narrow.tabs.h <= 140.0);
         assert!(narrow.log.h >= 0.0);
+
+        // Down to one pixel the two columns still tile: the detail column never
+        // rounds its way over the window's edge.
+        for width in [1.0f32, 1.5, 2.0, 3.0] {
+            let tiny = ui_layout(width, 100.0);
+            assert_eq!(
+                tiny.list.w + tiny.detail.w,
+                width,
+                "even a {width}-pixel window tiles"
+            );
+        }
 
         // A very short window keeps the tab bar and the status line and has
         // nothing left for the log - and no panic.
@@ -10555,5 +10651,239 @@ mod tests {
             card_inside_selected, 0,
             "glyphs on the selected row must blend against the row fill, not CARD_RGBA"
         );
+    }
+
+    // -- the modal, the hit map, and the live palette ------------------------
+
+    /// While a dialog is open it is MODAL: the background is drawn, but no
+    /// background widget answers a click.
+    #[test]
+    fn a_dialog_is_modal_so_the_background_answers_no_click() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let (tab_x, tab_y) = centre_of(&frame, HitId::Tab(Area::Servers));
+        app.open_dialog(DialogKind::NewAccount);
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        for hit in &frame.hits {
+            let background = match hit.id {
+                HitId::Tab(_)
+                | HitId::Row { .. }
+                | HitId::ScrollUp
+                | HitId::ScrollDown
+                | HitId::ScrollGrip => true,
+                HitId::Button(id) => id != ButtonId::DialogOk && id != ButtonId::DialogCancel,
+                HitId::Field { .. } | HitId::Choice { .. } => false,
+            };
+            assert!(!background, "{:?} still answers a click behind the dialog", hit.id);
+        }
+        // A click where the tab was does nothing, and the area does not move.
+        assert_eq!(resolve_click(&mut app, tab_x, tab_y), None);
+        assert_eq!(app.console.area, Area::Accounts, "the background did not change");
+        // The dialog's own controls still answer.
+        let (ok_x, ok_y) = centre_of(&frame, HitId::Button(ButtonId::DialogOk));
+        assert_eq!(
+            resolve_click(&mut app, ok_x, ok_y),
+            Some(UiCommand::Hit(HitId::Button(ButtonId::DialogOk)))
+        );
+    }
+
+    /// Enter on the list means the SELECTED row, not the first one.
+    #[test]
+    fn enter_on_the_list_acts_on_the_selected_row() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.console.selected = 2;
+        app.focus = Focus::List;
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert_eq!(app.console.selected, 2, "Enter must not jump back to row 1");
+        assert_eq!(app.console.selected_row().map(|r| r.id.as_str()), Some("acc-3"));
+    }
+
+    /// Enter through a dialog advances its field cursor AND the app's focus, so
+    /// the drawn caret agrees with the field the arrow keys edit.
+    #[test]
+    fn enter_advances_the_dialog_field_and_the_app_focus_follows() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.open_dialog(DialogKind::SetProvider {
+            account_id: "acc-2".to_string(),
+        });
+        assert_eq!(app.focus, Focus::Field(0));
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert_eq!(app.dialog.as_ref().map(|d| d.focus), Some(1));
+        assert_eq!(app.focus, Focus::Field(1), "the caret and the keyboard must agree");
+        assert_eq!(
+            app.paint_hints().dialog_caret.map(|(index, _, _)| index),
+            Some(1),
+            "the caret is drawn in the field the keyboard is in"
+        );
+    }
+
+    /// A dialog the window cannot fit has no hit outside its body: an option or
+    /// a box that was cut away must not answer a click on the log below it.
+    #[test]
+    fn a_dialog_cut_by_the_window_has_no_hits_below_its_body() {
+        let servers: Vec<Row> = (0..12)
+            .map(|i| Row {
+                id: format!("srv-{i}"),
+                label: format!("Box {i}"),
+                fields: vec![("name".to_string(), format!("Box {i}"))],
+            })
+            .collect();
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.dialog = Some(DialogKind::Invite.open(&account_rows(), &[], &servers));
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let fields = &app.dialog.as_ref().unwrap().fields;
+        let rect = dialog_rect_for(fields, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let ok_top = dialog_button_slots(rect)[0].0.y;
+        let scope = fields.iter().position(|f| f.label == "scope").unwrap();
+        let mut scope_hits = 0;
+        for hit in &frame.hits {
+            if let HitId::Choice { field, .. } = hit.id {
+                assert!(
+                    hit.rect.y + hit.rect.h <= ok_top,
+                    "an invisible option answers a click: {:?}",
+                    hit.rect
+                );
+                if field == scope {
+                    scope_hits += 1;
+                }
+            }
+        }
+        assert!(scope_hits > 0, "the options that ARE drawn are still hittable");
+        assert!(
+            scope_hits < fields[scope].options.as_ref().unwrap().len(),
+            "the window really did cut the scope list"
+        );
+
+        // A text field whose box was cut away has no hit either.
+        let mut short = test_app_with(Area::Accounts, account_rows());
+        short.dialog = Some(
+            DialogKind::SetProvider {
+                account_id: "acc-2".to_string(),
+            }
+            .open(&account_rows(), &[], &[]),
+        );
+        let frame = ui_frame(&short, WINDOW_WIDTH, 200.0);
+        let fields = &short.dialog.as_ref().unwrap().fields;
+        let rect = dialog_rect_for(fields, WINDOW_WIDTH, 200.0);
+        let ok_top = dialog_button_slots(rect)[0].0.y;
+        let field_hits = frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.id, HitId::Field { .. }))
+            .count();
+        assert!(
+            field_hits < fields.len(),
+            "the window cut some fields ({field_hits} of {})",
+            fields.len()
+        );
+        for hit in &frame.hits {
+            if matches!(hit.id, HitId::Field { .. }) {
+                assert!(
+                    hit.rect.y + hit.rect.h <= ok_top,
+                    "{:?} reaches past the buttons",
+                    hit.rect
+                );
+            }
+        }
+    }
+
+    /// The scrollbar answers a click only where the painter draws it.
+    #[test]
+    fn the_scrollbar_answers_a_click_only_where_it_is_drawn() {
+        let app = test_app_with(Area::Accounts, account_rows());
+        let tall = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        assert!(
+            tall.hits.iter().any(|h| h.id == HitId::ScrollUp),
+            "a full-height list draws a scrollbar"
+        );
+        // 60 logical pixels: the tab bar and the status line leave a list
+        // shorter than the scrollbar's own two buttons, and the painter draws
+        // none of it.
+        let short = ui_frame(&app, WINDOW_WIDTH, 60.0);
+        for hit in &short.hits {
+            assert!(
+                !matches!(hit.id, HitId::ScrollUp | HitId::ScrollDown | HitId::ScrollGrip),
+                "{:?} answers a click though the scrollbar is not drawn",
+                hit.id
+            );
+        }
+    }
+
+    /// The painter fills with the LIVE palette, not the dark constants.
+    #[test]
+    fn the_painter_fills_with_the_live_theme() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.console.selected = 0;
+        let frame = ui_frame(&app, WINDOW_WIDTH, WINDOW_HEIGHT);
+        let mut painter = Painter::new(WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32, 1.0);
+        painter.set_theme(crate::ui_infra::Theme::builtin(
+            "light",
+            "Daylight",
+            crate::ui_infra::ThemeTokens::LIGHT,
+        ));
+        painter.paint_with_hints(&frame, &app.paint_hints());
+        assert!(
+            painter.count_rgb(crate::ui_infra::ThemeTokens::LIGHT.accent_blue) > 100,
+            "the selected row is filled with the light accent"
+        );
+        assert_eq!(
+            painter.count_rgb(crate::ui_infra::ThemeTokens::DARK.accent_blue),
+            0,
+            "no dark-theme fill survives a light theme"
+        );
+    }
+
+    /// A row hash sees the bytes past the last full eight-byte chunk.
+    #[test]
+    fn the_row_hash_sees_the_tail_of_an_odd_width_row() {
+        let row = [7u8; 12];
+        let mut changed = row;
+        changed[11] = 8;
+        assert_eq!(row_hash(&row), row_hash(&row), "the same row hashes the same");
+        assert_ne!(
+            row_hash(&row),
+            row_hash(&changed),
+            "a change in the last pixel still repaints"
+        );
+    }
+
+    /// The hint's length is a CONSTRAINT: it must fit the narrowest supported
+    /// status budget, which is what the promise in `ui_frame` is written to.
+    #[test]
+    fn the_hint_fits_the_narrowest_supported_status_budget() {
+        let budget = ui_layout(240.0, 200.0).status.budget();
+        assert!(
+            HINT.chars().count() <= budget,
+            "HINT is {} characters and the narrowest budget is {budget}",
+            HINT.chars().count()
+        );
+    }
+
+    /// The redaction marker is refused where a key is asked for, and named.
+    #[test]
+    fn the_redaction_marker_is_refused_as_a_key() {
+        let mut app = test_app_with(Area::Accounts, account_rows());
+        app.console.selected = 1;
+        app.open_dialog(DialogKind::SetProvider {
+            account_id: "acc-2".to_string(),
+        });
+        {
+            let dialog = app.dialog.as_mut().expect("the dialog");
+            dialog.fields[0].value = "https://api.example.com".to_string();
+            dialog.fields[1].value = "m1".to_string();
+            dialog.fields[2].value = crate::secret_redaction::SECRET_REDACTED.to_string();
+        }
+        app.press(ButtonId::DialogOk);
+        assert!(app.dialog.is_some(), "the marker is not a key, so the dialog stays");
+        assert!(
+            app.console
+                .log
+                .last()
+                .map(|l| l.contains("redaction marker"))
+                .unwrap_or(false),
+            "{:?}",
+            app.console.log.last()
+        );
+        assert_eq!(app.commands_sent(), 0, "nothing was sent with a marker as the key");
     }
 }
