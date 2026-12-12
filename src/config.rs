@@ -926,12 +926,11 @@ pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
 pub fn default_orchestrator_system_prompt() -> String {
     "You are operating in **Orchestrator Mode**. Your primary responsibility is to decompose the user's goal into clear, well-scoped subtasks, delegate execution to specialized subagents, coordinate their results, and verify correctness before answering.\n\
     Guidelines:\n\
-    1. For multi-file, research+implementation, or parallelizable tasks, call `swarm_board` (`set_title`, `create_job`, `create_specialist`) and spawn workers via `invoke_subagent`. You are the sole orchestrator: plan, decompose, assign and integrate - do not implement while the swarm runs.\n\
-    2. When multiple execution servers are configured, route specialized or independent subagents across servers using `server_id` when helpful, and include clear file ownership and acceptance criteria in each subagent prompt.\n\
+    1. For multi-file, research+implementation, or parallelizable tasks, delegate via `invoke_subagent` and track the wave on `swarm_board` (see Collaboration). You are the sole orchestrator: plan, decompose, assign and integrate - do not implement while the swarm runs.\n\
+    2. When multiple execution servers are configured, route specialized or independent subagents across them with `server_id`, and give each subagent clear file ownership and acceptance criteria.\n\
     3. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the work against the acceptance criteria before you finalize.\n\
-    4. Use `swarm_board{action:\"wait\", since:<seq>}` to sleep zero-CPU while background subagents run rather than busy-polling.\n\
-    5. Pick each worker's model by cost/fit: the cheapest capable model for read-only verification and simple probes (give the verifier the cheapest configured model), the strongest for the hard core; never pick a model the operator has not configured.\n\
-    6. Synthesize verified outcomes concisely in your final answer without inventing unverified claims."
+    4. Pick each worker's model by cost/fit: the cheapest capable model for read-only verification and simple probes (give the verifier the cheapest configured model), the strongest for the hard core; never pick a model the operator has not configured.\n\
+    5. Synthesize verified outcomes concisely without inventing unverified claims."
         .to_string()
 }
 
@@ -1577,6 +1576,17 @@ pub struct HarnessConfig {
     pub skill_router_max_skills: u32,
     #[serde(default)]
     pub skills_dirs: Vec<String>,
+    /// Send the skills catalogue as names only (`- /name`) instead of
+    /// name + description.
+    ///
+    /// Skill BODIES are already lazy - a skill's instructions enter the
+    /// context only when it is invoked - so the descriptions are pure
+    /// discovery aid, and they ride EVERY request. Off by default: a model can
+    /// still invoke a skill by `/name`, and the deterministic router still
+    /// matches on triggers, but with this on it can no longer pick a skill from
+    /// the prompt by reading what the skill does.
+    #[serde(default)]
+    pub skills_prompt_names_only: bool,
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
@@ -1852,6 +1862,7 @@ impl Default for HarnessConfig {
             skill_router_min_confidence: default_skill_router_min_confidence(),
             skill_router_max_skills: default_skill_router_max_skills(),
             skills_dirs: Vec::new(),
+            skills_prompt_names_only: false,
             memory: MemoryConfig::default(),
             orchestrator: OrchestratorConfig::default(),
             rsi_auto_swarm: true,
@@ -2291,6 +2302,10 @@ impl HarnessConfig {
         }
         let mut out = String::from("\nAvailable Workspace Skills (invoke via /name):\n");
         for s in enabled.iter().take(40) {
+            if self.skills_prompt_names_only {
+                out.push_str(&format!("- /{}\n", s.name));
+                continue;
+            }
             let desc: String = if s.description.chars().count() > 78 {
                 let mut d: String = s.description.chars().take(75).collect();
                 d.push_str("...");
@@ -2517,6 +2532,10 @@ mod skill_router_config_tests {
         assert!(cfg.auto_skill_router);
         assert_eq!(cfg.skill_router_min_confidence, 0.35);
         assert_eq!(cfg.skill_router_max_skills, 2);
+        assert!(
+            !cfg.skills_prompt_names_only,
+            "the catalogue keeps descriptions unless the operator opts out"
+        );
     }
 
     #[test]
@@ -2598,6 +2617,40 @@ mod builtin_skills_discovery_tests {
         assert_eq!(code.len(), 1, "override should not duplicate");
         assert_eq!(code[0].description, "custom");
         assert!(code[0].content.contains("custom body"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The catalogue is on EVERY request, and skill bodies are already lazy,
+    /// so descriptions are the only part a names-only flag can drop without
+    /// losing an invocation path. The flag must keep every skill listed by
+    /// name: `/name` invocation and the trigger router both resolve by name.
+    #[test]
+    fn names_only_catalogue_lists_every_skill_without_descriptions() {
+        let cfg = HarnessConfig::default();
+        let root = std::env::temp_dir().join(format!("harness-skills-names-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+
+        let full = cfg.format_skills_prompt_snippet(&root);
+        assert!(
+            full.contains("- /code: "),
+            "by default a skill line carries its description"
+        );
+
+        let mut lean = cfg.clone();
+        lean.skills_prompt_names_only = true;
+        let names = lean.format_skills_prompt_snippet(&root);
+        assert!(
+            names.contains("- /code\n"),
+            "every skill stays listed by name: {names}"
+        );
+        assert!(
+            !names.contains(": "),
+            "names only means no descriptions: {names}"
+        );
+        assert!(
+            names.len() < full.len(),
+            "the flag must actually shrink the prompt"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

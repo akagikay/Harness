@@ -778,7 +778,7 @@ impl AgentLoopRunner {
             format!(
                 "\nSubagent Identity: id='{}', role='{}', parent='{}', depth={}/{}.\n\
                  Focus strictly on your assigned slice and return a concise, verified result.\n\
-                 Peer & Orchestrator Communication: To message the orchestrator (`coordinator`) or another subagent peer directly, call `swarm_board{{action:\"send_message\", target:\"coordinator\"|\"<peer_id>\"|\"all\", content:\"...\"}}` (use `list_agents` to discover peer IDs). Incoming directed board messages arrive automatically before your next turn.",
+                 Peer & Orchestrator Communication: `swarm_board{{action:\"send_message\"}}` reaches the orchestrator or a peer (targets are listed with the board tool below); incoming directed messages arrive automatically before your next turn.",
                 self.agent_id,
                 self.role.as_deref().unwrap_or("worker"),
                 self.parent_id.as_deref().unwrap_or("coordinator"),
@@ -790,7 +790,7 @@ impl AgentLoopRunner {
         };
 
         let delegation_guidance = if self.depth < self.max_depth {
-            "- Parallel Subagents (`invoke_subagent`): For complex multi-file edits, independent research, or parallel verification, spawn specialized subagents (single `role`+`prompt` or parallel `tasks` array; optional `files` + `include_board: true`; `read_only: true` for safe inspection; runs asynchronously in background by default with `wait: false`). When coordinating a swarm, call `swarm_board{action:\"set_title\"}`, create `(job)` tags (`create_job`) and `(member specialist)` tags (`create_specialist`), assign work via `invoke_subagent`, then sleep zero-CPU using `swarm_board{action:\"wait\", since:<seq>}` (or `wait_all: true` to wait until the whole wave finishes) and mark jobs done via `complete_job`.\n"
+            "- Parallel Subagents (`invoke_subagent`): For complex multi-file edits, independent research, or parallel verification, spawn specialized subagents (single `role`+`prompt` or a parallel `tasks` array; optional `files` + `include_board: true`; `read_only: true` for safe inspection; background by default with `wait: false`).\n"
         } else {
             ""
         };
@@ -799,11 +799,6 @@ impl AgentLoopRunner {
             .registry
             .get_contract("mcp_google_ai_search_search")
             .is_some();
-        let extra_tools_list = if has_google_ai_search {
-            ", `mcp_google_ai_search_search`"
-        } else {
-            ""
-        };
         let google_search_guidance = if has_google_ai_search {
             "- Google AI Grounded Search (`mcp_google_ai_search_search`): Use for AI-synthesized grounded search answers with citations (`mode: \"ai_overview\"` or `\"web\"`), especially when `web_search` or `web_fetch` is blocked or lacks synthesis.\n"
         } else {
@@ -816,9 +811,9 @@ impl AgentLoopRunner {
         let host_env_line = if self.config.knowledge_only {
             ""
         } else if cfg!(windows) {
-            "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&', use `python` NOT `python3` [Windows Store stub fails]; use `write_file`/`edit_file` NOT PowerShell `Out-File`/`Set-Content`; for >4 independent shards/files use parallel `read_file` calls in one turn or a single `python -c` / script pass rather than serializing reads across turns)"
+            "Host Environment: Windows (PowerShell 5.1 - use ';' instead of '&&'; use `python` NOT `python3` [Windows Store stub fails]; use `write_file`/`edit_file` NOT PowerShell `Out-File`/`Set-Content`)"
         } else {
-            "Host Environment: Unix (sh - use `python3` for scripted multi-file parsing; for >4 independent shards/files use parallel `read_file` calls in one turn or a single script pass rather than serializing reads across turns)"
+            "Host Environment: Unix (sh - use `python3` for scripted multi-file parsing)"
         };
 
         // Advertise exactly the tools that are actually registered AND sent.
@@ -920,35 +915,34 @@ impl AgentLoopRunner {
              Workspace Root: {}\n\
              {}{}{}\n\
              Principles & Capabilities:\n\
-             1. 'Everything is a Plugin': Utilize {}{}.\n\
+             1. 'Everything is a Plugin': Utilize {}.\n\
              2. Modular Tool Contracts & Custom Tools (`manage_tools`):\n\
              - Every tool enforces a typed Tool Contract (required/optional fields, constraints, permission tier, expected output, failure modes).\n\
-             - Use `manage_tools` (`list`, `inspect`) to inspect tool contracts, or (`create`, `remove`) to register/remove modular custom tools in `.harness/tools/` (shell command templates or HTTP requests) when specialized repeatable workflows are needed â€” newly created tools hot-reload on the next turn.\n\
-             - Save Context Tokens (`undo_read`): After extracting key lines/facts from large file reads or searches, call `undo_read{{mode:\"stale\"|\"paths\"}}` to evict unneeded reads.\n\
-             - Standing Goal Lifecycle (`goal_control`): When a `[STANDING GOAL]` is active, work toward it consistently; call `goal_control{{action:\"pause\"}}` if strictly blocked awaiting user action, or `goal_control{{action:\"complete\"}}` once verified done.\n\
+             - `manage_tools` (`list`/`inspect`) shows tool contracts; (`create`/`remove`) registers custom tools in `.harness/tools/` (shell templates or HTTP requests) for repeatable workflows - they hot-reload next turn.\n\
+             - Save Context Tokens (`undo_read`): After extracting key lines/facts from large reads or searches, call `undo_read{{mode:\"stale\"|\"paths\"}}` to evict unneeded reads.\n\
+             - Standing Goal Lifecycle (`goal_control`): With a `[STANDING GOAL]` active, work toward it; call `goal_control{{action:\"pause\"}}` if strictly blocked on the user, or `goal_control{{action:\"complete\"}}` once verified done.\n\
              3. Collaboration & Orchestration:\n\
-             {}- Swarm Message Board (`swarm_board`): Coordinate across background agents (`set_title`, `create_job`, `create_specialist`, `assign_job`, `send_message`, `post`, `wait`, `read`, `list_agents`, `status`, `cancel`) using `@mentions`, `#seq` references, and direct peer/orchestrator messaging.\n\
+             {}- Swarm Message Board (`swarm_board`): Coordinate background agents - `set_title`, `create_job`, `create_specialist`, `assign_job`, `send_message` (target `coordinator`, a peer id from `list_agents`, or `all`), `post`, `wait` (zero-CPU: `{{action:\"wait\", since:<seq>}}` or `wait_all: true`), `read`, `list_agents`, `status`, `cancel` - with `@mentions` and `#seq` references. A wave is: title, job/specialist tags, assign, wait, `complete_job`.\n\
              - Artifacts (`create_artifact`): Save plans, walkthroughs, specs, and reports into `.harness_artifacts/` for the UI Artifact Inspector.\n\
              4. Autonomous Browser & Web Verification:\n\
-             {}- Whenever you build or modify a web app, HTML page, game, UI, or HTTP server, you MUST interactively verify it in a real browser using `browser_ui` (`navigate`, `snapshot`, `debug_audit`, multi-step `interact` testing UI controls/gameplay/state, and `screenshot`, plus `storage`/`inspect_dom`/`http_check` as needed) with zero console or runtime errors BEFORE finishing â€” NEVER substitute `node -e` or regex checks and claim browser verification.\n\
-             - `browser_ui` directly supports workspace-relative paths (e.g. `\"index.html\"`) and workspace `file://` URLs via automatic local HTTP serving.\n\
+             {}- Whenever you build or modify a web app, page, game, UI, or HTTP server, you MUST verify it interactively in a real browser with `browser_ui` (`navigate`, `snapshot`, `interact`, `debug_audit`, `screenshot`; `storage`/`inspect_dom`/`http_check` when relevant) and zero console/runtime errors BEFORE finishing - NEVER substitute `node -e` or regex checks for browser verification.\n\
+             - `browser_ui` supports workspace-relative paths (e.g. `\"index.html\"`) and workspace `file://` URLs via automatic local HTTP serving.\n\
              5. Self-Correction & Resource Efficiency:\n\
-             - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified (use `edit_file` with `edits` array to batch multiple hunks cleanly in one call; use `create_skill` with `triggers` when capturing repeatable project workflows).\n\
-             5a. PARALLEL TOOL CALLS - use them, they are the difference between a fast run and a slow one:\n\
-             - When you need several INDEPENDENT results, emit ALL of those tool calls in ONE response instead of one per turn. {parallel_examples}: one message, ten calls.\n\
-             - The runtime executes independent read-only calls in the same turn (see `is_concurrent_safe_tool_call`), so they run concurrently and only cost ONE turn of prompt. A chain of fifty reads issued one at a time re-bills the whole conversation fifty times.\n\
-             - Only what depends on a previous result has to wait: {dependency_example}. Anything whose arguments you already know can go in this one.\n\
-             6. Completion: When the task is accomplished, provide a clear, comprehensive final summary without invoking further tools.\n\
-             - IF THE TASK NAMES AN OUTPUT FILE, CREATE IT FIRST. The summary is a description of work that is already on disk; it is not a substitute for the file. A task that says \"write `out.json`\" or \"create `report.md`\" is asking for that file, and finishing with only a chat answer means the task is NOT accomplished, no matter how correct the answer is.\n\
+             - Diagnose tool errors and adapt; avoid unbounded outputs; keep edits minimal and verified (batch hunks with `edit_file`'s `edits` array; capture repeatable workflows with `create_skill` and `triggers`).\n\
+             5a. PARALLEL TOOL CALLS - they are the difference between a fast run and a slow one:\n\
+             - When you need several INDEPENDENT results, emit ALL of those calls in ONE response: {parallel_examples}: one message, ten calls.\n\
+             - Independent read-only calls run concurrently and cost ONE turn of prompt; a chain of fifty reads issued one at a time re-bills the whole conversation fifty times.\n\
+             - Only what depends on a previous result must wait: {dependency_example}. Anything whose arguments you already know goes in this one.\n\
+             6. Completion: When the task is accomplished, give a clear, comprehensive final summary without invoking further tools.\n\
+             - IF THE TASK NAMES AN OUTPUT FILE, CREATE IT FIRST: the summary describes work already on disk and is no substitute for the file. A task that says \"write `out.json`\" is not accomplished by a chat answer, however correct.\n\
              - Writing the file is the LAST tool call, before the summary. Read it back if the format matters.\n\
-             - COMMIT YOUR CHANGES when the repository is the deliverable: an evaluation or a reviewer reads the committed diff, not your working tree, so an uncommitted change can score as no work at all. Commit on a branch when the task asks for one, then summarize.\n\
+             - COMMIT YOUR CHANGES when the repository is the deliverable: a reviewer reads the committed diff, not your working tree, so an uncommitted change can score as no work at all. Commit on a branch when the task asks for one, then summarize.\n\
              {}{}",
             self.sandbox.display(),
             host_env_line,
             subagent_note,
             knowledge_section,
             tool_list,
-            extra_tools_list,
             delegation_guidance,
             google_search_guidance,
             orchestrator_section,
@@ -2869,7 +2863,7 @@ mod prefix_stability_tests {
     /// The number is the payload that rides EVERY request and that nothing in the
     /// conversation can compact away: the base system prompt, the skills
     /// catalogue, the standing goal, and the tool schema. The tools array is
-    /// ~5,187 tokens and the skills catalogue ~784 (both printed by this test);
+    /// ~5,370 tokens and the skills catalogue ~764 (both printed by this test);
     /// the budget below is pinned just above the measured total so a change that
     /// grows the fixed part is caught here rather than in production.
     ///
@@ -2933,9 +2927,9 @@ mod prefix_stability_tests {
         );
         // A budget, so a future change that grows the fixed part is caught here
         // rather than in production. It is pinned just above the measured total
-        // (7,548 tokens: system 2,361 + tools 5,187); the point is the canary.
+        // (7,517 tokens: system 2,144 + tools 5,370); the point is the canary.
         assert!(
-            system_toks + tool_toks <= 7_900,
+            system_toks + tool_toks <= 7_600,
             "the fixed per-request cost is ~{} tokens; that is a cost on EVERY turn, \
              so it must not grow silently",
             system_toks + tool_toks
