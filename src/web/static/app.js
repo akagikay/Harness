@@ -330,6 +330,7 @@ const btnAddSubagentProfile = document.getElementById('btn-add-subagent-profile'
 const subagentProfilesContainer = document.getElementById('subagent-profiles-container');
 const orchSystemPrompt = document.getElementById('orch-system-prompt');
 const orchRsiAutoSwarm = document.getElementById('orch-rsi-auto-swarm');
+const cfgDiscordWebhook = document.getElementById('cfg-discord-webhook');
 const btnResetOrchPrompt = document.getElementById('btn-reset-orch-prompt');
 const btnSaveOrchestrator = document.getElementById('btn-save-orchestrator');
 
@@ -350,7 +351,16 @@ const btnClearProjDefModel = document.getElementById('btn-clear-proj-def-model')
 const labelProjDefProviderHint = document.getElementById('label-proj-def-provider-hint');
 const projDefServer = document.getElementById('proj-def-server');
 const projDefOrchestrator = document.getElementById('proj-def-orchestrator');
+const projDefDiscordWebhook = document.getElementById('proj-def-discord-webhook');
 let draftProjSettings = null;
+
+const conversationSettingsModal = document.getElementById('conversation-settings-modal');
+const convSettingsTitle = document.getElementById('conv-settings-title');
+const convDiscordWebhook = document.getElementById('conv-discord-webhook');
+const btnCloseConvSettings = document.getElementById('btn-close-conv-settings');
+const btnCancelConvSettings = document.getElementById('btn-cancel-conv-settings');
+const btnSaveConvSettings = document.getElementById('btn-save-conv-settings');
+let conversationSettingsId = null;
 
 const btnShowAddServerForm = document.getElementById('btn-show-add-server-form');
 const serverEditorCard = document.getElementById('server-editor-card');
@@ -3277,6 +3287,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnCloseProjSettings) btnCloseProjSettings.addEventListener('click', closeProjectSettingsModal);
     if (btnCancelProjSettings) btnCancelProjSettings.addEventListener('click', closeProjectSettingsModal);
     if (btnSaveProjSettings) btnSaveProjSettings.addEventListener('click', saveProjectDefaults);
+    if (btnCloseConvSettings) btnCloseConvSettings.addEventListener('click', closeConversationSettingsModal);
+    if (btnCancelConvSettings) btnCancelConvSettings.addEventListener('click', closeConversationSettingsModal);
+    if (btnSaveConvSettings) btnSaveConvSettings.addEventListener('click', saveConversationSettings);
     if (btnBrowseProjDefPath) {
         btnBrowseProjDefPath.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -6595,6 +6608,7 @@ function renderConversationRowElement(s, isStandaloneKnowledge = false) {
             <span class="conv-row-title" title="${escapeHtml(s.task)}">${escapeHtml(s.task || 'Untitled Conversation')}</span>
             <span class="session-sidebar-time">${timeAgo}</span>
             <div class="conv-row-actions">
+                <button type="button" class="conv-action-btn" data-conv-act="settings" title="Conversation settings">⚙</button>
                 <button type="button" class="conv-action-btn" data-conv-act="rename" title="Rename conversation">✎</button>
                 <button type="button" class="conv-action-btn" data-conv-act="move" title="Move conversation">⇄</button>
                 <button type="button" class="conv-action-btn danger" data-conv-act="delete" title="Delete conversation">✕</button>
@@ -6624,6 +6638,8 @@ function renderConversationRowElement(s, isStandaloneKnowledge = false) {
             const act = btn.getAttribute('data-conv-act');
             if (act === 'rename') {
                 await renameConversationById(s.id, s.task);
+            } else if (act === 'settings') {
+                openConversationSettingsModal(s.id);
             } else if (act === 'move') {
                 openMoveConvPopover(s.id, btn);
             } else if (act === 'delete') {
@@ -6824,6 +6840,47 @@ async function deleteConversationById(sessionId, title) {
         }
     } catch (e) {
         showToast('Delete failed: ' + e.message, 'error');
+    }
+}
+
+function openConversationSettingsModal(sessionId) {
+    const sess = allSessions.find(s => s.id === sessionId);
+    if (!sess || !conversationSettingsModal) return;
+    conversationSettingsId = sessionId;
+    if (convSettingsTitle) convSettingsTitle.textContent = `${sess.task || 'Conversation'} — Settings`;
+    // A stored webhook is answered masked; showing the marker and saving it
+    // unchanged keeps the URL (the server restores it), exactly like api_key.
+    if (convDiscordWebhook) convDiscordWebhook.value = sess.discord_webhook_url || '';
+    conversationSettingsModal.classList.remove('hidden');
+    if (convDiscordWebhook) convDiscordWebhook.focus();
+}
+
+function closeConversationSettingsModal() {
+    if (conversationSettingsModal) conversationSettingsModal.classList.add('hidden');
+    conversationSettingsId = null;
+}
+
+async function saveConversationSettings() {
+    if (!conversationSettingsId) return;
+    const sessionId = conversationSettingsId;
+    const webhook = convDiscordWebhook ? convDiscordWebhook.value.trim() : '';
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ discord_webhook_url: webhook })
+        });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        const data = await res.json().catch(() => ({}));
+        const local = allSessions.find(s => s.id === sessionId);
+        if (local) local.discord_webhook_url = data.discord_webhook_url || '';
+        closeConversationSettingsModal();
+        showToast('Conversation settings saved.', 'success');
+    } catch (e) {
+        showToast('Failed to save conversation settings: ' + e.message, 'error');
     }
 }
 
@@ -14867,6 +14924,10 @@ function syncOrchestratorControls() {
 
     if (orchEnabled) orchEnabled.checked = draftOrchState.enabled;
     if (orchRsiAutoSwarm) orchRsiAutoSwarm.checked = draftOrchState.rsi_auto_swarm;
+    // The webhook is a top-level config field (like rsi_auto_swarm), and it
+    // arrives masked once stored - the field shows the marker, and re-saving it
+    // unchanged is restored server-side.
+    if (cfgDiscordWebhook) cfgDiscordWebhook.value = currentConfig.discord_webhook_url || '';
     if (orchSystemPrompt) orchSystemPrompt.value = orch.system_prompt || DEFAULT_ORCHESTRATOR_PROMPT;
     if (orchSubagentServer) {
         orchSubagentServer.innerHTML = getServerSelectOptionsHtml(draftOrchState.subagent_server_id || 'local');
@@ -14891,6 +14952,9 @@ async function saveOrchestratorConfig() {
     // `rsi_auto_swarm` is a top-level config field, not an orchestrator one:
     // the toggle lives on this page but the turn-start code reads it there.
     currentConfig.rsi_auto_swarm = orchRsiAutoSwarm ? !!orchRsiAutoSwarm.checked : true;
+    // Same for the webhook: the global level lives at the top of the config. A
+    // masked value goes back as-is and `restore_secrets` re-attaches the URL.
+    if (cfgDiscordWebhook) currentConfig.discord_webhook_url = cfgDiscordWebhook.value.trim();
     currentConfig.orchestrator = {
         enabled: orchEnabled ? !!orchEnabled.checked : false,
         provider_id: draftOrchState.provider_id || '',
@@ -15083,7 +15147,8 @@ function openProjectSettingsModal(projectId) {
             model: def.model || '',
             reasoning_effort: def.reasoning_effort || '',
             server_id: def.server_id || '',
-            orchestrator_mode: typeof def.orchestrator_mode === 'boolean' ? def.orchestrator_mode : null
+            orchestrator_mode: typeof def.orchestrator_mode === 'boolean' ? def.orchestrator_mode : null,
+            discord_webhook_url: def.discord_webhook_url || ''
         }
     };
 
@@ -15103,6 +15168,9 @@ function openProjectSettingsModal(projectId) {
             ? 'enabled'
             : (draftProjSettings.defaults.orchestrator_mode === false ? 'disabled' : 'inherit');
     }
+    if (projDefDiscordWebhook) {
+        projDefDiscordWebhook.value = draftProjSettings.defaults.discord_webhook_url || '';
+    }
     updateProjDefPickerLabels();
     projectSettingsModal.classList.remove('hidden');
 }
@@ -15117,6 +15185,7 @@ async function saveProjectDefaults() {
     const orchSel = projDefOrchestrator ? projDefOrchestrator.value : 'inherit';
     draftProjSettings.defaults.server_id = projDefServer ? projDefServer.value : '';
     draftProjSettings.defaults.orchestrator_mode = orchSel === 'enabled' ? true : (orchSel === 'disabled' ? false : null);
+    draftProjSettings.defaults.discord_webhook_url = projDefDiscordWebhook ? projDefDiscordWebhook.value.trim() : '';
 
     const payload = {
         name: projDefName ? projDefName.value.trim() : draftProjSettings.name,

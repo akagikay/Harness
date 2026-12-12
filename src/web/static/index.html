@@ -1617,6 +1617,12 @@
                         </div>
 
                         <div class="form-group">
+                            <label for="cfg-discord-webhook">Discord Webhook URL</label>
+                            <input type="password" id="cfg-discord-webhook" class="form-input" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
+                            <span class="settings-sub-caption">Where finished /rsi waves post their summary. Empty disables it. A project or conversation can set its own; the most specific one wins.</span>
+                        </div>
+
+                        <div class="form-group">
                             <div class="label-with-action">
                                 <label for="orch-system-prompt">Orchestrator System Prompt</label>
                                 <button type="button" class="btn-text-action" id="btn-reset-orch-prompt">Reset Default</button>
@@ -2397,11 +2403,40 @@
                             <option value="disabled">Disabled (Direct Agent)</option>
                         </select>
                     </div>
+                    <div class="form-group">
+                        <label for="proj-def-discord-webhook">Discord Webhook URL</label>
+                        <input type="password" id="proj-def-discord-webhook" class="form-input" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
+                        <span class="settings-sub-caption">RSI summaries for this project's conversations post here. Empty inherits the global webhook.</span>
+                    </div>
                 </div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn-secondary" id="btn-cancel-proj-settings">Cancel</button>
                 <button type="button" class="btn-primary" id="btn-save-proj-settings">Save Project Defaults</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- CONVERSATION SETTINGS MODAL -->
+    <div id="conversation-settings-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+            <div class="modal-header">
+                <div class="modal-title">
+                    <span class="modal-icon">⚙</span>
+                    <h3 id="conv-settings-title">Conversation Settings</h3>
+                </div>
+                <button class="close-btn" id="btn-close-conv-settings">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label for="conv-discord-webhook">Discord Webhook URL</label>
+                    <input type="password" id="conv-discord-webhook" class="form-input" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
+                    <span class="settings-sub-caption">Overrides the project and global webhook for this conversation only. Empty inherits them.</span>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-secondary" id="btn-cancel-conv-settings">Cancel</button>
+                <button type="button" class="btn-primary" id="btn-save-conv-settings">Save</button>
             </div>
         </div>
     </div>

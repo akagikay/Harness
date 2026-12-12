@@ -248,7 +248,22 @@ pub struct SessionSummary {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: bool,
+    /// Per-conversation Discord webhook. A credential, so it is answered as
+    /// the redaction marker whenever one is stored - exactly like `api_key`.
+    pub discord_webhook_url: String,
     pub knowledge_only: bool,
+}
+
+/// A session's Discord webhook as the API answers it: the redaction marker
+/// when one is stored, empty when none is. The URL is a credential exactly
+/// like `api_key` - it carries a token that can post into the operator's
+/// channel - so no endpoint ever returns it in clear.
+fn redacted_webhook(value: &str) -> String {
+    if value.trim().is_empty() {
+        String::new()
+    } else {
+        crate::secret_redaction::SECRET_REDACTED.to_string()
+    }
 }
 
 pub async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSummary>> {
@@ -267,6 +282,7 @@ pub async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSum
             reasoning_effort: s.reasoning_effort.clone(),
             server_id: s.server_id.clone(),
             orchestrator_mode: s.orchestrator_mode,
+            discord_webhook_url: redacted_webhook(&s.discord_webhook_url),
             knowledge_only: crate::config::is_knowledge_only_project(&s.project_id),
         })
         .collect();
@@ -973,7 +989,7 @@ pub fn spawn_session_turn(
             // survive a restart: see `AppState::sync_subagent_definitions_into_board`.
             state.sync_subagent_definitions_into_board(&session_id).await;
             let config = { state.config.read().await.clone() };
-            let (session_server_id, session_orch_mode, sess_model, sess_provider, sess_effort) = {
+            let (session_server_id, session_orch_mode, sess_model, sess_provider, sess_effort, turn_command) = {
                 let lock = state.sessions.read().await;
                 lock.get(&session_id)
                     .map(|s| (
@@ -982,6 +998,10 @@ pub fn spawn_session_turn(
                         s.model.clone(),
                         s.provider_id.clone(),
                         s.reasoning_effort.clone(),
+                        // Snapshotted now, while this turn owns the session: by
+                        // the time it finishes, a drained queued prompt may have
+                        // already replaced it.
+                        s.last_turn_command.clone(),
                     ))
                     .unwrap_or_else(|| (
                         config.active_server_id.clone(),
@@ -989,6 +1009,7 @@ pub fn spawn_session_turn(
                         String::new(),
                         String::new(),
                         String::new(),
+                        None,
                     ))
             };
             let project_path = config
@@ -1331,6 +1352,11 @@ pub fn spawn_session_turn(
                 Ok(Ok((_, updated_msgs))) => {
                     state.save_llm_messages(&session_id, updated_msgs).await;
                     if was_stopped {
+                        // The stop path is an outcome too: the summary says the
+                        // wave was stopped rather than pretending it completed.
+                        state
+                            .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "stopped")
+                            .await;
                         break;
                     }
 
@@ -1361,6 +1387,9 @@ pub fn spawn_session_turn(
                     // A turn that ran to completion ends any retry chain: the next failure starts
                     // its backoff from the beginning, not from where this one ended.
                     state.reset_auto_continue_attempts(&session_id).await;
+                    state
+                        .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "completed")
+                        .await;
                     state.update_session_status(&session_id, "completed").await;
 
                     // First turn done: name the conversation from what the user
@@ -1411,6 +1440,9 @@ pub fn spawn_session_turn(
                         state.flush_session_record(&session_id).await;
                     }
                     if !was_stopped {
+                        state
+                            .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "failed")
+                            .await;
                         state.update_session_status(&session_id, "failed").await;
                         state.flush_session_record(&session_id).await;
                         let _ = event_tx_terminal
@@ -1422,6 +1454,10 @@ pub fn spawn_session_turn(
                         // Auto-continue (opt-in): schedule the same resume the
                         // Continue button performs, after an exponential delay.
                         maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
+                    } else {
+                        state
+                            .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "stopped")
+                            .await;
                     }
                     break;
                 }
@@ -1430,6 +1466,9 @@ pub fn spawn_session_turn(
                         state.flush_session_record(&session_id).await;
                     }
                     if !was_stopped {
+                        state
+                            .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "failed")
+                            .await;
                         state.update_session_status(&session_id, "panic").await;
                         state.flush_session_record(&session_id).await;
                         let _ = event_tx_terminal
@@ -1439,6 +1478,10 @@ pub fn spawn_session_turn(
                             })
                             .await;
                         maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
+                    } else {
+                        state
+                            .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "stopped")
+                            .await;
                     }
                     break;
                 }
@@ -1715,6 +1758,7 @@ pub async fn create_session(
                 None,
                 payload.provider_id.clone(),
                 payload.reasoning_effort.clone(),
+                None,
             )
             .await;
     }
@@ -3220,6 +3264,80 @@ mod handlers_config_merge_tests {
         assert!(effective_sandbox_after_project_save("foo", "other", false, Some(prev), new_path).is_none());
         // editing the active project without a path change leaves it untouched
         assert!(effective_sandbox_after_project_save("foo", "foo", false, Some(prev), prev).is_none());
+    }
+
+    /// The conversation-level webhook is a credential: the session endpoint
+    /// must answer it masked, and must treat the mask as "unchanged" when the
+    /// UI echoes it back - the same contract `api_key` has on `POST /api/config`.
+    #[tokio::test]
+    async fn the_session_webhook_is_redacted_and_preserved_on_echo() {
+        let state = AppState::new(base());
+        let id = "ses_webhook_roundtrip".to_string();
+        state
+            .create_session_with_options(
+                id.clone(),
+                "Webhook".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        let patch = |value: Option<String>| {
+            let state = state.clone();
+            let id = id.clone();
+            async move {
+                update_session_meta_handler(
+                    State(state),
+                    Path(id),
+                    Json(UpdateSessionMetaRequest {
+                        discord_webhook_url: value,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("the meta endpoint answers")
+                .0
+            }
+        };
+
+        let set = patch(Some("https://discord.com/api/webhooks/abc".into())).await;
+        assert_eq!(
+            set["discord_webhook_url"],
+            crate::secret_redaction::SECRET_REDACTED,
+            "the URL itself is never echoed back"
+        );
+        // The UI re-posts what it was shown: the stored URL must survive.
+        let echo = patch(Some(
+            crate::secret_redaction::SECRET_REDACTED.to_string(),
+        ))
+        .await;
+        assert_eq!(echo["discord_webhook_url"], crate::secret_redaction::SECRET_REDACTED);
+        assert_eq!(
+            state
+                .sessions
+                .read()
+                .await
+                .get(&id)
+                .expect("session exists")
+                .discord_webhook_url,
+            "https://discord.com/api/webhooks/abc"
+        );
+        // An explicit empty clears the override.
+        let cleared = patch(Some(String::new())).await;
+        assert_eq!(cleared["discord_webhook_url"], "");
+        assert_eq!(
+            state
+                .sessions
+                .read()
+                .await
+                .get(&id)
+                .expect("session exists")
+                .discord_webhook_url,
+            ""
+        );
     }
 }
 
@@ -5845,7 +5963,13 @@ pub async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectSum
             icon: p.icon.clone(),
             is_active: p.id == conf.active_project_id,
             session_count: count,
-            defaults: p.defaults.clone(),
+            defaults: {
+                let mut defaults = p.defaults.clone();
+                // The Discord webhook is a credential: answer it masked,
+                // exactly like GET /api/config does.
+                defaults.redact_secrets();
+                defaults
+            },
             extra_paths: p
                 .extra_paths
                 .iter()
@@ -6072,7 +6196,10 @@ pub async fn save_project(
         .find(|p| p.id == id)
         .map(|p| p.defaults.clone())
         .unwrap_or_default();
-    let defaults = payload.defaults.unwrap_or(existing_defaults);
+    let mut defaults = payload.defaults.unwrap_or_else(|| existing_defaults.clone());
+    // The settings UI echoes a masked webhook back; that means "unchanged",
+    // not "store the marker".
+    defaults.restore_secrets(&existing_defaults);
 
     let project = crate::config::Project {
         id: id.clone(),
@@ -6115,7 +6242,11 @@ pub async fn save_project(
         icon,
         is_active: set_active,
         session_count: 0,
-        defaults,
+        defaults: {
+            let mut out = defaults;
+            out.redact_secrets();
+            out
+        },
         extra_paths: extra_paths
             .iter()
             .map(|f| f.display().to_string())
@@ -6149,7 +6280,11 @@ pub async fn set_active_project(
                 .iter()
                 .map(|f| f.display().to_string())
                 .collect(),
-            defaults: p.defaults,
+            defaults: {
+                let mut defaults = p.defaults;
+                defaults.redact_secrets();
+                defaults
+            },
         });
     }
     drop(conf);
@@ -6272,7 +6407,9 @@ pub async fn update_project_defaults(
             }
             // A supplied `defaults` object replaces the project's settings wholesale (the
             // Settings UI always sends the full object); an omitted one keeps them.
-            if let Some(d) = payload.defaults {
+            if let Some(mut d) = payload.defaults {
+                // A masked webhook echoed back means "unchanged"; "" clears it.
+                d.restore_secrets(&p.defaults);
                 p.defaults = d;
             }
             found_proj = Some(p.clone());
@@ -6300,7 +6437,11 @@ pub async fn update_project_defaults(
                 .iter()
                 .map(|f| f.display().to_string())
                 .collect(),
-            defaults: proj.defaults,
+            defaults: {
+                let mut defaults = proj.defaults;
+                defaults.redact_secrets();
+                defaults
+            },
         }))
     } else {
         Err(json_api_error(StatusCode::NOT_FOUND, "Project not found"))
@@ -7030,6 +7171,7 @@ pub async fn create_idle_conversation(
                 None,
                 payload.provider_id,
                 payload.reasoning_effort,
+                None,
             )
             .await;
     }
@@ -7048,6 +7190,7 @@ pub async fn create_idle_conversation(
         reasoning_effort: s.reasoning_effort.clone(),
         server_id: s.server_id.clone(),
         orchestrator_mode: s.orchestrator_mode,
+        discord_webhook_url: redacted_webhook(&s.discord_webhook_url),
         knowledge_only: crate::config::is_knowledge_only_project(&s.project_id),
     })
 }
@@ -7061,6 +7204,9 @@ pub struct UpdateSessionMetaRequest {
     pub model: Option<String>,
     pub provider_id: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Per-conversation Discord webhook. The marker means "unchanged"; `""`
+    /// clears the override so the conversation inherits project/global again.
+    pub discord_webhook_url: Option<String>,
 }
 
 pub async fn update_session_meta_handler(
@@ -7083,7 +7229,8 @@ pub async fn update_session_meta_handler(
         && payload.orchestrator_mode.is_none()
         && payload.model.is_none()
         && payload.provider_id.is_none()
-        && payload.reasoning_effort.is_none();
+        && payload.reasoning_effort.is_none()
+        && payload.discord_webhook_url.is_none();
     if state
         .update_session_meta(
             &id,
@@ -7094,9 +7241,17 @@ pub async fn update_session_meta_handler(
             payload.model.clone(),
             payload.provider_id.clone(),
             payload.reasoning_effort.clone(),
+            payload.discord_webhook_url.clone(),
         )
         .await
     {
+        // The stored value, answered redacted - never the URL the client sent.
+        let webhook = {
+            let lock = state.sessions.read().await;
+            lock.get(&id)
+                .map(|s| redacted_webhook(&s.discord_webhook_url))
+                .unwrap_or_default()
+        };
         Ok(Json(serde_json::json!({
             "status": if is_rename_only { "renamed" } else { "updated" },
             "id": id,
@@ -7106,7 +7261,8 @@ pub async fn update_session_meta_handler(
             "orchestrator_mode": payload.orchestrator_mode,
             "model": payload.model,
             "provider_id": payload.provider_id,
-            "reasoning_effort": payload.reasoning_effort
+            "reasoning_effort": payload.reasoning_effort,
+            "discord_webhook_url": webhook
         })))
     } else {
         Err(ApiError::from((

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 
-use crate::config::HarnessConfig;
+use crate::config::{resolve_discord_webhook, HarnessConfig};
 use crate::db::{DbConversationRecord, HarnessDb};
 use crate::engine::context::{ChatAttachment, ChatMessage, ConversationContext};
 use crate::engine::events::HarnessEvent;
@@ -107,6 +107,8 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
         reasoning_effort: String::new(),
         server_id: String::new(),
         orchestrator_mode: false,
+        discord_webhook_url: String::new(),
+        last_turn_command: None,
         event_tx: tx,
         history: Vec::new(),
         cancel_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1071,6 +1073,14 @@ pub struct SessionState {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: bool,
+    /// Per-conversation Discord webhook for RSI summaries - the smallest level
+    /// of `resolve_discord_webhook`, so empty means "inherit project/global".
+    /// A credential: API responses answer it as the redaction marker.
+    pub discord_webhook_url: String,
+    /// The canonical slash command (`"rsi"`, no leading '/') that started the
+    /// turn currently running, or `None` for an ordinary message. In-memory
+    /// only: it describes a live turn, and a restart has no turn to describe.
+    pub last_turn_command: Option<String>,
     pub event_tx: broadcast::Sender<HarnessEvent>,
     pub history: Vec<HarnessEvent>,
     pub cancel_notify: Arc<tokio::sync::Notify>,
@@ -1420,6 +1430,7 @@ if !saved_conf.onboarded {
                     reasoning_effort: c.reasoning_effort,
                     server_id: if c.server_id.is_empty() { "local".to_string() } else { c.server_id },
                     orchestrator_mode: c.orchestrator_mode,
+                    discord_webhook_url: c.discord_webhook_url,
                     created_at: c.created_at,
                     updated_at: c.updated_at,
                 };
@@ -1449,6 +1460,8 @@ if !saved_conf.onboarded {
                         reasoning_effort: record.reasoning_effort,
                         server_id: record.server_id,
                         orchestrator_mode: record.orchestrator_mode,
+                        discord_webhook_url: record.discord_webhook_url,
+                        last_turn_command: None,
                         event_tx: tx,
                         history: Vec::new(),
                         cancel_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1686,6 +1699,7 @@ if !saved_conf.onboarded {
                 reasoning_effort: session.reasoning_effort.clone(),
                 server_id: session.server_id.clone(),
                 orchestrator_mode: session.orchestrator_mode,
+                discord_webhook_url: session.discord_webhook_url.clone(),
                 created_at: session.created_at.clone(),
                 updated_at: session.updated_at.clone(),
             };
@@ -1826,6 +1840,8 @@ if !saved_conf.onboarded {
                     reasoning_effort: recovered.reasoning_effort,
                     server_id: if recovered.server_id.is_empty() { "local".to_string() } else { recovered.server_id },
                     orchestrator_mode: recovered.orchestrator_mode,
+                    discord_webhook_url: recovered.discord_webhook_url,
+                    last_turn_command: None,
                     event_tx: tx,
                     history: events,
                     cancel_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1968,6 +1984,11 @@ if !saved_conf.onboarded {
             reasoning_effort: default_effort,
             server_id: resolved_server_id,
             orchestrator_mode: resolved_orch,
+            // Starts empty: the project and global levels are resolved at send
+            // time, so a conversation only stores a webhook the operator set on
+            // THIS conversation.
+            discord_webhook_url: String::new(),
+            last_turn_command: None,
             event_tx: tx.clone(),
             history: Vec::with_capacity(64),
             cancel_notify: cancel_notify.clone(),
@@ -2850,6 +2871,12 @@ if !saved_conf.onboarded {
         {
             session.orchestrator_mode = true;
         }
+        // What started THIS turn, for the completion hook: the RSI summary
+        // fires only for a turn whose slash command was `rsi`, and the runner
+        // task text alone cannot tell `/rsi security` from a prompt that
+        // happens to read like it.
+        session.last_turn_command =
+            resolved_cmd.as_ref().map(|(cmd, _, _, _, _)| cmd.clone());
 
         session.next_turn_id += 1;
         let turn_id = session.next_turn_id;
@@ -3407,7 +3434,7 @@ if !saved_conf.onboarded {
         source_id: &str,
         up_to_turn_id: Option<usize>,
     ) -> Option<(String, String, String)> {
-        let (project_id, new_title, forked_model, forked_provider, forked_effort, forked_server, forked_orch, forked_history, forked_llm, forked_checkpoints) = {
+        let (project_id, new_title, forked_model, forked_provider, forked_effort, forked_server, forked_orch, forked_webhook, forked_history, forked_llm, forked_checkpoints) = {
             let lock = self.sessions.read().await;
             let source = lock.get(source_id)?;
             let new_title = format!("{} (Fork)", source.task);
@@ -3444,6 +3471,7 @@ if !saved_conf.onboarded {
                 source.reasoning_effort.clone(),
                 source.server_id.clone(),
                 source.orchestrator_mode,
+                source.discord_webhook_url.clone(),
                 hist,
                 llm,
                 cps,
@@ -3511,6 +3539,8 @@ if !saved_conf.onboarded {
                 reasoning_effort: forked_effort,
                 server_id: forked_server,
                 orchestrator_mode: forked_orch,
+                discord_webhook_url: forked_webhook,
+                last_turn_command: None,
                 event_tx: tx,
                 history: forked_history,
                 cancel_notify,
@@ -3558,6 +3588,7 @@ if !saved_conf.onboarded {
         model: Option<String>,
         provider_id: Option<String>,
         reasoning_effort: Option<String>,
+        discord_webhook_url: Option<String>,
     ) -> bool {
         let updated = {
             let mut lock = self.sessions.write().await;
@@ -3592,6 +3623,15 @@ if !saved_conf.onboarded {
                         session.reasoning_effort = eff.trim().to_string();
                     }
                 }
+                if let Some(hook) = discord_webhook_url {
+                    // The marker means "unchanged": the UI echoes back the
+                    // masked value it was shown. An explicit "" clears the
+                    // override, which is how a conversation goes back to
+                    // inheriting the project/global webhook.
+                    if hook != crate::secret_redaction::SECRET_REDACTED {
+                        session.discord_webhook_url = hook.trim().to_string();
+                    }
+                }
                 session.updated_at = chrono::Local::now().to_rfc3339();
                 true
             } else {
@@ -3602,6 +3642,78 @@ if !saved_conf.onboarded {
             self.persist_session_record(session_id).await;
         }
         updated
+    }
+
+    /// Post the one-line Discord summary of a finished `/rsi` turn.
+    ///
+    /// `turn_command` is the slash command that started the turn (snapshotted
+    /// when it began; see `SessionState::last_turn_command`) and `outcome` is
+    /// `"completed"`, `"failed"` or `"stopped"`. The webhook is resolved through
+    /// [`resolve_discord_webhook`], so the smallest level that set one wins.
+    ///
+    /// Nothing here can fail or delay the turn: the request runs in a detached
+    /// task, a non-2xx/network answer becomes a `Warning` event on the session,
+    /// and no resolved webhook is a silent no-op. The returned handle exists so
+    /// tests can await the task; the turn path drops it.
+    pub async fn notify_rsi_turn_finished(
+        &self,
+        session_id: &str,
+        turn_command: Option<&str>,
+        outcome: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !turn_command.is_some_and(|c| c.eq_ignore_ascii_case("rsi")) {
+            return None;
+        }
+        // Config first, then sessions: `list_projects` takes the same pair in
+        // that order, and the reverse is the lock inversion `TurnPreamble`
+        // documents.
+        let cfg = self.config.read().await.clone();
+        let (title, project_id, conversation, excerpt) = {
+            let lock = self.sessions.read().await;
+            let session = lock.get(session_id)?;
+            (
+                session.task.clone(),
+                session.project_id.clone(),
+                session.discord_webhook_url.clone(),
+                last_assistant_excerpt(&session.llm_messages, DISCORD_EXCERPT_MAX_CHARS),
+            )
+        };
+        let project = cfg
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.defaults.discord_webhook_url.as_str())
+            .unwrap_or("");
+        let url = resolve_discord_webhook(&cfg.discord_webhook_url, project, &conversation)?
+            .to_string();
+
+        let mut secrets = collect_secret_values(&cfg);
+        secrets.push(conversation);
+        let title = scrub_secret_values(&title, &secrets);
+        let excerpt = scrub_secret_values(&excerpt, &secrets);
+        let content = build_discord_rsi_message(
+            &title,
+            outcome,
+            &excerpt,
+            discord_ui_base_url(&cfg.host, cfg.port).as_deref(),
+        );
+
+        let state = self.clone();
+        let session_id = session_id.to_string();
+        Some(tokio::spawn(async move {
+            if let Err(err) = post_discord_webhook(&url, &content).await {
+                state
+                    .emit_session_event(
+                        &session_id,
+                        HarnessEvent::Warning {
+                            message: format!(
+                                "Discord webhook for the RSI summary failed: {err}. The turn itself is unaffected."
+                            ),
+                        },
+                    )
+                    .await;
+            }
+        }))
     }
 
     pub async fn delete_session(&self, session_id: &str) -> bool {
@@ -3807,6 +3919,167 @@ if !saved_conf.onboarded {
         };
         reassigned.max(mem_count)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Discord RSI summaries
+// ---------------------------------------------------------------------------
+
+/// Longest excerpt of the final answer carried in one summary.
+pub const DISCORD_EXCERPT_MAX_CHARS: usize = 1500;
+
+/// Discord caps `content` at 2000 characters. The margin leaves room for the
+/// ellipsis the final truncation adds, so a long title plus excerpt is cut
+/// rather than rejected outright.
+const DISCORD_CONTENT_MAX_CHARS: usize = 1900;
+
+/// A webhook POST never holds up a turn, but a hung Discord must not leave the
+/// detached task (and its socket) alive forever either.
+const DISCORD_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Cut `text` to at most `max` characters, marking the cut with an ellipsis.
+///
+/// By characters, not bytes: the excerpt is model output and may be any
+/// script, and slicing bytes at a limit is how a UTF-8 panic gets written.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The last non-empty assistant answer, bounded - the thing a summary is FOR.
+fn last_assistant_excerpt(messages: &[ChatMessage], max: usize) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.as_deref())
+        .map(str::trim)
+        .find(|c| !c.is_empty())
+        .map(|c| truncate_chars(c, max))
+        .unwrap_or_default()
+}
+
+/// The local UI address for the summary's link, when the bind host is known.
+///
+/// A wildcard bind address is not a place a browser can go, so it maps to
+/// loopback; an empty host means the harness never knew one and the message
+/// carries no link rather than a wrong one.
+pub fn discord_ui_base_url(host: &str, port: u16) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let host = match host {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "[::1]",
+        other => other,
+    };
+    Some(format!("http://{host}:{port}"))
+}
+
+/// Every stored credential, for scrubbing a summary that is about to leave the
+/// machine. MCP env values are judged by `looks_secret_key`, the same heuristic
+/// redaction uses, so a value the API would mask is a value the webhook masks.
+fn collect_secret_values(cfg: &HarnessConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: &str| {
+        let value = value.trim();
+        // A one- or two-character "secret" is not one, and replacing it
+        // everywhere would shred the excerpt.
+        if value.len() >= 4 && !out.iter().any(|e| e == value) {
+            out.push(value.to_string());
+        }
+    };
+    push(&cfg.api_key);
+    push(&cfg.tinyfish_api_key);
+    push(&cfg.auth_token);
+    push(&cfg.discord_webhook_url);
+    push(&cfg.search.tinyfish_api_key);
+    push(&cfg.search.tavily_api_key);
+    push(&cfg.search.brave_api_key);
+    for p in &cfg.custom_providers {
+        push(&p.api_key);
+    }
+    for m in &cfg.mcp_servers {
+        for (k, v) in &m.env {
+            if crate::secret_redaction::looks_secret_key(k) {
+                push(v);
+            }
+        }
+    }
+    for s in &cfg.servers {
+        push(&s.api_token);
+    }
+    for p in &cfg.projects {
+        push(&p.defaults.discord_webhook_url);
+    }
+    out
+}
+
+/// Replace every occurrence of a stored credential with the redaction marker.
+fn scrub_secret_values(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        out = out.replace(secret.as_str(), crate::secret_redaction::SECRET_REDACTED);
+    }
+    out
+}
+
+/// Compose the bounded Discord message for one finished RSI turn.
+///
+/// Title, outcome, excerpt and the optional link, in that order, with the whole
+/// thing cut to fit Discord's content limit. The excerpt is bounded before it
+/// is pasted in, so the cut at the end can only ever trim the tail - never the
+/// outcome line the reader needs first.
+pub fn build_discord_rsi_message(
+    title: &str,
+    outcome: &str,
+    excerpt: &str,
+    ui_url: Option<&str>,
+) -> String {
+    let title = truncate_chars(title.trim(), 200);
+    let excerpt = truncate_chars(excerpt.trim(), DISCORD_EXCERPT_MAX_CHARS);
+    let mut out = format!("**RSI wave {outcome}**");
+    if !title.is_empty() {
+        out.push_str(&format!(" - {title}"));
+    }
+    if !excerpt.is_empty() {
+        out.push('\n');
+        out.push_str(&excerpt);
+    }
+    if let Some(link) = ui_url {
+        out.push_str(&format!("\n\n<{link}>"));
+    }
+    truncate_chars(&out, DISCORD_CONTENT_MAX_CHARS)
+}
+
+/// POST one Discord webhook message.
+///
+/// Returns an error for a transport failure or any non-2xx answer - the caller
+/// turns it into a `Warning`. Mentions are disabled in the payload: the excerpt
+/// is model output, and an `@everyone` inside it must never ping a server.
+pub async fn post_discord_webhook(url: &str, content: &str) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(DISCORD_POST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("could not build the HTTP client: {e}"))?;
+    let resp = client
+        .post(url)
+        .json(&serde_json::json!({
+            "content": content,
+            "allowed_mentions": { "parse": [] },
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Discord answered HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4728,6 +5001,7 @@ async fn queued_prompts_also_block_an_update() {
             reasoning_effort: "high".to_string(),
             server_id: "local".to_string(),
             orchestrator_mode: false,
+            discord_webhook_url: String::new(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),
         };
@@ -5984,5 +6258,244 @@ mod subagent_definition_sync_tests {
             .await
             .expect("specialist mirrored");
         assert_eq!(spec.specialty, "Report what you see, and cite paths.");
+    }
+}
+
+#[cfg(test)]
+mod discord_notify_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A real in-process HTTP server: a counting endpoint answering `status`.
+    /// The webhook path is tested against actual sockets rather than a mocked
+    /// client, because "no request made" and "a non-2xx surfacing" are exactly
+    /// the behaviours a mock would paper over.
+    async fn mock_webhook_server(status: u16) -> (String, Arc<AtomicUsize>) {
+        use axum::{routing::post, Router};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/hook",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::from_u16(status).expect("valid status")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock webhook");
+        let addr = listener.local_addr().expect("mock webhook addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/hook"), hits)
+    }
+
+    async fn session_with_answer(state: &AppState, id: &str) {
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "RSI wave".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let mut lock = state.sessions.write().await;
+        let session = lock.get_mut(id).expect("session exists");
+        session.llm_messages.push(ChatMessage::assistant(
+            Some("the final answer".to_string()),
+            None,
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_204_webhook_is_a_silent_success() {
+        let (url, hits) = mock_webhook_server(204).await;
+        post_discord_webhook(&url, "hello")
+            .await
+            .expect("204 is a success");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_500_webhook_surfaces_a_warning_and_leaves_the_turn_alone() {
+        let (url, hits) = mock_webhook_server(500).await;
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        cfg.discord_webhook_url = url;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_warn".to_string();
+        session_with_answer(&state, &id).await;
+
+        let handle = state
+            .notify_rsi_turn_finished(&id, Some("rsi"), "completed")
+            .await
+            .expect("a webhook resolved");
+        handle.await.expect("the detached task joins");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let lock = state.sessions.read().await;
+        let session = lock.get(&id).expect("session survives");
+        assert_eq!(
+            session.status, "idle",
+            "the turn's own status is untouched by the webhook"
+        );
+        assert!(
+            session.history.iter().any(|e| matches!(
+                e,
+                HarnessEvent::Warning { message } if message.contains("Discord")
+            )),
+            "the failure is surfaced as a Warning: {:?}",
+            session.history
+        );
+    }
+
+    #[tokio::test]
+    async fn the_conversation_webhook_round_trips_the_redaction_marker() {
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_meta".to_string();
+        session_with_answer(&state, &id).await;
+
+        let set = |value: Option<String>| {
+            let state = state.clone();
+            let id = id.clone();
+            async move {
+                state
+                    .update_session_meta(
+                        &id, None, None, None, None, None, None, None, value,
+                    )
+                    .await
+            }
+        };
+        assert!(set(Some("https://discord.com/api/webhooks/x".into())).await);
+        // The UI echoes the masked value back: the stored URL survives.
+        assert!(set(Some(crate::secret_redaction::SECRET_REDACTED.into())).await);
+        assert_eq!(
+            state.sessions.read().await.get(&id).unwrap().discord_webhook_url,
+            "https://discord.com/api/webhooks/x"
+        );
+        // An explicit empty clears it, so the conversation inherits again.
+        assert!(set(Some(String::new())).await);
+        assert_eq!(
+            state.sessions.read().await.get(&id).unwrap().discord_webhook_url,
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn no_webhook_sends_nothing() {
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_none".to_string();
+        session_with_answer(&state, &id).await;
+
+        assert!(
+            state
+                .notify_rsi_turn_finished(&id, Some("rsi"), "completed")
+                .await
+                .is_none(),
+            "no configured webhook means no task and no request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_rsi_turn_never_notifies() {
+        let (url, hits) = mock_webhook_server(204).await;
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        cfg.discord_webhook_url = url;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_nonrsi".to_string();
+        session_with_answer(&state, &id).await;
+
+        assert!(
+            state
+                .notify_rsi_turn_finished(&id, Some("review"), "completed")
+                .await
+                .is_none()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_conversation_webhook_wins_over_the_global_one() {
+        let (global_url, global_hits) = mock_webhook_server(500).await;
+        let (conv_url, conv_hits) = mock_webhook_server(204).await;
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        cfg.discord_webhook_url = global_url;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_levels".to_string();
+        session_with_answer(&state, &id).await;
+        {
+            let mut lock = state.sessions.write().await;
+            lock.get_mut(&id).unwrap().discord_webhook_url = conv_url;
+        }
+
+        let handle = state
+            .notify_rsi_turn_finished(&id, Some("rsi"), "completed")
+            .await
+            .expect("a webhook resolved");
+        handle.await.expect("the detached task joins");
+
+        assert_eq!(conv_hits.load(Ordering::SeqCst), 1, "smallest level is used");
+        assert_eq!(global_hits.load(Ordering::SeqCst), 0, "global is shadowed");
+    }
+
+    #[test]
+    fn the_summary_is_bounded_and_names_the_outcome() {
+        let excerpt = "x".repeat(5000);
+        let msg = build_discord_rsi_message(
+            "A title",
+            "completed",
+            &excerpt,
+            Some("http://127.0.0.1:8080"),
+        );
+        assert!(msg.starts_with("**RSI wave completed** - A title"), "{msg}");
+        assert!(msg.contains("http://127.0.0.1:8080"));
+        assert!(
+            msg.chars().count() <= DISCORD_CONTENT_MAX_CHARS,
+            "{} chars",
+            msg.chars().count()
+        );
+        // The excerpt itself was bounded before it was pasted in.
+        assert!(msg.matches('x').count() <= DISCORD_EXCERPT_MAX_CHARS);
+    }
+
+    #[test]
+    fn the_summary_never_carries_a_stored_secret() {
+        let mut cfg = HarnessConfig::default();
+        cfg.api_key = "sk-super-secret".into();
+        cfg.discord_webhook_url = "https://discord.com/api/webhooks/abc".into();
+        let secrets = collect_secret_values(&cfg);
+        let text = scrub_secret_values(
+            "key sk-super-secret at https://discord.com/api/webhooks/abc",
+            &secrets,
+        );
+        assert!(!text.contains("sk-super-secret"), "{text}");
+        assert!(!text.contains("/webhooks/abc"), "{text}");
+    }
+
+    #[test]
+    fn the_ui_link_is_absent_when_the_host_is_unknown() {
+        assert_eq!(discord_ui_base_url("", 8080), None);
+        assert_eq!(
+            discord_ui_base_url("0.0.0.0", 8080).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            discord_ui_base_url("192.168.1.4", 9000).as_deref(),
+            Some("http://192.168.1.4:9000")
+        );
     }
 }

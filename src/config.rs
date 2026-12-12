@@ -1265,6 +1265,71 @@ pub struct ProjectDefaults {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: Option<bool>,
+    /// Discord webhook for this project's RSI summaries. Empty means
+    /// "inherit the global one"; see [`resolve_discord_webhook`].
+    pub discord_webhook_url: String,
+}
+
+/// Pick the Discord webhook that applies to a turn: the smallest level that
+/// actually set one wins (conversation > project > global).
+///
+/// A level counts as set only when it has non-whitespace text, so an install
+/// that saved a field as spaces inherits exactly like an empty one, and the
+/// returned URL is trimmed - a webhook copied with a trailing newline is still
+/// a valid URL once it gets here. `None` means no level configured one, and the
+/// caller must not send anything.
+pub fn resolve_discord_webhook<'a>(
+    global: &'a str,
+    project: &'a str,
+    conversation: &'a str,
+) -> Option<&'a str> {
+    [conversation, project, global]
+        .into_iter()
+        .map(str::trim)
+        .find(|level| !level.is_empty())
+}
+
+#[cfg(test)]
+mod discord_webhook_resolution_tests {
+    use super::resolve_discord_webhook;
+
+    /// The three levels are independent switches, so the whole truth table is
+    /// eight rows - and the one that matters is every row where more than one
+    /// is set: the smallest must win, never the first written or the global.
+    #[test]
+    fn every_combination_resolves_to_the_smallest_set_level() {
+        let cases = [
+            (("", "", ""), None),
+            (("g", "", ""), Some("g")),
+            (("", "p", ""), Some("p")),
+            (("", "", "c"), Some("c")),
+            (("g", "p", ""), Some("p")),
+            (("g", "", "c"), Some("c")),
+            (("", "p", "c"), Some("c")),
+            (("g", "p", "c"), Some("c")),
+        ];
+        for ((global, project, conversation), expected) in cases {
+            assert_eq!(
+                resolve_discord_webhook(global, project, conversation),
+                expected,
+                "global={global:?} project={project:?} conversation={conversation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_only_is_empty_and_the_result_is_trimmed() {
+        // A level saved as spaces must inherit, not shadow a real outer one.
+        assert_eq!(resolve_discord_webhook("  ", "\t", " "), None);
+        assert_eq!(
+            resolve_discord_webhook(" https://global.example/hook \n", "", ""),
+            Some("https://global.example/hook")
+        );
+        assert_eq!(
+            resolve_discord_webhook("global", "   ", "  https://conv.example/hook  "),
+            Some("https://conv.example/hook")
+        );
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1488,6 +1553,11 @@ pub struct HarnessConfig {
     /// either way: only the forced flag is skipped.
     #[serde(default = "default_true")]
     pub rsi_auto_swarm: bool,
+    /// Optional Discord webhook for RSI summaries - the global level of
+    /// [`resolve_discord_webhook`], which a project or conversation can
+    /// override. It is a credential: API responses redact it like `api_key`.
+    #[serde(default)]
+    pub discord_webhook_url: String,
     /// Automatically resume a turn that ended abnormally.
     #[serde(default)]
     pub auto_continue: AutoContinueConfig,
@@ -1732,6 +1802,7 @@ impl Default for HarnessConfig {
             memory: MemoryConfig::default(),
             orchestrator: OrchestratorConfig::default(),
             rsi_auto_swarm: true,
+            discord_webhook_url: String::new(),
             auto_continue: AutoContinueConfig {
                 // Env overrides so a headless or scripted run (and a test) can
                 // switch retries on without editing the config payload.

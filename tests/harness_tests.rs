@@ -6314,6 +6314,7 @@ async fn test_project_defaults_and_conversation_config_persistence() {
             reasoning_effort: "extra_high".into(),
             server_id: "local".into(),
             orchestrator_mode: Some(true),
+            discord_webhook_url: String::new(),
         }
     });
     let upd_proj: Value = http
@@ -8491,7 +8492,7 @@ async fn test_new_builtin_skills_are_served_by_the_live_api() {
 // Wave 16: the account system, driven over the real HTTP surface
 //
 // Every assertion here was first reproduced by hand against a running binary
-// (see Progress.md wave 16). The point of turning them into integration tests is
+// (see docs/PROGRESS.md wave 16). The point of turning them into integration tests is
 // that the access matrix is exactly the thing a future edit can silently break:
 // one route added to the table, one capability moved, and a viewer can suddenly
 // flip the permission policy to yolo.

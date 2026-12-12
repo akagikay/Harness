@@ -198,6 +198,10 @@ pub struct DbConversationRecord {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: bool,
+    /// Per-conversation Discord webhook for RSI summaries. A credential, so it
+    /// is redacted on the way out and restored when the marker comes back.
+    #[serde(default)]
+    pub discord_webhook_url: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -542,6 +546,7 @@ impl HarnessDb {
                 reasoning_effort TEXT NOT NULL DEFAULT '',
                 server_id TEXT NOT NULL DEFAULT 'local',
                 orchestrator_mode INTEGER NOT NULL DEFAULT 0,
+                discord_webhook_url TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -796,6 +801,15 @@ impl HarnessDb {
 
         let _ = conn.execute(
             "ALTER TABLE conversations ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // Best-effort and idempotent, exactly like the one above: a fresh
+        // database already has the column from CREATE TABLE, so this fails with
+        // 'duplicate column' and is ignored. The DEFAULT is what makes an
+        // upgrade safe - a pre-existing row gets '' ("inherit the outer
+        // level"), never a webhook nobody configured.
+        let _ = conn.execute(
+            "ALTER TABLE conversations ADD COLUMN discord_webhook_url TEXT NOT NULL DEFAULT ''",
             [],
         );
         // Best-effort, exactly like the one above: on a database that predates server
@@ -1167,8 +1181,8 @@ impl HarnessDb {
         }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                title = excluded.title,
@@ -1178,7 +1192,8 @@ impl HarnessDb {
                reasoning_effort = excluded.reasoning_effort,
                server_id = excluded.server_id,
                orchestrator_mode = excluded.orchestrator_mode,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               discord_webhook_url = excluded.discord_webhook_url",
             params![
                 conv.id,
                 conv.project_id,
@@ -1190,7 +1205,8 @@ impl HarnessDb {
                 conv.server_id,
                 i32::from(conv.orchestrator_mode),
                 conv.created_at,
-                conv.updated_at
+                conv.updated_at,
+                conv.discord_webhook_url
             ],
         )
         .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
@@ -1201,7 +1217,7 @@ impl HarnessDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at
+                "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url
                  FROM conversations
                  ORDER BY updated_at DESC, created_at DESC
                  LIMIT 100",
@@ -1223,6 +1239,7 @@ impl HarnessDb {
                     orchestrator_mode: orch != 0,
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
+                    discord_webhook_url: row.get(11)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1237,7 +1254,7 @@ impl HarnessDb {
     pub fn get_conversation(&self, id: &str) -> Result<Option<DbConversationRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at
+            "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url
              FROM conversations WHERE id = ?1",
             params![id],
             |row| {
@@ -1254,6 +1271,7 @@ impl HarnessDb {
                     orchestrator_mode: orch != 0,
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
+                    discord_webhook_url: row.get(11)?,
                 })
             },
         )
@@ -3151,6 +3169,10 @@ impl HarnessDb {
             &conv.reasoning_effort,
             &conv.server_id,
             conv.orchestrator_mode,
+            // Part of the digest: the webhook is written through this same
+            // snapshot path, so leaving it out would let a webhook-only change
+            // look "unchanged" and never reach the row.
+            &conv.discord_webhook_url,
         ));
         let events_hash = JsonFnvWriter::digest(events);
         let msgs_hash = JsonFnvWriter::digest(messages);
@@ -3182,8 +3204,8 @@ impl HarnessDb {
 
         if prev.map_or(true, |p| p.conv_hash != conv_hash) {
             tx.execute(
-                "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                    project_id = excluded.project_id,
                    title = excluded.title,
@@ -3193,7 +3215,8 @@ impl HarnessDb {
                    reasoning_effort = excluded.reasoning_effort,
                    server_id = excluded.server_id,
                    orchestrator_mode = excluded.orchestrator_mode,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at,
+                   discord_webhook_url = excluded.discord_webhook_url",
                 params![
                     conv.id,
                     conv.project_id,
@@ -3205,7 +3228,8 @@ impl HarnessDb {
                     conv.server_id,
                     i32::from(conv.orchestrator_mode),
                     conv.created_at,
-                    conv.updated_at
+                    conv.updated_at,
+                    conv.discord_webhook_url
                 ],
             )
             .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
@@ -3770,6 +3794,7 @@ mod tests {
             reasoning_effort: "high".to_string(),
             server_id: "local".to_string(),
             orchestrator_mode: false,
+            discord_webhook_url: "https://discord.com/api/webhooks/sample".to_string(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),
         }
@@ -3795,6 +3820,12 @@ mod tests {
         let conv = db.get_conversation("ses_test").unwrap().expect("conv row");
         assert_eq!(conv.title, "Test");
         assert_eq!(conv.status, "completed");
+        // The per-conversation webhook survives the same snapshot path that
+        // carries the rest of the conversation row.
+        assert_eq!(
+            conv.discord_webhook_url,
+            "https://discord.com/api/webhooks/sample"
+        );
         let loaded_events = db.load_events("ses_test").unwrap();
         assert_eq!(loaded_events.len(), 1);
         let (loaded_msgs, loaded_cps, turn) = db
