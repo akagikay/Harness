@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Notify};
 
 use crate::automation::{
-    Automation, AutomationLog, AutomationRunStatus, AutomationRunTrigger, AutomationTrigger,
+    Automation, AutomationLog, AutomationRunStatus, AutomationRunTrigger,
     AUTOMATION_LOG_PER_AUTOMATION_CAP, AUTOMATION_LOG_TOTAL_CAP,
 };
 use crate::config::HarnessConfig;
@@ -39,9 +39,14 @@ const SCRIPT_OUTPUT_PROMPT_CAP: usize = 8_000;
 ///
 /// The timeout is clamped to the bash tool's range so a script cannot stall a run
 /// forever, and a process that outlives it is killed rather than left running.
+///
+/// `sandbox_root` is the directory the command runs in. It is passed explicitly
+/// rather than read off a config so the caller cannot accidentally hand a
+/// project-scoped run the global workspace root - the `after` script used to run
+/// in the wrong folder exactly that way.
 async fn run_automation_script(
     script: &crate::automation::AutomationScript,
-    config: &HarnessConfig,
+    sandbox_root: &std::path::Path,
 ) -> Result<String, String> {
     let command = script.command.trim();
     if command.is_empty() {
@@ -61,7 +66,7 @@ async fn run_automation_script(
         c.arg("-c").arg(command);
         c
     };
-    cmd.current_dir(&config.sandbox_root)
+    cmd.current_dir(sandbox_root)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -96,15 +101,19 @@ async fn run_automation_script(
 }
 
 /// Trim text for the prompt, with a visible notice rather than a silent cut.
+///
+/// The cap is counted in chars, the same unit the notice reports and the same
+/// unit [`AutomationLog::truncate_output`] uses; counting bytes at the edge and
+/// chars for the cut let multibyte text through well past the cap.
 fn truncate_for_prompt(text: &str) -> String {
-    if text.len() <= SCRIPT_OUTPUT_PROMPT_CAP {
+    let total = text.chars().count();
+    if total <= SCRIPT_OUTPUT_PROMPT_CAP {
         return text.to_string();
     }
     let mut cut: String = text.chars().take(SCRIPT_OUTPUT_PROMPT_CAP).collect();
     cut.push_str(&format!(
         "\n[... truncated: {} chars kept of {} ...]",
-        SCRIPT_OUTPUT_PROMPT_CAP,
-        text.len()
+        SCRIPT_OUTPUT_PROMPT_CAP, total
     ));
     cut
 }
@@ -154,6 +163,44 @@ async fn deliver_automation_notify(
             }
         }
     }
+}
+
+/// Post a handoff message onto the live run board of `target_id`.
+///
+/// A detached run's board is keyed by its run id and is removed when the run
+/// ends, so a message has somewhere to go only while the target is running.
+/// The previous code posted to the *source* run's board, which the run then
+/// deleted on its way out - the message was written and destroyed in the same
+/// breath, so `message` handoffs silently did nothing.
+async fn deliver_handoff_message(
+    state: &AppState,
+    target_id: &str,
+    body: &str,
+) -> Result<String, String> {
+    let target_run = {
+        let runs = state.automation_runs.lock().await;
+        runs.running_run_ids(target_id).into_iter().next()
+    };
+    let Some(target_run) = target_run else {
+        return Err(format!(
+            "'{target_id}' is not running, so there is no live run to message"
+        ));
+    };
+    let board = state.get_or_create_swarm(&target_run).await;
+    board
+        .post_message("automation", Some(target_id.to_string()), body.to_string())
+        .await;
+    // The target can finish between the lookup above and this post. Its
+    // cleanup removes the board, so a board created after that would leak;
+    // remove it here when the run is no longer live.
+    let still_running = {
+        let runs = state.automation_runs.lock().await;
+        runs.running_run_ids(target_id).iter().any(|id| id == &target_run)
+    };
+    if !still_running {
+        state.remove_swarm_board(&target_run).await;
+    }
+    Ok(target_run)
 }
 
 /// Automation ids currently executing, plus the in-memory run-log mirror.
@@ -226,6 +273,24 @@ impl AutomationRuns {
             }
         }
         self.logs = kept;
+        // Delivery/handoff errors are keyed by run id. Without this they outlive
+        // every run for the life of the process, one entry per failed delivery.
+        let live: HashSet<String> = self.logs.iter().map(|l| l.run_id.clone()).collect();
+        self.last_notify_error.retain(|run_id, _| live.contains(run_id));
+    }
+
+    /// Install the rows loaded from SQLite, once.
+    ///
+    /// Two callers can race the first load: both see `hydrated == false`, both
+    /// read the database, and the slower one would then overwrite entries the
+    /// faster one already pushed. Re-checking here makes the second install a
+    /// no-op instead of a lost update.
+    fn hydrate(&mut self, rows: Vec<AutomationLog>) {
+        if self.hydrated {
+            return;
+        }
+        self.logs = rows;
+        self.hydrated = true;
     }
 
     /// Run ids of the still-running entries of one automation.
@@ -246,6 +311,12 @@ pub struct AutomationLogUpdate {
     pub error: Option<String>,
     pub tool_calls: Option<u64>,
     pub tokens: Option<u64>,
+    /// Apply only while the entry is still `running`.
+    ///
+    /// A stop is requested against a snapshot: the run can reach `success`
+    /// between the request and the update, and a blind write would relabel a
+    /// finished run `stopped`. `false` keeps the ordinary last-write-wins.
+    pub only_if_running: bool,
 }
 
 impl AppState {
@@ -264,10 +335,7 @@ impl AppState {
         };
         let mut runs = self.automation_runs.lock().await;
         match loaded {
-            Ok(rows) => {
-                runs.logs = rows;
-                runs.hydrated = true;
-            }
+            Ok(rows) => runs.hydrate(rows),
             Err(e) => {
                 eprintln!("[harness-db] failed to load automation logs: {e}");
                 runs.hydrated = true;
@@ -282,23 +350,48 @@ impl AppState {
             let mut runs = self.automation_runs.lock().await;
             runs.push_log(log.clone());
         }
+        self.persist_automation_log(&log);
+    }
+
+    /// Persist one log entry to SQLite (best effort).
+    fn persist_automation_log(&self, log: &AutomationLog) {
         if let Some(ref db) = self.db {
-            if let Err(e) = db.upsert_automation_log(&log) {
-                eprintln!("[harness-db] failed to persist automation log '{}': {e}", log.run_id);
+            if let Err(e) = db.upsert_automation_log(log) {
+                eprintln!(
+                    "[harness-db] failed to persist automation log '{}': {e}",
+                    log.run_id
+                );
             }
         }
     }
 
     /// Update a run entry, stamping `finished_at`/`duration_ms` when it terminates.
-    pub async fn update_automation_log(&self, run_id: &str, update: AutomationLogUpdate) {
+    ///
+    /// Returns the entry as written, so a caller that raced a stop can read back
+    /// the final status instead of trusting the one it asked for.
+    pub async fn update_automation_log(
+        &self,
+        run_id: &str,
+        update: AutomationLogUpdate,
+    ) -> Option<AutomationLog> {
         self.ensure_automation_logs_loaded().await;
         let updated = {
             let mut runs = self.automation_runs.lock().await;
             let Some(log) = runs.log_mut(run_id) else {
-                return;
+                return None;
             };
+            if update.only_if_running && !log.is_running() {
+                return None;
+            }
             if let Some(status) = update.status {
-                log.status = status;
+                // `stopped` is the operator's label and is terminal. A stop can
+                // land between the run's final read and this write; without this
+                // guard the final update would relabel it `success`.
+                if !(log.status == AutomationRunStatus::Stopped
+                    && status != AutomationRunStatus::Stopped)
+                {
+                    log.status = status;
+                }
             }
             if let Some(output) = update.output {
                 log.output = AutomationLog::truncate_output(&output);
@@ -327,6 +420,7 @@ impl AppState {
             }
         }
         self.prune_automation_logs().await;
+        Some(updated)
     }
 
     /// Most recent run logs across every automation, newest first.
@@ -407,6 +501,7 @@ impl AppState {
                 run_id,
                 AutomationLogUpdate {
                     status: Some(AutomationRunStatus::Stopped),
+                    only_if_running: true,
                     ..Default::default()
                 },
             )
@@ -441,12 +536,9 @@ impl AppState {
         automation: Automation,
         trigger: AutomationRunTrigger,
     ) -> Result<String, String> {
-        {
-            let mut runs = self.automation_runs.lock().await;
-            if !runs.insert_running(&automation.id) {
-                return Err("Automation is already running.".to_string());
-            }
-        }
+        // Hydrate before pushing: an entry pushed first would be overwritten by
+        // the rows loaded from SQLite.
+        self.ensure_automation_logs_loaded().await;
 
         let started_at = chrono::Local::now().to_rfc3339();
         let run_id = format!(
@@ -455,32 +547,31 @@ impl AppState {
             chrono::Utc::now().timestamp_millis()
         );
         let log = AutomationLog::start(&automation, run_id.clone(), trigger, started_at.clone());
-
-        // Log + bookkeeping first, so callers see the run before the turn finishes.
-        self.record_automation_log_start(log).await;
-        {
-            let mut conf = self.config.write().await;
-            if let Some(a) = conf.automations.iter_mut().find(|a| a.id == automation.id) {
-                a.last_run_at = Some(started_at);
-                a.run_count = a.run_count.saturating_add(1);
-                a.last_status = AutomationRunStatus::Running.last_status_str().to_string();
-            }
-        }
-        self.persist_config().await;
-
-        // Register the run's cancellation + live-progress channels before spawning so
-        // `stop_automation` can reach a run that has not reached its first await yet.
         let cancel_notify = Arc::new(Notify::new());
         let (live_tx, _) = broadcast::channel::<HarnessEvent>(256);
         {
             let mut runs = self.automation_runs.lock().await;
+            if !runs.insert_running(&automation.id) {
+                return Err("Automation is already running.".to_string());
+            }
+            // Slot, log entry, cancellation and live channel under ONE lock:
+            // `stop_automation` finds them together, so a Stop issued right
+            // after start is honoured instead of answered "not running", and a
+            // run visible in the log is always cancellable.
+            runs.push_log(log.clone());
             runs.cancel.insert(run_id.clone(), cancel_notify.clone());
             runs.live.insert(run_id.clone(), live_tx.clone());
         }
+        self.persist_automation_log(&log);
+
+        // No await between the reservation and this spawn: a caller whose
+        // future is dropped mid-request (an HTTP disconnect) can no longer
+        // strand the slot. The start bookkeeping runs inside the task.
         Self::spawn_automation_turn(
             self.clone(),
             automation,
             run_id.clone(),
+            started_at,
             cancel_notify,
             live_tx,
         );
@@ -499,13 +590,11 @@ impl AppState {
 
         let mut started = Vec::new();
         for automation in automations {
+            // `running` is the authority on an in-flight run; `last_status` is
+            // history and must not gate this. A crash leaves `last_status`
+            // stuck at "running", and a check on it would wedge AlwaysOn
+            // forever after one restart.
             if !automation.is_due(now, running.contains(&automation.id)) {
-                continue;
-            }
-            // AlwaysOn: avoid re-firing while a previous run is still active.
-            if matches!(automation.trigger, AutomationTrigger::AlwaysOn)
-                && automation.last_status == "running"
-            {
                 continue;
             }
             match self.run_automation(automation.clone()).await {
@@ -519,15 +608,28 @@ impl AppState {
     /// Spawn the detached turn for one run: agent loop without a session.
     ///
     /// `cancel_notify` and `live_tx` are pre-registered by the caller so a Stop issued
-    /// between spawning and the first loop iteration is still honoured.
+    /// between spawning and the first loop iteration is still honoured. The start
+    /// bookkeeping also runs here: the caller must not await between reserving the
+    /// slot and this spawn, or a dropped caller would strand the slot.
     fn spawn_automation_turn(
         state: AppState,
         automation: Automation,
         run_id: String,
+        started_at: String,
         cancel_notify: Arc<Notify>,
         live_tx: broadcast::Sender<HarnessEvent>,
     ) {
         tokio::spawn(async move {
+            {
+                let mut conf = state.config.write().await;
+                if let Some(a) = conf.automations.iter_mut().find(|a| a.id == automation.id) {
+                    a.last_run_at = Some(started_at);
+                    a.run_count = a.run_count.saturating_add(1);
+                    a.last_status = AutomationRunStatus::Running.last_status_str().to_string();
+                }
+            }
+            state.persist_config().await;
+
             let config = { state.config.read().await.clone() };
             let use_mock = config.mock_mode;
             let project_id = automation
@@ -592,7 +694,7 @@ impl AppState {
             let mut before_failed: Option<String> = None;
             if let Some(script) = automation.script() {
                 if script.when.includes(true) {
-                    match run_automation_script(script, &run_config).await {
+                    match run_automation_script(script, &run_config.sandbox_root).await {
                         Ok(out) => {
                             if script.feed_output {
                                 let trimmed = out.trim();
@@ -675,10 +777,13 @@ impl AppState {
             // output is not fed anywhere the agent will read - the turn is over -
             // but a failure is recorded as an error on the log, because a cleanup
             // step that broke is a fact the operator needs and cannot infer.
+            // It runs in the same project root as the turn, not the global
+            // workspace root: a cleanup script that deletes relative paths must
+            // touch the folder it was meant to clean.
             let mut after_error: Option<String> = None;
             if let Some(script) = automation.script() {
                 if script.when.includes(false) {
-                    if let Err(err) = run_automation_script(script, &config).await {
+                    if let Err(err) = run_automation_script(script, &project_path).await {
                         after_error = Some(err);
                     }
                 }
@@ -788,19 +893,15 @@ impl AppState {
                                     state.run_automation(target).await
                                 }
                                 crate::automation::AutomationHandoffMode::Message => {
-                                    // A message needs a live destination. The target's
-                                    // swarm board is keyed by ITS run id, and this
-                                    // run's board is a different one, so a board post
-                                    // would reach nothing. Only `start` has somewhere
-                                    // to put text.
+                                    // A message needs a live destination: the
+                                    // target's swarm board is keyed by ITS run
+                                    // id and removed when that run ends.
                                     let body = if handoff.message.contains("{output}") {
                                         handoff.message.replace("{output}", &output)
                                     } else {
                                         format!("{}\n\n{}", handoff.message, output)
                                     };
-                                    let board = state.get_or_create_swarm(&run_id).await;
-                                    let _ = board.post_message("automation", Some(target.id.clone()), body);
-                                    Ok(format!("auto-{}-{}", target.id, chrono::Utc::now().timestamp_millis()))
+                                    deliver_handoff_message(&state, &target.id, &body).await
                                 }
                             };
                             if let Err(e) = outcome {
@@ -818,7 +919,7 @@ impl AppState {
                 }
             }
 
-            state
+            let final_status = state
                 .update_automation_log(
                     &run_id,
                     AutomationLogUpdate {
@@ -827,14 +928,20 @@ impl AppState {
                         error,
                         tool_calls: Some(tool_calls),
                         tokens: Some(tokens),
+                        only_if_running: false,
                     },
                 )
-                .await;
+                .await
+                // A stop that landed after the read above wins in the entry; the
+                // bookkeeping below must agree with the entry, not with the
+                // status this task thought it had.
+                .map(|log| log.status)
+                .unwrap_or(status);
 
             {
                 let mut conf = state.config.write().await;
                 if let Some(a) = conf.automations.iter_mut().find(|a| a.id == automation.id) {
-                    a.last_status = status.last_status_str().to_string();
+                    a.last_status = final_status.last_status_str().to_string();
                 }
             }
             state.persist_config().await;
@@ -925,7 +1032,7 @@ mod tests {
             provider_id: String::new(),
             model: String::new(),
             enabled: true,
-            trigger: AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
+            trigger: crate::automation::AutomationTrigger::Cron { expr: "*/10 * * * *".into() },
             script: None,
             handoff: None,
             notify: None,
@@ -953,6 +1060,19 @@ mod tests {
             error: None,
             tool_calls: 1,
             tokens: 10,
+        }
+    }
+
+    /// The same entry while the run is still in flight.
+    fn running_log(id: &str, automation_id: &str) -> AutomationLog {
+        AutomationLog {
+            status: Status::Running,
+            finished_at: None,
+            duration_ms: None,
+            output: String::new(),
+            tool_calls: 0,
+            tokens: 0,
+            ..log_with(id, automation_id)
         }
     }
 
@@ -1089,6 +1209,7 @@ mod tests {
                     error: None,
                     tool_calls: Some(2),
                     tokens: Some(42),
+                    only_if_running: false,
                 },
             )
             .await;
@@ -1282,7 +1403,7 @@ mod tests {
             timeout_secs: 20,
             ..Default::default()
         };
-        let out = run_automation_script(&script, &cfg)
+        let out = run_automation_script(&script, &cfg.sandbox_root)
             .await
             .expect("the command runs");
         assert!(out.contains("FIXTURE-MARKER-9"), "the command's output came back");
@@ -1421,7 +1542,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            run_automation_script(&blank, &cfg).await.is_err(),
+            run_automation_script(&blank, &cfg.sandbox_root).await.is_err(),
             "a blank command must be refused rather than run"
         );
 
@@ -1433,7 +1554,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let out = run_automation_script(&ok, &cfg).await.expect("a working command runs");
+        let out = run_automation_script(&ok, &cfg.sandbox_root).await.expect("a working command runs");
         assert!(out.contains("FINE"), "the command's output came back: {out}");
 
         let bad = crate::automation::AutomationScript {
@@ -1445,7 +1566,7 @@ mod tests {
             timeout_secs: 10,
             ..Default::default()
         };
-        let err = run_automation_script(&bad, &cfg)
+        let err = run_automation_script(&bad, &cfg.sandbox_root)
             .await
             .expect_err("a non-zero exit is an error, not a success");
         assert!(
@@ -1471,24 +1592,19 @@ mod tests {
             "the run id keeps the historical conversation-id prefix: {run_id}"
         );
 
-        // A log entry exists immediately, in `running` state.
+        // A log entry exists immediately. Its status is not asserted here: the
+        // detached turn may already have finished by the time this read runs
+        // (the lifecycle test covers the synchronous `running` state).
         let logs = state.automation_logs(10).await;
         assert_eq!(logs.len(), 1, "exactly one log entry, never a conversation");
         assert_eq!(logs[0].run_id, run_id);
-        assert!(logs[0].is_running());
         assert_eq!(
             logs[0].trigger,
             crate::automation::AutomationRunTrigger::Cron
         );
 
-        // The automation recorded the run right away.
-        {
-            let conf = state.config.read().await;
-            let stored = conf.automations.iter().find(|a| a.id == "watcher").unwrap();
-            assert_eq!(stored.run_count, 1);
-            assert!(stored.last_run_at.is_some());
-            assert_eq!(stored.last_status, "running");
-        }
+        // The automation's own bookkeeping is written by the detached task, so
+        // it is asserted after the run rather than assumed to be synchronous.
         assert!(state.automation_is_running("watcher").await);
 
         // Wait for the detached turn to finish.
@@ -1536,13 +1652,34 @@ mod tests {
             );
         }
 
-        // Bookkeeping + slot release.
+        // Bookkeeping + slot release. Both are completed by the detached task
+        // just after the log turns terminal, so wait for them instead of
+        // assuming they already happened.
+        let mut settled = false;
+        for _ in 0..200 {
+            let status = {
+                let conf = state.config.read().await;
+                conf.automations
+                    .iter()
+                    .find(|a| a.id == "watcher")
+                    .map(|a| a.last_status.clone())
+            };
+            if status.as_deref() == Some("completed")
+                && !state.automation_is_running("watcher").await
+            {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(settled, "the run's bookkeeping and slot release must settle");
         {
             let conf = state.config.read().await;
             let stored = conf.automations.iter().find(|a| a.id == "watcher").unwrap();
             assert_eq!(stored.last_status, "completed");
+            assert_eq!(stored.run_count, 1, "the run was counted");
+            assert!(stored.last_run_at.is_some(), "the run was stamped");
         }
-        assert!(!state.automation_is_running("watcher").await);
 
         // A second run is allowed once the first finished.
         let again = state.run_automation(sample_automation()).await;
@@ -1618,6 +1755,300 @@ mod tests {
              tokens, but the ledger has {} for it",
             counted
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The prompt cap is a char count everywhere: a multibyte output must not
+    /// slip past a byte-length check and then be cut as if it were ASCII.
+    #[test]
+    fn truncation_counts_chars_not_bytes() {
+        let short = "🙂".repeat(SCRIPT_OUTPUT_PROMPT_CAP / 2);
+        assert!(short.len() > SCRIPT_OUTPUT_PROMPT_CAP, "the fixture is over the cap in BYTES");
+        assert_eq!(
+            truncate_for_prompt(&short),
+            short,
+            "half a cap of chars is under the cap however many bytes it is"
+        );
+
+        let long = "🙂".repeat(SCRIPT_OUTPUT_PROMPT_CAP + 10);
+        let cut = truncate_for_prompt(&long);
+        assert!(cut.starts_with(&"🙂".repeat(8)));
+        assert!(
+            cut.contains(&format!(
+                "{} chars kept of {}",
+                SCRIPT_OUTPUT_PROMPT_CAP,
+                SCRIPT_OUTPUT_PROMPT_CAP + 10
+            )),
+            "the notice reports chars, matching the cut"
+        );
+    }
+
+    /// Two callers can race the first hydration. The slower one must not
+    /// overwrite an entry the faster one pushed after hydrating.
+    #[test]
+    fn hydration_does_not_overwrite_logs_pushed_meanwhile() {
+        let mut runs = AutomationRuns::default();
+        // The other loader already hydrated and a run started.
+        runs.hydrated = true;
+        runs.push_log(log_with("fresh", "auto"));
+        runs.hydrate(vec![log_with("from-db", "auto")]);
+        assert_eq!(
+            runs.logs.iter().map(|l| l.run_id.as_str()).collect::<Vec<_>>(),
+            vec!["fresh"],
+            "a late hydrate is a no-op, not a lost update"
+        );
+
+        let mut runs = AutomationRuns::default();
+        runs.hydrate(vec![log_with("from-db", "auto")]);
+        assert_eq!(runs.logs.len(), 1);
+        assert!(runs.hydrated);
+    }
+
+    /// Delivery errors are keyed by run id; an error whose run was pruned must
+    /// go too, or the map grows for the life of the process.
+    #[test]
+    fn pruning_drops_delivery_errors_of_pruned_runs() {
+        let mut runs = AutomationRuns::default();
+        runs.push_log(log_with("kept", "auto"));
+        runs.last_notify_error.insert("kept".into(), "notify failed".into());
+        runs.last_notify_error.insert("gone".into(), "handoff failed".into());
+        runs.prune_logs();
+        assert!(runs.last_notify_error.contains_key("kept"));
+        assert!(
+            !runs.last_notify_error.contains_key("gone"),
+            "an error for a pruned run is dead weight"
+        );
+    }
+
+    /// A stop is requested against a snapshot: if the run finished first, the
+    /// update must not relabel it `stopped` and overwrite its output.
+    #[tokio::test]
+    async fn only_if_running_update_leaves_a_finished_run_alone() {
+        let (state, dir) = mock_state("only-if-running");
+        state.record_automation_log_start(log_with("run-1", "auto")).await;
+        state
+            .update_automation_log(
+                "run-1",
+                AutomationLogUpdate {
+                    status: Some(Status::Stopped),
+                    output: Some("overwritten".into()),
+                    only_if_running: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let log = state.automation_log("run-1").await.expect("entry survives");
+        assert_eq!(log.status, Status::Success, "a stop must not relabel a finished run");
+        assert_eq!(log.output, "ok", "nor overwrite what the run produced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mirror race: the stop lands after the run's final read but before its
+    /// final write. The write must keep the stop and still record the answer.
+    #[tokio::test]
+    async fn a_stop_that_lands_before_the_final_update_wins() {
+        let (state, dir) = mock_state("stop-wins");
+        state.record_automation_log_start(running_log("run-1", "auto")).await;
+        state
+            .update_automation_log(
+                "run-1",
+                AutomationLogUpdate {
+                    status: Some(Status::Stopped),
+                    only_if_running: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        state
+            .update_automation_log(
+                "run-1",
+                AutomationLogUpdate {
+                    status: Some(Status::Success),
+                    output: Some("late answer".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let log = state.automation_log("run-1").await.expect("entry survives");
+        assert_eq!(log.status, Status::Stopped, "the operator's stop is terminal");
+        assert_eq!(log.output, "late answer", "the answer is still recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The positive stop path: a running entry is marked stopped, stamped, and
+    /// its run id is returned so the caller can report what it stopped.
+    #[tokio::test]
+    async fn stop_automation_marks_a_running_run_stopped() {
+        let (state, dir) = mock_state("stop-live");
+        state.record_automation_log_start(running_log("run-stop-1", "watcher")).await;
+        {
+            let mut runs = state.automation_runs.lock().await;
+            assert!(runs.insert_running("watcher"));
+            runs.cancel.insert("run-stop-1".into(), Arc::new(Notify::new()));
+        }
+        let stopped = state.stop_automation("watcher").await.expect("the run is stoppable");
+        assert_eq!(stopped, vec!["run-stop-1".to_string()]);
+        let log = state.automation_log("run-stop-1").await.expect("entry survives");
+        assert_eq!(log.status, Status::Stopped);
+        assert!(log.finished_at.is_some() && log.duration_ms.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Stop issued right after start must find the run. The slot, the log
+    /// entry and the cancel notifier are registered under one lock, so there is
+    /// no window where the run exists but is not stoppable.
+    #[tokio::test]
+    async fn w_stop_right_after_start_is_honoured() {
+        let (state, dir) = mock_state("stop-race");
+        {
+            let mut conf = state.config.write().await;
+            conf.automations.push(sample_automation());
+        }
+        let mut automation = sample_automation();
+        // A before script gives the stop a deterministic window: the turn has
+        // not started, so only the pre-registered notifier can carry the stop.
+        automation.script = Some(crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                "Start-Sleep -Milliseconds 600".to_string()
+            } else {
+                "sleep 0.6".to_string()
+            },
+            when: crate::automation::AutomationScriptWhen::Before,
+            timeout_secs: 20,
+            feed_output: false,
+            ..Default::default()
+        });
+        let run_id = state.run_automation(automation).await.expect("the run starts");
+        let stopped = state
+            .stop_automation("watcher")
+            .await
+            .expect("a just-started run must be stoppable");
+        assert_eq!(stopped, vec![run_id.clone()]);
+
+        let mut released = false;
+        for _ in 0..200 {
+            if !state.automation_is_running("watcher").await {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(released, "the stopped run must release its slot");
+        let log = state.automation_log(&run_id).await.expect("entry survives");
+        assert_eq!(log.status, Status::Stopped, "an explicit stop is preserved: {log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both scripts of a project-bound automation run in the project root. The
+    /// `after` script used to run in the global workspace root, so a cleanup
+    /// that deleted relative paths cleaned the wrong folder.
+    #[tokio::test]
+    async fn w_an_after_script_runs_in_the_automation_s_project_root() {
+        let (state, dir) = mock_state("after-root");
+        let project_dir = dir.join("project");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        {
+            let mut conf = state.config.write().await;
+            conf.projects.push(crate::config::Project {
+                id: "p1".into(),
+                name: "P1".into(),
+                path: project_dir.clone(),
+                icon: String::new(),
+                created_at: String::new(),
+                is_active: true,
+                defaults: crate::config::ProjectDefaults::default(),
+                extra_paths: Vec::new(),
+            });
+        }
+        let mut automation = sample_automation();
+        automation.project_id = Some("p1".into());
+        automation.script = Some(crate::automation::AutomationScript {
+            command: if cfg!(target_os = "windows") {
+                "Set-Content -Path marker.txt -Value ok".to_string()
+            } else {
+                "echo ok > marker.txt".to_string()
+            },
+            when: crate::automation::AutomationScriptWhen::After,
+            timeout_secs: 20,
+            feed_output: false,
+            ..Default::default()
+        });
+        let run_id = state.run_automation(automation).await.expect("the run starts");
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(log) = state.automation_log(&run_id).await {
+                if log.status.is_terminal() {
+                    break;
+                }
+            }
+        }
+        assert!(
+            project_dir.join("marker.txt").exists(),
+            "the after script must run in the project root {:?}",
+            project_dir
+        );
+        assert!(
+            !dir.join("marker.txt").exists(),
+            "and not in the global workspace root {:?}",
+            dir
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `message` handoff lands on the TARGET run's board. Posting to the
+    /// source's own board (which is deleted when the run ends) delivered
+    /// nothing.
+    #[tokio::test]
+    async fn w_a_handoff_message_reaches_the_target_run_board() {
+        let (state, dir) = mock_state("handoff-message");
+        let target_run = "auto-target-777";
+        state
+            .automation_runs
+            .lock()
+            .await
+            .push_log(running_log(target_run, "target"));
+        let delivered = deliver_handoff_message(&state, "target", "PING-42")
+            .await
+            .expect("the live target receives the message");
+        assert_eq!(delivered, target_run);
+        let board = state.get_or_create_swarm(target_run).await;
+        let messages = board.all_messages().await;
+        assert!(
+            messages.iter().any(|m| m.content.contains("PING-42")),
+            "the message is on the target's own board: {messages:?}"
+        );
+        assert!(
+            deliver_handoff_message(&state, "idle", "nobody home").await.is_err(),
+            "a target with no live run is an error, not a silent success"
+        );
+        state.remove_swarm_board(target_run).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash leaves `last_status` at "running". AlwaysOn must still fire on
+    /// the next boot - the in-flight slot, not the history string, is what
+    /// prevents stacking.
+    #[tokio::test]
+    async fn always_on_is_not_wedged_by_a_crash_left_running_status() {
+        let (state, dir) = mock_state("always-on-crash");
+        let mut automation = sample_automation();
+        automation.trigger = crate::automation::AutomationTrigger::AlwaysOn;
+        automation.last_status = "running".into();
+        {
+            let mut conf = state.config.write().await;
+            conf.automations.push(automation);
+        }
+        let started = state.run_due_automations().await;
+        assert!(
+            started.iter().any(|(id, _)| id == "watcher"),
+            "a stale running status must not wedge AlwaysOn forever: {started:?}"
+        );
+        for _ in 0..200 {
+            if !state.automation_is_running("watcher").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
