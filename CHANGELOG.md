@@ -4,6 +4,19 @@ All notable changes to Harness are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-13
+
+### Fixed
+
+- `app.js` still referenced the inspector close button that the declutter
+  wave removed, throwing `ReferenceError: btnCloseInspector is not defined`
+  on every page load. The dead listener is gone.
+
+### Removed
+
+- The scroll-to-latest pill. The stream still auto-scrolls when the reader is
+  at the bottom; only the manual jump button is gone.
+
 ## [1.8.0] - 2026-12-13
 
 The interface stops lying, the swarm becomes a real orchestrator, and the

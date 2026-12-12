@@ -149,7 +149,6 @@ let rsiWaves = [];
 // DOM Elements
 const streamScrollArea = document.getElementById('stream-scroll-area');
 const streamContainer = document.getElementById('stream-container');
-const btnScrollBottom = document.getElementById('btn-scroll-bottom');
 const welcomeCanvas = document.getElementById('welcome-canvas');
 const taskInput = document.getElementById('task-input');
 const btnSubmit = document.getElementById('btn-submit');
@@ -2532,7 +2531,6 @@ document.addEventListener('DOMContentLoaded', () => {
             } else if (dist <= 24) {
                 syncShouldAutoScrollFlag(true);
             } else {
-                updateScrollBottomButton();
             }
         }, { passive: true });
 
@@ -2561,11 +2559,6 @@ document.addEventListener('DOMContentLoaded', () => {
         streamContainer.addEventListener('touchmove', () => {
             if (getDistanceFromBottom() > 60) syncShouldAutoScrollFlag(false);
         }, { passive: true });
-    }
-    if (btnScrollBottom) {
-        btnScrollBottom.addEventListener('click', () => {
-            scrollToBottom(true);
-        });
     }
 
     // Clicking the active task / swarm pill opens the Swarm Inspector tab.
@@ -2843,12 +2836,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 userClosedInspector = true;
                 closeInspector();
             }
-        });
-    }
-    if (btnCloseInspector) {
-        btnCloseInspector.addEventListener('click', () => {
-            userClosedInspector = true;
-            closeInspector();
         });
     }
 
@@ -10886,33 +10873,21 @@ function getDistanceFromBottom() {
     return Math.max(0, streamScrollArea.scrollHeight - streamScrollArea.scrollTop - streamScrollArea.clientHeight);
 }
 
-function updateScrollBottomButton() {
-    if (!btnScrollBottom) return;
-    const dist = getDistanceFromBottom();
-    const show = !shouldAutoScroll && dist > 24;
-    btnScrollBottom.classList.toggle('hidden', !show);
-}
-
 function syncShouldAutoScrollFlag(val) {
     shouldAutoScroll = !!val;
     if (streamContainer) streamContainer.shouldAutoScroll = shouldAutoScroll;
-    updateScrollBottomButton();
 }
 
 function scrollToBottom(force = false) {
     if (force === true) {
         syncShouldAutoScrollFlag(true);
     }
-    if (force === false && !shouldAutoScroll) {
-        updateScrollBottomButton();
-        return;
-    }
+    if (force === false && !shouldAutoScroll) return;
     if (streamScrollArea) {
         isProgrammaticScroll = true;
         streamScrollArea.scrollTop = streamScrollArea.scrollHeight;
         requestAnimationFrame(() => { isProgrammaticScroll = false; });
     }
-    updateScrollBottomButton();
 }
 
 function renderSystemCommandBanner(data) {
