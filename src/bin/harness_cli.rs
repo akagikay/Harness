@@ -22,7 +22,10 @@ use std::io::Write;
 
 const ENV_TOKEN: &str = "HARNESS_CLI_TOKEN";
 const ENV_URL: &str = "HARNESS_CLI_URL";
-const DEFAULT_URL: &str = "http://127.0.0.1:4096";
+// The server binds 8080 by default, and api::DEFAULT_BASE is the same
+// number - a CLI default on another port connected to nothing on a stock
+// install. One constant, so the three cannot drift again.
+const DEFAULT_URL: &str = deepseek_harness_rs::api::DEFAULT_BASE;
 
 /// Flags that consume the next argument. One list feeds both the parser and the
 /// "did you mean" suggestion on an unknown flag, so the two cannot drift.
