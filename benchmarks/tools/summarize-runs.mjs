@@ -16,7 +16,7 @@
 // raw overstated the harness's cost and then, via "uncached = prompt - cached",
 // understated opencode's. The normalisation therefore comes from `norm()` in
 // report.mjs, imported, so there is exactly one copy of the rule. See
-// benchmarks/README.md, "Known measurement traps".
+// docs/benchmark/README.md, "Known measurement traps".
 //
 // The harness-only columns (compactions, current/max context tokens) exist
 // because opencode's event stream does not expose them; they are shown as "-"

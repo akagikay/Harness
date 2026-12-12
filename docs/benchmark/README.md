@@ -10,10 +10,10 @@ under `target/bench/` (gitignored) and the commands below rebuild it.
 
 | path | tracked? | what |
 |---|---|---|
-| `tools/` | yes | the runner, graders, report |
-| `tasks.json` | yes | the 21 tasks and their grader specs |
-| `fixtures.json` | yes | byte-identical workspace inputs + expected answers |
-| `data/human-eval/` | yes | HumanEval corpus, MIT, 209 KB |
+| `benchmarks/tools/` | yes | the runner, graders, report |
+| `benchmarks/tasks.json` | yes | the 21 tasks and their grader specs |
+| `benchmarks/fixtures.json` | yes | byte-identical workspace inputs + expected answers |
+| `benchmarks/data/human-eval/` | yes | HumanEval corpus, MIT, 209 KB |
 | `target/bench/oc/` | no | opencode CLI install (`npm install opencode-ai@1.19.6`) |
 | `target/bench/python/` | no | embeddable CPython 3.12.8 + pip + pytest |
 | `target/bench/data/` | no | terminal-bench, bigcodebench clones |
@@ -45,7 +45,7 @@ git clone --depth 1 https://github.com/bigcode-project/bigcodebench.git target/b
 ```
 
 HumanEval ships as `data/HumanEval.jsonl.gz`; decompress it to
-`data/HumanEval.jsonl` (the tools read the plain file).
+`benchmarks/data/human-eval/data/HumanEval.jsonl` (the tools read the plain file).
 
 ## Run it
 
@@ -178,7 +178,7 @@ the named output file a completion requirement.
 
 ## Results: the original 16-task A/B
 
-See `Progress.md` for the narrative. The measured A/B, with the two clients
+See `docs/PROGRESS.md` for the narrative. The measured A/B, with the two clients
 normalised onto the same basis (see "Known measurement traps"):
 
 | metric | harness | opencode | delta |

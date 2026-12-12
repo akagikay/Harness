@@ -7,7 +7,7 @@
 // CACHE is the gitignored, re-downloadable half: the opencode CLI install, the
 // embeddable Python, the big benchmark clones (terminal-bench is 145 MB), and
 // the run artifacts. None of it is hand-written, and all of it has a one-line
-// download recorded in benchmarks/README.md.
+// download recorded in docs/benchmark/README.md.
 //
 // Sending everything to one root was the first mistake: with `/target`
 // gitignored, 800 MB of benchmark work was invisible to git and could not be

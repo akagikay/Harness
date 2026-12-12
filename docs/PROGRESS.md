@@ -5200,7 +5200,7 @@ harness was telling the model the wrong thing: its bash description said "Use
 `read_file`, `list_dir` and `write_file` for anything that must stay inside the
 sandbox" - a containment rule, and the file was inside the sandbox, so the model
 read it as irrelevant. There was no routing imperative and no encoding note
-anywhere in any model-facing text, while this repo's own `Progress.md` carries
+anywhere in any model-facing text, while this repo's own `docs/PROGRESS.md` carries
 exactly the rule the model never got.
 
 `d4bddf3` fixes it as two string edits, and the test drives the recipe through the

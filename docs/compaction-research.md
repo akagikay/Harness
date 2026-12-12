@@ -4,7 +4,7 @@ Status: design document (research-only, no source changes).
 Date: 2026-12-06.
 Scope: `src/engine/context.rs` (compaction), `benchmarks/` (measurement), future waves 21–30.
 
-> Note on wave numbering: `Progress.md` used wave numbers 1–30 for earlier feature
+> Note on wave numbering: `docs/PROGRESS.md` used wave numbers 1–30 for earlier feature
 > work. The "waves 21–30" in this document are the next ten waves of the
 > *compaction program* as ordered by the tasking, not those historical entries.
 
@@ -72,7 +72,7 @@ Planning baseline (current measurement, taken as given for this design):
 - The 3 turns after cost **−9.5 pp** each.
 - Every subsequent request is **158,089 tokens lighter** because of the fold.
 
-Recorded earlier in `benchmarks/README.md` ("Compaction, finally measured"):
+Recorded earlier in `docs/benchmark/README.md` ("Compaction, finally measured"):
 on `longhor-deepagg-48`, cache hit fell 95.0% → 94.2% on the compacted turn
 and stayed 94.0–94.1% for four turns after — 0.8 pp against 162,485 tokens
 reclaimed. The two measurements disagree by two orders of magnitude because
@@ -175,7 +175,7 @@ establish — what was decided, what is still true, what must not be forgotten
 - **Needle survival (strategy 3 benchmark):** does a fact stated in the
   folded zone still steer behavior N turns after the fold?
 - **A/B:** `longhor-*` tasks, pass rate + prompt tokens, run twice (the
-  ±26% per-task noise floor in `benchmarks/README.md` means one run cannot
+  ±26% per-task noise floor in `docs/benchmark/README.md` means one run cannot
   resolve <30% effects; use the deterministic checks for small effects).
 
 ### 2.5 Cache impact (explicit)
@@ -269,7 +269,7 @@ baseline, with deterministic (no-LLM) compaction.
   that ride **every** request and count against `extra_tokens`
   (`estimate_tool_schema_tools`, line 698) — a recurring cost, and it pulls
   the trigger slightly earlier. Mitigation: trim the advertised schema the
-  way `browser_ui` was trimmed (wave in `benchmarks/README.md`), keeping the
+  way `browser_ui` was trimmed (wave in `docs/benchmark/README.md`), keeping the
   full contract behind `manage_tools{action:"inspect"}`.
 - **Index page:** ~25–40 tokens per archived segment, once per fold.
 - **Recall:** one extra tool round trip (≈ one turn of latency) plus the
@@ -625,7 +625,7 @@ strategy in the doc whose cache column is unambiguously positive.
 
 ---
 
-## 7. Cross-cutting measurement rules (from `benchmarks/README.md`)
+## 7. Cross-cutting measurement rules (from `docs/benchmark/README.md`)
 
 Every experiment in this doc must respect the traps already documented:
 
@@ -699,7 +699,7 @@ makes folds more aggressive.
 - **Wave 25 — Fold-policy comparison (4).** `fold_mode` knob: sliding,
   middle-out (default), recursive-deterministic. Graded on the wave-21
   sweep + longhor A/B; pick the default from data, not taste. *Exit:*
-  survival-vs-tokens-reclaimed curve written into `benchmarks/README.md`;
+  survival-vs-tokens-reclaimed curve written into `docs/benchmark/README.md`;
   losing modes deleted or left off by default.
 
 - **Wave 26 — Recoverable-history archive (2, storage half).** Fold loop
@@ -731,8 +731,8 @@ makes folds more aggressive.
 
 - **Wave 30 — Re-measure, decide, clean up.** Full wave-21 sweep + longhor
   A/B across the surviving strategies; per-turn cache curves; write results
-  and the chosen defaults into `benchmarks/README.md`; delete losing
-  variants and their config knobs; update `Progress.md`. *Exit:* one
+  and the chosen defaults into `docs/benchmark/README.md`; delete losing
+  variants and their config knobs; update `docs/PROGRESS.md`. *Exit:* one
   documented default fold policy, one documented recall budget, and a
   reproducible command sequence for the whole sweep.
 
@@ -787,6 +787,6 @@ long-horizon survival).
 - In-repo: `src/engine/context.rs`, `src/engine/loop_runner.rs`
   (trigger + prefix probe), `src/config.rs` (`MemoryConfig`),
   `src/web/handlers.rs` + `src/web/mod.rs:129` (manual compact endpoint),
-  `benchmarks/README.md` (measurement traps, deepagg-48 cache measurement,
+  `docs/benchmark/README.md` (measurement traps, deepagg-48 cache measurement,
   longhor results), `benchmarks/tasks.json` + `benchmarks/tools/grade.py`
   (task and grader shapes).

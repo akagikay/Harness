@@ -40,7 +40,7 @@ const TASKS = JSON.parse(fs.readFileSync(TASKS_FILE, "utf8"));
 // The estimator's constants, so the arithmetic below is the runtime's, not ours.
 const MAX_CONTEXT_TOKENS = 262144; // the 256k window the benchmark measures at
 const TRIGGER_PCT = 78; // MemoryConfig::auto_compact_threshold_pct
-const SCHEMA_TOKENS = 7140; // the trimmed tool array, measured in benchmarks/README.md
+const SCHEMA_TOKENS = 7140; // the trimmed tool array, measured in docs/benchmark/README.md
 const TRIGGER_TOKENS = Math.floor((MAX_CONTEXT_TOKENS * TRIGGER_PCT) / 100);
 const CONV_BUDGET = TRIGGER_TOKENS - SCHEMA_TOKENS;
 
