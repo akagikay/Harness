@@ -1730,11 +1730,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Start the automation scheduler and automatic restart recovery (not in pure execution-server mode).
+    let mut stall_monitor: Option<deepseek_harness_rs::stall_monitor::StallMonitorHandle> = None;
     if !is_server_only {
         deepseek_harness_rs::automation_runner::spawn_scheduler(std::sync::Arc::new(state.clone()));
-        // The always-on stall monitor rides the same server lifetime: its task
-        // ends when this runtime does, and it does nothing without a swarm.
-        deepseek_harness_rs::stall_monitor::spawn(std::sync::Arc::new(state.clone()));
+        // The always-on stall monitor rides the same server lifetime, and it
+        // does nothing without a swarm. Its handle is kept so shutdown can stop
+        // it BEFORE the runtime is dropped: a summary call in flight would
+        // otherwise hold Ctrl-C up inside `Runtime::drop`.
+        stall_monitor = Some(deepseek_harness_rs::stall_monitor::spawn(std::sync::Arc::new(
+            state.clone(),
+        )));
         deepseek_harness_rs::web::handlers::spawn_boot_recovery(state.clone());
     }
 
@@ -1836,6 +1841,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+
+    // Stop the monitor before the runtime is dropped: the signal cancels a
+    // summary call in flight, so Ctrl-C does not wait for a slow model (or a
+    // blocking lookup under it) in `Runtime::drop`.
+    if let Some(monitor) = stall_monitor {
+        monitor.shutdown();
+    }
 
     // Reclaim storage + checkpoint WAL on clean shutdown (best-effort).
     if let Some(db) = db_for_shutdown {

@@ -12,14 +12,16 @@
 //! `stall_monitor_model`. There is no price table in this codebase, so
 //! "cheapest" is never computed and no model is guessed: the empty default
 //! means the deterministic check is the whole monitor, and the model path is
-//! cheap by construction (one tiny prompt, no tools, one line out).
+//! cheap by construction (one tiny prompt per affected board, no tools, one
+//! line out). Every summary call runs under the monitor's shutdown signal, so
+//! stopping the server never waits for a model.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::HarnessConfig;
 use crate::engine::context::ChatMessage;
@@ -63,6 +65,9 @@ pub struct WorkerProgress {
     pub role: String,
     /// Last progress: registration, a status change, or a board message sent.
     pub last_progress_at: DateTime<Local>,
+    /// The swarm's record says a tool call is in flight on this handle (see
+    /// [`tool_in_progress`]): the worker is inside one call, not idle.
+    pub tool_in_flight: bool,
 }
 
 /// A worker the monitor decided to report.
@@ -143,6 +148,15 @@ impl StallTracker {
                 .signed_duration_since(worker.last_progress_at)
                 .num_seconds()
                 .max(0) as u64;
+            // A tool call in flight is activity, even when it outlives the
+            // stall threshold: the swarm stamps the running tool on the handle
+            // at call start, and one legal call may run half an hour. The line
+            // is replaced at the next call start or at completion, and the
+            // model call in between has its own deadline, so this evidence
+            // cannot hide a wedge forever.
+            if worker.tool_in_flight {
+                continue;
+            }
             if idle_secs < STALL_AFTER_SECS {
                 continue;
             }
@@ -233,6 +247,16 @@ fn progress_stamp(updated_at: &str, created_at: &str) -> Option<DateTime<Local>>
     }
 }
 
+/// Whether the swarm's own record says a tool call is running on a handle.
+///
+/// `swarm_tools` stamps `Running {tool} ({args})` on the handle when a call
+/// starts, and that line is the only activity evidence a board keeps for a
+/// worker that spends a long time inside one call. It is deliberately a prefix
+/// check: the tool name and arguments are free text, the prefix is the shape.
+fn tool_in_progress(summary: &str) -> bool {
+    summary.starts_with("Running ")
+}
+
 /// Snapshot of the `running`/`waiting` workers on every live board.
 pub async fn collect_active_workers(state: &AppState) -> Vec<WorkerProgress> {
     let mut workers = Vec::new();
@@ -246,11 +270,13 @@ pub async fn collect_active_workers(state: &AppState) -> Vec<WorkerProgress> {
             // automation_runner.
             let last_progress_at =
                 progress_stamp(&info.updated_at, &info.created_at).unwrap_or_else(Local::now);
+            let tool_in_flight = tool_in_progress(&info.summary);
             workers.push(WorkerProgress {
                 board_id: board_id.clone(),
                 subagent_id: info.id,
                 role: info.role,
                 last_progress_at,
+                tool_in_flight,
             });
         }
     }
@@ -263,26 +289,51 @@ pub async fn run_stall_check_once(state: &AppState, tracker: &mut StallTracker) 
 }
 
 /// One monitor pass against an explicit clock (tests drive this).
-///
-/// The order is the documented one: config first, then boards/sessions. A
-/// disabled monitor or an idle swarm returns before a model could ever be
-/// asked, which is the zero-token promise.
 pub async fn run_stall_check_at(
     state: &AppState,
     tracker: &mut StallTracker,
     now: DateTime<Local>,
 ) -> StallScan {
-    let config = state.config.read().await.clone();
-    if !config.stall_monitor_enabled {
+    run_stall_check_at_with_shutdown(state, tracker, now, None)
+        .await
+        .unwrap_or_default()
+}
+
+/// One monitor pass that can be cut short by the monitor's shutdown signal.
+///
+/// `None` means shutdown won while the optional summary was in flight: the
+/// tick loop exits on it instead of waiting out a model. Everything before the
+/// summary is short (lock reads and the pure scan), so the select sits exactly
+/// where a pass can wait.
+///
+/// The order is the documented one: config first, then boards/sessions. A
+/// disabled monitor or an idle swarm returns before a model could ever be
+/// asked, which is the zero-token promise. Only the two monitor fields are
+/// read from the config here; the full clone happens on the model path, where
+/// `with_model_override` needs it.
+async fn run_stall_check_at_with_shutdown(
+    state: &AppState,
+    tracker: &mut StallTracker,
+    now: DateTime<Local>,
+    shutdown: Option<&Notify>,
+) -> Option<StallScan> {
+    let (enabled, summary_model) = {
+        let config = state.config.read().await;
+        (
+            config.stall_monitor_enabled,
+            config.stall_monitor_model.trim().to_string(),
+        )
+    };
+    if !enabled {
         tracker.clear();
-        return StallScan::default();
+        return Some(StallScan::default());
     }
 
     let workers = collect_active_workers(state).await;
     if workers.is_empty() {
         // No swarm is active: nothing to say, nothing to spend.
         tracker.clear();
-        return StallScan::default();
+        return Some(StallScan::default());
     }
 
     let scan = tracker.scan(&workers, now);
@@ -306,25 +357,62 @@ pub async fn run_stall_check_at(
             .await;
     }
 
-    let summary = if scan.suspected.is_empty() {
-        None
-    } else {
-        model_summary(&config, &scan.suspected).await
-    };
-    if let Some(summary) = summary {
-        // One line, posted once per affected board.
-        let mut posted: Vec<&str> = Vec::new();
-        for suspect in &scan.suspected {
-            if posted.contains(&suspect.board_id.as_str()) {
-                continue;
-            }
-            posted.push(&suspect.board_id);
-            if let Some(board) = state.get_session_swarm(&suspect.board_id).await {
-                board.post_message("stall_monitor", None, summary.clone()).await;
+    if scan.suspected.is_empty() || summary_model.is_empty() {
+        return Some(scan);
+    }
+    // One summary per board, from that board's own suspects only: a single
+    // line for every board would name workers a board's readers cannot see.
+    // The config is cloned only on this path, never on the deterministic one.
+    let config = state.config.read().await.clone();
+    for (board_id, own) in suspects_by_board(&scan.suspected) {
+        let line = match until_shutdown(shutdown, model_summary(&config, &own)).await {
+            Some(line) => line,
+            None => return None,
+        };
+        if let Some(line) = line {
+            if let Some(board) = state.get_session_swarm(&board_id).await {
+                board.post_message("stall_monitor", None, line).await;
             }
         }
     }
-    scan
+    Some(scan)
+}
+
+/// Group suspects by the board they were found on, first-seen order kept.
+///
+/// The grouping is what makes a summary board-local: each board is asked about
+/// its own workers, never about another board's.
+fn suspects_by_board(suspects: &[Suspect]) -> Vec<(String, Vec<Suspect>)> {
+    let mut out: Vec<(String, Vec<Suspect>)> = Vec::new();
+    for suspect in suspects {
+        match out.iter_mut().find(|(id, _)| *id == suspect.board_id) {
+            Some((_, own)) => own.push(suspect.clone()),
+            None => out.push((suspect.board_id.clone(), vec![suspect.clone()])),
+        }
+    }
+    out
+}
+
+/// Await `work`, or give up as soon as `shutdown` fires.
+///
+/// `None` means the shutdown won. Without a signal this is just `work.await`,
+/// so tests keep driving the paths directly.
+async fn until_shutdown<F: std::future::Future>(
+    shutdown: Option<&Notify>,
+    work: F,
+) -> Option<F::Output> {
+    match shutdown {
+        None => Some(work.await),
+        Some(stop) => {
+            tokio::select! {
+                // A shutdown that already fired wins even over ready work: the
+                // point of the signal is to stop, not to squeeze in one more.
+                biased;
+                _ = stop.notified() => None,
+                out = work => Some(out),
+            }
+        }
+    }
 }
 
 /// Ask the configured model for one line about the suspects, or nothing.
@@ -409,26 +497,71 @@ fn check_interval() -> tokio::time::Interval {
     ticker
 }
 
+/// The handle that stops the monitor.
+///
+/// The monitor is a detached task on the server's runtime, so without a signal
+/// the only way to end it is dropping the runtime - and `Runtime::drop` WAITS
+/// for the task, which is how an in-flight model call (or a blocking lookup
+/// under it) used to hold Ctrl-C hostage. `shutdown` is the signal the task
+/// selects on at its tick and around every summary call.
+pub struct StallMonitorHandle {
+    shutdown: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StallMonitorHandle {
+    /// Ask the monitor to stop. Idempotent, and safe before the task starts:
+    /// `Notify` keeps the permit until the task arrives.
+    pub fn shutdown(&self) {
+        self.shutdown.notify_one();
+    }
+
+    /// Wait for the monitor task to end.
+    pub async fn wait(self) {
+        let _ = self.task.await;
+    }
+}
+
 /// Start the monitor on the server's runtime.
 ///
-/// The task belongs to the runtime that serves the app: when the server shuts
-/// down its runtime is dropped and the task with it, the same contract the
-/// automation scheduler keeps. Both waits are bounded - the five-minute tick
-/// and the optional model call - and a pass that overruns a tick skips the
-/// missed ticks (`MissedTickBehavior::Skip`) rather than catching up in a
-/// burst, so an idle monitor costs one wake every five minutes and no polling.
-pub fn spawn(state: Arc<AppState>) {
-    tokio::spawn(async move {
+/// The task belongs to the runtime that serves the app, and the returned
+/// [`StallMonitorHandle`] is how the server stops it before that runtime is
+/// dropped. Both waits are bounded - the five-minute tick and the optional
+/// model call - and a pass that overruns a tick skips the missed ticks
+/// (`MissedTickBehavior::Skip`) rather than catching up in a burst, so an
+/// idle monitor costs one wake every five minutes and no polling.
+pub fn spawn(state: Arc<AppState>) -> StallMonitorHandle {
+    let shutdown = Arc::new(Notify::new());
+    let stop = shutdown.clone();
+    let task = tokio::spawn(async move {
         let mut tracker = StallTracker::default();
         let mut ticker = check_interval();
         // The first tick is immediate; a fresh server has no swarm yet, and the
         // cadence asked for is five minutes, so wait one interval first.
         ticker.tick().await;
         loop {
-            ticker.tick().await;
-            run_stall_check_once(&state, &mut tracker).await;
+            tokio::select! {
+                biased;
+                _ = stop.notified() => break,
+                _ = ticker.tick() => {
+                    // A pass that shutdown cut short ends the loop here rather
+                    // than waiting out the rest of the interval.
+                    if run_stall_check_at_with_shutdown(
+                        &state,
+                        &mut tracker,
+                        Local::now(),
+                        Some(&stop),
+                    )
+                    .await
+                    .is_none()
+                    {
+                        break;
+                    }
+                }
+            }
         }
     });
+    StallMonitorHandle { shutdown, task }
 }
 
 #[cfg(test)]
@@ -454,6 +587,7 @@ mod tests {
             subagent_id: id.to_string(),
             role: "verifier".to_string(),
             last_progress_at,
+            tool_in_flight: false,
         }
     }
 
@@ -571,6 +705,30 @@ mod tests {
     }
 
     #[test]
+    fn a_running_tool_line_is_activity_evidence() {
+        assert!(tool_in_progress("Running bash (cargo test --lib)"));
+        assert!(tool_in_progress("Running invoke_subagent ({})"));
+        assert!(!tool_in_progress(""), "no summary is no evidence");
+        assert!(!tool_in_progress("all tests pass"), "a final line is not a tool");
+        assert!(!tool_in_progress("running late"), "the stamp is the capitalised prefix");
+    }
+
+    #[test]
+    fn a_tool_in_flight_outlives_the_stall_threshold() {
+        let now = fixed_now();
+        let mut tracker = StallTracker::default();
+        let mut w = worker("ses_a", "sub_1", at(20 * 60, now));
+        w.tool_in_flight = true;
+        assert!(
+            tracker.scan(&[w.clone()], now).suspected.is_empty(),
+            "a worker inside one long call is active, not stalled"
+        );
+        // The tool record is gone while the stamp stays old: a stall again.
+        w.tool_in_flight = false;
+        assert_eq!(tracker.scan(&[w], now).suspected.len(), 1);
+    }
+
+    #[test]
     fn no_swarm_clears_flags_and_reports_nothing() {
         let now = fixed_now();
         let mut tracker = StallTracker::default();
@@ -612,6 +770,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_pass_reads_the_two_monitor_fields_live() {
+        let board_id = "ses_stall_live_cfg";
+        let (state, board) = state_with_worker(board_id).await;
+        let mut tracker = StallTracker::default();
+        let future = Local::now() + chrono::Duration::minutes(20);
+        assert_eq!(
+            run_stall_check_at(&state, &mut tracker, future).await.suspected.len(),
+            1
+        );
+
+        // The pass no longer clones the config, but it must still see a live
+        // change to either field between passes.
+        state.config.write().await.stall_monitor_enabled = false;
+        assert_eq!(
+            run_stall_check_at(&state, &mut tracker, future).await,
+            StallScan::default()
+        );
+        assert_eq!(tracker.flagged_count(), 0, "off clears the flags");
+
+        state.config.write().await.stall_monitor_enabled = true;
+        let back =
+            run_stall_check_at(&state, &mut tracker, future + chrono::Duration::minutes(16)).await;
+        assert_eq!(back.suspected.len(), 1, "a new window reports again");
+        assert_eq!(board.all_messages().await.len(), 2, "one report per window");
+    }
+
+    #[tokio::test]
     async fn a_board_reachable_from_both_maps_is_scanned_once() {
         let board_id = "ses_stall_dedupe";
         let (state, board) = state_with_worker(board_id).await;
@@ -630,6 +815,62 @@ mod tests {
         let workers = collect_active_workers(&state).await;
         assert_eq!(workers.len(), 1, "one worker, not one per board key");
         assert_eq!(workers[0].board_id, board_id);
+    }
+
+    #[tokio::test]
+    async fn a_worker_inside_a_tool_call_is_not_flagged_as_stalled() {
+        let board_id = "ses_stall_tool";
+        let (state, board) = state_with_worker(board_id).await;
+        // What swarm_tools stamps on the handle at tool start.
+        board
+            .update_subagent_status("sub_1", "running", Some("Running bash (cargo test)".into()))
+            .await;
+        let workers = collect_active_workers(&state).await;
+        assert_eq!(workers.len(), 1);
+        assert!(
+            workers[0].tool_in_flight,
+            "the swarm's running-tool line is the evidence"
+        );
+
+        let mut tracker = StallTracker::default();
+        let scan =
+            run_stall_check_at(&state, &mut tracker, Local::now() + chrono::Duration::minutes(20))
+                .await;
+        assert!(scan.suspected.is_empty(), "a call in flight is activity");
+        assert!(board.all_messages().await.is_empty(), "nothing is posted about it");
+        assert_eq!(tracker.flagged_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_while_a_summary_is_in_flight_returns_promptly() {
+        let stop = Arc::new(Notify::new());
+        let waiter = stop.clone();
+        let task = tokio::spawn(async move {
+            let suspects = [suspect()];
+            until_shutdown(
+                Some(&waiter),
+                summarize_with(&SilentModel, &suspects, Duration::from_secs(30)),
+            )
+            .await
+        });
+        // Let the summary actually start, then ask the monitor to stop.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("shutdown must not wait for the model")
+            .expect("the summary task must not panic");
+        assert!(outcome.is_none(), "a cancelled summary is no summary");
+    }
+
+    #[tokio::test]
+    async fn the_monitor_stops_when_its_handle_asks() {
+        let state = AppState::new(HarnessConfig::default());
+        let monitor = spawn(Arc::new(state));
+        monitor.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), monitor.wait())
+            .await
+            .expect("the monitor must stop on shutdown, not wait out its interval");
     }
 
     #[tokio::test]
@@ -746,6 +987,85 @@ mod tests {
         let mut cfg = HarnessConfig::default();
         cfg.stall_monitor_model.clear();
         assert!(model_summary(&cfg, &suspects).await.is_none());
+    }
+
+    fn suspect_on(board: &str, id: &str) -> Suspect {
+        Suspect {
+            board_id: board.to_string(),
+            subagent_id: id.to_string(),
+            role: "verifier".to_string(),
+            idle_secs: 16 * 60,
+        }
+    }
+
+    #[test]
+    fn suspects_are_grouped_by_their_own_board() {
+        let groups = suspects_by_board(&[
+            suspect_on("ses_a", "sub_a1"),
+            suspect_on("ses_b", "sub_b1"),
+            suspect_on("ses_a", "sub_a2"),
+        ]);
+        assert_eq!(groups.len(), 2, "two boards, two groups");
+        assert_eq!(groups[0].0, "ses_a");
+        assert_eq!(
+            groups[0]
+                .1
+                .iter()
+                .map(|s| s.subagent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sub_a1", "sub_a2"],
+            "first-seen order, only its own workers"
+        );
+        assert_eq!(groups[1].0, "ses_b");
+        assert_eq!(groups[1].1.len(), 1);
+    }
+
+    /// A model that answers with the suspect list it was given.
+    struct EchoModel;
+
+    #[async_trait::async_trait]
+    impl ModelAdapter for EchoModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let content = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.clone());
+            Ok(ModelTurnResult {
+                content,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_board_summary_is_asked_about_its_own_workers_only() {
+        let groups = suspects_by_board(&[
+            suspect_on("ses_a", "sub_a"),
+            suspect_on("ses_b", "sub_b"),
+        ]);
+        for (board, own) in groups {
+            let line = summarize_with(&EchoModel, &own, Duration::from_secs(1))
+                .await
+                .expect("a line");
+            assert!(
+                line.contains(&format!("on board {board}")),
+                "{board}'s summary must name its own board: {line}"
+            );
+            for other in ["ses_a", "ses_b"] {
+                if other != board {
+                    assert!(
+                        !line.contains(other),
+                        "another board leaked into {board}'s summary: {line}"
+                    );
+                }
+            }
+        }
     }
 
     /// A model that never answers: only the timeout can end the call.
