@@ -170,7 +170,11 @@ pub enum WsHit {
     // Rename and delete deliberately NOT declared here yet. A hit variant with
     // no handler is a control that looks clickable and does nothing, which is the
     // bug class this session keeps finding; they land with their own waves.
-    NewSession,
+    //
+    // (`NewSession` was here. It had a click arm but nothing ever pushed it -
+    // the sidebar's `+` pushes `NewKnowledgeSession` - so the arm was a control
+    // that could not be reached. The inverse of a dead hit region, and the same
+    // rule: a variant nothing pushes is a variant that exists nowhere.)
     NewKnowledgeSession,
     ToggleSidebar,
     ToggleInspector,
@@ -188,7 +192,10 @@ pub enum WsHit {
     SaveProvider,
     StarterPrompt(usize),
     SetVerbosity(VerbosityMode),
-    CycleVerbosity,
+    // (`CycleVerbosity` was here, with an arm and no push: the toolbar's
+    // verbosity control is `SetVerbosity`, and the palette has its own
+    // `PaletteAction::CycleVerbosity`. Removed so the enum names only controls
+    // that exist.)
     CycleReasoning,
     TogglePermMode,
     CompactContext,
@@ -246,12 +253,13 @@ pub struct SessionInfo {
 /// Owned fields because it arrives over the wire. `name` carries the slash
 /// (`/plan`), which is what both the filter and the accept hand back to the
 /// composer, so the picker and the typed path land on the same string. Only the
-/// three the row draws are carried: `icon` has no native surface, and holding a
-/// wire field with no reader is how a struct grows one it never uses.
+/// fields the row draws are carried: `icon` has no native surface, and `label`
+/// (the human title) was never read either - the row shows the command and its
+/// description. Holding a wire field with no reader is how a struct grows one
+/// it never uses.
 #[derive(Debug, Clone)]
 pub struct SlashOption {
     pub name: String,
-    pub label: String,
     pub desc: String,
 }
 
@@ -269,7 +277,6 @@ pub struct ActivityTool {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptItem {
     User {
-        turn_id: Option<usize>,
         text: String,
         /// What the operator attached to this message.
         ///
@@ -280,7 +287,6 @@ pub enum TranscriptItem {
         attachments: Vec<AttachmentChip>,
     },
     SystemBanner {
-        turn_id: Option<usize>,
         label: String,
         args: String,
     },
@@ -395,10 +401,15 @@ pub enum WorkspaceCmd {
 }
 
 /// One provider's models, for the model picker.
+///
+/// `is_active` was carried here from `/api/models/all` and never read - the
+/// picker lists every provider and the highlight starts on the running MODEL,
+/// not on a provider badge - so it was a wire field with no reader. Dropped
+/// rather than painted: a provider marker nothing asked for is not an
+/// improvement, and the struct's whole job is the rows the picker draws.
 #[derive(Debug, Clone)]
 pub struct ModelGroup {
     pub name: String,
-    pub is_active: bool,
     pub models: Vec<ModelRow>,
 }
 
@@ -409,8 +420,6 @@ pub struct ModelRow {
     /// The window the PROVIDER reported. `None` when nobody knows - the picker
     /// says "not reported" rather than printing a guess.
     pub max_context_tokens: Option<u64>,
-    /// "none" | "fixed" | "configurable" - what `reasoning/support` said.
-    pub reasoning: String,
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +438,11 @@ pub struct SubagentRow {
     pub role: String,
     /// The task it was handed, truncated to one line.
     pub task: String,
+    /// The last `SubagentUpdate` content, truncated to one line. This is the
+    /// only live progress a worker reports, and it used to be dropped on
+    /// arrival - the row kept a status word and nothing that changed between
+    /// spawn and completion.
+    pub last: String,
     pub status: String,
     pub success: Option<bool>,
     pub summary: String,
@@ -436,13 +450,18 @@ pub struct SubagentRow {
 }
 
 /// One artifact this turn produced.
+///
+/// `preview` was stored from the event and never read: the Swarm tab draws the
+/// title, kind and path, and a preview is a paragraph that would not fit a row
+/// anyway. Dropped rather than kept "for later" - the field's own comment
+/// elsewhere in this file says a wire field with no reader is how a struct
+/// grows one it never uses.
 #[derive(Debug, Clone)]
 pub struct ArtifactRow {
     pub id: String,
     pub title: String,
     pub kind: String,
     pub path: String,
-    pub preview: String,
 }
 
 /// The last `browser_ui` snapshot.
@@ -565,8 +584,6 @@ pub struct StatsRow {
     /// Whether this row arrived through a `/history` replay. A replay delivers
     /// every stored sample within milliseconds, so its gap is meaningless.
     pub replay: bool,
-    /// `current_context_tokens` at this sample.
-    pub ctx: usize,
     /// `total_steps`, filled in by `SessionCompleted`.
     pub steps: Option<usize>,
 }
@@ -767,7 +784,6 @@ fn fold_usage_sample(
     prompt: usize,
     completion: usize,
     cached: usize,
-    ctx: usize,
     gap_secs: f64,
     replay: bool,
 ) {
@@ -813,7 +829,6 @@ fn fold_usage_sample(
         decode,
         decode_from_duration: false,
         replay,
-        ctx,
         steps: None,
     });
     if rows.len() > STATS_ROW_CAP {
@@ -1020,9 +1035,10 @@ async fn run_worker(
             WorkspaceCmd::RefreshInspector { tab, session_id } => match tab {
                 InspectorTab::Swarm => {
                     let Some(sid) = session_id else {
-                        emit(WorkspaceUpdate::InspectorSwarm(vec![
-                            "Open or start a session to inspect Swarm board.".into(),
-                        ]));
+                        emit(WorkspaceUpdate::InspectorSwarm(vec![empty_state_row(
+                            "Open or start a session to inspect the Swarm board.",
+                            None,
+                        )]));
                         continue;
                     };
                     if let Ok(resp) = client
@@ -1082,6 +1098,9 @@ async fn run_worker(
                                     .unwrap_or("read_only");
                                 lines.push(format!("• {name}  [{perm}]"));
                             }
+                            if lines.is_empty() {
+                                lines.push(empty_state_row("No tools are available in this workspace.", None));
+                            }
                             emit(WorkspaceUpdate::InspectorTools(lines));
                         }
                     }
@@ -1107,7 +1126,6 @@ async fn run_worker(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("provider")
                                 .to_string();
-                            let is_active = g.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
                             let models: Vec<ModelRow> = g
                                 .get("models")
                                 .and_then(|v| v.as_array())
@@ -1124,18 +1142,13 @@ async fn run_worker(
                                                 max_context_tokens: m
                                                     .get("max_context_tokens")
                                                     .and_then(|v| v.as_u64()),
-                                                reasoning: m
-                                                    .pointer("/reasoning/support")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("none")
-                                                    .to_string(),
                                             })
                                         })
                                         .collect()
                                 })
                                 .unwrap_or_default();
                             if !models.is_empty() {
-                                catalog.push(ModelGroup { name, is_active, models });
+                                catalog.push(ModelGroup { name, models });
                             }
                         }
                         emit(WorkspaceUpdate::ModelCatalog(catalog));
@@ -1958,7 +1971,6 @@ async fn fetch_slash_options(
                         .filter_map(|o| {
                             Some(SlashOption {
                                 name: o.get("name")?.as_str()?.to_string(),
-                                label: o.get("label")?.as_str()?.to_string(),
                                 desc: o.get("desc")?.as_str()?.to_string(),
                             })
                         })
@@ -2220,6 +2232,17 @@ pub struct WorkspaceApp {
     /// but cannot run yet. Web parity for the progress row; drawn as a status
     /// line beside the composer and cleared when the call is complete.
     pub writing_tool: Option<String>,
+    /// The post-answer swarm guard's latest slice: (active workers, finished
+    /// workers, seconds the guard has waited). `None` when the guard is not
+    /// waiting. Fed by `SwarmWaiting`, whose `active: 0` slice is the final one.
+    pub swarm_wait: Option<(usize, usize, u64)>,
+    /// The estimated token count of an announced memory fold. `Some` between
+    /// `CompactionPhase { active: true }` and the fold's `MemoryCompacted`
+    /// (or its `active: false` no-op close).
+    pub compaction_tokens: Option<usize>,
+    /// A transient model retry: (attempt, max attempts, delay in ms, reason).
+    /// Fed by `ModelRetryScheduled`, cleared when the stream moves again.
+    pub model_retry: Option<(usize, usize, u64, String)>,
     pub sandbox_label: String,
     pub ctx_tokens: usize,
     pub max_ctx_tokens: usize,
@@ -2366,6 +2389,9 @@ impl WorkspaceApp {
             ctx_message_count: 0,
             ctx_loaded: false,
             writing_tool: None,
+            swarm_wait: None,
+            compaction_tokens: None,
+            model_retry: None,
             theme_name: "dark".to_string(),
             sandbox_label: "Workspace".to_string(),
             ctx_tokens: 0,
@@ -2591,7 +2617,6 @@ impl WorkspaceApp {
                     };
                     if !content.trim().is_empty() && !last_is_these {
                         self.items.push(TranscriptItem::User {
-                            turn_id: None,
                             text: content.clone(),
                             attachments: Vec::new(),
                         });
@@ -2624,6 +2649,24 @@ impl WorkspaceApp {
                     self.items.clear();
                     self.seen_replay_perm_ids.clear();
                     self.active_turn_id = None;
+                    // The live surfaces are per-session too. A swarm, artifact,
+                    // browser snapshot or in-flight row that belonged to the
+                    // session being LEFT must not sit under the new one's header -
+                    // the Swarm tab reads these fields directly, and the replay
+                    // below repopulates them if the new session has history.
+                    self.subagents.clear();
+                    self.swarm_board.clear();
+                    self.artifacts.clear();
+                    self.last_browser = None;
+                    self.queue.clear();
+                    self.queue_busy = None;
+                    self.writing_tool = None;
+                    self.swarm_wait = None;
+                    self.compaction_tokens = None;
+                    self.model_retry = None;
+                    self.iteration_step = 0;
+                    self.iteration_max = 0;
+                    self.inspector_swarm.clear();
                     // The Stats ledger and the token scalars start empty for the
                     // session being OPENED, not for the one being left. The
                     // replayed history below re-sets everything in the same call,
@@ -3230,6 +3273,10 @@ impl WorkspaceApp {
                 if !is_replay {
                     self.session_running = true;
                     self.session_failed = false;
+                    // A new turn cannot inherit a previous one's in-progress row.
+                    self.swarm_wait = None;
+                    self.compaction_tokens = None;
+                    self.model_retry = None;
                 }
             }
             HarnessEvent::UserMessage {
@@ -3258,7 +3305,6 @@ impl WorkspaceApp {
                 // silent-drop class as the thirteen events fixed earlier.
                 if !content.trim().is_empty() || !chips.is_empty() {
                     self.items.push(TranscriptItem::User {
-                        turn_id: Some(turn_id),
                         text: content,
                         attachments: chips,
                     });
@@ -3279,7 +3325,6 @@ impl WorkspaceApp {
                 self.seal_activity_group();
                 self.active_turn_id = Some(turn_id);
                 self.items.push(TranscriptItem::SystemBanner {
-                    turn_id: Some(turn_id),
                     label: if label.is_empty() {
                         format!("/{command}")
                     } else {
@@ -3367,6 +3412,8 @@ impl WorkspaceApp {
                 }
             }
             HarnessEvent::MessageDelta { delta } => {
+                // Tokens are flowing again: any retry row has served its purpose.
+                self.model_retry = None;
                 self.seal_activity_group();
                 if let Some(TranscriptItem::Assistant { turn_id, text }) = self.items.last_mut() {
                     if *turn_id == self.active_turn_id {
@@ -3435,6 +3482,8 @@ impl WorkspaceApp {
             } => {
                 self.ctx_tokens = current_context_tokens;
                 self.max_ctx_tokens = max_context_tokens.max(1);
+                // A successful model answer means the retry resolved.
+                self.model_retry = None;
                 self.prompt_tokens = prompt_tokens;
                 self.cached_tokens = cached_tokens;
                 self.cache_hit_pct = cache_hit_rate_pct;
@@ -3460,7 +3509,6 @@ impl WorkspaceApp {
                     prompt_tokens,
                     completion_tokens,
                     cached_tokens,
-                    current_context_tokens,
                     gap_secs,
                     is_replay,
                 );
@@ -3478,6 +3526,8 @@ impl WorkspaceApp {
                 ..
             } => {
                 self.ctx_tokens = after_tokens;
+                // The fold this event closes is no longer in progress.
+                self.compaction_tokens = None;
                 self.items.push(TranscriptItem::Notice {
                     is_error: false,
                     text: format!(
@@ -3498,6 +3548,10 @@ impl WorkspaceApp {
                 self.seal_activity_group();
                 self.session_running = false;
                 self.session_failed = true;
+                self.writing_tool = None;
+                self.swarm_wait = None;
+                self.compaction_tokens = None;
+                self.model_retry = None;
                 self.items.push(TranscriptItem::Notice {
                     is_error: true,
                     text: format!("Error: {message}"),
@@ -3512,6 +3566,10 @@ impl WorkspaceApp {
                 self.session_running = false;
                 // A finished turn means no tool call is being written.
                 self.writing_tool = None;
+                // ...and nothing is still "in progress" in the composer row.
+                self.swarm_wait = None;
+                self.compaction_tokens = None;
+                self.model_retry = None;
                 // The turn's own summary, DRAWN. This used to be the second
                 // write-only line in the crate: `status_note` has no reader, so
                 // a completed turn ended with no footer at all - the operator
@@ -3578,6 +3636,7 @@ impl WorkspaceApp {
                         // One line: the task is a full prompt, and a row of the
                         // inspector is 200px wide.
                         task: compact_line(&task, 90),
+                        last: String::new(),
                         status: "spawned".to_string(),
                         success: None,
                         summary: String::new(),
@@ -3589,14 +3648,22 @@ impl WorkspaceApp {
                 subagent_id,
                 role,
                 status,
+                content,
                 ..
             } => {
+                // The worker's one live line. `delta_kind` says what kind of
+                // delta it is, but the content is the thing an operator can
+                // read, and a row is one line - so the kind is not prefixed.
+                let last = compact_line(&content, 90);
                 if let Some(row) = self.subagents.iter_mut().find(|s| s.id == subagent_id) {
                     if !status.trim().is_empty() {
                         row.status = status;
                     }
                     if !role.trim().is_empty() {
                         row.role = role;
+                    }
+                    if !last.trim().is_empty() {
+                        row.last = last;
                     }
                 } else {
                     // An update for a subagent we never saw spawn (a replay that
@@ -3606,6 +3673,7 @@ impl WorkspaceApp {
                         id: subagent_id,
                         role,
                         task: String::new(),
+                        last,
                         status,
                         success: None,
                         summary: String::new(),
@@ -3631,6 +3699,7 @@ impl WorkspaceApp {
                         id: subagent_id,
                         role,
                         task: String::new(),
+                        last: String::new(),
                         status: if success { "done" } else { "failed" }.to_string(),
                         success: Some(success),
                         summary: compact_line(&summary, 120),
@@ -3677,14 +3746,13 @@ impl WorkspaceApp {
                 title,
                 kind,
                 path,
-                preview,
+                ..
             } => {
                 let row = ArtifactRow {
                     id,
                     title,
                     kind,
                     path,
-                    preview: compact_line(&preview, 160),
                 };
                 self.artifacts.insert(0, row.clone());
                 // A notice in the transcript, because an artifact is something
@@ -3783,24 +3851,36 @@ impl WorkspaceApp {
                     text: format!("Retrying {tool} (attempt {attempt} of {max_attempts}): {reason}"),
                 });
             }
-            HarnessEvent::SwarmWaiting { .. } => {
-                // The progress row that renders this lives on the web surface
-                // (wave U6). The native swarm view is driven by the per-worker
-                // `SubagentUpdate` events that keep arriving during the same
-                // wait, so there is nothing extra to paint here - but the arm
-                // is explicit rather than a silent drop.
+            HarnessEvent::SwarmWaiting { active, finished, elapsed_secs } => {
+                // The web progress row, native. The guard can sit for
+                // minutes after the answer already looks finished, and the
+                // per-worker events alone never say how long it has waited.
+                // `active: 0` is the final slice and clears the row.
+                if !is_replay {
+                    self.swarm_wait = if active == 0 {
+                        None
+                    } else {
+                        Some((active, finished, elapsed_secs))
+                    };
+                }
             }
-            HarnessEvent::CompactionPhase { .. } => {
-                // An in-progress state has no native surface to live on: the
-                // window has no progress row, and the fold's own
-                // `MemoryCompacted` Notice below already reports the result.
-                // A transient Notice here could also outlive a no-op fold.
+            HarnessEvent::CompactionPhase { active, estimated_tokens } => {
+                // A fold is blocking work with no other native trace until it
+                // ends. The composer's progress row says it is running, and the
+                // fold's own `MemoryCompacted` (or `active: false`, a no-op
+                // fold) closes it - so the row never claims work that did not
+                // happen.
+                if !is_replay {
+                    self.compaction_tokens = if active { Some(estimated_tokens) } else { None };
+                }
             }
-            HarnessEvent::ModelRetryScheduled { .. } => {
-                // The `Warning` emitted beside it already lands as a Notice
-                // ("Transient model stream error ... retrying"). Drawing this
-                // too would duplicate the line; the web progress row is where
-                // the countdown is useful.
+            HarnessEvent::ModelRetryScheduled { attempt, max_attempts, delay_ms, reason } => {
+                // The in-progress state beside the `Warning` the loop emits:
+                // the warning is the prose, this is the numbers a row can show
+                // without parsing it. Cleared when the stream moves again.
+                if !is_replay {
+                    self.model_retry = Some((attempt, max_attempts, delay_ms, reason));
+                }
             }
             HarnessEvent::MetricsUpdate { .. } => {
                 // Host telemetry. The top-nav strip is the only native surface
@@ -4541,7 +4621,7 @@ impl WorkspaceApp {
                     self.send_cmd(WorkspaceCmd::SelectSession(id));
                 }
             }
-            WsHit::NewSession | WsHit::NewKnowledgeSession => {
+            WsHit::NewKnowledgeSession => {
                 self.overlay = OverlayKind::None;
                 self.send_cmd(WorkspaceCmd::CreateAndSelect {
                     initial_prompt: None,
@@ -4663,10 +4743,6 @@ impl WorkspaceApp {
             WsHit::SetVerbosity(mode) => self.set_verbosity(mode, true),
             WsHit::PickTheme(idx) => self.apply_theme_at(idx),
             WsHit::AttachRemove(idx) => self.remove_staged_attachment(idx),
-            WsHit::CycleVerbosity => {
-                let next = self.verbosity.next();
-                self.set_verbosity(next, true);
-            }
             WsHit::OpenModelPicker => {
                 self.open_model_picker();
             }
@@ -5732,6 +5808,9 @@ WsHit::RenameSave => {
 
         // Right-side pill clusters matching index.html `.top-nav-right`
         let mut rx = shell_x + shell_w - 12.0;
+        // The live worker count, read once: the pill and the inspector's dot
+        // must not disagree about whether a swarm is running.
+        let workers = self.running_subagent_count();
 
         // 1. Inspector toggle button (with blue activity dot when active)
         let insp_btn = Rect { x: rx - 30.0, y: 10.0, w: 30.0, h: 28.0 };
@@ -5758,7 +5837,7 @@ WsHit::RenameSave => {
             if self.inspector_open { self.theme.accent_blue } else { self.theme.text_secondary },
             true,
         );
-        if self.session_running {
+        if self.session_running || workers > 0 {
             painter.fill_circle_aa_pub(
                 insp_btn.x + insp_btn.w - 5.0,
                 insp_btn.y + 5.0,
@@ -5825,15 +5904,21 @@ WsHit::RenameSave => {
         rx = copy_btn.x - 8.0;
 
         // 1c. Active task pill when session is running (matches Web `.top-running-pill`)
+        //
+        // It carries the live worker count: a swarm is the one part of a run
+        // whose work happens off the main thread, and "Running" alone cannot
+        // tell an operator whether six workers or none are still going. The
+        // pill widens only when there is a number to show, so the idle-turn
+        // layout is unchanged.
         if self.session_running {
-            let run_w = 112.0;
+            let run_w = if workers == 0 { 112.0 } else { 128.0 };
             let run_r = Rect { x: rx - run_w, y: 10.0, w: run_w, h: 28.0 };
             painter.fill_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(self.theme.accent_amber, 26), None);
             painter.stroke_round_rect_rgba_pub(run_r, 14.0, ThemeTokens::rgba(self.theme.accent_amber, 90), None);
             painter.fill_circle_aa_pub(run_r.x + 12.0, run_r.y + 14.0, 3.5, ThemeTokens::rgba(self.theme.accent_amber, 255));
             texts.push(StyledTextDraw {
-                rect: Rect { x: run_r.x + 20.0, y: run_r.y + 5.0, w: 50.0, h: 18.0 },
-                text: "Running".into(),
+                rect: Rect { x: run_r.x + 20.0, y: run_r.y + 5.0, w: run_w - 62.0, h: 18.0 },
+                text: if workers == 0 { "Running".into() } else { format!("Running · {workers}") },
                 rgb: self.theme.accent_amber,
                 centred: false,
                 left_pad: 0.0,
@@ -6751,7 +6836,7 @@ WsHit::RenameSave => {
                     painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 160), Some(area));
                     texts.push(StyledTextDraw {
                         rect: Rect { x: card_r.x + 14.0, y: card_r.y + 8.0, w: card_r.w - 28.0, h: 20.0 },
-                        text: format!("Approval Required: {tool}"),
+                        text: format!("Approval required: {tool}"),
                         rgb: self.theme.accent_amber,
                         centred: false,
                         left_pad: 0.0,
@@ -6880,13 +6965,59 @@ WsHit::RenameSave => {
         }
     }
 
+    /// The one progress line the composer shows while something is in flight.
+    ///
+    /// One line, in priority order: the tool being written, a model retry, a
+    /// memory fold, then the post-answer swarm guard. They are mutually
+    /// exclusive in practice, and a second line would eat the input's height
+    /// for a state the operator can only act on one of. `None` is the normal
+    /// state and draws nothing.
+    fn progress_line(&self) -> Option<String> {
+        if let Some(tool) = &self.writing_tool {
+            return Some(format!("Writing {tool}..."));
+        }
+        if let Some((attempt, max, delay_ms, reason)) = &self.model_retry {
+            return Some(format!(
+                "Model retry {attempt}/{max} in {:.1}s · {}",
+                *delay_ms as f64 / 1000.0,
+                compact_line(reason, 56)
+            ));
+        }
+        if let Some(tokens) = self.compaction_tokens {
+            return Some(format!(
+                "Compacting context… ~{} tokens",
+                Self::format_token_count(tokens)
+            ));
+        }
+        if let Some((active, finished, elapsed)) = self.swarm_wait {
+            return Some(format!(
+                "Waiting for swarm workers · {active} running · {finished} finished · {elapsed}s"
+            ));
+        }
+        None
+    }
+
+    /// Workers spawned and not yet completed, from the events this window saw.
+    ///
+    /// The Running pill and the inspector's activity dot both read this, so the
+    /// count an operator sees is the same number in both places. A finished
+    /// worker has `success: Some(_)` - both `SubagentCompleted` arms set it -
+    /// so "no verdict yet" is exactly "still running" as far as this window
+    /// knows.
+    fn running_subagent_count(&self) -> usize {
+        self.subagents.iter().filter(|s| s.success.is_none()).count()
+    }
+
     fn compute_composer_height(&self, center_w: f32) -> f32 {
         let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
         let cols = ((dock_w - 32.0) / 7.5).max(16.0) as usize;
         let lines = wrap_text(&self.composer, cols).len().clamp(1, 5);
         let slash_h = if self.composer.trim_start().starts_with('/') { 26.0 } else { 0.0 };
         let attach_h = if self.staged_attachments.is_empty() { 0.0 } else { 34.0 };
-        56.0 + (lines as f32) * 20.0 + slash_h + attach_h
+        // The progress row is a real row in the dock, so the height has to
+        // reserve it or the line would sit on top of the input.
+        let progress_h = if self.progress_line().is_some() { 20.0 } else { 0.0 };
+        56.0 + (lines as f32) * 20.0 + slash_h + attach_h + progress_h
     }
 
     /// The pending approvals the dock will paint this frame, newest first: up
@@ -7361,20 +7492,16 @@ WsHit::RenameSave => {
             text_top += 20.0;
         }
 
-        let input_r = Rect {
-            x: dock_x + 14.0,
-            y: text_top,
-            w: dock_w - 28.0,
-            h: (h - 48.0 - (text_top - (y + 12.0))).max(22.0),
-        };
-        // While the model writes a tool call, the dock says which one - the
-        // web transcript's progress row does the same thing (this is the
-        // native side of it), and it clears when the call runs.
-        if let Some(tool) = &self.writing_tool {
-            let line_r = Rect { x: dock_x + 14.0, y: input_r.y - 18.0, w: dock_w - 28.0, h: 16.0 };
+        // The progress row: what is in flight right now (a tool being written,
+        // a model retry, a memory fold, the swarm guard). It is a real row -
+        // `compute_composer_height` reserved its 20px - so it pushes the input
+        // down instead of overlapping it, and it clears itself when the event
+        // that opened it resolves.
+        if let Some(line) = self.progress_line() {
+            let line_r = Rect { x: dock_x + 14.0, y: text_top, w: dock_w - 28.0, h: 16.0 };
             texts.push(StyledTextDraw {
                 rect: line_r,
-                text: format!("Writing {tool}..."),
+                text: line,
                 rgb: self.theme.text_secondary,
                 centred: false,
                 left_pad: 2.0,
@@ -7386,7 +7513,15 @@ WsHit::RenameSave => {
                 wrap: false,
                 clip: Some(line_r),
             });
+            text_top += 20.0;
         }
+
+        let input_r = Rect {
+            x: dock_x + 14.0,
+            y: text_top,
+            w: dock_w - 28.0,
+            h: (h - 48.0 - (text_top - (y + 12.0))).max(22.0),
+        };
         if self.composer.is_empty() {
             // Same trimmed placeholder the web composer shows, for the same
             // reason: a 14-word tutorial is a wall of text where a sentence
@@ -7691,6 +7826,15 @@ WsHit::RenameSave => {
                         s.status,
                         if s.duration_secs > 0.0 { format!(" ({:.1}s)", s.duration_secs) } else { String::new() }
                     ));
+                    // One line of what the worker is doing: its latest update
+                    // when it has one, else the task it was handed. `task` was
+                    // stored from the spawn event and never painted, and the
+                    // update content was dropped entirely - a running worker
+                    // was a status word that never changed.
+                    let detail = if !s.last.trim().is_empty() { s.last.as_str() } else { s.task.as_str() };
+                    if !detail.trim().is_empty() {
+                        rows.push(format!("      {}", compact_line(detail, 66)));
+                    }
                     if !s.summary.trim().is_empty() {
                         rows.push(format!("      {}", compact_line(&s.summary, 66)));
                     }
@@ -7714,6 +7858,14 @@ WsHit::RenameSave => {
                 rows.push("Browser:".into());
                 rows.push(format!("  {}", compact_line(&b.title, 60)));
                 rows.push(format!("  {}", compact_line(&b.url, 60)));
+                if !b.dom_summary.trim().is_empty() {
+                    rows.push(format!("  {}", compact_line(&b.dom_summary, 60)));
+                }
+                if let Some(shot) = &b.screenshot {
+                    // A URL, not a picture: this painter has no blit, so the
+                    // honest thing is to name where the capture lives.
+                    rows.push(format!("  shot: {}", compact_line(shot, 52)));
+                }
                 if b.console_errors > 0 {
                     rows.push(format!("  {} console error(s)", b.console_errors));
                 }
@@ -7751,10 +7903,28 @@ WsHit::RenameSave => {
             self.paint_stats_body(painter, texts, body_clip, is_hovered);
             return;
         }
+        let files_empty = vec![empty_state_row("No files in the workspace yet.", None)];
+        let tools_empty = vec![empty_state_row("No tools are available in this workspace.", None)];
         let lines: &Vec<String> = match self.inspector_tab {
             InspectorTab::Swarm => &swarm_rows,
-            InspectorTab::Files => &self.inspector_files,
-            InspectorTab::Tools => &self.inspector_tools,
+            // The worker already emits an empty-state row for an empty answer,
+            // but the painter is the guarantee: a list that arrives empty by
+            // any other path (a test, a future fetch) still says WHY it is
+            // empty instead of drawing a blank pane. Same recipe, all tabs.
+            InspectorTab::Files => {
+                if self.inspector_files.is_empty() {
+                    &files_empty
+                } else {
+                    &self.inspector_files
+                }
+            }
+            InspectorTab::Tools => {
+                if self.inspector_tools.is_empty() {
+                    &tools_empty
+                } else {
+                    &self.inspector_tools
+                }
+            }
             InspectorTab::Stats => unreachable!("handled above"),
         };
         let mut ly = body_clip.y;
@@ -7994,11 +8164,12 @@ WsHit::RenameSave => {
         let visible = ((body.y + body.h) - row_start) / 20.0;
         let visible = visible.floor().max(0.0) as usize;
         if n == 0 {
-            // An empty tab says WHY it is empty, the same convention the swarm
-            // and files tabs keep.
+            // An empty tab says WHY it is empty, through the one recipe every
+            // other tab uses - the same marker, so a reader cannot tell which
+            // tab's empty state they are looking at by its punctuation.
             push(
                 Rect { x: bx + 4.0, y: row_start, w: bw - 8.0, h: 18.0 },
-                "No turns measured yet. Speeds appear here as turns complete.".into(),
+                empty_state_row("No turns measured yet.", Some("Speeds appear here as turns complete.")),
                 self.theme.text_muted,
                 11.5,
                 false,
@@ -10354,29 +10525,24 @@ mod tests {
         app.model_catalog = vec![
             ModelGroup {
                 name: "schizodev".into(),
-                is_active: true,
                 models: vec![
                     ModelRow {
                         id: "qwen4-35b-a3b".into(),
                         // Reported, so it is stated.
                         max_context_tokens: Some(262_144),
-                        reasoning: "configurable".into(),
                     },
                     ModelRow {
                         id: "nemotron-3-nano".into(),
                         // NOT reported, so the row must say so rather than guess.
                         max_context_tokens: None,
-                        reasoning: "none".into(),
                     },
                 ],
             },
             ModelGroup {
                 name: "local-vllm".into(),
-                is_active: false,
                 models: vec![ModelRow {
                     id: "llama-4-scout".into(),
                     max_context_tokens: Some(1_048_576),
-                    reasoning: "none".into(),
                 }],
             },
         ];
@@ -10398,6 +10564,23 @@ mod tests {
         let mut painter = Painter::new(1280, 800, 1.0);
         app.paint(&mut painter);
         assert!(!app.hits.is_empty());
+
+        // ...and a click on a row really dispatches that row's model. The
+        // flattened order is schizodev's two models then local-vllm's one, so
+        // index 2 is llama-4-scout.
+        let row = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::PickModel(2)))
+            .map(|(r, _)| *r)
+            .expect("the third model row has a hit region");
+        app.handle_click(row.x + 1.0, row.y + 1.0);
+        assert!(
+            app.pending_cmds
+                .iter()
+                .any(|c| matches!(c, WorkspaceCmd::SetModel(m) if m == "llama-4-scout")),
+            "a click on a model row must dispatch that model"
+        );
     }
 
     /// With no catalogue yet, the picker must say it is LOADING - not "no models",
@@ -10409,14 +10592,13 @@ mod tests {
         app.model_catalog = Vec::new();
         // Before the fetch lands: the honest label is "Loading…".
         app.model_catalog_loading = true;
-        let mut painter = Painter::new(1280, 800, 1.0);
-        app.paint(&mut painter);
-        assert!(!app.hits.is_empty());
+        assert_eq!(count_draws_with(&mut app, "Loading models…"), 1);
+        assert_eq!(count_draws_with(&mut app, "No models listed"), 0);
         // And once the (empty) answer lands the flag clears, so the label becomes
         // the truthful "no models" rather than a spinner that never stops.
         app.model_catalog_loading = false;
-        let mut painter = Painter::new(1280, 800, 1.0);
-        app.paint(&mut painter);
+        assert_eq!(count_draws_with(&mut app, "No models listed"), 1);
+        assert_eq!(count_draws_with(&mut app, "Loading models…"), 0);
     }
 
     /// The context-window label shortens for a 100px pill.
@@ -10438,11 +10620,10 @@ mod tests {
         let mut app = WorkspaceApp::new();
         app.model_catalog = vec![ModelGroup {
             name: "schizodev".into(),
-            is_active: true,
             models: vec![
-                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000), reasoning: "none".into() },
-                ModelRow { id: "beta".into(), max_context_tokens: None, reasoning: "none".into() },
-                ModelRow { id: "gamma".into(), max_context_tokens: Some(1_048_576), reasoning: "none".into() },
+                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000) },
+                ModelRow { id: "beta".into(), max_context_tokens: None },
+                ModelRow { id: "gamma".into(), max_context_tokens: Some(1_048_576) },
             ],
         }];
         app.model = "beta".into();
@@ -10633,6 +10814,37 @@ mod tests {
         }
     }
 
+    /// A full dock is not a lost ask.
+    ///
+    /// The dock shows at most two (one on a short viewport). The stream skips
+    /// EXACTLY the ids the dock paints and keeps the overflow - so with three
+    /// pending requests the oldest must still have its own Approve/Deny in the
+    /// transcript. A stream that skipped every pending permission would make
+    /// the third unanswerable while the agent stayed blocked on it.
+    #[test]
+    fn an_ask_over_the_docks_capacity_stays_answerable_in_the_stream() {
+        let mut app = sample_app();
+        app.items.clear();
+        for id in ["p1", "p2", "p3"] {
+            app.items.push(TranscriptItem::Permission {
+                perm_id: id.into(),
+                tool: "bash".into(),
+                description: "run cargo test".into(),
+                decided: None,
+                always_allow: false,
+                reason: None,
+            });
+        }
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        for id in ["p1", "p2", "p3"] {
+            assert!(
+                app.hits.iter().any(|(_, h)| matches!(h, WsHit::PermApprove { perm_id, .. } if perm_id == id)),
+                "{id} has no Approve anywhere: the dock overflow was dropped from the stream"
+            );
+        }
+    }
+
     /// A message that is ONLY an attachment must not vanish from the transcript.
     ///
     /// The server allows empty content with attachments - the guard in
@@ -10741,11 +10953,10 @@ mod tests {
             .map(|i| ModelRow {
                 id: format!("model-{i:02}"),
                 max_context_tokens: Some(128_000),
-                reasoning: "none".into(),
             })
             .collect();
         let mut app = WorkspaceApp::new();
-        app.model_catalog = vec![ModelGroup { name: "schizodev".into(), is_active: true, models }];
+        app.model_catalog = vec![ModelGroup { name: "schizodev".into(), models }];
         app.model = "model-00".into();
         app.open_model_picker();
         assert_eq!(app.model_picker_idx, 0);
@@ -10883,7 +11094,7 @@ mod tests {
             HarnessEvent::BrowserSnapshot {
                 url: "http://127.0.0.1:8743/".into(),
                 title: "Harness".into(),
-                screenshot_url: None,
+                screenshot_url: Some("/api/artifacts/shot.png".into()),
                 console_errors: vec!["one".into(), "two".into()],
                 dom_summary: "A workspace".into(),
             },
@@ -10899,6 +11110,10 @@ mod tests {
         assert!(count_draws_with(&mut app, "Compaction audit") >= 1, "the artifact title must be drawn");
         assert!(count_draws_with(&mut app, "Browser:") >= 1, "the browser section must be drawn");
         assert!(count_draws_with(&mut app, "2 console error(s)") >= 1, "the console error count must be drawn");
+        // The summary and the capture URL were stored but never drawn - the
+        // section named the page and stopped there.
+        assert!(count_draws_with(&mut app, "A workspace") >= 1, "the DOM summary must be drawn");
+        assert!(count_draws_with(&mut app, "shot: /api/artifacts/shot.png") >= 1, "the screenshot URL must be drawn");
     }
 
     /// A tab with nothing in it must not claim there is nothing while a turn runs.
@@ -10922,6 +11137,183 @@ mod tests {
         assert_eq!(count_draws_with(&mut app, "Run /swarm"), 0, "the idle hint must not persist while running");
     }
 
+    /// The Running pill carries the live worker count, and only when there is one.
+    ///
+    /// "Running" alone cannot tell an operator whether the main thread is alone or
+    /// six workers are still going - and the swarm's whole point is that the work
+    /// happens off the main thread. The count must also drop a completed worker:
+    /// a pill that says "3" after all three finished is worse than no number.
+    #[test]
+    fn the_running_pill_counts_live_workers() {
+        let mut app = sample_app();
+        app.session_running = true;
+        app.active_session_id = Some("ses_1".into());
+
+        // No workers: the pill keeps its old single word, and no count is drawn.
+        assert_eq!(count_draws_with(&mut app, "Running ·"), 0);
+        assert_eq!(count_draws_with(&mut app, "Running"), 1);
+
+        for id in ["sub_a", "sub_b", "sub_c"] {
+            app.apply_event(
+                HarnessEvent::SubagentSpawned {
+                    subagent_id: id.into(),
+                    role: "worker".into(),
+                    task: "look".into(),
+                    parent_id: None,
+                },
+                false,
+            );
+        }
+        app.apply_event(
+            HarnessEvent::SubagentCompleted {
+                subagent_id: "sub_a".into(),
+                role: "worker".into(),
+                success: true,
+                summary: "done".into(),
+                duration_secs: 2.0,
+            },
+            false,
+        );
+        assert_eq!(
+            count_draws_with(&mut app, "Running · 2"),
+            1,
+            "two workers have no verdict yet, so the pill says two"
+        );
+    }
+
+    /// A worker's latest update is content, not just a status word.
+    ///
+    /// `SubagentUpdate` carries a `content` line and the window kept only
+    /// `status`/`role` - so between spawn and completion the row never changed.
+    /// The line must reach the Swarm tab, where the row lives.
+    #[test]
+    fn a_subagent_update_reaches_the_swarm_tab_as_a_line() {
+        let mut app = WorkspaceApp::new();
+        app.active_session_id = Some("ses_1".into());
+        app.inspector_open = true;
+        app.inspector_tab = InspectorTab::Swarm;
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                task: "Audit the compaction prefix".into(),
+                parent_id: None,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::SubagentUpdate {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                status: "running".into(),
+                delta_kind: "message".into(),
+                content: "reading the manifest for prefix stability".into(),
+            },
+            false,
+        );
+        assert_eq!(app.subagents[0].last, "reading the manifest for prefix stability");
+        assert_eq!(
+            count_draws_with(&mut app, "reading the manifest"),
+            1,
+            "the update content must be painted in the Swarm tab"
+        );
+        // The task is painted too while no update has arrived - it was stored and
+        // never drawn before.
+        app.subagents[0].last.clear();
+        assert_eq!(count_draws_with(&mut app, "Audit the compaction prefix"), 1);
+    }
+
+    /// The three in-flight events reach the composer's progress row, and each
+    /// one clears when its own resolution arrives.
+    ///
+    /// These arms used to be explicit no-ops, so a swarm guard, a memory fold or
+    /// a model retry was a silent window: the answer looked finished while the
+    /// loop sat in a 24 x 25s wait, and the only trace of a retry was prose.
+    #[test]
+    fn in_flight_progress_events_reach_the_composer_line_and_clear() {
+        let mut app = sample_app();
+
+        // A replay is history, not progress: an in-progress row from it would
+        // claim the guard is waiting right now.
+        app.apply_event(
+            HarnessEvent::SwarmWaiting { active: 3, finished: 1, elapsed_secs: 42 },
+            true,
+        );
+        assert_eq!(count_draws_with(&mut app, "Waiting for swarm workers"), 0);
+
+        app.apply_event(
+            HarnessEvent::SwarmWaiting { active: 3, finished: 1, elapsed_secs: 42 },
+            false,
+        );
+        assert_eq!(
+            count_draws_with(&mut app, "Waiting for swarm workers · 3 running · 1 finished · 42s"),
+            1
+        );
+        // `active: 0` is the final slice: it clears the row.
+        app.apply_event(
+            HarnessEvent::SwarmWaiting { active: 0, finished: 4, elapsed_secs: 50 },
+            false,
+        );
+        assert_eq!(count_draws_with(&mut app, "Waiting for swarm workers"), 0);
+
+        app.apply_event(
+            HarnessEvent::CompactionPhase { active: true, estimated_tokens: 24_000 },
+            false,
+        );
+        assert_eq!(count_draws_with(&mut app, "Compacting context… ~24.0k tokens"), 1);
+        app.apply_event(
+            HarnessEvent::MemoryCompacted {
+                before_tokens: 24_000,
+                after_tokens: 12_000,
+                messages_folded: 4,
+                reason: "budget".into(),
+            },
+            false,
+        );
+        assert_eq!(count_draws_with(&mut app, "Compacting context"), 0);
+
+        app.apply_event(
+            HarnessEvent::ModelRetryScheduled {
+                attempt: 2,
+                max_attempts: 4,
+                delay_ms: 1_500,
+                reason: "stream reset".into(),
+            },
+            false,
+        );
+        assert_eq!(count_draws_with(&mut app, "Model retry 2/4 in 1.5s"), 1);
+        // The stream moving again means the retry resolved.
+        app.apply_event(HarnessEvent::MessageDelta { delta: "back".into() }, false);
+        assert_eq!(count_draws_with(&mut app, "Model retry"), 0);
+    }
+
+    /// Every inspector tab reaches the one empty-state recipe.
+    ///
+    /// Four tabs, one face for "nothing here, and why": if one of them draws a
+    /// blank pane (or two of them draw two rows) the recipe has drifted.
+    #[test]
+    fn every_inspector_tab_says_why_it_is_empty() {
+        let mut app = sample_app();
+        app.inspector_open = true;
+        app.session_running = false;
+        for tab in [InspectorTab::Swarm, InspectorTab::Files, InspectorTab::Tools, InspectorTab::Stats] {
+            app.inspector_tab = tab;
+            app.subagents.clear();
+            app.artifacts.clear();
+            app.last_browser = None;
+            app.iteration_step = 0;
+            app.inspector_swarm.clear();
+            app.inspector_files.clear();
+            app.inspector_tools.clear();
+            app.stats_rows.clear();
+            assert_eq!(
+                count_draws_with(&mut app, EMPTY_STATE_MARK),
+                1,
+                "{tab:?} must draw exactly one empty-state row"
+            );
+        }
+    }
+
     /// The empty-state recipe reaches the SCREEN, not just the state.
     ///
     /// The marker is the one thing the painter reads to know a row is an
@@ -10936,6 +11328,8 @@ mod tests {
             empty_state_row("No swarm activity on this session yet.", None),
             empty_state_row("Run /swarm or spawn a subagent to see it here.", None),
             empty_state_row("No files in the workspace yet.", None),
+            empty_state_row("No tools are available in this workspace.", None),
+            empty_state_row("Open or start a session to inspect the Swarm board.", None),
             empty_state_row("No automations yet.", None),
             empty_state_row("Swarm board not loaded yet.", None),
         ] {
@@ -11139,8 +11533,8 @@ mod tests {
     fn the_slash_picker_narrows_on_what_is_typed_and_accepts_a_command() {
         let mut app = sample_app();
         app.slash_options = vec![
-            SlashOption { name: "/plan".into(), label: "Plan".into(), desc: "".into() },
-            SlashOption { name: "/compact".into(), label: "Compact".into(), desc: "".into() },
+            SlashOption { name: "/plan".into(), desc: "".into() },
+            SlashOption { name: "/compact".into(), desc: "".into() },
         ];
         app.composer = "/pl".into();
         assert_eq!(app.filtered_slash_options().len(), 1, "only /plan matches /pl");
@@ -11216,8 +11610,8 @@ mod tests {
         let mut app = sample_app();
         app.active_session_id = Some("ses_1".into());
         app.slash_options = vec![
-            SlashOption { name: "/plan".into(), label: "Plan".into(), desc: "".into() },
-            SlashOption { name: "/compact".into(), label: "Compact".into(), desc: "".into() },
+            SlashOption { name: "/plan".into(), desc: "".into() },
+            SlashOption { name: "/compact".into(), desc: "".into() },
         ];
         app.pending_cmds.clear();
 
@@ -11419,7 +11813,6 @@ mod tests {
                 prompt,
                 completion,
                 0,
-                0,
                 gap,
                 replay,
             );
@@ -11610,6 +12003,57 @@ mod tests {
         assert!(app.max_ctx_tokens > 0);
     }
 
+    /// Opening a session clears the previous session's LIVE swarm state, not only
+    /// its ledger.
+    ///
+    /// The Swarm tab reads `subagents`, `artifacts`, `last_browser` and the
+    /// progress fields directly. A worker from the conversation being left would
+    /// otherwise appear under the new one's header - the same stale-surface bug
+    /// the ledger reset fixed, one tab over.
+    #[test]
+    fn opening_a_session_clears_the_previous_swarms_live_state() {
+        let mut app = sample_app();
+        app.apply_event(
+            HarnessEvent::SubagentSpawned {
+                subagent_id: "sub_a".into(),
+                role: "researcher".into(),
+                task: "audit".into(),
+                parent_id: None,
+            },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::SwarmWaiting { active: 2, finished: 0, elapsed_secs: 5 },
+            false,
+        );
+        app.apply_event(
+            HarnessEvent::ModelRetryScheduled {
+                attempt: 1,
+                max_attempts: 3,
+                delay_ms: 500,
+                reason: "reset".into(),
+            },
+            false,
+        );
+        app.queue.push(QueueRow { queue_id: "q1".into(), content: "later".into(), position: 1 });
+        assert_eq!(app.subagents.len(), 1);
+
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::SessionOpened {
+                session_id: "ses_other".into(),
+                history: Vec::new(),
+            })
+            .expect("queue the open");
+        app.drain_updates();
+
+        assert!(app.subagents.is_empty(), "the old session's workers must go");
+        assert!(app.swarm_wait.is_none(), "the old session's guard row must go");
+        assert!(app.model_retry.is_none());
+        assert!(app.queue.is_empty());
+    }
+
     /// The ledger's own arithmetic keeps the row cap bounded, and the totals stay
     /// exact past it.
     #[test]
@@ -11625,7 +12069,6 @@ mod tests {
                 &mut rows,
                 i,
                 i / 2,
-                0,
                 0,
                 0.0,
                 false,
@@ -11760,7 +12203,6 @@ mod tests {
     fn the_markdown_rendering_covers_every_transcript_kind() {
         let items = vec![
             TranscriptItem::User {
-                turn_id: Some(1),
                 text: "build a thing".into(),
                 attachments: vec![AttachmentChip {
                     name: "spec.txt".into(),
@@ -12094,6 +12536,52 @@ mod tests {
         }
     }
 
+    /// Tab walks the three document surfaces in order and never lands on the
+    /// overlay-search focus: that one belongs to a modal, and a Tab that put the
+    /// caret there while no modal was open would type into nothing.
+    #[test]
+    fn tab_cycles_the_document_surfaces_in_order() {
+        let mut app = WorkspaceApp::new();
+        assert_eq!(app.focus, WsFocus::Composer);
+        for expected in [WsFocus::Sidebar, WsFocus::Stream, WsFocus::Composer] {
+            app.handle_key(None, Some(NamedKey::Tab));
+            assert_eq!(app.focus, expected);
+        }
+    }
+
+    /// Escape belongs to the slash picker first, and only then to the turn.
+    ///
+    /// The picker's Escape arm sits above the generic one. If it ever moves
+    /// below, dismissing a `/` list would STOP the running turn - the key doing
+    /// the most destructive thing available while looking like a dismissal.
+    #[test]
+    fn escape_in_the_slash_picker_does_not_stop_a_running_turn() {
+        let mut app = sample_app();
+        app.session_running = true;
+        app.active_session_id = Some("ses_1".into());
+        app.focus = WsFocus::Composer;
+        app.slash_options = vec![SlashOption { name: "/plan".into(), desc: "plan first".into() }];
+        app.composer = "/pl".into();
+        app.caret = 3;
+        assert!(app.slash_picker_active(), "the fixture must have the picker open");
+
+        app.handle_key(None, Some(NamedKey::Escape));
+        assert!(
+            !app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::StopSession(_))),
+            "the picker's Escape must not reach the session stop"
+        );
+
+        // With no picker, Escape is the stop it always was.
+        app.composer = "hello".into();
+        app.caret = 5;
+        assert!(!app.slash_picker_active());
+        app.handle_key(None, Some(NamedKey::Escape));
+        assert!(
+            app.pending_cmds.iter().any(|c| matches!(c, WorkspaceCmd::StopSession(id) if id == "ses_1")),
+            "with no picker, Escape must stop the running turn"
+        );
+    }
+
     /// The picker must still be keyboard-driven after the fall-through closed.
     ///
     /// Its ArrowUp/ArrowDown/Enter arms moved INTO the overlay block to stay
@@ -12104,10 +12592,9 @@ mod tests {
         let mut app = WorkspaceApp::new();
         app.model_catalog = vec![ModelGroup {
             name: "schizodev".into(),
-            is_active: true,
             models: vec![
-                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000), reasoning: "none".into() },
-                ModelRow { id: "beta".into(), max_context_tokens: None, reasoning: "none".into() },
+                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000) },
+                ModelRow { id: "beta".into(), max_context_tokens: None },
             ],
         }];
         app.model = "alpha".into();
