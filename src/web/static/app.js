@@ -205,7 +205,6 @@ const btnPromptAttach = document.getElementById('btn-prompt-attach');
 // Inspector Elements
 const inspectorPane = document.getElementById('inspector-pane');
 const btnToggleDrawer = document.getElementById('btn-toggle-drawer');
-const btnCloseInspector = document.getElementById('btn-close-inspector');
 const inspectorActivityDot = document.getElementById('inspector-activity-dot');
 const inspectorSwarmBadge = document.getElementById('inspector-swarm-badge');
 const inspectorBrowserBadge = document.getElementById('inspector-browser-badge');
@@ -330,6 +329,8 @@ const btnAddSubagentProfile = document.getElementById('btn-add-subagent-profile'
 const subagentProfilesContainer = document.getElementById('subagent-profiles-container');
 const orchSystemPrompt = document.getElementById('orch-system-prompt');
 const orchRsiAutoSwarm = document.getElementById('orch-rsi-auto-swarm');
+const stallMonitorEnabled = document.getElementById('stall-monitor-enabled');
+const stallMonitorModel = document.getElementById('stall-monitor-model');
 const cfgDiscordWebhook = document.getElementById('cfg-discord-webhook');
 const btnResetOrchPrompt = document.getElementById('btn-reset-orch-prompt');
 const btnSaveOrchestrator = document.getElementById('btn-save-orchestrator');
@@ -423,7 +424,6 @@ const testOutputRendered = document.getElementById('test-output-rendered');
 // Projects DOM Elements
 const sidebarProjectsList = document.getElementById('sidebar-projects-list');
 const btnNewProjectFolder = document.getElementById('btn-new-project-folder');
-const btnToggleProjectsSort = document.getElementById('btn-toggle-projects-sort');
 const projectModal = document.getElementById('project-modal');
 const btnCloseProject = document.getElementById('btn-close-project');
 const btnCancelProject = document.getElementById('btn-cancel-project');
@@ -1359,8 +1359,8 @@ async function loadAccountsList() {
                     <option value="operator" ${a.role === 'operator' ? 'selected' : ''}>operator</option>
                     <option value="admin" ${a.role === 'admin' ? 'selected' : ''}>admin</option>
                 </select>
-                <button type="button" class="btn-action-pill" data-account-disable>${a.disabled ? 'Enable' : 'Disable'}</button>
-                <button type="button" class="btn-action-pill danger" data-account-delete>Delete</button>
+                <button type="button" class="btn-secondary btn-small" data-account-disable>${a.disabled ? 'Enable' : 'Disable'}</button>
+                <button type="button" class="btn-danger btn-small" data-account-delete>Delete</button>
             </div>
         </div>`).join('');
     // One shared refusal helper for all three account actions, declared OUTSIDE the
@@ -2723,7 +2723,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!inspectorPane || inspectorPane.classList.contains('collapsed')) return;
         if (inspectorPane.contains(e.target)) return;
         if (!window.matchMedia('(max-width: 64em)').matches) return;
-        if (e.target.closest && e.target.closest('#btn-toggle-drawer, #btn-close-inspector, .inspector-toggle-btn')) return;
+        if (e.target.closest && e.target.closest('#btn-toggle-drawer, .inspector-toggle-btn')) return;
         closeInspector();
     });
     document.addEventListener('keydown', (e) => {
@@ -5103,7 +5103,7 @@ function buildMemberRowHtml(member, isRetired) {
                 <div class="swarm-member-meta">
                     <span class="swarm-state-pill ${state.cls}" title="${escapeHtml(state.label)}${elapsed ? ` for ${elapsed}` : ''}"><span class="swarm-state-dot"></span>${escapeHtml(state.label)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}</span>
                     ${metaRight ? `<span title="${escapeHtml(modelLabel)}">${escapeHtml(metaRight)}</span>` : ''}
-                    ${isActive ? `<button type="button" class="subagent-stop-btn" data-stop-sub="${escapeHtml(member.id)}">Stop</button>` : ''}
+                    ${isActive ? `<button type="button" class="btn-danger btn-small" data-stop-sub="${escapeHtml(member.id)}">Stop</button>` : ''}
                 </div>
             </div>
             ${digest ? `<div class="swarm-member-digest" title="${escapeHtml(digest)}">${escapeHtml(digest)}</div>` : ''}
@@ -6346,7 +6346,7 @@ function renderSkillsList() {
     skillsListContainer.innerHTML = '';
     allSkills.forEach(skill => {
         const card = document.createElement('div');
-        card.className = 'skill-card';
+        card.className = 'card skill-card';
         const isEnabled = skill.enabled !== false;
         const isBuiltin = String(skill.path || '').startsWith('builtin://');
         const triggers = Array.isArray(skill.triggers) ? skill.triggers : [];
@@ -6599,7 +6599,7 @@ function renderProjectsTree() {
 function renderConversationRowElement(s, isStandaloneKnowledge = false) {
     const item = document.createElement('div');
     const isActive = s.id === currentSessionId;
-    item.className = `conv-row-item session-tree-item ${isActive ? 'active' : ''}`;
+    item.className = `list-row conv-row-item session-tree-item ${isActive ? 'active' : ''}`;
     item.setAttribute('data-session-id', s.id);
     const timeAgo = formatTimeAgo(s.updated_at || s.created_at);
 
@@ -6608,10 +6608,10 @@ function renderConversationRowElement(s, isStandaloneKnowledge = false) {
             <span class="conv-row-title" title="${escapeHtml(s.task)}">${escapeHtml(s.task || 'Untitled Conversation')}</span>
             <span class="session-sidebar-time">${timeAgo}</span>
             <div class="conv-row-actions">
-                <button type="button" class="conv-action-btn" data-conv-act="settings" title="Conversation settings">⚙</button>
-                <button type="button" class="conv-action-btn" data-conv-act="rename" title="Rename conversation">✎</button>
-                <button type="button" class="conv-action-btn" data-conv-act="move" title="Move conversation">⇄</button>
-                <button type="button" class="conv-action-btn danger" data-conv-act="delete" title="Delete conversation">✕</button>
+                <button type="button" class="btn-ghost btn-small" data-conv-act="settings" title="Conversation settings">⚙</button>
+                <button type="button" class="btn-ghost btn-small" data-conv-act="rename" title="Rename conversation">✎</button>
+                <button type="button" class="btn-ghost btn-small" data-conv-act="move" title="Move conversation">⇄</button>
+                <button type="button" class="btn-ghost btn-small danger" data-conv-act="delete" title="Delete conversation">✕</button>
             </div>
         </div>
     `;
@@ -6669,7 +6669,7 @@ function renderProjectsList() {
         projectWrap.setAttribute('data-project-id', project.id);
 
         const folderRow = document.createElement('div');
-        folderRow.className = `project-folder-row ${isProjectActive ? 'active' : ''}`;
+        folderRow.className = `list-row project-folder-row ${isProjectActive ? 'active' : ''}`;
         folderRow.title = `Project: ${project.name} (${project.path})`;
 
         folderRow.innerHTML = `
@@ -6678,14 +6678,14 @@ function renderProjectsList() {
             <span class="project-tree-name">${escapeHtml(project.name)}</span>
             ${projectSessions.length > 0 ? `<span class="project-tree-badge">${projectSessions.length}</span>` : ''}
             <div class="project-tree-actions">
-                <button type="button" class="btn-tree-action btn-proj-settings" title="Project Default Settings">⚙</button>
-                <button type="button" class="btn-tree-action btn-add-session-in-proj" title="New Conversation in ${escapeHtml(project.name)}">+</button>
-                ${allProjects.length > 1 ? `<button type="button" class="btn-tree-action btn-del-proj" title="Delete project">✕</button>` : ''}
+                <button type="button" class="btn-ghost btn-small btn-proj-settings" title="Project Default Settings">⚙</button>
+                <button type="button" class="btn-ghost btn-small btn-add-session-in-proj" title="New Conversation in ${escapeHtml(project.name)}">+</button>
+                ${allProjects.length > 1 ? `<button type="button" class="btn-danger btn-small btn-del-proj" title="Delete project">✕</button>` : ''}
             </div>
         `;
 
         folderRow.addEventListener('click', (e) => {
-            if (e.target.closest('.btn-tree-action')) return;
+            if (e.target.closest('.project-tree-actions')) return;
             if (e.target.classList.contains('project-tree-arrow')) {
                 projectWrap.classList.toggle('collapsed');
                 return;
@@ -7034,11 +7034,11 @@ async function fetchInlineDirectory(path) {
             item.innerHTML = `
                 <span class="inline-item-icon">📁</span>
                 <span class="inline-item-name">${escapeHtml(entry.name)}</span>
-                <button type="button" class="inline-item-open-btn" title="Open folder">›</button>
+                <button type="button" class="btn-ghost" title="Open folder">›</button>
             `;
             item.title = `${entry.path}\nClick to select • Double-click or click › to open`;
 
-            const openBtn = item.querySelector('.inline-item-open-btn');
+            const openBtn = item.querySelector('.btn-ghost');
             if (openBtn) {
                 openBtn.addEventListener('click', (e) => {
                     e.stopPropagation();
@@ -7359,7 +7359,7 @@ function renderBrowserEntries(data) {
         const dateStr = entry.modified ? formatTimeAgo(entry.modified) : '--';
 
         row.innerHTML = `
-            <span class="col-name"><span>${icon}</span><span class="entry-title">${escapeHtml(entry.name)}</span>${entry.is_dir ? '<button type="button" class="browser-entry-open-btn" title="Open in folder">Open</button>' : ''}</span>
+            <span class="col-name"><span>${icon}</span><span class="entry-title">${escapeHtml(entry.name)}</span>${entry.is_dir ? '<button type="button" class="btn-ghost btn-small browser-entry-open-btn" title="Open in folder">Open</button>' : ''}</span>
             <span class="col-type">${entry.is_dir ? 'Folder' : 'File'}</span>
             <span class="col-size">${sizeStr}</span>
             <span class="col-date">${dateStr}</span>
@@ -8452,7 +8452,7 @@ function renderPaletteDOM() {
 
         const row = document.createElement('div');
         const isSelected = index === paletteSelectedIndex;
-        row.className = `palette-item ${isSelected ? 'selected' : ''}`;
+        row.className = `list-row palette-item ${isSelected ? 'selected' : ''}`;
         row.innerHTML = `
             <span class="palette-item-icon">${item.icon}</span>
             <div class="palette-item-main">
@@ -9064,10 +9064,10 @@ function appendUserMessage(text, turnId = null, isOptimistic = false, attachment
         ${attHtml}
         ${textHtml}
         <div class="msg-action-bar user-msg-actions">
-            <button type="button" class="msg-action-btn" data-action="copy" title="Copy message">${getCopySvgIcon()} Copy</button>
-            <button type="button" class="msg-action-btn" data-action="edit" title="Edit &amp; resend from here">✎ Edit</button>
-            <button type="button" class="msg-action-btn" data-action="undo" title="Undo conversation up to this message">↩ Undo</button>
-            <button type="button" class="msg-action-btn" data-action="fork" title="Fork conversation from here">⑂ Fork</button>
+            <button type="button" class="btn-ghost btn-small" data-action="copy" title="Copy message">${getCopySvgIcon()} Copy</button>
+            <button type="button" class="btn-ghost btn-small" data-action="edit" title="Edit &amp; resend from here">✎ Edit</button>
+            <button type="button" class="btn-ghost btn-small" data-action="undo" title="Undo conversation up to this message">↩ Undo</button>
+            <button type="button" class="btn-ghost btn-small" data-action="fork" title="Fork conversation from here">⑂ Fork</button>
         </div>
     `;
     bubble.querySelectorAll('.user-att-img-card').forEach(btn => {
@@ -9563,12 +9563,12 @@ function renderQueuedPromptsTray() {
             <span class="queued-pos-badge">#${idx + 1}</span>
             <span class="queued-prompt-preview" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
             <div class="queued-prompt-actions">
-                <button type="button" class="queue-item-btn steer" title="Promote immediately to mid-run Steer">⚡ Steer</button>
-                <button type="button" class="queue-item-btn remove" title="Remove from queue">✕</button>
+                <button type="button" class="btn-ghost btn-small steer" title="Promote immediately to mid-run Steer">⚡ Steer</button>
+                <button type="button" class="btn-ghost btn-small remove" title="Remove from queue">✕</button>
             </div>
         `;
-        const steerBtn = row.querySelector('.queue-item-btn.steer');
-        const removeBtn = row.querySelector('.queue-item-btn.remove');
+        const steerBtn = row.querySelector('.btn-ghost.steer');
+        const removeBtn = row.querySelector('.btn-ghost.remove');
         if (steerBtn) steerBtn.addEventListener('click', () => promoteQueuedPromptToSteer(qid));
         if (removeBtn) removeBtn.addEventListener('click', () => removeQueuedPrompt(qid));
         listEl.appendChild(row);
@@ -10614,10 +10614,10 @@ function appendMessageDelta(delta, isReplay = false) {
         activeMessageBox.innerHTML = `
             <div class="assistant-msg-content" data-raw=""></div>
             <div class="msg-action-bar assistant-msg-actions">
-                <button type="button" class="msg-action-btn" data-action="copy" title="Copy markdown">${getCopySvgIcon()} Copy</button>
-                <button type="button" class="msg-action-btn" data-action="retry" title="Undo turn and regenerate response">🔄 Retry</button>
-                <button type="button" class="msg-action-btn" data-action="fork" title="Fork conversation after this response">⑂ Fork</button>
-                <button type="button" class="msg-action-btn" data-action="undo" title="Undo this turn">↩ Undo</button>
+                <button type="button" class="btn-ghost btn-small" data-action="copy" title="Copy markdown">${getCopySvgIcon()} Copy</button>
+                <button type="button" class="btn-ghost btn-small" data-action="retry" title="Undo turn and regenerate response">🔄 Retry</button>
+                <button type="button" class="btn-ghost btn-small" data-action="fork" title="Fork conversation after this response">⑂ Fork</button>
+                <button type="button" class="btn-ghost btn-small" data-action="undo" title="Undo this turn">↩ Undo</button>
             </div>
         `;
         wireAssistantBubbleActions(activeMessageBox);
@@ -10736,7 +10736,7 @@ function appendToolCall(callId, tool, args) {
             <div class="tool-card-meta">
                 <span class="tool-status-pill running" id="tool-status-${escapeHtml(callId)}">Running...</span>
                 <span class="tool-metric-badge" id="tool-metric-${escapeHtml(callId)}">${escapeHtml(argsBytesLabel)}</span>
-                <button type="button" class="code-btn-action tool-card-copy-in" title="Copy tool input" data-copy-tool="${escapeHtml(callId)}">${getCopySvgIcon()}</button>
+                <button type="button" class="btn-ghost btn-small tool-card-copy-in" title="Copy tool input" data-copy-tool="${escapeHtml(callId)}">${getCopySvgIcon()}</button>
                 <span class="tool-card-chevron">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                 </span>
@@ -11088,7 +11088,7 @@ function summarizeToolResultInline(tool, success, output, meta = {}) {
 }
 
 function buildToolCopyOutputButton(callId, label = 'Copy') {
-    return `<button type="button" class="code-btn-action tool-output-copy-btn" data-copy-tool-output="${escapeHtml(callId)}" title="Copy tool output">${getCopySvgIcon()} <span>${escapeHtml(label)}</span></button>`;
+    return `<button type="button" class="btn-ghost btn-small" data-copy-tool-output="${escapeHtml(callId)}" title="Copy tool output">${getCopySvgIcon()} <span>${escapeHtml(label)}</span></button>`;
 }
 
 function buildStructuredToolOutputHtml(callId, tool, success, output, truncated, manageToolsBadgeHtml, meta = {}) {
@@ -11553,7 +11553,7 @@ function handleArtifactCreated(data, isReplay) {
                 <span class="artifact-card-path">${escapeHtml(data.path || '')}</span>
             </div>
         </div>
-        <button type="button" class="artifact-open-btn">Open in Inspector →</button>
+        <button type="button" class="btn-secondary btn-small">Open in Inspector →</button>
     `;
     card.addEventListener('click', () => inspectArtifact(data));
     streamContainer.appendChild(card);
@@ -11597,9 +11597,9 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
         </div>
         <div class="permission-card-desc">${escapeHtml(description)}</div>
         <div class="permission-card-actions">
-            <button class="perm-btn deny" data-perm-id="${permId}" data-perm-approved="0">Deny</button>
-            <button class="perm-btn approve" data-perm-id="${permId}" data-perm-approved="1">Approve</button>
-            <button class="perm-btn always" data-perm-id="${permId}" data-perm-approved="1" data-perm-always="1">Approve & always allow</button>
+            <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0">Deny</button>
+            <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1">Approve</button>
+            <button class="btn-secondary btn-small" data-perm-id="${permId}" data-perm-approved="1" data-perm-always="1">Approve & always allow</button>
         </div>
     `;
     streamContainer.appendChild(card);
@@ -11686,7 +11686,7 @@ function syncPermissionBadge() {
             if (first) {
                 const smoothOK = document.body.dataset.motion !== 'reduced' && document.body.dataset.motion !== 'disabled';
                 first.scrollIntoView({ behavior: smoothOK ? 'smooth' : 'auto', block: 'center' });
-                const approve = first.querySelector('.perm-btn.approve');
+                const approve = first.querySelector('.btn-primary');
                 if (approve) approve.focus();
             }
         };
@@ -11783,8 +11783,8 @@ function finishSessionWithError(message, isReplay = false) {
     // to draw the footer a second time (round-17 UI P1-2, error path).
     if (activeTurnId) footerBar.setAttribute('data-turn-id', String(activeTurnId));
     footerBar.innerHTML = isReplay
-        ? `<span>Task failed</span><button type="button" class="msg-footer-btn msg-footer-continue" data-action="continue">Continue turn</button>`
-        : `<span>Task failed</span><span>&#183;</span><span>just now</span><button type="button" class="msg-footer-btn msg-footer-continue" data-action="continue">Continue turn</button>`;
+        ? `<span>Task failed</span><button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="continue">Continue turn</button>`
+        : `<span>Task failed</span><span>&#183;</span><span>just now</span><button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="continue">Continue turn</button>`;
     streamContainer.appendChild(footerBar);
     const continueBtn = footerBar.querySelector('[data-action="continue"]');
     if (continueBtn) continueBtn.addEventListener('click', () => continueFailedTurn(continueBtn));
@@ -13147,7 +13147,7 @@ function renderConfiguredProviders() {
         const card = document.createElement('div');
         const isSelected = p.id === selectedProviderId;
         const isInUse = Boolean(p.id) && p.id === inForce;
-        card.className = `provider-card-item provider-menu-row${isSelected ? ' selected' : ''}${isInUse ? ' active' : ''}`;
+        card.className = `list-row provider-card-item provider-menu-row${isSelected ? ' selected' : ''}${isInUse ? ' active' : ''}`;
         // A div is only mouse-clickable; give the row a tab stop and a key so
         // selection works from the keyboard too (Enter/Space, wired below).
         card.tabIndex = 0;
@@ -14136,7 +14136,7 @@ function renderMcpServers(servers) {
     customServers.forEach(s => {
         const card = document.createElement('div');
         card.id = `mcp-card-${s.id}`;
-        card.className = `mcp-server-card ${s.enabled ? 'enabled' : ''}`;
+        card.className = `card compact mcp-server-card ${s.enabled ? 'enabled' : ''}`;
         const cmdPreview = s.transport === 'sse'
             ? s.url
             : (s.transport === 'builtin' ? (s.command || s.url || 'builtin') : `${s.command} ${(s.args || []).join(' ')}`);
@@ -14924,6 +14924,11 @@ function syncOrchestratorControls() {
 
     if (orchEnabled) orchEnabled.checked = draftOrchState.enabled;
     if (orchRsiAutoSwarm) orchRsiAutoSwarm.checked = draftOrchState.rsi_auto_swarm;
+    // The stall monitor is top-level config too: on unless explicitly off, and
+    // its model stays empty (deterministic check only) unless one was named -
+    // there is no price table, so no model is ever guessed.
+    if (stallMonitorEnabled) stallMonitorEnabled.checked = currentConfig.stall_monitor_enabled !== false;
+    if (stallMonitorModel) stallMonitorModel.value = currentConfig.stall_monitor_model || '';
     // The webhook is a top-level config field (like rsi_auto_swarm), and it
     // arrives masked once stored - the field shows the marker, and re-saving it
     // unchanged is restored server-side.
@@ -14952,6 +14957,10 @@ async function saveOrchestratorConfig() {
     // `rsi_auto_swarm` is a top-level config field, not an orchestrator one:
     // the toggle lives on this page but the turn-start code reads it there.
     currentConfig.rsi_auto_swarm = orchRsiAutoSwarm ? !!orchRsiAutoSwarm.checked : true;
+    // The stall monitor's two fields are top-level as well: a switch that
+    // defaults ON, and an optional model that is never filled in for the user.
+    currentConfig.stall_monitor_enabled = stallMonitorEnabled ? !!stallMonitorEnabled.checked : true;
+    currentConfig.stall_monitor_model = stallMonitorModel ? stallMonitorModel.value.trim() : '';
     // Same for the webhook: the global level lives at the top of the config. A
     // masked value goes back as-is and `restore_secrets` re-attaches the URL.
     if (cfgDiscordWebhook) currentConfig.discord_webhook_url = cfgDiscordWebhook.value.trim();
@@ -15856,7 +15865,7 @@ function addCustomToolFieldRow(preset = null) {
         <input type="text" class="form-input ct-f-default" placeholder="default" value="${escapeHtml(defaultStr)}">
         <input type="text" class="form-input ct-f-desc" placeholder="description" value="${escapeHtml(f.description || '')}">
         <input type="text" class="form-input ct-f-hint" placeholder="error hint" value="${escapeHtml(f.error_hint || '')}">
-        <button type="button" class="ct-remove-field-btn" title="Remove field">✕</button>
+        <button type="button" class="btn-ghost btn-small ct-remove-field-btn" title="Remove field">✕</button>
     `;
 
     const fieldTypeSelect = row.querySelector('.ui-select');
@@ -16356,7 +16365,7 @@ function renderToolsList() {
                 <div class="tool-contract-header-right">
                     <span class="tool-timeout-chip">${escapeHtml(String(t.timeout_secs || 30))}s</span>
                     ${t.is_custom ? `<button type="button" class="btn-card-action danger btn-delete-custom-tool" data-tool-name="${escapeHtml(t.name)}">Delete</button>` : ''}
-                    <button type="button" class="tool-expand-btn">${isExpanded ? 'Hide Contract ▴' : 'Contract ▾'}</button>
+                    <button type="button" class="btn-ghost btn-small tool-expand-btn">${isExpanded ? 'Hide Contract ▴' : 'Contract ▾'}</button>
                 </div>
             </div>
             <div class="tool-contract-body${isExpanded ? '' : ' hidden'}">
@@ -17020,7 +17029,7 @@ function renderMarkdown(md) {
                     <div class="code-block-card">
                         <div class="code-block-header">
                             <span class="code-lang">${langLabel}</span>
-                            <button type="button" class="code-btn-action" data-copy-code="1">Copy</button>
+                            <button type="button" class="btn-ghost btn-small" data-copy-code="1">Copy</button>
                         </div>
                         <pre class="code-block-body" style="margin: 0;"><code class="code-inner">${codeEscaped}</code></pre>
                     </div>
@@ -17133,7 +17142,7 @@ function renderMarkdown(md) {
             <div class="code-block-card">
                 <div class="code-block-header">
                     <span class="code-lang">${langLabel}</span>
-                    <button type="button" class="code-btn-action" data-copy-code="1">Copy</button>
+                    <button type="button" class="btn-ghost btn-small" data-copy-code="1">Copy</button>
                 </div>
                 <pre class="code-block-body" style="margin: 0;"><code class="code-inner">${codeEscaped}</code></pre>
             </div>
@@ -18111,7 +18120,7 @@ function focusOnboardingFirstControl() {
     const target =
         host.querySelector('input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])') ||
         modal.querySelector('#btn-onboarding-next:not([disabled])') ||
-        modal.querySelector('button:not([disabled]):not(#btn-onboarding-skip):not(.close-btn)');
+        modal.querySelector('button:not([disabled]):not(#btn-onboarding-skip):not(.btn-ghost)');
     if (target && typeof target.focus === 'function') target.focus();
 }
 

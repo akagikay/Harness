@@ -29,7 +29,7 @@
                     <label for="auth-password">Password</label>
                     <div class="password-field">
                         <input type="password" id="auth-password" class="form-input" autocomplete="current-password" required>
-                        <button type="button" class="password-toggle-btn" data-password-toggle="auth-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                        <button type="button" class="btn-ghost" data-password-toggle="auth-password" aria-pressed="false" title="Show password" aria-label="Show password">
                             <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
                         </button>
@@ -54,10 +54,10 @@
                         <span class="brand-wordmark">Harness</span>
                     </div>
                     <div class="sidebar-header-actions">
-                        <button class="sidebar-icon-btn" id="btn-search-sessions" title="Command Palette (Ctrl+K)">
+                        <button class="btn-ghost" id="btn-search-sessions" title="Command Palette (Ctrl+K)">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                         </button>
-                        <button class="sidebar-icon-btn" id="btn-sidebar-toggle" title="Collapse Sidebar">
+                        <button class="btn-ghost" id="btn-sidebar-toggle" title="Collapse Sidebar">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
                         </button>
                     </div>
@@ -90,7 +90,6 @@
                 <div class="projects-header">
                     <span>Projects</span>
                     <div class="projects-actions">
-                        <button class="icon-subtle" id="btn-toggle-projects-sort" title="Sort Projects">≡</button>
                         <button class="icon-subtle" id="btn-new-project-folder" title="New Project Workspace">+</button>
                     </div>
                 </div>
@@ -99,7 +98,7 @@
                 <div class="sidebar-inline-project-form hidden" id="sidebar-inline-project-form">
                     <div class="inline-form-header">
                         <span>New Project</span>
-                        <button type="button" class="btn-inline-close" id="btn-close-inline-project">✕</button>
+                        <button type="button" class="btn-ghost" id="btn-close-inline-project">✕</button>
                     </div>
                     <div class="inline-form-body">
                         <input type="text" id="inline-project-name" class="inline-form-input" placeholder="Project Name (e.g. API Service)...">
@@ -107,8 +106,8 @@
                         <div class="inline-path-row">
                             <span class="inline-path-icon">📁</span>
                             <input type="text" id="inline-project-path" class="inline-form-input path-input" placeholder="Workspace directory path...">
-                            <button type="button" class="btn-inline-tree-toggle" id="btn-browse-inline-project" title="Open Folder Browser">📂</button>
-                            <button type="button" class="btn-inline-tree-toggle" id="btn-toggle-inline-tree" title="Browse folders inline">▾</button>
+                            <button type="button" class="btn-ghost" id="btn-browse-inline-project" title="Open Folder Browser">📂</button>
+                            <button type="button" class="btn-ghost" id="btn-toggle-inline-tree" title="Browse folders inline">▾</button>
                         </div>
 
                         <div class="inline-browser-drawer hidden" id="inline-browser-drawer">
@@ -116,9 +115,9 @@
                             <div class="inline-browser-header">
                                 <span class="inline-browser-current" id="inline-browser-current-label">Workspace</span>
                                 <div class="inline-browser-actions">
-                                    <button type="button" class="btn-mini-action" id="btn-inline-browser-up" title="Parent folder">↑ Up</button>
-                                    <button type="button" class="btn-mini-action" id="btn-inline-browser-mkdir" title="New folder">+ Folder</button>
-                                    <button type="button" class="btn-mini-action btn-mini-use" id="btn-inline-browser-use" title="Use current folder">✓ Use</button>
+                                    <button type="button" class="btn-ghost btn-small" id="btn-inline-browser-up" title="Parent folder">↑ Up</button>
+                                    <button type="button" class="btn-ghost btn-small" id="btn-inline-browser-mkdir" title="New folder">+ Folder</button>
+                                    <button type="button" class="btn-ghost btn-small" id="btn-inline-browser-use" title="Use current folder">✓ Use</button>
                                 </div>
                             </div>
                             <div class="inline-browser-tree" id="inline-browser-tree-list"></div>
@@ -133,8 +132,8 @@
                         </div>
                     </div>
                     <div class="inline-form-actions">
-                        <button type="button" class="btn-inline-cancel" id="btn-cancel-inline-project">Cancel</button>
-                        <button type="button" class="btn-inline-submit" id="btn-submit-inline-project">Create Project</button>
+                        <button type="button" class="btn-secondary btn-small" id="btn-cancel-inline-project">Cancel</button>
+                        <button type="button" class="btn-primary btn-small" id="btn-submit-inline-project">Create Project</button>
                     </div>
                 </div>
 
@@ -153,7 +152,7 @@
             </div>
 
             <div class="sidebar-footer">
-                <button class="nav-item-link footer-settings-btn" id="btn-open-settings">
+                <button class="nav-item-link btn-ghost" id="btn-open-settings">
                     <span class="nav-icon">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
                     </span>
@@ -167,13 +166,13 @@
             <!-- TOP BAR -->
             <header class="top-nav">
                 <div class="top-nav-left">
-                    <button class="top-icon-btn sidebar-expand-btn" id="btn-expand-sidebar" title="Show Sidebar">
+                    <button class="btn-ghost sidebar-expand-btn" id="btn-expand-sidebar" title="Show Sidebar">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
                     </button>
                     <button class="mobile-sidebar-toggle" id="btn-mobile-sidebar" title="Menu">☰</button>
                     <div class="breadcrumb">
                         <span class="bc-active" id="current-task-breadcrumb" title="Double-click to rename conversation">New Conversation</span>
-                        <button type="button" class="bc-rename-btn hidden" id="btn-rename-session" title="Rename conversation">✎</button>
+                        <button type="button" class="btn-ghost hidden" id="btn-rename-session" title="Rename conversation">✎</button>
                     </div>
                 </div>
 
@@ -199,7 +198,7 @@
                          button does, so the top bar had two controls for one destination.
                          One door, one readout. -->
                     <!-- Inspector Panel Toggle -->
-                    <button class="top-icon-btn inspector-toggle-btn" id="btn-toggle-drawer" title="Toggle Inspector Panel (Swarm, Browser & Files)">
+                    <button class="btn-ghost inspector-toggle-btn" id="btn-toggle-drawer" title="Toggle Inspector Panel (Swarm, Browser & Files)">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
                         <span class="inspector-activity-dot hidden" id="inspector-activity-dot"></span>
                     </button>
@@ -216,9 +215,9 @@
                             <span class="standing-goal-text" id="standing-goal-text"></span>
                         </div>
                         <div class="standing-goal-actions">
-                            <button type="button" class="standing-goal-btn" id="btn-pause-standing-goal" title="Pause or resume standing goal">Pause</button>
-                            <button type="button" class="standing-goal-btn" id="btn-edit-standing-goal" title="Edit standing goal">Edit</button>
-                            <button type="button" class="standing-goal-btn danger" id="btn-clear-standing-goal" title="Clear standing goal (/goal clear)">Clear</button>
+                            <button type="button" class="btn-secondary btn-small" id="btn-pause-standing-goal" title="Pause or resume standing goal">Pause</button>
+                            <button type="button" class="btn-secondary btn-small" id="btn-edit-standing-goal" title="Edit standing goal">Edit</button>
+                            <button type="button" class="btn-danger btn-small" id="btn-clear-standing-goal" title="Clear standing goal (/goal clear)">Clear</button>
                         </div>
                     </div>
                     <div class="stream-scroll-area" id="stream-scroll-area">
@@ -253,7 +252,7 @@
                         </div>
                     </div>
 
-                    <button type="button" id="btn-scroll-bottom" class="btn-scroll-bottom hidden" title="Jump to latest output">
+                    <button type="button" id="btn-scroll-bottom" class="btn-secondary btn-pill btn-small hidden" title="Jump to latest output">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
                         <span>Latest</span>
                     </button>
@@ -281,7 +280,7 @@
 
                             <div class="prompt-toolbar">
                                 <div class="toolbar-left">
-                                    <button class="tool-btn icon-plus" id="btn-prompt-attach" title="Attach, drop or paste images and files · @ mentions tools · / opens skills and commands">+</button>
+                                    <button class="btn-ghost icon-plus" id="btn-prompt-attach" title="Attach, drop or paste images and files · @ mentions tools · / opens skills and commands">+</button>
                                     
                                     <!-- Unified Model & Thinking Effort Picker Pill -->
                                     <button type="button" class="model-picker-pill" id="btn-model-dropdown" aria-haspopup="listbox" aria-expanded="false" title="Select Model &amp; Thinking Effort">
@@ -301,7 +300,7 @@
                                  raises and cannot answer. The fill is an SVG
                                  stroke-dasharray so it animates without a repaint
                                  of the surrounding DOM. -->
-                    <button type="button" class="ctx-ring-btn" id="btn-ctx-ring" aria-label="Context usage — click for the breakdown" aria-expanded="false">
+                    <button type="button" class="btn-ghost" id="btn-ctx-ring" aria-label="Context usage — click for the breakdown" aria-expanded="false">
                         <svg class="ctx-ring" viewBox="0 0 36 36" aria-hidden="true">
                             <circle class="ctx-ring-track" cx="18" cy="18" r="15.5"></circle>
                             <circle class="ctx-ring-fill" id="ctx-ring-fill" cx="18" cy="18" r="15.5"></circle>
@@ -329,13 +328,13 @@
                                         <span class="mode-label">Safe (Ask)</span>
                                     </button>
 
-                                    <button class="btn-send-circle" id="btn-submit" title="Send (Enter)">
+                                    <button class="btn-primary btn-circle" id="btn-submit" title="Send (Enter)">
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                                             <line x1="12" y1="19" x2="12" y2="5"></line>
                                             <polyline points="5 12 12 5 19 12"></polyline>
                                         </svg>
                                     </button>
-                                    <button class="btn-stop-circle hidden" id="btn-stop-prompt" title="Stop Generation">
+                                    <button class="btn-danger btn-circle hidden" id="btn-stop-prompt" title="Stop Generation">
                                         <span class="stop-sq">■</span>
                                     </button>
                                 </div>
@@ -380,7 +379,6 @@
                                 <span>Stats</span>
                             </button>
                         </div>
-                        <button type="button" class="top-icon-btn" id="btn-close-inspector" title="Close Inspector">✕</button>
                     </div>
 
                     <div class="inspector-body">
@@ -402,16 +400,16 @@
                                         </svg>
                                         <span>Swarm</span>
                                     </span>
-                                    <button type="button" class="swarm-icon-btn" id="btn-swarm-quick-post" title="Post message to Swarm Board">+</button>
+                                    <button type="button" class="btn-ghost" id="btn-swarm-quick-post" title="Post message to Swarm Board">+</button>
                                 </div>
                                 <div class="swarm-topbar-right">
-                                    <button type="button" class="swarm-icon-btn" id="btn-refresh-swarm" title="Sync Swarm State">
+                                    <button type="button" class="btn-ghost" id="btn-refresh-swarm" title="Sync Swarm State">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                             <polyline points="23 4 23 10 17 10"></polyline>
                                             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
                                         </svg>
                                     </button>
-                                    <button type="button" class="swarm-icon-btn" id="btn-swarm-expand" title="Expand / Dock Swarm View">
+                                    <button type="button" class="btn-ghost" id="btn-swarm-expand" title="Expand / Dock Swarm View">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                             <polyline points="15 3 21 3 21 9"></polyline>
                                             <polyline points="9 21 3 21 3 15"></polyline>
@@ -478,7 +476,7 @@
                                         </svg>
                                         <input type="text" id="swarm-board-search" class="swarm-search-input" placeholder="Search" autocomplete="off">
                                     </div>
-                                    <button type="button" class="swarm-filter-btn" id="btn-swarm-board-filter" title="Filter messages (All / Mentions / Tagged)">
+                                    <button type="button" class="btn-ghost" id="btn-swarm-board-filter" title="Filter messages (All / Mentions / Tagged)">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                             <line x1="4" y1="6" x2="20" y2="6"></line>
                                             <line x1="7" y1="12" x2="17" y2="12"></line>
@@ -496,7 +494,7 @@
                                     <div class="swarm-composer-row">
                                         <input type="text" id="swarm-post-target" class="swarm-target-input" placeholder="@target">
                                         <input type="text" id="swarm-post-input" class="swarm-msg-input" placeholder="Send guidance to swarm...">
-                                        <button type="button" class="btn-swarm-send" id="btn-swarm-post-send">Post</button>
+                                        <button type="button" class="btn-primary btn-small" id="btn-swarm-post-send">Post</button>
                                     </div>
                                 </div>
                             </div>
@@ -537,13 +535,13 @@
                         <!-- TAB 2: BROWSER & UI -->
                         <section class="inspector-tab-panel hidden" id="inspector-tab-browser">
                             <div class="inspector-section">
-                                <div class="inspector-section-head">
+                                <div class="card-head inspector-section-head">
                                     <span>Quick Localhost Tester</span>
-                                    <button type="button" class="btn-mini-ghost" id="btn-browser-iframe-toggle" title="Toggle live embedded iframe preview">Live Frame</button>
+                                    <button type="button" class="btn-ghost btn-small" id="btn-browser-iframe-toggle" title="Toggle live embedded iframe preview">Live Frame</button>
                                 </div>
                                 <div class="browser-tester-bar">
                                     <input type="text" id="browser-test-url" class="browser-url-input" value="http://localhost:3000" placeholder="http://localhost:3000">
-                                    <button type="button" class="btn-browser-audit" id="btn-browser-audit" title="Ask agent to audit this URL with browser_ui">Audit</button>
+                                    <button type="button" class="btn-secondary btn-small" id="btn-browser-audit" title="Ask agent to audit this URL with browser_ui">Audit</button>
                                 </div>
                                 <div class="browser-iframe-wrap hidden" id="browser-iframe-wrap">
                                     <iframe id="browser-live-iframe" title="Localhost Preview" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
@@ -551,10 +549,10 @@
                             </div>
 
                             <div class="inspector-section link-preview-section hidden" id="inspector-section-link">
-                                <div class="inspector-section-head">
+                                <div class="card-head inspector-section-head">
                                     <span>Link</span>
                                     <div class="inspector-head-actions">
-                                        <button type="button" class="btn-mini-ghost" id="btn-link-open-live" title="Open this page in a browser tab">Open live</button>
+                                        <button type="button" class="btn-ghost btn-small" id="btn-link-open-live" title="Open this page in a browser tab">Open live</button>
                                     </div>
                                 </div>
                                 <div class="link-preview-url" id="link-preview-url"></div>
@@ -571,7 +569,7 @@
                                  event; the counts and session come from the
                                  browser_ui result JSON when it reports them. -->
                             <div class="inspector-section browser-snapshot-section">
-                                <div class="inspector-section-head">
+                                <div class="card-head inspector-section-head">
                                     <span>Model Browser</span>
                                     <span class="console-badge ok hidden" id="browser-console-badge">0 errors</span>
                                 </div>
@@ -585,7 +583,7 @@
                         <!-- TAB 3: WORKSPACE & ARTIFACTS -->
                         <section class="inspector-tab-panel hidden" id="inspector-tab-workspace">
                             <div class="inspector-section" id="inspector-artifacts-section">
-                                <div class="inspector-section-head">
+                                <div class="card-head inspector-section-head">
                                     <span>Session Artifacts</span>
                                     <span class="inspector-sub-pill" id="inspector-artifacts-count">0</span>
                                 </div>
@@ -595,11 +593,11 @@
                             </div>
 
                             <div class="inspector-section inspector-tree-section">
-                                <div class="inspector-section-head">
+                                <div class="card-head inspector-section-head">
                                     <span>Workspace Tree</span>
                                     <div class="inspector-head-actions">
                                         <span class="workspace-root-chip" id="workspace-root-label">.</span>
-                                        <button type="button" class="btn-mini-ghost" id="btn-workspace-refresh" title="Refresh Workspace Tree">↻</button>
+                                        <button type="button" class="btn-ghost btn-small" id="btn-workspace-refresh" title="Refresh Workspace Tree">↻</button>
                                     </div>
                                 </div>
                                 <div class="workspace-tree-filter-wrap">
@@ -617,12 +615,12 @@
                                         <span class="file-viewer-lang" id="file-viewer-lang">text</span>
                                     </div>
                                     <div class="file-viewer-actions">
-                                        <button type="button" class="btn-mini-ghost hidden" id="btn-github-file-link" title="Copy a link to this file on GitHub">Copy link</button>
-                                        <button type="button" class="btn-mini-ghost hidden" id="btn-open-github-file" title="Open this file on GitHub">GitHub</button>
-                                        <button type="button" class="btn-mini-ghost hidden" id="btn-github-repo-link" title="Copy a link to this repository on GitHub">Copy repo link</button>
-                                        <button type="button" class="btn-mini-ghost hidden" id="btn-toggle-md-preview">Preview</button>
-                                        <button type="button" class="btn-mini-ghost" id="btn-copy-viewer-file">Copy</button>
-                                        <button type="button" class="btn-mini-ghost" id="btn-close-file-viewer">✕</button>
+                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-github-file-link" title="Copy a link to this file on GitHub">Copy link</button>
+                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-open-github-file" title="Open this file on GitHub">GitHub</button>
+                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-github-repo-link" title="Copy a link to this repository on GitHub">Copy repo link</button>
+                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-toggle-md-preview">Preview</button>
+                                        <button type="button" class="btn-ghost btn-small" id="btn-copy-viewer-file">Copy</button>
+                                        <button type="button" class="btn-ghost btn-small" id="btn-close-file-viewer">✕</button>
                                     </div>
                                 </div>
                                 <div class="file-viewer-body" id="file-viewer-body"></div>
@@ -635,12 +633,12 @@
                              compact history row, so a multi-wave run reads as progress
                              rather than only its final answer. -->
                         <section class="inspector-tab-panel hidden" id="inspector-tab-rsi">
-                            <div class="rsi-panel-head">
+                            <div class="card-head rsi-panel-head">
                                 <div class="rsi-panel-title-wrap">
                                     <span class="rsi-panel-title">Recursive Self-Improvement</span>
                                     <span class="rsi-panel-sub">Waves reported by the agent</span>
                                 </div>
-                                <button type="button" class="btn-mini-ghost" id="btn-rsi-clear" title="Clear the wave report for this session">Clear</button>
+                                <button type="button" class="btn-ghost btn-small" id="btn-rsi-clear" title="Clear the wave report for this session">Clear</button>
                             </div>
                             <div class="rsi-report-body" id="rsi-report-body">
                                 <div class="empty-state">No <code>rsi-report</code> block yet. Run <code>/rsi</code> and every finished improvement wave is summarised here.</div>
@@ -652,12 +650,12 @@
                              estimated - the only estimate in this tab is the
                              context window's own total, which is labelled. -->
                         <section class="inspector-tab-panel hidden" id="inspector-tab-stats">
-                            <div class="rsi-panel-head">
+                            <div class="card-head rsi-panel-head">
                                 <div class="rsi-panel-title-wrap">
                                     <span class="rsi-panel-title">Conversation Stats</span>
                                     <span class="rsi-panel-sub">Measured over this session</span>
                                 </div>
-                                <button type="button" class="btn-mini-ghost" id="btn-stats-reset" title="Reset the counters for a fresh measurement">Reset</button>
+                                <button type="button" class="btn-ghost btn-small" id="btn-stats-reset" title="Reset the counters for a fresh measurement">Reset</button>
                             </div>
 
                             <div class="stats-grid">
@@ -713,7 +711,7 @@
                                 </div>
                             </div>
 
-                            <div class="rsi-panel-head stats-section-head">
+                            <div class="card-head rsi-panel-head stats-section-head">
                                 <div class="rsi-panel-title-wrap">
                                     <span class="rsi-panel-title">Per turn</span>
                                     <span class="rsi-panel-sub">Prefill and decode for each completed turn</span>
@@ -751,7 +749,7 @@
     <div id="ctx-breakdown-popover" class="popover-menu ctx-breakdown-popover hidden" role="dialog" aria-label="Context composition">
         <div class="popover-header">
             <span>Context Composition</span>
-            <button type="button" class="close-icon-small" id="btn-close-ctx-breakdown" title="Close">✕</button>
+            <button type="button" class="btn-ghost" id="btn-close-ctx-breakdown" title="Close">✕</button>
         </div>
         <div class="popover-list">
             <div class="ctx-break-total">
@@ -771,9 +769,9 @@
         <div class="model-popover-head">
             <span class="model-popover-title">Model</span>
             <div class="model-popover-head-actions">
-                <button type="button" class="model-head-filter-btn" id="btn-toggle-model-filters" title="Filter by context length or capabilities">Filter</button>
-                <button type="button" class="model-head-icon-btn" id="btn-quick-fetch-models" title="Fetch live models across all enabled providers">↻</button>
-                <button type="button" class="model-head-icon-btn" id="btn-open-add-provider-pill" title="Add custom provider">+</button>
+                <button type="button" class="btn-ghost" id="btn-toggle-model-filters" title="Filter by context length or capabilities">Filter</button>
+                <button type="button" class="btn-ghost" id="btn-quick-fetch-models" title="Fetch live models across all enabled providers">↻</button>
+                <button type="button" class="btn-ghost" id="btn-open-add-provider-pill" title="Add custom provider">+</button>
             </div>
         </div>
 
@@ -781,7 +779,7 @@
             <div class="search-input-wrap">
                 <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                 <input type="text" id="model-search-input" placeholder="Search models..." autocomplete="off">
-                <button type="button" class="clear-btn hidden" id="btn-clear-model-search" title="Clear search">✕</button>
+                <button type="button" class="btn-ghost hidden" id="btn-clear-model-search" title="Clear search">✕</button>
             </div>
         </div>
 
@@ -839,7 +837,7 @@
     <div id="server-popover" class="popover-menu hidden">
         <div class="popover-header">
             <span>Execution Server</span>
-            <button type="button" class="btn-text-link" id="btn-manage-servers-from-pop">Manage ⚙</button>
+            <button type="button" class="btn-ghost" id="btn-manage-servers-from-pop">Manage ⚙</button>
         </div>
         <div class="popover-list" id="server-popover-list"></div>
     </div>
@@ -883,7 +881,7 @@
                     <span class="modal-icon">⚙</span>
                     <h3>Settings</h3>
                 </div>
-                <button class="close-btn" id="btn-close-config">✕</button>
+                <button class="btn-ghost" id="btn-close-config">✕</button>
             </div>
 
             <div class="settings-hub-body">
@@ -971,7 +969,7 @@
                                     </label>
                                     <div class="theme-editor-actions">
                                         <button type="button" class="btn-secondary" id="btn-theme-reset" title="Discard unsaved edits to this copy">Reset edits</button>
-                                        <button type="button" class="btn-secondary danger-btn" id="btn-theme-delete" title="Delete your copy (built-ins cannot be deleted)">Delete copy</button>
+                                        <button type="button" class="btn-danger btn-small" id="btn-theme-delete" title="Delete your copy (built-ins cannot be deleted)">Delete copy</button>
                                         <button type="button" class="btn-primary" id="btn-theme-save-custom">Save as my theme</button>
                                     </div>
                                     <p class="theme-editor-status" id="theme-editor-status" role="status"></p>
@@ -1001,7 +999,7 @@
                     <section class="settings-page active" id="settings-page-memory">
                         <div class="settings-page-header">
                             <h4>Memory &amp; Runtime</h4>
-                            <button type="button" class="btn-action-pill primary" id="btn-compact-active-session">🗜 Compact Active Session Now</button>
+                            <button type="button" class="btn-primary btn-small" id="btn-compact-active-session">🗜 Compact Active Session Now</button>
                         </div>
                         <div id="settings-compact-status" class="provider-test-status hidden"></div>
 
@@ -1238,7 +1236,7 @@
                                 <label for="acct-cur-password">Current password</label>
                                 <div class="password-field">
                                     <input type="password" id="acct-cur-password" class="form-input" autocomplete="current-password">
-                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-cur-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                    <button type="button" class="btn-ghost" data-password-toggle="acct-cur-password" aria-pressed="false" title="Show password" aria-label="Show password">
                                         <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
                                         <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
                                     </button>
@@ -1248,7 +1246,7 @@
                                 <label for="acct-new-password">New password</label>
                                 <div class="password-field">
                                     <input type="password" id="acct-new-password" class="form-input" autocomplete="new-password">
-                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-new-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                    <button type="button" class="btn-ghost" data-password-toggle="acct-new-password" aria-pressed="false" title="Show password" aria-label="Show password">
                                         <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 11-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
                                         <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23"/></svg>
                                     </button>
@@ -1258,7 +1256,7 @@
                                 <label for="acct-confirm-password">Confirm new password</label>
                                 <div class="password-field">
                                     <input type="password" id="acct-confirm-password" class="form-input" autocomplete="new-password">
-                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-confirm-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                    <button type="button" class="btn-ghost" data-password-toggle="acct-confirm-password" aria-pressed="false" title="Show password" aria-label="Show password">
                                         <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
                                         <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23"/></svg>
                                     </button>
@@ -1286,7 +1284,7 @@
                                 <label for="acct-add-password">Password</label>
                                 <div class="password-field">
                                     <input type="password" id="acct-add-password" class="form-input" autocomplete="new-password">
-                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-add-password" aria-pressed="false" title="Show password" aria-label="Show password">
+                                    <button type="button" class="btn-ghost" data-password-toggle="acct-add-password" aria-pressed="false" title="Show password" aria-label="Show password">
                                         <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
                                         <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
                                     </button>
@@ -1296,7 +1294,7 @@
                                 <label for="acct-new-confirm">Confirm password</label>
                                 <div class="password-field">
                                     <input type="password" id="acct-new-confirm" class="form-input" autocomplete="new-password">
-                                    <button type="button" class="password-toggle-btn" data-password-toggle="acct-new-confirm" aria-pressed="false" title="Show password" aria-label="Show password">
+                                    <button type="button" class="btn-ghost" data-password-toggle="acct-new-confirm" aria-pressed="false" title="Show password" aria-label="Show password">
                                         <svg class="pw-glyph pw-on" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
                                         <svg class="pw-glyph pw-off" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
                                     </button>
@@ -1343,7 +1341,7 @@
                             <div class="form-group">
                                 <div class="label-with-action">
                                     <label for="cfg-model">Active Model</label>
-                                    <button type="button" class="btn-text-action" id="btn-fetch-models">⚡ Fetch API Models</button>
+                                    <button type="button" class="btn-ghost" id="btn-fetch-models">⚡ Fetch API Models</button>
                                 </div>
                                 <div class="ui-combobox" id="cfg-model-combobox">
                                     <input type="text" id="cfg-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="nvidia/nemotron-3-nano-omni-30b-a3b-reasoning">
@@ -1434,7 +1432,7 @@
 
         <!-- This provider's models. Fetched live from its own /models; nothing is
              stored per provider, so the list is a snapshot, not a record. -->
-        <div class="provider-menu-section-head">
+        <div class="card-head provider-menu-section-head">
             <span class="provider-menu-col-title">Models</span>
             <span class="form-hint" id="provider-models-status">Select a provider to list its models.</span>
         </div>
@@ -1491,7 +1489,7 @@
             <strong>Add a provider</strong>
             <div class="provider-picker-sub">Connect a service so Harness can use it.</div>
         </div>
-        <button type="button" class="close-icon-small" id="btn-cancel-provider-editor">✕</button>
+        <button type="button" class="btn-ghost" id="btn-cancel-provider-editor">✕</button>
     </div>
     <div class="form-group">
         <label for="add-provider-preset">Preset</label>
@@ -1617,6 +1615,23 @@
                         </div>
 
                         <div class="form-group">
+                            <label class="mcp-toggle-label ui-switch-row">
+                                <span class="ui-switch">
+                                    <input type="checkbox" id="stall-monitor-enabled">
+                                    <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+                                </span>
+                                <span>Watch the swarm for stalls</span>
+                            </label>
+                            <span class="settings-sub-caption">An always-on five-minute check: a running or waiting subagent with no progress for 15 minutes gets one board warning, cleared when it moves again. With no swarm active it does nothing at all.</span>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="stall-monitor-model">Stall Monitor Model (optional)</label>
+                            <input type="text" id="stall-monitor-model" class="form-input" autocomplete="off" placeholder="Empty: the deterministic check only">
+                            <span class="settings-sub-caption">When set, the monitor may add one short model-written line to a suspected stall. Empty never guesses a model - there is no price table to pick the "cheapest" from.</span>
+                        </div>
+
+                        <div class="form-group">
                             <label for="cfg-discord-webhook">Discord Webhook URL</label>
                             <input type="password" id="cfg-discord-webhook" class="form-input" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
                             <span class="settings-sub-caption">Where finished /rsi waves post their summary. Empty disables it. A project or conversation can set its own; the most specific one wins.</span>
@@ -1625,7 +1640,7 @@
                         <div class="form-group">
                             <div class="label-with-action">
                                 <label for="orch-system-prompt">Orchestrator System Prompt</label>
-                                <button type="button" class="btn-text-action" id="btn-reset-orch-prompt">Reset Default</button>
+                                <button type="button" class="btn-ghost" id="btn-reset-orch-prompt">Reset Default</button>
                             </div>
                             <textarea id="orch-system-prompt" class="form-input" rows="5" placeholder="Instructions for orchestrator decomposition, subagent delegation, and verification..."></textarea>
                         </div>
@@ -1648,7 +1663,7 @@
                         <div id="server-editor-card" class="provider-editor-card hidden">
                             <div class="editor-header">
                                 <strong id="server-editor-title">Add Execution Server</strong>
-                                <button type="button" class="close-icon-small" id="btn-cancel-server-editor">✕</button>
+                                <button type="button" class="btn-ghost" id="btn-cancel-server-editor">✕</button>
                             </div>
                             <div class="form-grid">
                                 <div class="form-group">
@@ -1731,24 +1746,24 @@
                             </div>
                             <div class="google-mcp-actions">
                                 <button type="button" class="btn-secondary" id="btn-save-google-mcp">Save Google MCP</button>
-                                <button type="button" class="btn-action-pill primary" id="btn-test-google-mcp">⚡ Test Google Search MCP</button>
+                                <button type="button" class="btn-primary btn-small" id="btn-test-google-mcp">⚡ Test Google Search MCP</button>
                             </div>
                             <div id="google-mcp-status" class="provider-test-status hidden"></div>
                         </div>
 
                         <div class="mcp-quick-presets">
                             <span class="preset-label">Presets:</span>
-                            <button type="button" class="preset-chip-btn" id="preset-mcp-memory">+ Memory</button>
-                            <button type="button" class="preset-chip-btn" id="preset-mcp-fs">+ Filesystem</button>
-                            <button type="button" class="preset-chip-btn" id="preset-mcp-sqlite">+ SQLite</button>
-                            <button type="button" class="preset-chip-btn" id="preset-mcp-git">+ Git</button>
-                            <button type="button" class="preset-chip-btn" id="preset-mcp-fetch">+ Fetch</button>
+                            <button type="button" class="btn-secondary btn-small" id="preset-mcp-memory">+ Memory</button>
+                            <button type="button" class="btn-secondary btn-small" id="preset-mcp-fs">+ Filesystem</button>
+                            <button type="button" class="btn-secondary btn-small" id="preset-mcp-sqlite">+ SQLite</button>
+                            <button type="button" class="btn-secondary btn-small" id="preset-mcp-git">+ Git</button>
+                            <button type="button" class="btn-secondary btn-small" id="preset-mcp-fetch">+ Fetch</button>
                         </div>
 
                         <div id="mcp-editor-card" class="provider-editor-card hidden">
                             <div class="editor-header">
                                 <strong id="mcp-editor-title">Configure MCP Server</strong>
-                                <button type="button" class="close-icon-small" id="btn-cancel-mcp-editor">✕</button>
+                                <button type="button" class="btn-ghost" id="btn-cancel-mcp-editor">✕</button>
                             </div>
                             <div class="form-grid">
                                 <div class="form-group">
@@ -1812,36 +1827,36 @@
                         </div>
 
                         <div class="search-providers-grid" id="search-providers-grid">
-                            <div class="search-provider-card active" data-search-provider="tinyfish">
-                                <div class="sp-card-header">
+                            <div class="card compact search-provider-card active" data-search-provider="tinyfish">
+                                <div class="card-head sp-card-header">
                                     <span class="sp-card-icon">🐟</span>
                                     <strong>TinyFish</strong>
                                     <span class="badge-active">AI</span>
                                 </div>
                             </div>
-                            <div class="search-provider-card" data-search-provider="duckduckgo">
-                                <div class="sp-card-header">
+                            <div class="card compact search-provider-card" data-search-provider="duckduckgo">
+                                <div class="card-head sp-card-header">
                                     <span class="sp-card-icon">🦆</span>
                                     <strong>DuckDuckGo</strong>
                                     <span class="badge-free">No Key</span>
                                 </div>
                             </div>
-                            <div class="search-provider-card" data-search-provider="tavily">
-                                <div class="sp-card-header">
+                            <div class="card compact search-provider-card" data-search-provider="tavily">
+                                <div class="card-head sp-card-header">
                                     <span class="sp-card-icon">🎯</span>
                                     <strong>Tavily</strong>
                                     <span class="badge-pro">Agent</span>
                                 </div>
                             </div>
-                            <div class="search-provider-card" data-search-provider="brave">
-                                <div class="sp-card-header">
+                            <div class="card compact search-provider-card" data-search-provider="brave">
+                                <div class="card-head sp-card-header">
                                     <span class="sp-card-icon">🦁</span>
                                     <strong>Brave</strong>
                                     <span class="badge-privacy">Private</span>
                                 </div>
                             </div>
-                            <div class="search-provider-card" data-search-provider="searxng">
-                                <div class="sp-card-header">
+                            <div class="card compact search-provider-card" data-search-provider="searxng">
+                                <div class="card-head sp-card-header">
                                     <span class="sp-card-icon">🔎</span>
                                     <strong>SearXNG</strong>
                                     <span class="badge-idle">Self-Host</span>
@@ -1849,7 +1864,7 @@
                             </div>
                         </div>
 
-                        <div class="search-settings-card">
+                        <div class="card search-settings-card">
                             <h4 id="search-settings-title">Configure TinyFish Search</h4>
                             <div class="form-grid">
                                 <div class="form-group" id="search-key-wrap">
@@ -1870,7 +1885,7 @@
                             </div>
                         </div>
 
-                        <div class="search-tester-card">
+                        <div class="card search-tester-card">
                             <h4>⚡ Test Live Search</h4>
                             <div class="tester-input-row">
                                 <input type="text" id="search-test-query" class="form-input" placeholder="Enter search query...">
@@ -1890,7 +1905,7 @@
                     <section class="settings-page hidden" id="settings-page-tools">
                         <div class="settings-page-header">
                             <h4>Tools &amp; Permissions</h4>
-                            <button type="button" class="btn-action-pill primary" id="btn-open-tools-from-settings">🧩 Registered Tools &amp; Contracts <span id="settings-tools-count-badge"></span></button>
+                            <button type="button" class="btn-primary btn-small" id="btn-open-tools-from-settings">🧩 Registered Tools &amp; Contracts <span id="settings-tools-count-badge"></span></button>
                         </div>
 
                         <div class="permission-matrix">
@@ -1956,7 +1971,7 @@
 
                         <div class="settings-page-header" style="margin-top:18px">
                             <h4>Per-tool overrides</h4>
-                            <button type="button" class="btn-action-pill" id="btn-reload-perm-policies">Refresh</button>
+                            <button type="button" class="btn-secondary btn-small" id="btn-reload-perm-policies">Refresh</button>
                         </div>
                         <p class="form-hint">A rule here beats the global mode for that one tool. Use it to pin an MCP tool or a new tool you have not decided about yet. An empty rule means the mode decides.</p>
                         <div class="permission-matrix" id="perm-tool-rules"></div>
@@ -1979,7 +1994,7 @@
                         <div id="skill-editor-card" class="provider-editor-card hidden">
                             <div class="editor-header">
                                 <strong id="skill-editor-title">Create Skill</strong>
-                                <button type="button" class="close-icon-small" id="btn-cancel-skill">✕</button>
+                                <button type="button" class="btn-ghost" id="btn-cancel-skill">✕</button>
                             </div>
                             <div class="form-grid">
                                 <div class="form-group">
@@ -2049,8 +2064,8 @@
                                     <option value="">Standalone (no project)</option>
                                 </select>
                                 <div style="display:flex;gap:8px;justify-content:flex-end;">
-                                    <button type="button" class="btn-inline-cancel" id="btn-cancel-automation">Cancel</button>
-                                    <button type="button" class="btn-inline-submit" id="btn-save-automation">Save Automation</button>
+                                    <button type="button" class="btn-secondary btn-small" id="btn-cancel-automation">Cancel</button>
+                                    <button type="button" class="btn-primary btn-small" id="btn-save-automation">Save Automation</button>
                                 </div>
                             </div>
                             <button type="button" class="btn-card-action primary" id="btn-new-automation" style="margin-top:10px;">+ New Automation</button>
@@ -2109,8 +2124,8 @@
                     <h3 id="tools-modal-title">Tools &amp; Contracts Registry</h3>
                 </div>
                 <div class="tools-header-actions">
-                    <button type="button" class="btn-action-pill primary" id="btn-toggle-add-tool">+ Add Extra Tool</button>
-                    <button class="close-btn" id="btn-close-tools">✕</button>
+                    <button type="button" class="btn-primary btn-small" id="btn-toggle-add-tool">+ Add Extra Tool</button>
+                    <button class="btn-ghost" id="btn-close-tools">✕</button>
                 </div>
             </div>
             <div class="modal-body tools-modal-body">
@@ -2122,7 +2137,7 @@
                 <div id="custom-tool-builder-card" class="provider-editor-card custom-tool-builder hidden">
                     <div class="editor-header">
                         <strong>Create Custom Extra Tool</strong>
-                        <button type="button" class="close-icon-small" id="btn-cancel-custom-tool" title="Collapse builder">✕</button>
+                        <button type="button" class="btn-ghost" id="btn-cancel-custom-tool" title="Collapse builder">✕</button>
                     </div>
 
                     <div class="form-grid tools-builder-meta-grid">
@@ -2176,7 +2191,7 @@
                     <div class="ct-section-box">
                         <div class="label-with-action">
                             <label class="ct-section-label">Expected Input Fields</label>
-                            <button type="button" class="btn-text-action" id="btn-add-ct-field">+ Add Field</button>
+                            <button type="button" class="btn-ghost" id="btn-add-ct-field">+ Add Field</button>
                         </div>
                         <div id="ct-fields-list" class="ct-fields-list"></div>
                     </div>
@@ -2297,7 +2312,7 @@
                     <span class="modal-icon">📁</span>
                     <h3 id="project-modal-title">New Project Workspace</h3>
                 </div>
-                <button class="close-btn" id="btn-close-project">✕</button>
+                <button class="btn-ghost" id="btn-close-project">✕</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
@@ -2309,7 +2324,7 @@
                     <label for="project-path-input">Local Workspace Path</label>
                     <div class="input-with-action-row">
                         <input type="text" id="project-path-input" class="form-input" placeholder="C:\Users\Akagikay\Downloads\Harness\projects\backend">
-                        <button type="button" class="btn-action-inline" id="btn-browse-project-path" title="Open In-Browser Folder Browser">📁 Browse...</button>
+                        <button type="button" class="btn-secondary" id="btn-browse-project-path" title="Open In-Browser Folder Browser">📁 Browse...</button>
                     </div>
                     <span class="form-hint">Select any folder on disk or create a new one using the in-browser file manager.</span>
                 </div>
@@ -2358,7 +2373,7 @@
                     <span class="modal-icon" id="proj-settings-icon">⚙</span>
                     <h3 id="proj-settings-title">Project Default Settings</h3>
                 </div>
-                <button class="close-btn" id="btn-close-proj-settings">✕</button>
+                <button class="btn-ghost" id="btn-close-proj-settings">✕</button>
             </div>
             <div class="modal-body">
                 <div class="form-grid">
@@ -2375,7 +2390,7 @@
                     <label for="proj-def-path">Workspace Directory</label>
                     <div class="input-with-action-row">
                         <input type="text" id="proj-def-path" class="form-input" placeholder="Workspace directory path...">
-                        <button type="button" class="btn-action-inline" id="btn-browse-proj-def-path" title="Browse Directory">📁 Browse...</button>
+                        <button type="button" class="btn-secondary" id="btn-browse-proj-def-path" title="Browse Directory">📁 Browse...</button>
                     </div>
                 </div>
                 <div class="form-group">
@@ -2425,7 +2440,7 @@
                     <span class="modal-icon">⚙</span>
                     <h3 id="conv-settings-title">Conversation Settings</h3>
                 </div>
-                <button class="close-btn" id="btn-close-conv-settings">✕</button>
+                <button class="btn-ghost" id="btn-close-conv-settings">✕</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
@@ -2449,14 +2464,14 @@
                     <span class="modal-icon">📁</span>
                     <h3 id="file-browser-title">Select Project Directory</h3>
                 </div>
-                <button class="close-btn" id="btn-close-file-browser">✕</button>
+                <button class="btn-ghost" id="btn-close-file-browser">✕</button>
             </div>
             
             <div class="browser-nav-bar">
                 <div class="browser-nav-left">
-                    <button type="button" class="browser-nav-btn" id="btn-browser-back" title="Go Back">←</button>
-                    <button type="button" class="browser-nav-btn" id="btn-browser-up" title="Parent Directory">↑</button>
-                    <button type="button" class="browser-nav-btn" id="btn-browser-refresh" title="Refresh">↻</button>
+                    <button type="button" class="btn-ghost btn-small" id="btn-browser-back" title="Go Back">←</button>
+                    <button type="button" class="btn-ghost btn-small" id="btn-browser-up" title="Parent Directory">↑</button>
+                    <button type="button" class="btn-ghost btn-small" id="btn-browser-refresh" title="Refresh">↻</button>
                 </div>
                 <div class="browser-path-bar" id="browser-breadcrumbs-container">
                     <input type="text" id="browser-path-input" class="browser-path-field" placeholder="Directory path...">
@@ -2467,7 +2482,7 @@
                         <input type="checkbox" id="browser-dirs-only-toggle" checked>
                         <span>Folders only</span>
                     </label>
-                    <button type="button" class="btn-browser-action" id="btn-browser-mkdir" title="Create New Folder in this directory">+ New Folder</button>
+                    <button type="button" class="btn-ghost btn-small" id="btn-browser-mkdir" title="Create New Folder in this directory">+ New Folder</button>
                 </div>
             </div>
 
@@ -2526,7 +2541,7 @@
         <div class="lightbox-card">
             <div class="lightbox-header">
                 <span id="lightbox-title">Browser Screenshot</span>
-                <button type="button" class="close-btn" id="btn-close-lightbox">✕</button>
+                <button type="button" class="btn-ghost" id="btn-close-lightbox">✕</button>
             </div>
             <div class="lightbox-body">
                 <img id="lightbox-img" src="" alt="Browser UI Screenshot">
@@ -2538,7 +2553,7 @@
     <div id="token-analytics-popover" class="popover-menu token-analytics-popover hidden">
         <div class="popover-header">
             <span>Context &amp; Token Analytics</span>
-            <button class="btn-text-action" id="btn-popover-compact-ctx" title="Archive older turns to free context window">🗜 Compact Context</button>
+            <button class="btn-ghost" id="btn-popover-compact-ctx" title="Archive older turns to free context window">🗜 Compact Context</button>
         </div>
         <div class="token-analytics-body">
             <div class="token-meter-section">
@@ -2595,7 +2610,7 @@
         <div class="modal-card ui-dialog-card">
             <div class="modal-header">
                 <h3 id="ui-dialog-title">Confirm Action</h3>
-                <button type="button" class="close-btn" id="btn-ui-dialog-close" aria-label="Close">✕</button>
+                <button type="button" class="btn-ghost" id="btn-ui-dialog-close" aria-label="Close">✕</button>
             </div>
             <div class="modal-body ui-dialog-body">
                 <p id="ui-dialog-message" class="ui-dialog-message"></p>
@@ -2646,7 +2661,7 @@
                     <span class="modal-icon" id="automation-logs-icon">&#9784;</span>
                     <h3 id="automation-logs-title">Automation Run Log</h3>
                 </div>
-                <button class="close-btn" id="btn-close-automation-logs" title="Close">&times;</button>
+                <button class="btn-ghost" id="btn-close-automation-logs" title="Close">&times;</button>
             </div>
             <div class="modal-body automation-logs-body" id="automation-logs-summary-wrap">
                 <div class="automation-logs-summary" id="automation-logs-summary">Loading...</div>
@@ -2667,7 +2682,7 @@
                 <span class="modal-icon" id="onboarding-step-icon">1</span>
                 <h3 id="onboarding-title">Welcome to Harness</h3>
             </div>
-            <button class="close-btn" id="btn-onboarding-skip" title="Skip">Skip</button>
+            <button class="btn-ghost" id="btn-onboarding-skip" title="Skip">Skip</button>
         </div>
         <div class="modal-body">
             <!-- Step 1: welcome -->
@@ -2714,7 +2729,7 @@
                 <div class="form-group">
                     <div class="label-with-action">
                         <label for="onboarding-model">Default Model & Thinking</label>
-                        <button type="button" class="btn-text-action" id="btn-onboarding-fetch-models">↻ Fetch models</button>
+                        <button type="button" class="btn-ghost" id="btn-onboarding-fetch-models">↻ Fetch models</button>
                     </div>
                     <!-- One control, like the chat's model pill: pick the model, and the
                          chevron on its row opens the thinking levels. -->

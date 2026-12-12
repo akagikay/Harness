@@ -2152,16 +2152,17 @@ mod tests {
 
         /// Every length literal on a scaled property outside `:root` that is
         /// NOT a rung, and how many sites use it, as the scale wave left it.
-        const CENSUS: [(&str, usize); 62] = [
+        const CENSUS: [(&str, usize); 61] = [
+            // ---- spacing literals with no rung yet ----
             ("-4px", 1),
-            ("1px", 39),
-            ("3px", 34),
-            ("5px", 49),
-            ("7px", 56),
-            ("9px", 28),
+            ("1px", 37),
+            ("3px", 31),
+            ("5px", 42),
+            ("7px", 51),
+            ("9px", 26),
             ("11px", 13),
-            ("13px", 6),
-            ("14px", 32),
+            ("13px", 5),
+            ("14px", 31),
             ("15px", 6),
             ("16px", 12),
             ("18px", 3),
@@ -2177,11 +2178,12 @@ mod tests {
             ("40px", 1),
             ("56px", 1),
             ("190px", 1),
+            // ---- type literals with no rung yet ----
             ("0.5rem", 1),
             ("0.6rem", 1),
-            ("0.7rem", 17),
-            ("0.8rem", 16),
-            ("0.9rem", 6),
+            ("0.7rem", 14),
+            ("0.8rem", 13),
+            ("0.9rem", 5),
             ("0.55rem", 1),
             ("0.62rem", 2),
             ("0.63rem", 3),
@@ -2189,30 +2191,29 @@ mod tests {
             ("0.65rem", 8),
             ("0.66rem", 16),
             ("0.67rem", 12),
-            ("0.69rem", 14),
-            ("0.71rem", 13),
+            ("0.69rem", 11),
+            ("0.71rem", 10),
             ("0.73rem", 9),
-            ("0.76rem", 16),
+            ("0.76rem", 14),
             ("0.77rem", 2),
             ("0.79rem", 4),
             ("0.80rem", 1),
             ("0.81rem", 4),
-            ("0.82rem", 15),
-            ("0.83rem", 6),
+            ("0.82rem", 14),
+            ("0.83rem", 4),
             ("0.84rem", 6),
             ("0.85rem", 4),
             ("0.86rem", 3),
-            ("0.88rem", 1),
-            ("0.92rem", 2),
+            ("0.92rem", 1),
             ("0.93rem", 1),
             ("0.94rem", 1),
-            ("0.95rem", 4),
+            ("0.95rem", 3),
             ("0.96rem", 1),
             ("0.98rem", 1),
             ("1.1rem", 1),
             ("1.02rem", 1),
             ("1.4rem", 1),
-            ("1.05rem", 2),
+            ("1.05rem", 1),
             ("1.15rem", 1),
             ("1rem", 2),
         ];
@@ -2452,5 +2453,177 @@ mod tests {
         let tick = js_function(js, "setProgressState");
         assert!(tick.contains("setInterval("), "the row never ticks without an event");
         assert!(tick.contains("startedAt"), "the clock is not preserved across states");
+    }
+
+    /// Every single-class selector in the stylesheet - comments stripped and
+    /// selector lists split - because a family is DEFINED by a rule, and a
+    /// class named only in prose is not a button.
+    fn standalone_class_selectors(css: &str) -> Vec<String> {
+        fn uncomment(css: &str) -> String {
+            let mut out = String::new();
+            let mut rest = css;
+            while let Some(i) = rest.find("/*") {
+                out.push_str(&rest[..i]);
+                match rest[i + 2..].find("*/") {
+                    Some(j) => rest = &rest[i + 2 + j + 2..],
+                    // An unterminated comment swallows the rest, as in CSS.
+                    None => return out,
+                }
+            }
+            out.push_str(rest);
+            out
+        }
+        let css = uncomment(css);
+        let mut out = Vec::new();
+        let mut rest = css.as_str();
+        while let Some(open) = rest.find('{') {
+            let head = &rest[..open];
+            let Some(close) = rest[open..].find('}') else { break };
+            let body = &rest[open + 1..open + close];
+            // A nested block (@media) has braces of its own in the body; its
+            // inner rules are visited on the next pass.
+            if !body.contains('{') {
+                for part in head.split(',') {
+                    let part = part.trim();
+                    let name = part.strip_prefix('.').unwrap_or("");
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        out.push(part.to_string());
+                    }
+                }
+            }
+            rest = &rest[open + close + 1..];
+        }
+        out
+    }
+
+    /// The button language is four families plus a size and a shape modifier.
+    /// A family is a standalone `.btn-*` rule, so this walks selectors rather
+    /// than grepping names: a new `.btn-whatever` block fails the moment it is
+    /// written. `.btn-card-action` is the one alias kept on purpose (a rename
+    /// would touch thirty sites); it is pinned here by name so it cannot
+    /// quietly grow into a family of its own.
+    #[test]
+    fn the_button_language_is_four_families() {
+        let css = include_str!("web/static/style.css");
+        const FAMILIES: [&str; 4] = ["btn-primary", "btn-secondary", "btn-ghost", "btn-danger"];
+        const MODIFIERS: [&str; 3] = ["btn-small", "btn-circle", "btn-pill"];
+        const ALIASES: [&str; 1] = ["btn-card-action"];
+        let mut found: Vec<String> = standalone_class_selectors(css)
+            .into_iter()
+            .filter_map(|s| s.strip_prefix('.').map(str::to_string))
+            .filter(|s| s.starts_with("btn-"))
+            .collect();
+        found.sort();
+        found.dedup();
+        for family in FAMILIES {
+            assert!(
+                found.iter().any(|f| f == family),
+                "the `.{family}` family has no rule of its own"
+            );
+        }
+        for name in &found {
+            assert!(
+                FAMILIES.contains(&name.as_str())
+                    || MODIFIERS.contains(&name.as_str())
+                    || ALIASES.contains(&name.as_str()),
+                "`.{name}` is a fifth button family - fold it into the four"
+            );
+        }
+    }
+
+    /// One card, one section head, one list row. `.card` is defined exactly
+    /// once and its two variants hang off it; the markup that was migrated
+    /// carries the recipe, so the classes cannot survive only in the CSS.
+    #[test]
+    fn the_card_head_and_row_recipes_exist_once() {
+        let css = include_str!("web/static/style.css");
+        let html = include_str!("web/static/index.html");
+        let selectors = standalone_class_selectors(css);
+        assert_eq!(
+            selectors.iter().filter(|s| s.as_str() == ".card").count(),
+            1,
+            "`.card` must be defined exactly once"
+        );
+        assert!(css.contains(".card.compact {"), "the compact card variant is missing");
+        assert!(css.contains(".card.danger {"), "the danger card variant is missing");
+        assert!(selectors.iter().any(|s| s.as_str() == ".card-head"), "the section header recipe is missing");
+        assert!(selectors.iter().any(|s| s.as_str() == ".list-row"), "the list row recipe is missing");
+        for marker in [
+            "class=\"card compact search-provider-card",
+            "class=\"card search-settings-card",
+            "class=\"card search-tester-card",
+            "class=\"card-head inspector-section-head",
+            "class=\"card-head sp-card-header",
+            "class=\"card-head rsi-panel-head",
+        ] {
+            assert!(html.contains(marker), "index.html lost `{marker}`");
+        }
+    }
+
+    /// No page markup still names a button family this wave removed: the list
+    /// is the rename map, and every name on it now resolves to one of the
+    /// four. Only CLASS lists are read - `id="btn-browser-audit"` is an
+    /// element id that was never a family and must keep working - and a token
+    /// match, not a substring one, so `btn-small` cannot read as a longer
+    /// removed name.
+    #[test]
+    fn no_page_markup_uses_a_removed_button_family() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        const REMOVED: [&str; 27] = [
+            "btn-mini-ghost", "btn-mini-action", "btn-tree-action", "btn-inline-close",
+            "btn-inline-tree-toggle", "btn-inline-cancel", "btn-inline-submit",
+            "btn-text-action", "btn-text-link", "btn-action-inline", "btn-action-pill",
+            "btn-browser-action", "btn-browser-audit", "btn-swarm-send", "btn-send-circle",
+            "btn-stop-circle", "btn-scroll-bottom", "btn-top-stop", "close-btn",
+            "close-icon-small", "password-toggle-btn", "msg-action-btn", "queue-item-btn",
+            "perm-btn", "danger-btn", "preset-chip-btn", "subagent-stop-btn",
+        ];
+        fn class_lists(text: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            for marker in ["class=\"", "className = '", "className = `"] {
+                let mut rest = text;
+                while let Some(i) = rest.find(marker) {
+                    let after = &rest[i + marker.len()..];
+                    let quote = marker.chars().last().expect("a marker ends in its quote");
+                    let Some(end) = after.find(quote) else { break };
+                    out.push(&after[..end]);
+                    rest = &after[end + 1..];
+                }
+            }
+            out
+        }
+        fn names(list: &str, name: &str) -> bool {
+            list.split_whitespace().any(|t| t == name)
+        }
+        for name in REMOVED {
+            for (file, text) in [("index.html", html), ("app.js", js)] {
+                assert!(
+                    !class_lists(text).iter().any(|l| names(l, name)),
+                    "{file} still applies the removed `{name}`"
+                );
+            }
+        }
+        for family in ["btn-primary", "btn-secondary", "btn-ghost", "btn-danger"] {
+            assert!(
+                class_lists(html).iter().chain(class_lists(js).iter()).any(|l| names(l, family)),
+                "no markup applies the `{family}` family"
+            );
+        }
+    }
+
+    /// The danger family is a FILL with the fill's ink, not a red-tinted
+    /// ghost: a destructive action must read as one thing, and the label must
+    /// stay legible on the red in every theme.
+    #[test]
+    fn the_danger_family_is_a_solid_fill_with_the_fill_ink() {
+        let css = include_str!("web/static/style.css");
+        let rule = rule_block(css, ".btn-danger {");
+        assert!(rule.contains("background: var(--accent-red)"), "danger is not a solid accent fill");
+        assert!(rule.contains("color: var(--ink-on-accent)"), "danger does not take the fill ink");
     }
 }
