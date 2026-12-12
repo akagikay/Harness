@@ -33,3 +33,6 @@ extraction_*
 
 # Pier (DeepSWE) run output: never commit trials, trajectories or logs
 jobs/
+
+# benchmark scratch dirs written by oracle runs, never source
+benchmarks/cyber/**/scratch/
