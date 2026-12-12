@@ -225,12 +225,56 @@ fn merge_missing_secrets(
     }
 }
 
-/// Parse a stored `server_scope` column. A missing or malformed column reads as
-/// the empty set, which means every server - the same answer an account created
-/// before the column existed must get.
-fn read_scope(raw: Option<String>) -> Vec<String> {
-    raw.and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// One stored `server_scope` value, parsed.
+///
+/// The empty list means EVERY server, and that is deliberate for a row created
+/// before the column existed: the migration's DEFAULT is `[]`, and reading that
+/// as "no servers" would lock out every existing account on upgrade.
+///
+/// Corruption is a different thing entirely. A column that is not a JSON array
+/// of server ids used to fall through to that same empty list, so one bad byte
+/// in a row silently granted every server. It parses to [`StoredScope::Corrupt`]
+/// instead, and every caller refuses rather than falling back to `Every`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredScope {
+    /// NULL, empty, or `[]`: every server.
+    Every,
+    /// A named set: exactly those servers.
+    Only(Vec<String>),
+    /// Not a JSON array of strings: nothing may be reached through it.
+    Corrupt,
+}
+
+impl StoredScope {
+    /// The list an `AccountRecord` carries. `Corrupt` is an ERROR, never the
+    /// empty list, because the empty list it would become means EVERY server.
+    fn into_list(self) -> Result<Vec<String>, String> {
+        match self {
+            StoredScope::Every => Ok(Vec::new()),
+            StoredScope::Only(list) => Ok(list),
+            StoredScope::Corrupt => Err(
+                "Stored server scope is corrupt (not a JSON array of server ids); \
+                 refusing to read it as every server"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// Parse one stored `server_scope` column (see [`StoredScope`]).
+fn read_scope(raw: Option<String>) -> StoredScope {
+    let Some(text) = raw else {
+        return StoredScope::Every;
+    };
+    if text.trim().is_empty() {
+        return StoredScope::Every;
+    }
+    match serde_json::from_str::<Vec<String>>(&text) {
+        // `[]` is the migrated DEFAULT and means every server, exactly like NULL.
+        Ok(list) if list.is_empty() => StoredScope::Every,
+        Ok(list) => StoredScope::Only(list),
+        Err(_) => StoredScope::Corrupt,
+    }
 }
 
 /// The `server_scope` value to store for a scope list.
@@ -303,6 +347,10 @@ impl std::io::Write for JsonFnvWriter {
 #[derive(Clone)]
 pub struct HarnessDb {
     conn: Arc<Mutex<Connection>>,
+    /// The file this database lives in, when it is file-backed. `optimize`
+    /// opens a SECOND connection to it so a long VACUUM does not hold the one
+    /// mutex every other database user needs. `None` for an in-memory database.
+    path: Option<std::path::PathBuf>,
     /// Master key used to encrypt stored credentials (`app_secrets`).
     key: Arc<crate::crypto::MasterKey>,
     /// The owner code THIS instance minted, in plaintext, so a local-only
@@ -402,20 +450,52 @@ fn preflight_db_file(path: &Path) -> Option<String> {
     if meta.len() == 0 {
         return Some("database file is empty (0 bytes)".to_string());
     }
-    let mut header = [0u8; 16];
+    // The full 100-byte header, not just the magic: the page size at bytes
+    // 16..18 is what turns "some bytes with the right magic" into a file that
+    // could hold one page at all.
+    let mut header = [0u8; 100];
     match std::fs::File::open(path).and_then(|mut f| {
         use std::io::Read;
         f.read_exact(&mut header)
     }) {
         Ok(()) => {
             if &header[..15] != b"SQLite format 3" {
-                Some(format!(
+                return Some(format!(
                     "database header is not the SQLite magic ({:?})",
-                    String::from_utf8_lossy(&header)
-                ))
-            } else {
-                None
+                    String::from_utf8_lossy(&header[..16])
+                ));
             }
+            // Page size is a big-endian u16, with 1 standing for 65536 (it does
+            // not fit the field). It must be a power of two in 512..=65536;
+            // SQLite itself refuses anything else, but only AFTER the open - and
+            // opening in WAL mode is exactly what eats the sidecars this
+            // preflight exists to preserve.
+            let raw_page_size = u16::from_be_bytes([header[16], header[17]]);
+            let page_size = if raw_page_size == 1 {
+                65536u64
+            } else {
+                raw_page_size as u64
+            };
+            if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+                return Some(format!(
+                    "database header declares an invalid page size ({page_size})"
+                ));
+            }
+            // A valid database is at least one page long. Shorter than that is
+            // obviously truncated, whatever the rest of the header claims.
+            //
+            // Deliberately NOT comparing against the header's page COUNT: in WAL
+            // mode the main file's header is only updated at a checkpoint, so a
+            // healthy database with a big uncheckpointed WAL can legitimately be
+            // shorter than page_count * page_size - and quarantining that would
+            // destroy exactly the data the sidecar preservation is protecting.
+            if meta.len() < page_size {
+                return Some(format!(
+                    "database is truncated: {} bytes, shorter than its {page_size}-byte page",
+                    meta.len()
+                ));
+            }
+            None
         }
         Err(e) => Some(format!("database file is unreadable: {e}")),
     }
@@ -604,14 +684,14 @@ impl HarnessDb {
             .map_err(|e| format!("Failed to initialize credential encryption key: {e}"))?;
         // A file-backed database is a real install: the owner code is printed on
         // the machine that is opening it.
-        Self::init_conn(conn, key)
+        Self::init_conn(conn, key, Some(path))
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory()
             .map_err(|e| format!("Failed to open in-memory SQLite database: {}", e))?;
         // In-memory is what tests open.
-        Self::init_conn(conn, crate::crypto::MasterKey::generate())
+        Self::init_conn(conn, crate::crypto::MasterKey::generate(), None)
     }
 
     /// Test-only: the RAW `api_key_enc` column for one account's provider,
@@ -651,6 +731,7 @@ impl HarnessDb {
     fn init_conn(
         mut conn: Connection,
         key: crate::crypto::MasterKey,
+        path: Option<&Path>,
     ) -> Result<Self, String> {
         conn.execute_batch(
             "
@@ -687,6 +768,12 @@ impl HarnessDb {
                 updated_at TEXT NOT NULL
             );
 
+            -- WRITE-ONLY in this build, and kept on purpose: `upsert_server` and
+            -- `delete_server` write it, and nothing reads it back (the config
+            -- file is what readers use). Its `api_token` is CIPHERTEXT, so it
+            -- is not weightless either. A database an older build wrote may
+            -- still hold rows here, so it is NOT dropped in this wave; remove
+            -- it in a FUTURE schema version, together with the writers.
             CREATE TABLE IF NOT EXISTS servers (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -983,6 +1070,52 @@ impl HarnessDb {
             "ALTER TABLE accounts ADD COLUMN server_scope TEXT NOT NULL DEFAULT '[]'",
         )?;
 
+        // Enforce CASE-INSENSITIVE unique usernames.
+        //
+        // `accounts.username` is `TEXT UNIQUE`, which is a BINARY collation,
+        // while login looks the name up with `COLLATE NOCASE`. So 'Alice' and
+        // 'alice' could both exist, and the login resolved whichever row SQLite
+        // returned first - the wrong account, with the right password.
+        //
+        // The index cannot live in the schema batch above: on a legacy database
+        // that already holds such a pair the CREATE fails, and a failure inside
+        // execute_batch aborts the whole open. So it is created here, once, and
+        // only after existing collisions have been NAMED and refused - never
+        // deleted. Which of two real accounts is the real one is an operator
+        // decision, not a migration's.
+        if !index_exists(&conn, "idx_accounts_username_nocase")? {
+            let collisions: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT a.username FROM accounts a
+                         WHERE EXISTS (
+                             SELECT 1 FROM accounts b
+                             WHERE b.username = a.username COLLATE NOCASE AND b.id != a.id
+                         )
+                         ORDER BY a.username COLLATE NOCASE, a.username",
+                    )
+                    .map_err(|e| format!("Failed to inspect usernames: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("Failed to inspect usernames: {e}"))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to inspect usernames: {e}"))?
+            };
+            if !collisions.is_empty() {
+                return Err(format!(
+                    "Cannot enforce case-insensitive unique usernames: these accounts differ \
+                     only by case: {}. Rename or delete all but one of each and reopen - no \
+                     account was changed.",
+                    collisions.join(", ")
+                ));
+            }
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_username_nocase
+                     ON accounts(username COLLATE NOCASE);",
+            )
+            .map_err(|e| format!("Failed to enforce unique usernames: {e}"))?;
+        }
+
         // Seal the credentials an older build wrote in plaintext (see the
         // helper): the servers row's API token and the per-conversation Discord
         // webhook. Runs after the ALTERs, because the webhook column may have
@@ -1151,6 +1284,7 @@ impl HarnessDb {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            path: path.map(|p| p.to_path_buf()),
             key: Arc::new(key),
             owner_code_shown,
             session_write_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1213,16 +1347,46 @@ impl HarnessDb {
 
     /// Reclaim storage + refresh planner stats. Safe to run while serving;
     /// called on shutdown and exposed via `POST /api/db/optimize`.
+    ///
+    /// NOT on the shared connection. VACUUM rebuilds the whole file and holds
+    /// SQLite's write lock for its entire duration - seconds on a large
+    /// database - so running it while holding `self.conn`'s mutex would stall
+    /// every other database user for that whole time, including the request
+    /// that asked for the optimize. A file-backed database therefore optimises
+    /// on a SECOND connection to the same file: WAL already supports one writer
+    /// beside the readers, and the shared connection stays free.
+    ///
+    /// An in-memory database has no second connection to open, so there the
+    /// shared one is all there is - and in-memory is what tests open.
     pub fn optimize(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        // Best-effort; a checkpoint needs no active readers to fully truncate.
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        // VACUUM first: it rebuilds the file, so statistics gathered before it
-        // would describe a file that no longer exists. ANALYZE then refreshes
-        // them, and `optimize` is the planner's own housekeeping hint.
-        conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        match self.path.as_deref() {
+            Some(path) => {
+                let conn = Connection::open(path).map_err(|e| {
+                    format!("Failed to open a second connection for optimize: {e}")
+                })?;
+                // The one pragma that matters on a fresh connection: wait for
+                // the shared connection's writers instead of failing at once.
+                conn.execute_batch("PRAGMA busy_timeout = 5000;")
+                    .map_err(|e| e.to_string())?;
+                // Best-effort; a checkpoint needs no active readers to fully truncate.
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                // VACUUM first: it rebuilds the file, so statistics gathered before it
+                // would describe a file that no longer exists. ANALYZE then refreshes
+                // them, and `optimize` is the planner's own housekeeping hint.
+                conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            None => {
+                let conn = self.conn.lock().map_err(|e| e.to_string())?;
+                // Best-effort; a checkpoint needs no active readers to fully truncate.
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                // VACUUM first, for the same reason as above.
+                conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+        }
     }
 
     /// Load the config and re-attach decrypted credentials.
@@ -1672,7 +1836,8 @@ impl HarnessDb {
                     created_at: row.get::<_, String>(5).unwrap_or_default(),
                     updated_at: row.get::<_, String>(6).unwrap_or_default(),
                     last_login_at: row.get::<_, Option<String>>(7).unwrap_or(None),
-                    server_scope: read_scope(row.get::<_, Option<String>>(8).unwrap_or(None)),
+                    server_scope: read_scope(row.get::<_, Option<String>>(8).unwrap_or(None))
+                        .into_list()?,
                 },
                 // The stored Argon2 PHF string. Only this path reads it.
                 row.get::<_, String>(2).unwrap_or_default(),
@@ -1692,26 +1857,38 @@ impl HarnessDb {
                  FROM accounts ORDER BY created_at ASC",
             )
             .map_err(|e| e.to_string())?;
+        // The raw columns first, the scope parsed after: a corrupt scope is an
+        // error from this function, and a `query_map` closure can only return a
+        // rusqlite error - mapping one into the other would hide the reason.
         let rows = stmt
             .query_map([], |row| {
-                Ok(crate::accounts::AccountRecord {
-                    id: row.get::<_, String>(0).unwrap_or_default(),
-                    username: row.get::<_, String>(1).unwrap_or_default(),
-                    role: crate::accounts::AccountRole::parse(
-                        &row.get::<_, String>(2).unwrap_or_default(),
-                    )
-                    .unwrap_or(crate::accounts::AccountRole::Viewer),
-                    disabled: row.get::<_, i64>(3).unwrap_or(0) != 0,
-                    created_at: row.get::<_, String>(4).unwrap_or_default(),
-                    updated_at: row.get::<_, String>(5).unwrap_or_default(),
-                    last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
-                    server_scope: read_scope(row.get::<_, Option<String>>(7).unwrap_or(None)),
-                })
+                Ok((
+                    row.get::<_, String>(0).unwrap_or_default(),
+                    row.get::<_, String>(1).unwrap_or_default(),
+                    row.get::<_, String>(2).unwrap_or_default(),
+                    row.get::<_, i64>(3).unwrap_or(0),
+                    row.get::<_, String>(4).unwrap_or_default(),
+                    row.get::<_, String>(5).unwrap_or_default(),
+                    row.get::<_, Option<String>>(6).unwrap_or(None),
+                    row.get::<_, Option<String>>(7).unwrap_or(None),
+                ))
             })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            let (id, username, role_raw, disabled, created_at, updated_at, last_login_at, scope) =
+                r.map_err(|e| e.to_string())?;
+            out.push(crate::accounts::AccountRecord {
+                id,
+                username,
+                role: crate::accounts::AccountRole::parse(&role_raw)
+                    .unwrap_or(crate::accounts::AccountRole::Viewer),
+                disabled: disabled != 0,
+                created_at,
+                updated_at,
+                last_login_at,
+                server_scope: read_scope(scope).into_list()?,
+            });
         }
         Ok(out)
     }
@@ -2182,6 +2359,8 @@ impl HarnessDb {
         let Some(row) = rows.next().map_err(|e| e.to_string())? else {
             return Ok(None);
         };
+        let server_scope =
+            read_scope(row.get::<_, Option<String>>(9).unwrap_or(None)).into_list()?;
         let account = crate::accounts::AccountRecord {
             id: row.get::<_, String>(0).map_err(|e| e.to_string())?,
             username: row.get::<_, String>(1).map_err(|e| e.to_string())?,
@@ -2191,7 +2370,7 @@ impl HarnessDb {
             created_at: row.get::<_, String>(4).unwrap_or_default(),
             updated_at: row.get::<_, String>(5).unwrap_or_default(),
             last_login_at: row.get::<_, Option<String>>(6).unwrap_or(None),
-            server_scope: read_scope(row.get::<_, Option<String>>(9).unwrap_or(None)),
+            server_scope,
         };
         let session_id = row.get::<_, String>(7).unwrap_or_default();
         let expired = row.get::<_, String>(8).unwrap_or_default();
@@ -2834,7 +3013,7 @@ impl HarnessDb {
             created_at,
             updated_at,
             last_login_at,
-            server_scope: read_scope(server_scope),
+            server_scope: read_scope(server_scope).into_list()?,
         };
         if account.disabled {
             return Ok(None);
@@ -6027,6 +6206,116 @@ mod tests {
             "the timestamp drives the conversation ordering, so it must not be cached away"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 42: scope parsing, username collation, and housekeeping
+    // -----------------------------------------------------------------------
+
+    /// NULL and empty mean EVERY server (a row from before the column existed),
+    /// while corruption must never read that way: the empty list is a grant.
+    #[test]
+    fn w42_read_scope_null_or_empty_is_every_and_corruption_is_not() {
+        assert_eq!(read_scope(None), StoredScope::Every);
+        assert_eq!(read_scope(Some(String::new())), StoredScope::Every);
+        assert_eq!(read_scope(Some("   ".to_string())), StoredScope::Every);
+        assert_eq!(read_scope(Some("[]".to_string())), StoredScope::Every);
+        assert_eq!(read_scope(None).into_list().unwrap(), Vec::<String>::new());
+
+        assert_eq!(
+            read_scope(Some(r#"["s1","s2"]"#.to_string())),
+            StoredScope::Only(vec!["s1".to_string(), "s2".to_string()])
+        );
+
+        for bad in ["{not json", "{\"a\":1}", "[1,2]", "\"s1\"", "null"] {
+            let parsed = read_scope(Some(bad.to_string()));
+            assert_eq!(parsed, StoredScope::Corrupt, "{bad:?} must be corrupt");
+            assert!(
+                parsed.into_list().is_err(),
+                "{bad:?} must be refused, never read as every server"
+            );
+        }
+    }
+
+    /// A corrupt stored scope must surface at every read path instead of
+    /// resolving to the empty list, which means every server.
+    #[test]
+    fn w42_a_corrupt_stored_scope_is_refused_by_the_account_paths() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let acct = w35_account(&db, "scope-corrupt");
+        let token = "scope-corrupt-token";
+        db.create_session(&acct.id, &crate::accounts::session_token_digest(token), 3600)
+            .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE accounts SET server_scope = '{corrupt' WHERE id = ?1",
+                params![acct.id],
+            )
+            .unwrap();
+        }
+
+        let by_name = db.find_account_by_username("scope-corrupt");
+        let err = by_name.expect_err("a corrupt scope must not resolve as every server");
+        assert!(err.contains("server scope"), "got: {err}");
+        assert!(
+            db.find_account_by_session_token(token).is_err(),
+            "the session path must refuse it too"
+        );
+        assert!(
+            db.list_accounts().is_err(),
+            "the admin list must refuse it too"
+        );
+    }
+
+    /// Case is not identity: the login is NOCASE, so 'Alice' and 'alice' must
+    /// not coexist - the pair made the login resolve arbitrarily.
+    #[test]
+    fn w42_usernames_are_unique_case_insensitively() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        db.create_account("Alice", "h", crate::accounts::AccountRole::Viewer)
+            .unwrap();
+        for clash in ["alice", "ALICE", "aLiCe"] {
+            let err = db
+                .create_account(clash, "h", crate::accounts::AccountRole::Viewer)
+                .expect_err("a case-only variant must be refused");
+            assert!(err.contains("already taken"), "got: {err}");
+        }
+        // The guard is a NOCASE index, not another binary one.
+        let sql: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_accounts_username_nocase'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(sql.contains("COLLATE NOCASE"), "got: {sql}");
+        // And the login resolves the one account however the case is typed.
+        let found = db.find_account_by_username("aLiCe").unwrap().expect("found");
+        assert_eq!(found.0.username, "Alice");
+    }
+
+    /// The `servers` table is write-only and kept for compatibility. This is a
+    /// marker for its DEFERRED removal: dropping it in this wave would be the
+    /// change, so this fails if somebody does it early.
+    #[test]
+    fn w42_the_write_only_servers_table_is_still_present() {
+        let db = HarnessDb::open_in_memory().expect("db");
+        let conn = db.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'servers'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            n, 1,
+            "the servers table stays until a future schema version removes it"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6472,6 +6761,154 @@ mod encryption_tests {
                 .unwrap();
             assert_eq!(idx, 1, "the unique index must exist after the repair");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 42: username collation, optimize connections, preflight header
+    // -----------------------------------------------------------------------
+
+    /// A legacy database whose accounts already collide only by case must be
+    /// refused with BOTH names in the message - and nothing deleted: which of
+    /// two real accounts is the real one is an operator decision.
+    #[test]
+    fn w42_a_legacy_case_collision_is_refused_and_named() {
+        let (dir, db_path) = temp_db("username-collision");
+        {
+            let db = HarnessDb::open(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            // The state a pre-index build allowed: drop the guard, insert both.
+            conn.execute_batch("DROP INDEX idx_accounts_username_nocase;")
+                .unwrap();
+            for (id, name) in [("acct-1", "Alice"), ("acct-2", "alice")] {
+                conn.execute(
+                    "INSERT INTO accounts
+                     (id, username, password_hash, role, disabled, created_at, updated_at)
+                     VALUES (?1, ?2, 'h', 'viewer', 0, 'now', 'now')",
+                    params![id, name],
+                )
+                .unwrap();
+            }
+        }
+        let err = match HarnessDb::open(&db_path) {
+            Ok(_) => panic!("a collision must refuse the open"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("Alice") && err.contains("alice"),
+            "both names must be named, got: {err}"
+        );
+        {
+            // Nothing was deleted, so the operator still has both to choose between.
+            let raw = Connection::open(&db_path).unwrap();
+            let n: i64 = raw
+                .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2, "the migration must not delete an account");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// optimize() must not hold the shared connection mutex while VACUUM runs:
+    /// on a file database it uses a second connection, so a caller holding the
+    /// shared one (every other request) is not blocked.
+    #[test]
+    fn w42_optimize_does_not_wait_for_the_shared_connection() {
+        let (dir, db_path) = temp_db("optimize-second-conn");
+        let db = HarnessDb::open(&db_path).unwrap();
+        db.upsert_conversation(&sample_rec()).unwrap();
+
+        // Hold the shared connection exactly as a long-running request would.
+        let guard = db.conn.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = db.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(worker.optimize());
+        });
+        // If optimize took the shared mutex this times out: the guard is only
+        // dropped after this wait returns.
+        let done = rx.recv_timeout(std::time::Duration::from_secs(60));
+        drop(guard);
+        handle.join().unwrap();
+        done.expect("optimize must not need the shared connection")
+            .expect("optimize on a file database");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The in-memory path has no second connection to open, so it keeps the old
+    /// shape - and must still work.
+    #[test]
+    fn w42_optimize_still_works_in_memory() {
+        let db = HarnessDb::open_in_memory().unwrap();
+        db.upsert_conversation(&sample_rec()).unwrap();
+        db.optimize().expect("in-memory optimize");
+    }
+
+    /// A header with the right magic but an impossible page size is refused
+    /// BEFORE the open, so nothing is checkpointed away first.
+    #[test]
+    fn w42_a_header_with_an_invalid_page_size_is_quarantined() {
+        let (dir, db_path) = temp_db("bad-page-size");
+        let mut bytes = vec![0u8; 1024];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        // 1000 is not a power of two, which SQLite refuses.
+        bytes[16..18].copy_from_slice(&1000u16.to_be_bytes());
+        std::fs::write(&db_path, &bytes).unwrap();
+
+        let db = HarnessDb::open(&db_path).expect("an impossible page size must be recovered");
+        assert!(db.load_config().unwrap().is_none(), "the fresh DB is empty");
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".corrupt-"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The magic can be right and the file still obviously truncated: shorter
+    /// than the one page its header declares.
+    #[test]
+    fn w42_a_truncated_database_with_a_valid_header_is_quarantined() {
+        let (dir, db_path) = temp_db("truncated-header");
+        let mut bytes = vec![0u8; 200];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        bytes[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        std::fs::write(&db_path, &bytes).unwrap();
+
+        let db = HarnessDb::open(&db_path).expect("an obviously truncated file must be recovered");
+        assert!(db.load_config().unwrap().is_none());
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".corrupt-"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// And a healthy file still passes: the new header checks must not refuse
+    /// a real database.
+    #[test]
+    fn w42_a_healthy_database_passes_the_preflight() {
+        let (dir, db_path) = temp_db("preflight-ok");
+        {
+            let _db = HarnessDb::open(&db_path).unwrap();
+        }
+        assert_eq!(preflight_db_file(&db_path), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
