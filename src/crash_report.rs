@@ -13,9 +13,11 @@
 //! the harness was doing, so the dump says what it died ON and what it was doing
 //! when it died.
 //!
-//! The hook deliberately does the least work that can fail: one write to one
-//! file, with everything already collected. A crash handler that panics is worse
-//! than none.
+//! The hook deliberately does the least work that can fail: one write of one
+//! file under a unique name (`debug_[second]_[pid]_[sequence]_[kind].txt`, then
+//! renamed into place so a half-written file never looks complete), with
+//! everything already collected. A crash handler that panics is worse than
+//! none.
 //!
 //! ## The one rule the hook must never break: it may not BLOCK
 //!
@@ -44,6 +46,8 @@
 //! produces no file, this paragraph is the first thing to read: the absence tells
 //! you it was not a Rust panic.
 
+use std::cell::Cell;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::panic;
@@ -63,6 +67,27 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const EVENT_RING_SIZE: usize = 40;
 static EVENT_RING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// One event line is bounded too. The ring bounds the COUNT of lines; this
+/// bounds their BYTES, so one caller quoting a model output into a line cannot
+/// turn the dump into a megabyte file. Long enough for a tool name, a model
+/// name and the numbers that matter.
+const EVENT_LINE_MAX: usize = 2_000;
+
+/// Cap one line on a char boundary, saying how much was dropped.
+fn cap_event_line(mut line: String) -> String {
+    if line.len() <= EVENT_LINE_MAX {
+        return line;
+    }
+    let mut cut = EVENT_LINE_MAX;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let dropped = line.len() - cut;
+    line.truncate(cut);
+    line.push_str(&format!(" ... [{dropped} bytes truncated]"));
+    line
+}
+
 /// Record one line of runtime context for the next dump.
 ///
 /// Called from the engine and the web layer at the points an operator would ask
@@ -70,18 +95,39 @@ static EVENT_RING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A `Vec` behind a `Mutex` rather than a channel, because the point is that this
 /// still works while everything else is unwinding.
 pub fn note_event(line: impl Into<String>) {
-    let mut guard = match EVENT_RING.lock() {
-        Ok(g) => g,
+    let line = cap_event_line(line.into());
+    // While unwinding, a blocking lock can deadlock against the guard this very
+    // thread still holds: a `Drop` impl runs before the guard it was declared
+    // under, and that happens BEFORE the panic hook could report anything. So
+    // during a panic the lock is taken only if it is free, and the event is
+    // dropped otherwise - the hook will say the ring was locked.
+    let mut guard = if std::thread::panicking() {
+        match EVENT_RING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    } else {
         // A poisoned lock means a panic happened while this was held. The last
         // thing a crash handler should do is panic again, so it takes what it can
         // and moves on.
-        Err(poisoned) => poisoned.into_inner(),
+        EVENT_RING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     };
-    guard.push(line.into());
+    guard.push(line);
     let excess = guard.len().saturating_sub(EVENT_RING_SIZE);
     if excess > 0 {
         guard.drain(0..excess);
     }
+}
+
+thread_local! {
+    /// True while this thread runs one of our panic hooks. `install()` chains
+    /// onto whatever hook was there before, so after a second install the
+    /// "previous" hook is another copy of us - the inner copy must not write a
+    /// second dump for the same panic.
+    static IN_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Install the hook. Call before anything else in `main`.
@@ -93,22 +139,61 @@ pub fn install(db_dir: &Path) -> PathBuf {
     let dir = db_dir.to_path_buf();
     let dir_for_panic = dir.clone();
 
-    // `take` first, so an `install()` called twice (a test binary that embeds
-    // this, or a relaunched tray) does not chain onto a previous one and write the
-    // same dump twice.
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let body = render(info, &dir_for_panic);
-        let path = write_dump(&dir_for_panic, "panic", &body);
-        if let Some(p) = path {
-            eprintln!("\n[crash] {} was written\n", p.display());
+        // A second install() makes the previous hook another copy of this
+        // closure, so one panic would otherwise run us twice: two dumps, two
+        // stderr lines. Only the outermost copy does the work; every copy still
+        // forwards to its own previous.
+        let nested = IN_HOOK.with(|in_hook| in_hook.replace(true));
+        if !nested {
+            let body = render(info, &dir_for_panic);
+            match write_dump(&dir_for_panic, "panic", &body) {
+                Some(path) => notice(&format!("\n[crash] {} was written\n", path.display())),
+                None => notice(&format!(
+                    "\n[crash] no dump could be written to {}\n",
+                    dir_for_panic.display()
+                )),
+            }
         }
         // Keep the default behaviour too: the message still goes to stderr, so a
         // crash in a terminal is visible as a crash and not only as a file.
         previous(info);
+        if !nested {
+            IN_HOOK.with(|in_hook| in_hook.set(false));
+        }
     }));
 
     dir
+}
+
+/// Write one stderr line and ignore the result.
+///
+/// `eprintln!` PANICS when stderr is gone (a closed pipe, a tray app with no
+/// console), and a panic inside a panic hook aborts the process - losing the
+/// dump that was just written. A notice is never worth a second panic.
+fn notice(text: &str) {
+    notice_to(std::io::stderr(), text);
+}
+
+fn notice_to(mut sink: impl Write, text: &str) {
+    let _ = writeln!(sink, "{text}");
+}
+
+fn command_line() -> String {
+    join_args(std::env::args_os())
+}
+
+/// Join arguments lossily.
+///
+/// `std::env::args()` PANICS on an argument that is not valid Unicode (a
+/// Windows path can carry an unpaired surrogate, a Unix one arbitrary bytes),
+/// and a panic here is an abort, not a dump. Lossy conversion cannot panic.
+fn join_args(args: impl IntoIterator<Item = OsString>) -> String {
+    args.into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The body of a dump: everything an operator needs to say what happened,
@@ -133,6 +218,10 @@ fn render(info: &panic::PanicHookInfo, dir: &Path) -> String {
         out.push_str(&format!("message      {s}\n"));
     } else if let Some(s) = payload.downcast_ref::<String>() {
         out.push_str(&format!("message      {s}\n"));
+    } else {
+        // `panic_any(42)` is a Rust panic with no message; saying so beats an
+        // empty line that reads like "not a panic at all".
+        out.push_str("message      (non-string panic payload)\n");
     }
 
     // A thread name is often the most useful line in the whole file: a panic on
@@ -141,7 +230,7 @@ fn render(info: &panic::PanicHookInfo, dir: &Path) -> String {
         out.push_str(&format!("thread       {name}\n"));
     }
 
-    out.push_str(&format!("\ncommand line {}\n", std::env::args().collect::<Vec<_>>().join(" ")));
+    out.push_str(&format!("\ncommand line {}\n", command_line()));
     for (key, label) in [
         ("HARNESS_SANDBOX", "sandbox"),
         ("HARNESS_MODE", "mode"),
@@ -228,6 +317,52 @@ fn capture_stack() -> String {
     out
 }
 
+/// The name of one dump file.
+///
+/// The per-process `SEQUENCE` alone cannot separate two PROCESSES: it starts at
+/// zero in each, so two harness processes crashing in the same second used to
+/// choose the same name and the second `File::create` truncated the first dump.
+/// The pid separates processes; the sequence separates threads and same-second
+/// crashes within one process.
+fn dump_file_name(secs: u64, seq: u64, kind: &str) -> String {
+    format!("debug_{secs}_{}_{seq}_{kind}.txt", std::process::id())
+}
+
+/// Read a lock even if an earlier panic poisoned it.
+///
+/// Poison only means "someone panicked while holding this"; the value is still
+/// the last complete one, and a crash handler must prefer it to nothing.
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Remember the newest dump without ever waiting on the pointer.
+fn try_remember_dump(slot: &Mutex<Option<PathBuf>>, path: &Path) {
+    // Same rule as the ring: never block. `last_dump()` is bookkeeping for a
+    // caller that wants to point at the newest file, and the file itself is
+    // already on disk - so a contended lock here costs a convenience, not a
+    // crash report. A few bounded retries because the holder only does one
+    // assignment: giving up on the first probe would drop the pointer for a
+    // nanosecond-long overlap.
+    for _ in 0..16 {
+        match slot.try_lock() {
+            Ok(mut guard) => {
+                *guard = Some(path.to_path_buf());
+                return;
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                *poisoned.into_inner() = Some(path.to_path_buf());
+                return;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+}
+
+fn remember_dump(path: &Path) {
+    try_remember_dump(&LAST_DUMP, path);
+}
+
 /// Write one dump file and remember its path.
 ///
 /// Best effort by design: if this fails there is nothing left to do about it,
@@ -236,28 +371,45 @@ fn write_dump(dir: &Path, kind: &str, body: &str) -> Option<PathBuf> {
     if dir.as_os_str().is_empty() {
         return None;
     }
-    let _ = fs::create_dir_all(dir);
+    fs::create_dir_all(dir).ok()?;
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let path = dir.join(format!("debug_{secs}_{seq}_{kind}.txt"));
-    let mut file = fs::File::create(&path).ok()?;
-    file.write_all(body.as_bytes()).ok()?;
-    // Same rule as the ring: never block. `last_dump()` is bookkeeping for a
-    // caller that wants to point at the newest file, and the file itself is
-    // already on disk - so a contended lock here costs a convenience, not a
-    // crash report.
-    if let Ok(mut guard) = LAST_DUMP.try_lock() {
-        *guard = Some(path.clone());
+    // Write a temporary file and rename it into place: a reader must never find
+    // a half-written file under the final name. `create_new` means an existing
+    // dump is never truncated; the loop only retries a name collision.
+    for _ in 0..16 {
+        let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let name = dump_file_name(secs, seq, kind);
+        let path = dir.join(&name);
+        let tmp = dir.join(format!("{name}.tmp"));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(body.as_bytes()).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        drop(file);
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        remember_dump(&path);
+        return Some(path);
     }
-    Some(path)
+    None
 }
 
 /// The path of the most recent dump, if one was written.
 pub fn last_dump() -> Option<PathBuf> {
-    LAST_DUMP.lock().ok().and_then(|g| g.clone())
+    // Poison-tolerant like the ring: a panic while the pointer was held must
+    // not erase the path of the dump that is already on disk.
+    lock_ignoring_poison(&LAST_DUMP).clone()
 }
 
 #[cfg(test)]
@@ -286,6 +438,25 @@ mod tests {
             Ok(g) => g.iter().any(|l| l == needle),
             Err(poisoned) => poisoned.into_inner().iter().any(|l| l == needle),
         }
+    }
+
+    /// The panic hook is PROCESS-global, so tests that install one must not run
+    /// over each other. Poison-tolerant: a failing test must not take the
+    /// others' guard with it.
+    fn hook_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A fresh directory no other test (or process) shares.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-crash-{tag}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
     }
 
     /// A pure re-implementation of the insert-and-evict rule, asserted directly
@@ -342,6 +513,123 @@ mod tests {
         );
     }
 
+    /// The ring bounds the count of lines; each line must be bounded too, or
+    /// one huge caller string turns the dump into a megabyte file.
+    #[test]
+    fn a_huge_event_line_is_capped() {
+        let huge = "x".repeat(EVENT_LINE_MAX * 4);
+        let capped = cap_event_line(huge.clone());
+        assert!(capped.len() < huge.len());
+        assert!(
+            capped.len() <= EVENT_LINE_MAX + 64,
+            "the cap plus its marker, got {} bytes",
+            capped.len()
+        );
+        assert!(capped.contains("bytes truncated"), "{capped}");
+
+        // Multibyte chars: the cut must land on a char boundary, or the next
+        // `String` use panics.
+        let multibyte = "€".repeat(EVENT_LINE_MAX);
+        let capped = cap_event_line(multibyte);
+        assert!(capped.len() <= EVENT_LINE_MAX + 64);
+        assert!(capped.starts_with('€'));
+
+        // Short lines pass through untouched.
+        assert_eq!(cap_event_line("short".to_string()), "short");
+    }
+
+    #[cfg(windows)]
+    fn non_unicode_arg() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        // An unpaired surrogate: legal UTF-16, not valid Unicode - exactly what
+        // `std::env::args()` panics on.
+        OsString::from_wide(&[b'a' as u16, 0xD800, b'b' as u16])
+    }
+
+    #[cfg(unix)]
+    fn non_unicode_arg() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'a', 0xFF, b'b'])
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn non_unicode_arg() -> OsString {
+        OsString::from("not-representable")
+    }
+
+    /// `std::env::args()` panics on a non-Unicode argument, and a panic inside
+    /// the hook aborts instead of dumping. The lossy join cannot panic.
+    #[test]
+    fn a_non_unicode_argument_is_lossy_not_a_panic() {
+        let line = join_args([OsString::from("harness"), non_unicode_arg()]);
+        assert!(line.starts_with("harness "), "got {line:?}");
+        assert!(
+            line.contains('\u{FFFD}'),
+            "the bad bytes are replaced, not dropped: {line:?}"
+        );
+    }
+
+    /// A stderr that is gone must not turn a notice into a second panic.
+    struct DeadStderr;
+
+    impl Write for DeadStderr {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("stderr is closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("stderr is closed"))
+        }
+    }
+
+    #[test]
+    fn a_notice_to_a_dead_stderr_does_not_panic() {
+        // Reaching the end is the assertion: `notice_to` must ignore the write
+        // error. A `writeln!(...).unwrap()` here would panic in the hook.
+        notice_to(DeadStderr, "[crash] debug_1.txt was written");
+    }
+
+    /// A `Drop` impl that records an event runs during unwinding, while the
+    /// panicking thread may still hold the ring guard it was declared under.
+    /// A blocking `note_event` there is a self-deadlock that happens BEFORE any
+    /// hook could report it.
+    struct NoteOnDrop;
+
+    impl Drop for NoteOnDrop {
+        fn drop(&mut self) {
+            note_event("note from a Drop during unwind");
+        }
+    }
+
+    #[test]
+    fn a_note_event_from_a_drop_during_unwind_does_not_deadlock() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let child = std::thread::spawn(move || {
+            let out = std::panic::catch_unwind(|| {
+                // Declared FIRST, so dropped LAST: `_dropper` runs while this
+                // thread still holds the ring.
+                let _guard = EVENT_RING.lock().unwrap_or_else(|p| p.into_inner());
+                let _dropper = NoteOnDrop;
+                panic!("unwind with the ring held");
+            });
+            let _ = done_tx.send(out.is_err());
+        });
+        let finished = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(child);
+        match finished {
+            Ok(true) => {}
+            Ok(false) => panic!("catch_unwind must report the panic"),
+            Err(_) => {
+                // The ring is held forever by the blocked child; every later
+                // note_event in this process would block too.
+                eprintln!(
+                    "\n[a crash-hook guard] note_event() blocked on the event ring during \
+                     unwinding while the same thread held it; the ring is now locked forever.\n"
+                );
+                std::process::exit(101);
+            }
+        }
+    }
+
     /// A dump is written, and it lands where asked.
     #[test]
     fn a_dump_is_written_where_asked() {
@@ -369,10 +657,110 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The sequence restarts at zero in every process, so the pid has to be in
+    /// the name or two processes crashing in the same second truncate each
+    /// other's dump.
+    #[test]
+    fn dump_names_carry_the_process_and_the_sequence() {
+        let a = dump_file_name(1_700_000_000, 0, "panic");
+        let b = dump_file_name(1_700_000_000, 1, "panic");
+        assert_ne!(a, b, "the sequence separates same-second dumps");
+        assert!(
+            a.contains(&format!("_{}_", std::process::id())),
+            "the pid separates processes: {a}"
+        );
+        assert!(a.starts_with("debug_") && a.ends_with("_panic.txt"), "{a}");
+    }
+
+    /// A dump appears complete or not at all, and the temporary never lingers
+    /// under a name an operator would read as a dump.
+    #[test]
+    fn a_dump_is_finished_before_it_appears_and_leaves_no_temporary() {
+        let dir = temp_dir("atomic");
+        let body = "line\n".repeat(500);
+        let path = write_dump(&dir, "atomic", &body).expect("the dump must be written");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            names,
+            vec![path.file_name().unwrap().to_string_lossy().to_string()],
+            "exactly the finished dump, no .tmp: {names:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap_or_default(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Eight crashes at once = eight complete files, no overwrite.
+    #[test]
+    fn concurrent_dumps_do_not_overwrite_each_other() {
+        let dir = temp_dir("race");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    write_dump(&dir, "race", &format!("dump {i}\n")).expect("a dump")
+                })
+            })
+            .collect();
+        let paths: Vec<PathBuf> = handles
+            .into_iter()
+            .map(|h| h.join().expect("the writer thread"))
+            .collect();
+        let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "eight crashes, eight files: {paths:?}");
+        for p in &paths {
+            let body = fs::read_to_string(p).unwrap_or_default();
+            assert!(body.starts_with("dump ") && body.ends_with('\n'), "{p:?}: {body:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A directory that cannot exist is a `None`, never a panic.
+    #[test]
+    fn a_dump_that_cannot_be_written_is_none_not_a_panic() {
+        let base = temp_dir("nodir");
+        fs::create_dir_all(&base).expect("base");
+        let file = base.join("this-is-a-file");
+        fs::write(&file, "not a directory").expect("file");
+        assert!(write_dump(&file, "test", "body\n").is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A poisoned pointer is still read and written - on a PRIVATE slot, so the
+    /// process-global pointer is never poisoned and other tests cannot race it.
+    #[test]
+    fn a_poisoned_pointer_still_reads_and_writes() {
+        let slot: Mutex<Option<PathBuf>> = Mutex::new(Some(PathBuf::from("debug_old.txt")));
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _guard = slot.lock().unwrap();
+                panic!("poison the private slot on purpose");
+            });
+            assert!(handle.join().is_err(), "the child must have panicked");
+        });
+        assert_eq!(
+            lock_ignoring_poison(&slot).as_deref(),
+            Some(Path::new("debug_old.txt")),
+            "a poisoned slot still hands back its last complete value"
+        );
+        try_remember_dump(&slot, Path::new("debug_new.txt"));
+        assert_eq!(
+            lock_ignoring_poison(&slot).as_deref(),
+            Some(Path::new("debug_new.txt")),
+            "a poisoned slot still accepts the newest dump"
+        );
+    }
+
     /// The hook fires on a real panic, the panic still propagates, and the file
     /// this is all about actually exists on disk afterwards.
     #[test]
     fn the_hook_fires_on_a_real_panic() {
+        let _serial = hook_test_lock();
         let dir = std::env::temp_dir().join(format!("harness-crash-hook-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::SeqCst)));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).ok();
@@ -433,6 +821,7 @@ mod tests {
     /// instead of parking 20 threads for two hours the way the bug did.
     #[test]
     fn a_panic_while_the_ring_is_locked_does_not_deadlock_the_hook() {
+        let _serial = hook_test_lock();
         const GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
         let dir = std::env::temp_dir().join(format!(
             "harness-crash-hook-guard-{}-{}",
@@ -539,6 +928,64 @@ mod tests {
             file_name.starts_with("debug_") && file_name.ends_with(".txt"),
             "the reported dump must name a dump file: {}",
             reported.display()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A second `install()` chains the first hook, so a panic must still write
+    /// ONE dump - the nesting guard in the hook, not the caller, owns that.
+    #[test]
+    fn a_second_install_does_not_write_a_second_dump() {
+        let _serial = hook_test_lock();
+        let base = temp_dir("double");
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).ok();
+        fs::create_dir_all(&dir_b).ok();
+        let previous_hook = std::panic::take_hook();
+        install(&dir_a);
+        install(&dir_b);
+        let out = std::panic::catch_unwind(|| panic!("one panic, one dump"));
+        std::panic::set_hook(previous_hook);
+        assert!(out.is_err(), "the panic still propagates");
+        let count = |dir: &Path| {
+            fs::read_dir(dir)
+                .map(|d| d.filter_map(|e| e.ok()).count())
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            count(&dir_a) + count(&dir_b),
+            1,
+            "install() twice must still write one dump per panic"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `panic_any(42)` is a Rust panic with no string message; the dump must
+    /// say that rather than leave a blank that reads like "no panic".
+    #[test]
+    fn a_non_string_payload_is_named_in_the_dump() {
+        let _serial = hook_test_lock();
+        let dir = temp_dir("payload");
+        fs::create_dir_all(&dir).ok();
+        let previous_hook = std::panic::take_hook();
+        let out = std::panic::catch_unwind(|| {
+            install(&dir);
+            std::panic::panic_any(42u32);
+        });
+        std::panic::set_hook(previous_hook);
+        assert!(out.is_err());
+        let all: String = fs::read_dir(&dir)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter_map(|e| fs::read_to_string(e.path()).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(
+            all.contains("non-string panic payload"),
+            "the dump names the non-string payload: {all}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
