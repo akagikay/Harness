@@ -784,6 +784,66 @@ fn clip(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// Refuse a command line this server cannot honour, in the shape every binary
+/// in this crate shares: what is wrong, then the one command that fixes it.
+fn refuse(problem: &str, fix: &str) -> ! {
+    eprintln!("harness-mcp: {problem}");
+    eprintln!("  {fix}");
+    std::process::exit(2);
+}
+
+/// Plain Levenshtein distance over chars. Flags are short, so the table is tiny.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitute = prev[j] + usize::from(ca != cb);
+            cur[j + 1] = substitute.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// The argument this binary knows that is closest to `raw`, so an unknown-flag
+/// error names the fix and not only the mistake. Past two edits it is noise.
+fn suggest_flag(raw: &str) -> Option<&'static str> {
+    const KNOWN: &[&str] = &["--version", "-V", "--help", "-h"];
+    let raw = raw.trim_start_matches('-');
+    KNOWN
+        .iter()
+        .map(|known| (*known, edit_distance(raw, known.trim_start_matches('-'))))
+        .filter(|(_, distance)| *distance <= 2)
+        .min_by_key(|(_, distance)| *distance)
+        .map(|(known, _)| known)
+}
+
+/// The one argument check this server has: `--help`/`--version` are answered
+/// before it runs, so anything left is a mistake. Returns (problem, fix).
+fn reject_unknown_args(args: &[String]) -> Result<(), (String, String)> {
+    let Some(arg) = args.first() else {
+        return Ok(());
+    };
+    if arg.starts_with('-') {
+        let fix = match suggest_flag(arg) {
+            Some(known) => format!(
+                "did you mean '{known}'? Run `harness-mcp --help` for what this server accepts"
+            ),
+            None => "run `harness-mcp --help` for what this server accepts".to_string(),
+        };
+        return Err((format!("unknown option '{arg}'"), fix));
+    }
+    Err((
+        format!("unexpected argument '{arg}'"),
+        "this server takes no arguments; configuration is environment-only (see `harness-mcp --help`)"
+            .to_string(),
+    ))
+}
+
 // -------------------------------------------------------------------- main ----
 
 fn main() {
@@ -796,7 +856,7 @@ fn main() {
         let version = env!("CARGO_PKG_VERSION");
         let default_url = deepseek_harness_rs::api::DEFAULT_BASE;
         println!(
-            "harness-mcp {version} — MCP server (stdio) for driving this harness\n\n\
+            "harness-mcp {version} - MCP server (stdio) for driving this harness\n\n\
              The server reads JSON-RPC 2.0 frames, one per line, from stdin and\n\
              writes JSON-RPC frames to stdout. All diagnostics go to stderr.\n\n\
              CONFIGURATION (environment only - never argv, because Windows\n\
@@ -810,9 +870,17 @@ fn main() {
              \x20 Mint a key with POST /api/auth/keys (HarnessClient::create_api_key).\n\n\
              OPTIONS:\n\
              \x20 --version, -V  Print version and exit\n\
-             \x20 --help, -h     Print this help and exit\n"
+             \x20 --help, -h     Print this help and exit\n\
+             \x20 No other arguments are accepted: configuration is environment-only.\n"
         );
         return;
+    }
+
+    // Anything else on the command line is a mistake: this server configures
+    // itself from the environment, and a flag that is silently ignored is a
+    // setting the operator believes took effect when it did not.
+    if let Err((problem, fix)) = reject_unknown_args(&args) {
+        refuse(&problem, &fix);
     }
 
     let config = match ServerConfig::from_env() {
@@ -1275,6 +1343,21 @@ mod tests {
     }
 
     #[test]
+    fn unknown_arguments_are_refused_with_a_suggestion() {
+        let typo = vec!["--verison".to_string()];
+        let (problem, fix) = reject_unknown_args(&typo).expect_err("a typo is refused");
+        assert!(problem.contains("--verison"), "{problem}");
+        assert!(fix.contains("--version"), "{fix}");
+
+        let stray = vec!["stdio".to_string()];
+        let (problem, fix) = reject_unknown_args(&stray).expect_err("a stray word is refused");
+        assert!(problem.contains("stdio"), "{problem}");
+        assert!(fix.contains("environment-only"), "{fix}");
+
+        assert!(reject_unknown_args(&[]).is_ok(), "no arguments is the normal launch");
+    }
+
+    #[test]
     fn other_api_errors_are_not_mistaken_for_capability_refusals() {
         let transport = ToolFailure::from_api(ApiError::Transport("connection refused".into()));
         assert!(
@@ -1324,10 +1407,10 @@ mod tests {
     );
     let teleport = json!({ "mode": "teleport" });
     let bad_mode = optional_enum(&teleport, "mode", &["queue", "steer"], "queue");
-        assert!(
-            bad_mode.is_err(),
-            "an enum value outside the allowed set must be refused: {:?}",
-            bad_mode
-        );
+    assert!(
+        bad_mode.is_err(),
+        "an enum value outside the allowed set must be refused: {:?}",
+        bad_mode
+    );
     }
 }

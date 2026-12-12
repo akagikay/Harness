@@ -24,6 +24,41 @@ const ENV_TOKEN: &str = "HARNESS_CLI_TOKEN";
 const ENV_URL: &str = "HARNESS_CLI_URL";
 const DEFAULT_URL: &str = "http://127.0.0.1:4096";
 
+/// Flags that consume the next argument. One list feeds both the parser and the
+/// "did you mean" suggestion on an unknown flag, so the two cannot drift.
+const VALUE_FLAGS: &[&str] = &[
+    "--url",
+    "--token",
+    "--user",
+    "--password",
+    "--name",
+    "--capabilities",
+    "--ttl-secs",
+    "--mode",
+    "--tasks",
+    "--out",
+    "--eval-dir",
+    "--repeats",
+    "--seed",
+    "--deadline-secs",
+    "--check-timeout-secs",
+    "--note",
+    "--baseline",
+    "--run",
+    "--db",
+    "--project",
+    "--max-cost-usd",
+    "--min-task-pass-rate",
+    "--fail-on-time-regression",
+];
+
+/// Flags that stand alone.
+const SWITCH_FLAGS: &[&str] = &["--remote", "--mock", "--force"];
+
+/// Flags answered before the parser runs, listed here only so an unknown-flag
+/// suggestion can point at them.
+const PRE_PARSED_FLAGS: &[&str] = &["--help", "-h", "--version", "-V"];
+
 fn out(s: &str) {
     println!("{s}");
     let _ = std::io::stdout().flush();
@@ -32,6 +67,132 @@ fn out(s: &str) {
 fn err_line(s: &str) {
     eprintln!("{s}");
     let _ = std::io::stderr().flush();
+}
+
+/// Every flag the parser accepts, including the ones handled before it.
+fn known_flags() -> impl Iterator<Item = &'static str> {
+    VALUE_FLAGS
+        .iter()
+        .chain(SWITCH_FLAGS)
+        .chain(PRE_PARSED_FLAGS)
+        .copied()
+}
+
+/// Plain Levenshtein distance over chars. Flags are short, so the table is tiny.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitute = prev[j] + usize::from(ca != cb);
+            cur[j + 1] = substitute.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// The known flag closest to `raw`, so an unknown-flag error names the fix and
+/// not only the mistake. Dashes are stripped first: `--prot` and `-prot` are the
+/// same typo. Beyond two edits the suggestion would be noise, so it is dropped.
+fn suggest_flag(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim_start_matches('-');
+    let mut best: Option<(&'static str, usize)> = None;
+    for known in known_flags() {
+        let distance = edit_distance(raw, known.trim_start_matches('-'));
+        if best.map_or(true, |(_, best_distance)| distance < best_distance) {
+            best = Some((known, distance));
+        }
+    }
+    best.filter(|(_, distance)| *distance <= 2)
+        .map(|(known, _)| known)
+}
+
+/// A parse refusal: `run` prints both lines through `refuse`.
+#[derive(Debug)]
+struct UsageError {
+    problem: String,
+    fix: String,
+}
+
+impl UsageError {
+    fn new(problem: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            problem: problem.into(),
+            fix: fix.into(),
+        }
+    }
+}
+
+/// Refuse with the shape every binary shares: what is wrong, then the one
+/// command that fixes it. Usage errors exit 2.
+fn refuse(problem: &str, fix: &str) -> ! {
+    err_line(&format!("harness-cli: {problem}"));
+    err_line(&format!("  {fix}"));
+    std::process::exit(2);
+}
+
+/// The one help surface: printed to stdout by `--help`/`-h`, to stderr when the
+/// binary is run with no arguments. Every command and flag the parser accepts is
+/// listed here, and nothing it does not.
+fn help_text() -> String {
+    format!(
+        "harness-cli {} - drive this harness from a terminal, as a specific account\n\n\
+         USAGE:\n\
+         \x20 harness-cli [GLOBAL FLAGS] <command> [args]\n\n\
+         GLOBAL FLAGS (any position, before or after the command):\n\
+         \x20 --url <URL>              Harness base URL (env HARNESS_CLI_URL; default: {DEFAULT_URL})\n\
+         \x20 --token <TOKEN>          Account API key (env HARNESS_CLI_TOKEN). Prefer the env:\n\
+         \x20                          a token in argv is visible in the process listing.\n\
+         \x20 --version, -V            Print version and exit\n\
+         \x20 --help, -h               Print this help and exit\n\n\
+         IDENTITY:\n\
+         \x20 whoami                              who the token belongs to, and what it may do\n\
+         \x20 login --user <U> --password <P>      sign in as an account and print the token to export\n\
+         \x20 key list                            this account's API keys\n\
+         \x20 key create [--name <N>] [--capabilities <A,B>] [--ttl-secs <S>]\n\
+         \x20                                     mint a scoped key (the key is shown once)\n\n\
+         CONVERSATIONS:\n\
+         \x20 sessions                            list conversations\n\
+         \x20 start <task>                        start a conversation and its first turn\n\
+         \x20 say <session_id> <content> [--mode queue|steer]\n\
+         \x20                                     send a follow-up; steer redirects the turn in flight\n\
+         \x20 status <session_id>                 history + queue + swarm + cost in one call\n\
+         \x20 stop <session_id>                   stop the turn in flight\n\
+         \x20 compact <session_id>                compact the session's context\n\n\
+         SUBAGENTS AND THE QUEUE:\n\
+         \x20 swarm <session_id>                  the subagent board\n\
+         \x20 subagents <session_id>              the live subagents, as a table\n\
+         \x20 subagent stop <session_id> <sub_id> stop one (spawn is the agent's own tool, not an API)\n\
+         \x20 queue <session_id>                  the prompt queue\n\
+         \x20 unqueue <session_id> <queue_id>     remove a queued prompt\n\
+         \x20 queue-steer <session_id> <queue_id> promote a queued prompt to steer\n\n\
+         MODELS AND COST:\n\
+         \x20 models [--remote]                   available models\n\
+         \x20 model select <provider_id> [model]  select the active model\n\
+         \x20 cost                                the install's token ledger\n\n\
+         EVAL (no token needed: each command starts its own ephemeral loopback server):\n\
+         \x20 eval manifest [--mock]              the active harness manifest (hashed, deterministic)\n\
+         \x20 eval run --tasks <F> [--repeats <N>] [--out <D>] [--seed <S>] [--note <T>]\n\
+         \x20          [--baseline <NAME>] [--mock] [--deadline-secs <S>] [--check-timeout-secs <S>]\n\
+         \x20          [--max-cost-usd <X>] [--min-task-pass-rate <P>] [--fail-on-time-regression <PCT>]\n\
+         \x20                                     run a JSONL task set and record time/tokens/cost\n\
+         \x20 eval compare <before> <after> [--max-cost-usd <X>] [--min-task-pass-rate <P>]\n\
+         \x20          [--fail-on-time-regression <PCT>]\n\
+         \x20                                     pass-rate + time/cost deltas; exit 1 only when quality\n\
+         \x20                                     is worse or a gate trips\n\
+         \x20 eval baseline --name <NAME> [--run <F>] [--force]\n\
+         \x20                                     record a run as a named baseline\n\
+         \x20 --db <FILE>                        harness.db to read (default: the operator's harness.db)\n\
+         \x20 --project <DIR>                    workspace the manifest identifies (default: the eval dir)\n\
+         \x20 --eval-dir <DIR>                   where results, the ledger and baselines live (default: ./eval)\n\n\
+         EXIT CODES:\n\
+         \x20 0 ok; 1 the command failed; 2 usage error or an eval gate refusal\n",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// The credential comes from the flag first, then the environment. Never from
@@ -52,7 +213,7 @@ fn resolve_url(flag: Option<&String>) -> String {
 
 /// Refuse, with the one command that fixes it.
 fn refuse_no_token() -> ! {
-    err_line("No token, so nothing to authenticate as.");
+    err_line("harness-cli: no token, so there is nothing to authenticate as");
     err_line("");
     err_line("This CLI deliberately does NOT fall back to running unauthenticated:");
     err_line("on this machine an unauthenticated caller is LocalTrusted - full admin -");
@@ -71,10 +232,10 @@ fn connect(token: Option<String>, url: Option<&String>) -> HarnessClient {
     let token = token.unwrap_or_else(|| refuse_no_token());
     match HarnessClient::new(resolve_url(url)) {
         Ok(c) => c.with_token(Some(token)),
-        Err(e) => {
-            err_line(&format!("cannot build an HTTP client: {e}"));
-            std::process::exit(2);
-        }
+        Err(e) => refuse(
+            &format!("cannot build an HTTP client: {e}"),
+            "check --url / HARNESS_CLI_URL: it must be a valid http(s) URL",
+        ),
     }
 }
 
@@ -84,39 +245,16 @@ fn dump(v: &serde_json::Value) {
 
 async fn run() -> Result<(), String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        out(&help_text());
+        return Ok(());
+    }
+    if argv.iter().any(|a| a == "--version" || a == "-V") {
+        out(&format!("harness-cli {}", env!("CARGO_PKG_VERSION")));
+        return Ok(());
+    }
     if argv.is_empty() {
-        err_line("usage: harness-cli <command> [args]");
-        err_line("");
-        err_line("  whoami                              who the token belongs to, and what it may do");
-        err_line("  login [--user U] [--password P]     sign in as an account, set HARNESS_CLI_TOKEN");
-        err_line("  key list | key create [--name N] [--capabilities A,B] [--ttl-secs S]");
-        err_line("  sessions [--limit N]               list conversations");
-        err_line("  start <task>                        start a conversation and its first turn");
-        err_line("  say <session_id> <content> [--mode queue|steer]");
-        err_line("  status <session_id>                 history + queue + swarm + cost in one call");
-        err_line("  stop <session_id> | compact <session_id>");
-        err_line("  swarm <session_id>                  the subagent board");
-        err_line("  subagents <session_id>              the live subagents, as a table");
-        err_line("  subagent stop <session_id> <sub_id> stop one  (spawn is the agent's job)");
-        err_line("  queue <session_id>                  the prompt queue");
-        err_line("  unqueue <session_id> <queue_id>     remove a queued prompt");
-        err_line("  queue-steer <session_id> <queue_id> promote a queued prompt to steer");
-        err_line("  models [--remote]                  available models");
-        err_line("  model select <provider_id> <model>  select the active model");
-        err_line("  cost                                the install's token ledger");
-        err_line("");
-        err_line("  eval manifest [--mock] [--db F] [--project D]  the active harness manifest (hashed, deterministic)");
-        err_line("  eval run --tasks F [--repeats N] [--out D] [--seed S] [--note T]");
-        err_line("           [--baseline NAME] [--mock] [--deadline-secs S] [--check-timeout-secs S]");
-        err_line("           [--db F] [--project D] [--max-cost-usd X] [--min-task-pass-rate P]");
-        err_line("           [--fail-on-time-regression PCT]");
-        err_line("                                     run a JSONL task set and record time/tokens/cost");
-        err_line("  eval compare <before> <after> [--max-cost-usd X] [--min-task-pass-rate P]");
-        err_line("           [--fail-on-time-regression PCT]");
-        err_line("                                     pass-rate + time/cost deltas; exit 1 only when quality is worse or a gate trips");
-        err_line("  eval baseline --name NAME [--run F] [--force] record a run as a named baseline");
-        err_line("  (eval reads the server's persisted config from its harness.db; --db names another)");
-        err_line("  (eval commands start their own ephemeral loopback server; no token is needed)");
+        err_line(&help_text());
         return Ok(());
     }
 
@@ -124,10 +262,7 @@ async fn run() -> Result<(), String> {
     // for why the first version of this parser was wrong.
     let parsed = match parse_args(argv) {
         Ok(a) => a,
-        Err(e) => {
-            err_line(&e);
-            std::process::exit(2);
-        }
+        Err(e) => refuse(&e.problem, &e.fix),
     };
     let cmd = parsed.command.clone();
     let url_flag = parsed.url.clone();
@@ -139,25 +274,32 @@ async fn run() -> Result<(), String> {
     let name = parsed.name.clone();
     let user = parsed.user.clone();
     let password = parsed.password.clone();
-    // `--remote` selects the remote model list; the flag is carried on `Args` so the
-// parser validates it rather than silently ignoring an unknown flag, and the
-// `models` command re-reads it from the environment-independent parse result.
-let _remote = parsed.remote;
+    // `--remote` selects the remote model list; it is carried on `Args` so the
+    // parser validates it rather than silently ignoring an unknown flag, and
+    // the `models` command reads THIS, never argv again.
+    let remote = parsed.remote;
 
     match cmd.as_str() {
         // ---- identity ----
         "login" => {
             let u = user.clone().unwrap_or_else(|| {
-                err_line("--user is required");
-                std::process::exit(2);
+                refuse(
+                    "login needs --user",
+                    "harness-cli login --user <you> --password '<password>'",
+                )
             });
             let p = password.clone().unwrap_or_else(|| {
-                err_line("--password is required");
-                std::process::exit(2);
+                refuse(
+                    "login needs --password",
+                    "harness-cli login --user <you> --password '<password>'",
+                )
             });
             let mut c = match HarnessClient::new(resolve_url(url_flag.as_ref())) {
                 Ok(c) => c,
-                Err(e) => { err_line(&format!("{e}")); std::process::exit(2); }
+                Err(e) => refuse(
+                    &format!("cannot build an HTTP client: {e}"),
+                    "check --url / HARNESS_CLI_URL: it must be a valid http(s) URL",
+                ),
             };
             match c.login(&u, &p).await {
                 Ok(token) => {
@@ -186,11 +328,14 @@ let _remote = parsed.remote;
                     let raw = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
                     if !raw.is_empty() {
                         out("");
-                        out(&format!("This is the only time the key is shown. Export it:"));
+                        out("This is the only time the key is shown. Export it:");
                         out(&format!("    export {ENV_TOKEN}={raw}"));
                     }
                 }
-                _ => { err_line("usage: harness-cli key list | key create [--name N] [--capabilities A,B] [--ttl-secs S]"); std::process::exit(2); }
+                _ => refuse(
+                    "key needs a subcommand",
+                    "usage: harness-cli key list | key create [--name N] [--capabilities A,B] [--ttl-secs S]",
+                ),
             }
         }
 
@@ -201,7 +346,9 @@ let _remote = parsed.remote;
         }
         "start" => {
             let task = rest.join(" ").trim().to_string();
-            if task.is_empty() { err_line("usage: harness-cli start <task>"); std::process::exit(2); }
+            if task.is_empty() {
+                refuse("start needs a task", "usage: harness-cli start <task>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.start_conversation(&task).await.map_err(|e| e.to_string())?);
         }
@@ -209,15 +356,19 @@ let _remote = parsed.remote;
             let sid = rest.first().cloned().unwrap_or_default();
             let content = rest.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
             if sid.is_empty() || content.is_empty() {
-                err_line("usage: harness-cli say <session_id> <content> [--mode queue|steer]");
-                std::process::exit(2);
+                refuse(
+                    "say needs a <session_id> and <content>",
+                    "usage: harness-cli say <session_id> <content> [--mode queue|steer]",
+                );
             }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.send_message(&sid, &content, &mode).await.map_err(|e| e.to_string())?);
         }
         "status" => {
             let sid = rest.first().cloned().unwrap_or_default();
-            if sid.is_empty() { err_line("usage: harness-cli status <session_id>"); std::process::exit(2); }
+            if sid.is_empty() {
+                refuse("status needs a <session_id>", "usage: harness-cli status <session_id>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             // One call, four sources: a client asking "is my turn done" should not
             // need four round trips, and the answer differs depending on which of
@@ -232,26 +383,34 @@ let _remote = parsed.remote;
         }
         "stop" => {
             let sid = rest.first().cloned().unwrap_or_default();
-            if sid.is_empty() { err_line("usage: harness-cli stop <session_id>"); std::process::exit(2); }
+            if sid.is_empty() {
+                refuse("stop needs a <session_id>", "usage: harness-cli stop <session_id>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.stop_session(&sid).await.map_err(|e| e.to_string())?);
         }
         "compact" => {
             let sid = rest.first().cloned().unwrap_or_default();
-            if sid.is_empty() { err_line("usage: harness-cli compact <session_id>"); std::process::exit(2); }
+            if sid.is_empty() {
+                refuse("compact needs a <session_id>", "usage: harness-cli compact <session_id>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.compact_session(&sid).await.map_err(|e| e.to_string())?);
         }
         "swarm" => {
             let sid = rest.first().cloned().unwrap_or_default();
-            if sid.is_empty() { err_line("usage: harness-cli swarm <session_id>"); std::process::exit(2); }
+            if sid.is_empty() {
+                refuse("swarm needs a <session_id>", "usage: harness-cli swarm <session_id>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.session_swarm(&sid).await.map_err(|e| e.to_string())?);
         }
         // ---- subagents and the queue ----
         "subagents" => {
             let sid = rest.first().cloned().unwrap_or_default();
-            if sid.is_empty() { err_line("usage: harness-cli subagents <session_id>"); std::process::exit(2); }
+            if sid.is_empty() {
+                refuse("subagents needs a <session_id>", "usage: harness-cli subagents <session_id>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             let swarm = c.session_subagents(&sid).await.map_err(|e| e.to_string())?;
             // Print the subagents as a table if there are any: a raw JSON dump is
@@ -280,22 +439,27 @@ let _remote = parsed.remote;
             // `invoke_subagent` tool, and a CLI that offered `spawn` would be
             // describing a call that does not exist.
             if rest.first().map(|s| s.as_str()) != Some("stop") {
-                err_line("usage: harness-cli subagent stop <session_id> <sub_id>");
-                err_line("  (spawning is not an API capability: the agent's invoke_subagent tool does it)");
-                std::process::exit(2);
+                refuse(
+                    "subagent needs the 'stop' direction",
+                    "usage: harness-cli subagent stop <session_id> <sub_id>  (spawn is the agent's job)",
+                );
             }
             let sid = rest.get(1).cloned().unwrap_or_default();
             let sub = rest.get(2).cloned().unwrap_or_default();
             if sid.is_empty() || sub.is_empty() {
-                err_line("usage: harness-cli subagent stop <session_id> <sub_id>");
-                std::process::exit(2);
+                refuse(
+                    "subagent stop needs a <session_id> and <sub_id>",
+                    "usage: harness-cli subagent stop <session_id> <sub_id>",
+                );
             }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.stop_subagent(&sid, &sub).await.map_err(|e| e.to_string())?);
         }
         "queue" => {
             let sid = rest.first().cloned().unwrap_or_default();
-            if sid.is_empty() { err_line("usage: harness-cli queue <session_id>"); std::process::exit(2); }
+            if sid.is_empty() {
+                refuse("queue needs a <session_id>", "usage: harness-cli queue <session_id>");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.session_queue(&sid).await.map_err(|e| e.to_string())?);
         }
@@ -303,7 +467,6 @@ let _remote = parsed.remote;
         // ---- models and cost ----
         "models" => {
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
-            let remote = std::env::args().any(|a| a == "--remote");
             dump(&if remote {
                 c.list_remote_models().await
             } else {
@@ -313,17 +476,21 @@ let _remote = parsed.remote;
         "model" if rest.first().map(|s| s.as_str()) == Some("select") => {
             let pid = rest.get(1).cloned().unwrap_or_default();
             let model = rest.get(2).cloned();
-            if pid.is_empty() { err_line("usage: harness-cli model select <provider_id> [model]"); std::process::exit(2); }
+            if pid.is_empty() {
+                refuse("model select needs a <provider_id>", "usage: harness-cli model select <provider_id> [model]");
+            }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.activate_provider(&pid, model.as_deref()).await.map_err(|e| e.to_string())?);
         }
+        "model" => refuse("model needs a subcommand", "usage: harness-cli model select <provider_id> [model]"),
         "unqueue" => {
             let sid = rest.first().cloned().unwrap_or_default();
             let qid = rest.get(1).cloned().unwrap_or_default();
             if sid.is_empty() || qid.is_empty() {
-                err_line("usage: harness-cli unqueue <session_id> <queue_id>");
-                err_line("  get the queue_id from: harness-cli queue <session_id>");
-                std::process::exit(2);
+                refuse(
+                    "unqueue needs a <session_id> and <queue_id>",
+                    "usage: harness-cli unqueue <session_id> <queue_id>  (get the id from: harness-cli queue <session_id>)",
+                );
             }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.remove_queued(&sid, &qid).await.map_err(|e| e.to_string())?);
@@ -334,8 +501,10 @@ let _remote = parsed.remote;
             let sid = rest.first().cloned().unwrap_or_default();
             let qid = rest.get(1).cloned().unwrap_or_default();
             if sid.is_empty() || qid.is_empty() {
-                err_line("usage: harness-cli queue-steer <session_id> <queue_id>");
-                std::process::exit(2);
+                refuse(
+                    "queue-steer needs a <session_id> and <queue_id>",
+                    "usage: harness-cli queue-steer <session_id> <queue_id>",
+                );
             }
             let c = connect(resolve_token(token_flag.as_ref()), url_flag.as_ref());
             dump(&c.steer_queued(&sid, &qid).await.map_err(|e| e.to_string())?);
@@ -387,8 +556,10 @@ let _remote = parsed.remote;
                 }
                 "run" => {
                     let tasks_path = parsed.tasks.clone().unwrap_or_else(|| {
-                        err_line("usage: harness-cli eval run --tasks <file> [--repeats N] [--out DIR] [--seed S] [--note T] [--baseline NAME] [--mock]");
-                        std::process::exit(2);
+                        refuse(
+                            "eval run needs --tasks <file>",
+                            "usage: harness-cli eval run --tasks <file> [--repeats N] [--out DIR] [--seed S] [--note T] [--baseline NAME] [--mock]",
+                        )
                     });
                     let repeats = parsed.repeats.unwrap_or(1);
                     if parsed.baseline.is_some() {
@@ -423,19 +594,25 @@ let _remote = parsed.remote;
                 }
                 "compare" => {
                     let before = rest.get(1).cloned().unwrap_or_else(|| {
-                        err_line("usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>");
-                        std::process::exit(2);
+                        refuse(
+                            "eval compare needs <before>",
+                            "usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>",
+                        )
                     });
                     let after = rest.get(2).cloned().unwrap_or_else(|| {
-                        err_line("usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>");
-                        std::process::exit(2);
+                        refuse(
+                            "eval compare needs <after>",
+                            "usage: harness-cli eval compare <before.json|baseline-name> <after.json|baseline-name>",
+                        )
                     });
                     eval::commands::compare_command(&before, &after, &eval_dir, &gates)?
                 }
                 "baseline" => {
                     if !parsed.name_set {
-                        err_line("usage: harness-cli eval baseline --name <n> [--run <results.json>] [--force]");
-                        std::process::exit(2);
+                        refuse(
+                            "eval baseline needs --name <n>",
+                            "usage: harness-cli eval baseline --name <n> [--run <results.json>] [--force]",
+                        );
                     }
                     let dest = eval::commands::baseline_command(
                         &parsed.name,
@@ -446,10 +623,10 @@ let _remote = parsed.remote;
                     out(&format!("baseline: {}", dest.display()));
                     0
                 }
-                _ => {
-                    err_line("usage: harness-cli eval manifest | run --tasks FILE ... | compare <before> <after> | baseline --name <n>");
-                    std::process::exit(2);
-                }
+                _ => refuse(
+                    "eval needs a subcommand",
+                    "usage: harness-cli eval manifest | run --tasks FILE ... | compare <before> <after> | baseline --name <n>",
+                ),
             };
             if code != 0 {
                 // The exit code IS the gate: a wave can run compare in CI and
@@ -460,11 +637,10 @@ let _remote = parsed.remote;
             }
         }
 
-        other => {
-            err_line(&format!("unknown command '{other}'"));
-            err_line("run `harness-cli` with no arguments for the list");
-            std::process::exit(2);
-        }
+        other => refuse(
+            &format!("unknown command '{other}'"),
+            "run `harness-cli --help` for the command list",
+        ),
     }
     Ok(())
 }
@@ -474,30 +650,39 @@ let _remote = parsed.remote;
 /// The API rejects an unknown name outright with a 400 that lists the valid ones,
 /// so "RunAgent" and "View" are not typos the caller should have to guess at -
 /// they are the shape a human writes. `RunAgent` -> `run_agent`, `VIEW` ->
-/// `view`. Anything already snake_case is unchanged, and anything unrecognised
-/// is passed through untouched so the API's own error names it rather than this
-/// layer inventing a second list that would drift.
+/// `view`, `APIKey` -> `api_key`. Anything already snake_case is unchanged, and
+/// anything unrecognised is passed through untouched so the API's own error
+/// names it rather than this layer inventing a second list that would drift.
 fn normalise_capability(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    let chars: Vec<char> = trimmed.chars().collect();
     let mut out = String::with_capacity(trimmed.len() + 4);
-    for (i, ch) in trimmed.chars().enumerate() {
+    for (i, ch) in chars.iter().enumerate() {
         if ch.is_uppercase() {
-            if i != 0 {
+            // A word boundary is "lower/digit then upper" (RunAgent) or the end
+            // of an acronym before a new word (APIKey -> api_key), never every
+            // letter of an acronym (VIEW must stay view, not v_i_e_w).
+            let after_word = i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_numeric());
+            let acronym_end = i > 0
+                && chars[i - 1].is_uppercase()
+                && chars.get(i + 1).map_or(false, |next| next.is_lowercase());
+            if after_word || acronym_end {
                 out.push('_');
             }
             for lc in ch.to_lowercase() {
                 out.push(lc);
             }
         } else {
-            out.push(ch);
+            out.push(*ch);
         }
     }
     out
 }
 
+#[derive(Debug)]
 struct Args {
     command: String,
     positional: Vec<String>,
@@ -534,6 +719,20 @@ struct Args {
     name_set: bool,
 }
 
+/// A flag's value, parsed into the type the flag promises.
+///
+/// The old `v.parse().ok()` turned a typo into a silent default: `--ttl-secs
+/// one-day` minted a key that never expires and `--repeats nope` ran one repeat.
+/// A flag that was given must be honoured or refused, never quietly dropped.
+fn number<T: std::str::FromStr>(flag: &str, raw: &str, expected: &str) -> Result<T, UsageError> {
+    raw.parse().map_err(|_| {
+        UsageError::new(
+            format!("invalid {flag} '{raw}': expected {expected}"),
+            format!("pass {flag} <{expected}>; run `harness-cli --help` for the accepted forms"),
+        )
+    })
+}
+
 /// Parse the command line so that global flags work in EITHER position.
 ///
 /// The first draft took `argv[0]` as the command and only read flags after it, so
@@ -541,7 +740,7 @@ struct Args {
 /// where a user reaches for a global flag first, and where the tests did. So the
 /// flags are pulled out wherever they appear, and the first bare token is the
 /// command. Everything left is positional.
-fn parse_args(raw: Vec<String>) -> Result<Args, String> {
+fn parse_args(raw: Vec<String>) -> Result<Args, UsageError> {
     let mut url: Option<String> = None;
     let mut token: Option<String> = None;
     let mut user: Option<String> = None;
@@ -572,46 +771,18 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut command: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
-    // Flags that consume a value, so the reader is not tripped up by a value that
-    // happens to look like another flag.
-    fn takes_value(flag: &str) -> bool {
-        matches!(
-            flag,
-            "--url"
-                | "--token"
-                | "--user"
-                | "--password"
-                | "--name"
-                | "--capabilities"
-                | "--ttl-secs"
-                | "--mode"
-                | "--tasks"
-                | "--out"
-                | "--eval-dir"
-                | "--repeats"
-                | "--seed"
-                | "--deadline-secs"
-                | "--check-timeout-secs"
-                | "--note"
-                | "--baseline"
-                | "--run"
-                | "--db"
-                | "--project"
-                | "--max-cost-usd"
-                | "--min-task-pass-rate"
-                | "--fail-on-time-regression"
-        )
-    }
-
     let mut i = 0;
     while i < raw.len() {
         let a = raw[i].clone();
-        if takes_value(&a) {
-            let v = raw.get(i + 1).cloned();
-            if v.is_none() {
-                return Err(format!("{a} needs a value"));
-            }
-            let v = v.unwrap();
+        if VALUE_FLAGS.contains(&a.as_str()) {
+            // A flag's value is the next token even when it looks like a flag:
+            // `--note --mock` is a note, not a mock flag.
+            let Some(v) = raw.get(i + 1).cloned() else {
+                return Err(UsageError::new(
+                    format!("{a} needs a value"),
+                    format!("pass it as {a} <value>; run `harness-cli --help` for the accepted flags"),
+                ));
+            };
             i += 2;
             match a.as_str() {
                 "--url" => url = Some(v),
@@ -625,66 +796,60 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 "--capabilities" => {
                     caps = v
                         .split(',')
-                        .map(|s| normalise_capability(s))
+                        .map(normalise_capability)
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
-                "--ttl-secs" => ttl = v.parse().ok(),
+                "--ttl-secs" => ttl = Some(number(&a, &v, "whole seconds")?),
                 "--mode" => mode = v,
                 "--tasks" => tasks = Some(v),
                 "--out" => out = Some(v),
                 "--eval-dir" => eval_dir = Some(v),
-                "--repeats" => repeats = v.parse().ok(),
-                "--seed" => seed = v.parse().ok(),
-                "--deadline-secs" => deadline = v.parse().ok(),
-                "--check-timeout-secs" => check_timeout = v.parse().ok(),
+                "--repeats" => repeats = Some(number(&a, &v, "a repeat count")?),
+                "--seed" => seed = Some(number(&a, &v, "an integer seed")?),
+                "--deadline-secs" => deadline = Some(number(&a, &v, "whole seconds")?),
+                "--check-timeout-secs" => check_timeout = Some(number(&a, &v, "whole seconds")?),
                 "--note" => note = v,
                 "--baseline" => baseline = Some(v),
                 "--run" => run_source = Some(v),
                 "--db" => db = Some(v),
                 "--project" => project = Some(v),
-                "--max-cost-usd" => {
-                    max_cost_usd = Some(v.parse::<f64>().map_err(|_| {
-                        format!("invalid --max-cost-usd '{v}': expected a dollar amount")
-                    })?)
-                }
+                "--max-cost-usd" => max_cost_usd = Some(number(&a, &v, "a dollar amount")?),
                 "--min-task-pass-rate" => {
-                    let rate = v.parse::<f64>().map_err(|_| {
-                        format!("invalid --min-task-pass-rate '{v}': expected a fraction 0..=1")
-                    })?;
+                    let rate: f64 = number(&a, &v, "a fraction 0..=1")?;
                     if !(0.0..=1.0).contains(&rate) {
-                        return Err(format!(
-                            "invalid --min-task-pass-rate '{v}': expected a fraction 0..=1"
+                        return Err(UsageError::new(
+                            format!("invalid --min-task-pass-rate '{v}': expected a fraction 0..=1"),
+                            "pass --min-task-pass-rate 0.0..=1.0; run `harness-cli --help` for the eval flags",
                         ));
                     }
                     min_task_pass_rate = Some(rate)
                 }
                 "--fail-on-time-regression" => {
-                    fail_on_time_regression = Some(v.parse::<f64>().map_err(|_| {
-                        format!("invalid --fail-on-time-regression '{v}': expected a percentage")
-                    })?)
+                    fail_on_time_regression = Some(number(&a, &v, "a percentage")?)
                 }
-                _ => unreachable!(),
+                _ => unreachable!("VALUE_FLAGS and this match must list the same flags"),
             }
             continue;
         }
-        if a == "--remote" {
-            remote = true;
+        if SWITCH_FLAGS.contains(&a.as_str()) {
+            match a.as_str() {
+                "--remote" => remote = true,
+                "--mock" => mock = true,
+                "--force" => force = true,
+                _ => unreachable!("SWITCH_FLAGS and this match must list the same flags"),
+            }
             i += 1;
             continue;
         }
-        if a == "--mock" {
-            mock = true;
-            i += 1;
-            continue;
-        }
-        if a == "--force" {
-            force = true;
-            i += 1;
-            continue;
-        }
-        if a.starts_with("--") {
-            return Err(format!("unknown flag '{a}'"));
+        if a.starts_with('-') {
+            let fix = match suggest_flag(&a) {
+                Some(known) => format!(
+                    "did you mean '{known}'? Run `harness-cli --help` for the accepted flags"
+                ),
+                None => "run `harness-cli --help` for the accepted flags".to_string(),
+            };
+            return Err(UsageError::new(format!("unknown flag '{a}'"), fix));
         }
         if command.is_none() {
             command = Some(a);
@@ -692,6 +857,15 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             positional.push(a);
         }
         i += 1;
+    }
+
+    // `--mode` is documented as queue|steer, so a third word is refused here
+    // rather than sent to the API to fail there.
+    if !matches!(mode.as_str(), "queue" | "steer") {
+        return Err(UsageError::new(
+            format!("invalid --mode '{mode}': expected queue or steer"),
+            "pass --mode queue or --mode steer; run `harness-cli --help` for the accepted flags",
+        ));
     }
 
     Ok(Args {
@@ -727,10 +901,99 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, UsageError> {
+        parse_args(argv.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn global_flags_work_before_and_after_the_command() {
+        // The first parser took argv[0] as the command, so this exact shape was
+        // rejected as an unknown command.
+        let before = parse(&["--url", "http://x", "whoami"]).expect("--url before the command");
+        assert_eq!(before.command, "whoami");
+        assert_eq!(before.url.as_deref(), Some("http://x"));
+        let after = parse(&["whoami", "--url", "http://x"]).expect("--url after the command");
+        assert_eq!(after.command, "whoami");
+        assert_eq!(after.url.as_deref(), Some("http://x"));
+    }
+
+    #[test]
+    fn remote_reaches_the_parsed_args() {
+        // `models` used to re-read argv for --remote while the parsed field sat
+        // in a dead `_remote` binding; this pins the field the command reads.
+        assert!(parse(&["models", "--remote"]).expect("--remote is a switch").remote);
+        assert!(!parse(&["models"]).expect("models without --remote").remote);
+    }
+
+    #[test]
+    fn unknown_flags_name_the_closest_known_flag() {
+        let err = parse(&["--urll", "http://x", "whoami"]).expect_err("--urll is not a flag");
+        assert!(err.problem.contains("--urll"), "{}", err.problem);
+        assert!(err.fix.contains("--url"), "{}", err.fix);
+        // Far enough from anything real: no misleading suggestion.
+        let err = parse(&["--frobnicate"]).expect_err("--frobnicate is not a flag");
+        assert!(!err.fix.contains("did you mean"), "{}", err.fix);
+    }
+
+    #[test]
+    fn a_value_flag_without_a_value_is_refused() {
+        let err = parse(&["--url"]).expect_err("--url needs a value");
+        assert!(err.problem.contains("--url"), "{}", err.problem);
+    }
+
+    #[test]
+    fn a_bad_number_is_refused_instead_of_silently_defaulted() {
+        // --ttl-secs was parse().ok(): a typo minted a key that never expires.
+        let err = parse(&["key", "create", "--ttl-secs", "one-day"]).expect_err("not a number");
+        assert!(err.problem.contains("--ttl-secs"), "{}", err.problem);
+        assert_eq!(
+            parse(&["key", "create", "--ttl-secs", "3600"])
+                .expect("a number is accepted")
+                .ttl,
+            Some(3600)
+        );
+        // The same silent default was on the eval's repeat count.
+        assert!(parse(&["eval", "run", "--repeats", "nope"]).is_err());
+    }
+
+    #[test]
+    fn mode_is_validated_against_the_two_real_modes() {
+        assert_eq!(parse(&["say", "s", "hi"]).expect("default mode").mode, "queue");
+        assert!(parse(&["say", "s", "hi", "--mode", "steer"]).is_ok());
+        let err = parse(&["say", "s", "hi", "--mode", "teleport"]).expect_err("not a mode");
+        assert!(err.problem.contains("teleport"), "{}", err.problem);
+    }
+
+    #[test]
+    fn name_set_distinguishes_a_given_name_from_the_default() {
+        assert!(!parse(&["eval", "baseline"]).expect("no --name").name_set);
+        let named = parse(&["eval", "baseline", "--name", "wave-1"]).expect("--name");
+        assert!(named.name_set);
+        assert_eq!(named.name, "wave-1");
+    }
+
+    #[test]
+    fn capability_names_normalise_to_the_api_snake_case() {
+        assert_eq!(normalise_capability("RunAgent"), "run_agent");
+        assert_eq!(normalise_capability("View"), "view");
+        // An acronym is one word, not one word per letter.
+        assert_eq!(normalise_capability("VIEW"), "view");
+        assert_eq!(normalise_capability("APIKey"), "api_key");
+        // Already snake_case is unchanged, and an unknown name is passed
+        // through for the API's own error to name.
+        assert_eq!(normalise_capability("run_agent"), "run_agent");
+        assert_eq!(normalise_capability("NotACapability"), "not_a_capability");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        err_line(&format!("{e}"));
+        err_line(&format!("harness-cli: {e}"));
         std::process::exit(1);
     }
 }
