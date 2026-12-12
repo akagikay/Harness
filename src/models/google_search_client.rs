@@ -65,7 +65,10 @@ fn summarize_param_type(prop: &Value) -> String {
             .filter_map(|v| v.as_str())
             .take(5)
             .collect();
-        if !short_enums.is_empty() && enum_vals.len() <= 4 {
+        // Show the values only when all of them fit in the five slots we
+        // print: the old `take(5)` plus `len() <= 4` silently dropped a
+        // five-value enum back to its bare type.
+        if !short_enums.is_empty() && short_enums.len() == enum_vals.len() {
             let joined = short_enums.join("|");
             if joined.len() <= 48 {
                 return joined;
@@ -965,18 +968,26 @@ async fn fill_and_submit_prompt(session: &mut CdpBrowserSession, prompt: &str) -
 }
 
 fn is_placeholder_status_text(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
+    // The page renders the same status as "Thinking...", "Thinking…" (the
+    // ellipsis character) or with other trailing punctuation, so normalize
+    // before matching instead of comparing the raw string exactly.
+    let normalized = text
+        .trim()
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '…' | '!' | '?' | ':')
+        })
+        .to_ascii_lowercase();
     matches!(
-        lower.as_str(),
-        "" | "thinking..."
-            | "searching..."
-            | "generating..."
-            | "loading..."
-            | "transcribing..."
-            | "creating a response..."
-            | "analyzing..."
-            | "just a sec..."
-            | "working on it..."
+        normalized.as_str(),
+        "" | "thinking"
+            | "searching"
+            | "generating"
+            | "loading"
+            | "transcribing"
+            | "creating a response"
+            | "analyzing"
+            | "just a sec"
+            | "working on it"
             | "ai mode"
             | "ask anything"
             | "ask about"
@@ -1264,6 +1275,83 @@ fn strip_optional_current_request_header(text: &str) -> Option<&str> {
     None
 }
 
+/// Length of the longest prefix of `haystack` that matches `needle` from its
+/// start when whitespace is ignored, as a byte offset into `haystack`.
+fn matching_prefix_end_ignoring_ws(haystack: &str, needle: &str) -> usize {
+    let mut end = 0usize;
+    let mut needle_chars = needle.chars().filter(|c| !c.is_whitespace());
+    for (idx, ch) in haystack.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        match needle_chars.next() {
+            Some(needle_ch) if needle_ch == ch => end = idx + ch.len_utf8(),
+            _ => break,
+        }
+    }
+    end
+}
+
+/// Drop the tail of an echoed prompt from the start of an extracted reply.
+///
+/// The DOM prints the submitted prompt above the answer, and when that echo is
+/// truncated, isolation can only anchor on an early marker, leaving the rest of
+/// the echo (conversation history included) at the head of the reply. A past
+/// `<harness_tool_call>` in that tail would otherwise be parsed and executed
+/// again as if the model had just emitted it. The tail is a contiguous slice of
+/// the prompt, so strip the longest reply prefix that matches a continuation of
+/// the prompt. Only the history/system region is searched: an echoed call can
+/// live there, while an answer that restates the user request cannot match it.
+fn strip_echoed_prompt_tail<'a>(reply: &'a str, submitted_prompt: &str) -> &'a str {
+    const MIN_ECHO_BYTES: usize = 24;
+
+    let echo_region_start = ["[CONVERSATION HISTORY]", "--- BEGIN SYSTEM PROMPT ---"]
+        .iter()
+        .filter_map(|marker| submitted_prompt.find(marker))
+        .min()
+        .unwrap_or(submitted_prompt.len());
+    let echo_region = &submitted_prompt[echo_region_start..];
+    if echo_region.is_empty() {
+        return reply;
+    }
+
+    let reply_body = reply.trim_start();
+    let Some(first) = reply_body.chars().next() else {
+        return reply;
+    };
+
+    let mut matched_end = 0usize;
+    for (start, ch) in echo_region.char_indices() {
+        if ch != first {
+            continue;
+        }
+        matched_end =
+            matched_end.max(matching_prefix_end_ignoring_ws(reply_body, &echo_region[start..]));
+        if matched_end == reply_body.len() {
+            break;
+        }
+    }
+
+    // The echo and the answer are concatenated with no delimiter, so the first
+    // token of the answer can share a prefix with the next echoed token. Back
+    // off the whole ambiguous token rather than eating part of the answer.
+    let mut safe_end = matched_end;
+    while safe_end > 0 {
+        let last = reply_body[..safe_end].chars().next_back().unwrap_or(' ');
+        let next_is_word = reply_body[safe_end..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace());
+        if last.is_whitespace() || !next_is_word {
+            break;
+        }
+        safe_end -= last.len_utf8();
+    }
+
+    if safe_end >= MIN_ECHO_BYTES {
+        reply_body[safe_end..].trim_start()
+    } else {
+        reply
+    }
+}
+
 fn strip_trailing_ai_mode_chrome(mut text: &str) -> &str {
     text = text.trim_end();
 
@@ -1393,7 +1481,8 @@ pub fn clean_ai_mode_extracted_text(raw: &str, submitted_prompt: &str) -> String
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let without_leading_chrome = strip_leading_ai_mode_chrome(&normalized);
     let after_prompt = isolate_after_echoed_prompt(without_leading_chrome, submitted_prompt);
-    let without_leading_after_prompt = strip_leading_ai_mode_chrome(after_prompt);
+    let after_echo = strip_echoed_prompt_tail(after_prompt, submitted_prompt);
+    let without_leading_after_prompt = strip_leading_ai_mode_chrome(after_echo);
     let without_trailing_chrome = strip_trailing_ai_mode_chrome(without_leading_after_prompt);
 
     let mut out = String::with_capacity(without_trailing_chrome.len());
@@ -1623,6 +1712,65 @@ fn safe_streamable_prefix(clean_reply: &str, allow_tool_calls: bool) -> &str {
     clean_reply
 }
 
+/// Whether one poll of the AI Mode page left the reply stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollProgress {
+    Waiting,
+    Stable,
+}
+
+/// Tracks how long the extracted AI Mode reply has held still.
+///
+/// A reply is complete only once the same text survives
+/// `REQUIRED_STABLE_POLLS` polls in a row *and* the page no longer says it is
+/// generating. Handing back the last text on timeout instead made a cut-off
+/// answer indistinguishable from a finished one.
+#[derive(Debug, Default)]
+struct StableReplyTracker {
+    last_text: String,
+    stable_polls: u8,
+}
+
+impl StableReplyTracker {
+    /// Forget the streak without forgetting the text: a placeholder poll means
+    /// the answer is not final, but the last draft is still worth keeping.
+    fn reset(&mut self) {
+        self.stable_polls = 0;
+    }
+
+    fn observe(&mut self, text: &str, is_generating: bool) -> PollProgress {
+        if text == self.last_text && !is_generating {
+            self.stable_polls = self.stable_polls.saturating_add(1);
+            if self.stable_polls >= REQUIRED_STABLE_POLLS {
+                return PollProgress::Stable;
+            }
+        } else {
+            self.last_text.clear();
+            self.last_text.push_str(text);
+            self.stable_polls = 0;
+        }
+        PollProgress::Waiting
+    }
+
+    fn partial_text(&self) -> &str {
+        &self.last_text
+    }
+}
+
+/// The error for a reply that never stabilized.
+///
+/// It carries the partial text so the caller can still show it, and the
+/// partial-output prefix so the runner refuses to retry and re-stream the same
+/// answer into the transcript.
+fn incomplete_response_error(partial_text: &str) -> String {
+    format!(
+        "{}Google Search AI Mode kept changing for {}s and never stabilized. Partial response:\n{}",
+        crate::models::openai_client::PARTIAL_STREAM_ERROR,
+        RESPONSE_TIMEOUT_SECS,
+        partial_text
+    )
+}
+
 async fn poll_ai_mode_response(
     session: &mut CdpBrowserSession,
     prompt: &str,
@@ -1630,9 +1778,8 @@ async fn poll_ai_mode_response(
     event_tx: &mpsc::Sender<HarnessEvent>,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(RESPONSE_TIMEOUT_SECS);
-    let mut last_text = String::new();
+    let mut tracker = StableReplyTracker::default();
     let mut emitted_text = String::new();
-    let mut stable_polls: u8 = 0;
 
     while Instant::now() < deadline {
         session.pump_events(RESPONSE_POLL_INTERVAL_MS).await;
@@ -1651,7 +1798,7 @@ async fn poll_ai_mode_response(
         let clean_reply = clean_ai_mode_extracted_text(&snapshot.raw_response_text, prompt);
 
         if clean_reply.is_empty() || is_placeholder_status_text(&clean_reply) {
-            stable_polls = 0;
+            tracker.reset();
             continue;
         }
 
@@ -1668,34 +1815,32 @@ async fn poll_ai_mode_response(
             }
         }
 
-        if clean_reply == last_text && !snapshot.is_generating {
-            stable_polls = stable_polls.saturating_add(1);
-            if stable_polls >= REQUIRED_STABLE_POLLS {
-                if emitted_text.is_empty() && !streamable_slice.is_empty() {
-                    let _ = event_tx
-                        .send(HarnessEvent::MessageDelta {
-                            delta: streamable_slice.to_string(),
-                        })
-                        .await;
-                }
-                return Ok(clean_reply);
+        if tracker.observe(&clean_reply, snapshot.is_generating) == PollProgress::Stable {
+            if emitted_text.is_empty() && !streamable_slice.is_empty() {
+                let _ = event_tx
+                    .send(HarnessEvent::MessageDelta {
+                        delta: streamable_slice.to_string(),
+                    })
+                    .await;
             }
-        } else {
-            last_text = clean_reply;
-            stable_polls = 0;
+            return Ok(clean_reply);
         }
     }
 
-    if !last_text.is_empty() && !is_placeholder_status_text(&last_text) {
+    // The reply never held still for long enough, so it is explicitly
+    // incomplete: the last draft goes into the error rather than being passed
+    // off as a finished answer.
+    let partial_text = tracker.partial_text();
+    if !partial_text.is_empty() && !is_placeholder_status_text(partial_text) {
         if emitted_text.is_empty() {
-            let (parsed_content, _) = parse_google_search_response(&last_text, allow_tool_calls);
+            let (parsed_content, _) = parse_google_search_response(partial_text, allow_tool_calls);
             if let Some(text) = parsed_content {
                 let _ = event_tx
                     .send(HarnessEvent::MessageDelta { delta: text })
                     .await;
             }
         }
-        return Ok(last_text);
+        return Err(incomplete_response_error(partial_text));
     }
 
     Err(format!(
@@ -2240,5 +2385,138 @@ mod tests {
             "the prompt is billed from prompt_tokens, not folded into the completion"
         );
         assert_eq!(result.finish_reason.as_deref(), Some("stop"));
+    }
+
+    /// A truncated prompt echo can leave the historical tool call at the head
+    /// of the answer; parsing must never turn it into a fresh call.
+    #[test]
+    fn test_truncated_prompt_echo_never_replays_a_history_tool_call() {
+        let messages = vec![
+            ChatMessage::system("Be careful."),
+            ChatMessage::user("List the models directory."),
+            ChatMessage::assistant(
+                Some("Listing now.".into()),
+                None,
+                Some(vec![ToolCall {
+                    id: "call_gs_1".into(),
+                    r#type: "function".into(),
+                    function: ToolFunctionCall {
+                        name: "list_dir".into(),
+                        arguments: "{\"path\":\"src/models\"}".into(),
+                    },
+                }]),
+            ),
+            ChatMessage::tool("call_gs_1", "mod.rs"),
+            ChatMessage::user("Now summarize it."),
+        ];
+        let submitted_prompt = build_google_search_prompt(&messages, &json!([]));
+        let call_end = submitted_prompt
+            .find("</harness_tool_call>")
+            .expect("the history carries the past call")
+            + "</harness_tool_call>".len();
+
+        // The page echoes the prompt but cuts it right after the past call.
+        let raw = format!(
+            "AI Mode conversation: {}\nThe answer is short.",
+            &submitted_prompt[..call_end]
+        );
+        let cleaned = clean_ai_mode_extracted_text(&raw, &submitted_prompt);
+        assert_eq!(cleaned, "The answer is short.");
+        let (_, calls) = parse_google_search_response(&cleaned, true);
+        assert!(
+            calls.is_empty(),
+            "a past call must never come back as a new one: {:?}",
+            calls
+        );
+    }
+
+    /// A page that changes on every poll is never a finished answer, and its
+    /// last draft stays accessible for the caller.
+    #[test]
+    fn test_unstable_ai_mode_page_is_reported_incomplete_with_partial_text() {
+        let mut tracker = StableReplyTracker::default();
+        let changing_pages = [
+            "The capital",
+            "The capital of France",
+            "The capital of France is",
+            "The capital of France is Paris",
+        ];
+        for page in changing_pages {
+            assert_eq!(
+                tracker.observe(page, false),
+                PollProgress::Waiting,
+                "a page that changed is not stable: {page}"
+            );
+        }
+        assert_eq!(tracker.partial_text(), "The capital of France is Paris");
+
+        let err = incomplete_response_error(tracker.partial_text());
+        assert!(
+            crate::models::openai_client::is_partial_stream_error(&err),
+            "the runner must not retry a partially streamed answer: {err}"
+        );
+        assert!(err.contains("never stabilized"));
+        assert!(err.contains("The capital of France is Paris"));
+    }
+
+    #[test]
+    fn test_stable_ai_mode_page_completes_after_required_polls() {
+        let mut tracker = StableReplyTracker::default();
+        // The first poll only records the text; the streak starts after it.
+        for poll in 0..REQUIRED_STABLE_POLLS {
+            assert_eq!(
+                tracker.observe("Same answer", false),
+                PollProgress::Waiting,
+                "poll {poll} is not enough"
+            );
+        }
+        assert_eq!(tracker.observe("Same answer", false), PollProgress::Stable);
+
+        // A page that still says it is generating resets the streak even when
+        // the extracted text repeats.
+        let mut tracker = StableReplyTracker::default();
+        assert_eq!(tracker.observe("Same answer", true), PollProgress::Waiting);
+        assert_eq!(tracker.observe("Same answer", false), PollProgress::Waiting);
+    }
+
+    #[test]
+    fn test_placeholder_status_text_normalizes_ellipsis_and_punctuation() {
+        for status in [
+            "Thinking…",
+            " thinking... ",
+            "Searching…",
+            "Generating.",
+            "Loading!",
+            "Transcribing…",
+            "Analyzing…",
+            "AI Mode",
+        ] {
+            assert!(
+                is_placeholder_status_text(status),
+                "{status} is a status, not an answer"
+            );
+        }
+        assert!(!is_placeholder_status_text("Paris is the capital of France."));
+        // A short real answer ending in an ellipsis must survive: only the
+        // known status phrases are dropped, not every ellipsis.
+        assert!(!is_placeholder_status_text("I'm not sure…"));
+    }
+
+    #[test]
+    fn test_summarize_param_type_joins_exactly_the_five_enum_slots() {
+        let five = json!({"type": "string", "enum": ["a", "b", "c", "d", "e"]});
+        assert_eq!(summarize_param_type(&five), "a|b|c|d|e");
+
+        let six = json!({"type": "string", "enum": ["a", "b", "c", "d", "e", "f"]});
+        assert_eq!(summarize_param_type(&six), "string");
+
+        let too_long = json!({
+            "type": "string",
+            "enum": ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd", "eeeeeeeeee"]
+        });
+        assert_eq!(summarize_param_type(&too_long), "string");
+
+        let non_string = json!({"type": "integer", "enum": [1, 2]});
+        assert_eq!(summarize_param_type(&non_string), "int");
     }
 }
