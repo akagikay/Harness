@@ -12,7 +12,8 @@ use crate::config::PermissionMode;
 use crate::engine::events::HarnessEvent;
 use crate::engine::loop_runner::AgentLoopRunner;
 use crate::engine::swarm::{
-    format_task_digest, SwarmBoard, Task, TaskDraft, TaskResult, TaskUpdate,
+    format_task_digest, normalize_task_path_against_roots, task_path_candidates, SwarmBoard, Task,
+    TaskDraft, TaskResult, TaskUpdate,
 };
 use crate::models::{
     google_search_client::{
@@ -1394,7 +1395,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 .with_error_hint("Pass false (default) for asynchronous background execution, or true to wait synchronously."),
                 ToolFieldSpec::optional_array(
                     "files",
-                    "Optional list of workspace file paths to highlight in the worker prompt. A write-capable spawn is refused when an active task already owns one of these paths.",
+                    "Optional list of workspace file paths to highlight in the worker prompt. A write-capable spawn is refused when an active task already owns one of these paths. The file tools (write_file/edit_file) refuse a write to a path another active task's worker owns; a shell command can still write around the board.",
                 )
                 .with_error_hint("Pass an array of workspace relative file paths."),
                 ToolFieldSpec::optional_bool(
@@ -1656,13 +1657,21 @@ impl ToolPlugin for InvokeSubagentPlugin {
         }
         // Ownership is enforced, not advisory: a write-capable spawn may not
         // start over files an active task already owns. Read-only scouts are
-        // exempt - they inspect, they do not edit.
+        // exempt - they inspect, they do not edit. Claims are normalized
+        // against the workspace roots first, so an absolute spelling and a
+        // relative one are the same claim.
         if let Some(ref sw) = swarm {
+            let roots = super::file_ops::effective_roots(sandbox, Some(ctx));
             for spec in &specs {
                 if !spawn_takes_ownership(spec.read_only, &spec.files) {
                     continue;
                 }
-                sw.check_file_ownership(&spec.files)
+                let claimed: Vec<String> = spec
+                    .files
+                    .iter()
+                    .flat_map(|f| task_path_candidates(&roots, f))
+                    .collect();
+                sw.check_file_ownership(&claimed)
                     .await
                     .map_err(|e| format!("File ownership conflict for '{}': {}", spec.role, e))?;
             }
@@ -1852,7 +1861,7 @@ impl ToolPlugin for SwarmBoardPlugin {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["post", "send_message", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "create_specialist", "list_specialists", "assign_job", "create_task", "claim_task", "update_task", "list_tasks", "request_help"]
+                    "enum": ["post", "send_message", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "create_specialist", "list_specialists", "assign_job", "create_task", "claim_task", "update_task", "delete_task", "list_tasks", "request_help"]
                 },
                 "target": { "type": "string", "description": "Agent role/id, 'all', subagent id for 'cancel', or the peer to wake for 'request_help'." },
                 "content": { "type": "string", "description": "Message body for 'post' (supports @mentions and #seq), or the reason for 'request_help'." },
@@ -1871,7 +1880,7 @@ impl ToolPlugin for SwarmBoardPlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Collaborate with background subagents and peers, send direct messages to peers or 'coordinator', wait zero-CPU for updates, set swarm title, cancel workers, manage `(job)` & `(member specialist)` tags, and run the structured task board via the shared session Swarm Message Board (`post`, `send_message`, `read`, `wait`, `status`, `list_agents`, `set_title`, `cancel`, `clear`, `create_job`, `complete_job`, `list_jobs`, `create_specialist`, `list_specialists`, `assign_job`, `create_task`, `claim_task`, `update_task`, `list_tasks`, `request_help`)."
+        "Collaborate with background subagents and peers, send direct messages to peers or 'coordinator', wait zero-CPU for updates, set swarm title, cancel workers, manage `(job)` & `(member specialist)` tags, and run the structured task board via the shared session Swarm Message Board (`post`, `send_message`, `read`, `wait`, `status`, `list_agents`, `set_title`, `cancel`, `clear`, `create_job`, `complete_job`, `list_jobs`, `create_specialist`, `list_specialists`, `assign_job`, `create_task`, `claim_task`, `update_task`, `delete_task`, `list_tasks`, `request_help`)."
     }
 
     fn contract(&self) -> ToolContract {
@@ -1884,7 +1893,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 ToolFieldSpec::required_string(
                     "action",
                     "Operation to perform on the session swarm board.",
-                    "Choose one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, list_tasks, request_help.",
+                    "Choose one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
                 )
                 .with_enum([
                     "post",
@@ -1905,6 +1914,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                     "create_task",
                     "claim_task",
                     "update_task",
+                    "delete_task",
                     "list_tasks",
                     "request_help",
                 ])
@@ -2011,7 +2021,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 .with_error_hint("Provide a valid thinking effort string."),
                 ToolFieldSpec::optional_string(
                     "task_id",
-                    "Task id for 'claim_task', 'update_task', 'request_help', 'list_tasks' (detail view), or an explicit id for 'create_task'.",
+                    "Task id for 'claim_task', 'update_task', 'delete_task', 'request_help', 'list_tasks' (detail view), or an explicit id for 'create_task'.",
                 )
                 .with_error_hint("Provide a task id like 'task_1' or the id returned by create_task."),
                 ToolFieldSpec::optional_string(
@@ -2037,7 +2047,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 .with_error_hint("Pass an array of constraint strings."),
                 ToolFieldSpec::optional_array(
                     "owned_files",
-                    "For 'create_task': workspace paths the task owns while active. Ownership is enforced against other tasks and against write-capable subagent spawns.",
+                    "For 'create_task': workspace paths the task owns while active. Ownership is enforced against other tasks, against write-capable subagent spawns, and by write_file/edit_file; a shell command can still bypass it. Absolute paths are normalized against the workspace root.",
                 )
                 .with_error_hint("Pass a non-empty array of workspace paths - a task without owned files is refused."),
                 ToolFieldSpec::optional_array(
@@ -2077,7 +2087,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 .with_error_hint("Say how the contract was checked - a done task requires it."),
                 ToolFieldSpec::optional_string(
                     "verified_by",
-                    "For 'update_task'/'complete_job': id of the verifier that checked the task's contract. Required before a task can be done.",
+                    "For 'update_task'/'complete_job': id of the verifier that checked the task's contract. Required before a task can be done; must differ from the owner and name a registered specialist or subagent (or 'coordinator').",
                 )
                 .with_error_hint("Name the verifier (e.g. the read-only verifier subagent id)."),
                 ToolFieldSpec::optional_string(
@@ -2087,7 +2097,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 .with_error_hint("State the blocker and who can unblock it."),
                 ToolFieldSpec::optional_string(
                     "reason",
-                    "Alias for 'content' on 'request_help': why help is needed.",
+                    "Alias for 'content' on 'request_help': why help is needed (clipped to 400 chars). For 'claim_task' by the orchestrator: why a stale claim is being taken over.",
                 )
                 .with_error_hint("Provide a non-empty reason."),
             ],
@@ -2113,7 +2123,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                     "invalid_action",
                     "action is not one of the allowed swarm_board actions",
                     "Invalid value '<action>' for field 'action' on tool 'swarm_board'",
-                    "Pass one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, list_tasks, request_help.",
+                    "Pass one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
                 ),
                 ToolFailureMode::new(
                     "file_ownership_conflict",
@@ -2134,7 +2144,7 @@ impl ToolPlugin for SwarmBoardPlugin {
     async fn execute_with_context(
         &self,
         args: Value,
-        _sandbox: &Path,
+        sandbox: &Path,
         ctx: Option<&SessionToolContext>,
     ) -> Result<String, String> {
         let ctx = ctx.ok_or_else(|| "swarm_board requires an active session context.".to_string())?;
@@ -2634,6 +2644,14 @@ impl ToolPlugin for SwarmBoardPlugin {
                         owned
                     }
                 };
+                // Fold absolute spellings into the workspace-relative claim
+                // they mean, or `C:\repo\src\a.rs` and `src/a.rs` would be
+                // two claims that never meet.
+                let roots = super::file_ops::effective_roots(sandbox, Some(ctx));
+                let owned: Vec<String> = owned
+                    .iter()
+                    .map(|p| normalize_task_path_against_roots(&roots, p))
+                    .collect();
                 let task = swarm
                     .create_task(TaskDraft {
                         id: extract_opt_str(&args, "task_id"),
@@ -2658,7 +2676,15 @@ impl ToolPlugin for SwarmBoardPlugin {
             "claim_task" => {
                 let task_id = extract_opt_str(&args, "task_id")
                     .ok_or_else(|| "Missing 'task_id' for action='claim_task'.".to_string())?;
-                let task = swarm.claim_task(&task_id, &ctx.agent_id).await?;
+                let reason = extract_opt_str(&args, "reason");
+                let task = swarm
+                    .claim_task_with_override(
+                        &task_id,
+                        &ctx.agent_id,
+                        ctx.depth == 0,
+                        reason.as_deref(),
+                    )
+                    .await?;
                 Ok(format!(
                     "Claimed task '{}' as '{}' [{}] \"{}\" owning: {}",
                     task.id,
@@ -2666,6 +2692,15 @@ impl ToolPlugin for SwarmBoardPlugin {
                     task.status,
                     task.title,
                     task.owned_files.join(", ")
+                ))
+            }
+            "delete_task" => {
+                let task_id = extract_opt_str(&args, "task_id")
+                    .ok_or_else(|| "Missing 'task_id' for action='delete_task'.".to_string())?;
+                let removed = swarm.delete_task(&task_id, ctx.depth == 0).await?;
+                Ok(format!(
+                    "Deleted task '{}' [{}] \"{}\"",
+                    removed.id, removed.status, removed.title
                 ))
             }
             "update_task" => {
@@ -2722,7 +2757,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 ))
             }
             other => Err(format!(
-                "Unknown swarm_board action '{}'. Valid actions: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, list_tasks, request_help.",
+                "Unknown swarm_board action '{}'. Valid actions: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
                 other
             )),
         }
@@ -3159,6 +3194,9 @@ mod tests {
     #[tokio::test]
     async fn task_board_actions_create_claim_update_and_digest() {
         let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check the parser", None)
+            .await;
         let mut ctx = tool_ctx(Some(board.clone()));
         ctx.agent_id = "sub_worker_a".to_string();
         ctx.depth = 1;
@@ -3240,9 +3278,10 @@ mod tests {
             .await
             .expect("list_tasks");
         assert!(digest.contains("1/1 done"), "{digest}");
-        assert!(digest.contains("T1"), "{digest}");
-        assert!(digest.contains("owner: sub_worker_a"), "{digest}");
-        assert!(digest.contains("verified_by: sub_verifier"), "{digest}");
+        assert!(
+            !digest.contains("T1 ["),
+            "a terminal task is a count, not a line: {digest}"
+        );
 
         let detail = SwarmBoardPlugin
             .execute_with_context(
@@ -3254,6 +3293,8 @@ mod tests {
             .expect("list_tasks detail");
         assert!(detail.contains("deliverable:") && detail.contains("contract:"), "{detail}");
         assert!(detail.contains("notes: the parser test passes"), "{detail}");
+        assert!(detail.contains("owner: sub_worker_a"), "{detail}");
+        assert!(detail.contains("verified by: sub_verifier"), "{detail}");
     }
 
     /// `complete_job` and the task board share ids: a job may not be marked done
@@ -3262,6 +3303,9 @@ mod tests {
     #[tokio::test]
     async fn complete_job_cannot_close_a_task_without_a_checked_contract() {
         let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check the release", None)
+            .await;
         let ctx = tool_ctx(Some(board.clone()));
 
         SwarmBoardPlugin
@@ -3396,5 +3440,118 @@ mod tests {
         assert!(!spawn_takes_ownership(true, &["src/parser.rs".to_string()]));
         assert!(spawn_takes_ownership(false, &["src/parser.rs".to_string()]));
         assert!(!spawn_takes_ownership(false, &[]));
+    }
+
+    /// F5: the delete action is the orchestrator's, and only for terminal
+    /// tasks - history, not live work.
+    #[tokio::test]
+    async fn delete_task_reclaims_terminal_history_through_the_tool() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        let mut ctx = tool_ctx(Some(board.clone()));
+        SwarmBoardPlugin
+            .execute_with_context(
+                json!({
+                    "action": "create_task",
+                    "task_id": "T1",
+                    "title": "Work",
+                    "deliverable": "done",
+                    "contract": "checked",
+                    "owned_files": ["src/a.rs"]
+                }),
+                Path::new("."),
+                Some(&ctx),
+            )
+            .await
+            .expect("create_task");
+        SwarmBoardPlugin
+            .execute_with_context(
+                json!({
+                    "action": "update_task",
+                    "task_id": "T1",
+                    "status": "done",
+                    "result_status": "done",
+                    "files_changed": ["src/a.rs"],
+                    "tests_run": ["cargo test --lib"],
+                    "acceptance_notes": "the suite passes",
+                    "verified_by": "sub_verifier"
+                }),
+                Path::new("."),
+                Some(&ctx),
+            )
+            .await
+            .expect("update_task to done");
+
+        // A worker cannot delete, even a terminal task.
+        ctx.depth = 1;
+        let err = SwarmBoardPlugin
+            .execute_with_context(
+                json!({ "action": "delete_task", "task_id": "T1" }),
+                Path::new("."),
+                Some(&ctx),
+            )
+            .await
+            .expect_err("workers do not delete tasks");
+        assert!(err.contains("orchestrator"), "{err}");
+
+        ctx.depth = 0;
+        let out = SwarmBoardPlugin
+            .execute_with_context(
+                json!({ "action": "delete_task", "task_id": "T1" }),
+                Path::new("."),
+                Some(&ctx),
+            )
+            .await
+            .expect("the orchestrator deletes a terminal task");
+        assert!(out.contains("Deleted task 'T1'"), "{out}");
+        assert!(board.get_task("T1").await.is_none());
+    }
+
+    /// F8: an absolute claim is folded into the workspace-relative spelling,
+    /// so it meets the relative one at the same file.
+    #[tokio::test]
+    async fn create_task_folds_absolute_claims_into_the_workspace_spelling() {
+        let board = SwarmBoard::new();
+        let ctx = tool_ctx(Some(board.clone()));
+        let sandbox = std::env::temp_dir().join(format!("harness_claims_{}", std::process::id()));
+        let absolute = sandbox.join("src").join("a.rs");
+
+        SwarmBoardPlugin
+            .execute_with_context(
+                json!({
+                    "action": "create_task",
+                    "task_id": "T1",
+                    "title": "Absolute",
+                    "deliverable": "d",
+                    "contract": "c",
+                    "owned_files": [absolute.to_string_lossy()]
+                }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect("create_task");
+
+        let task = board.get_task("T1").await.unwrap();
+        assert_eq!(task.owned_files, vec!["src/a.rs".to_string()]);
+        // A second task with the relative spelling is the same claim.
+        let err = SwarmBoardPlugin
+            .execute_with_context(
+                json!({
+                    "action": "create_task",
+                    "task_id": "T2",
+                    "title": "Relative",
+                    "deliverable": "d",
+                    "contract": "c",
+                    "owned_files": ["src/a.rs"]
+                }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect_err("same claim, different spelling");
+        assert!(err.contains("T1") && err.contains("T2"), "{err}");
     }
 }

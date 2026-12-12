@@ -133,6 +133,21 @@ pub const TASK_STATUSES: &[&str] = &["open", "claimed", "blocked", "review", "do
 /// state like the messages and artifacts, so they get a ceiling too.
 pub const MAX_TASKS: usize = 256;
 
+/// How long a claim may sit unchanged before the orchestrator may take it
+/// over. A worker that dies without a retire or cancel would otherwise hold
+/// its task (and its files) for the life of the session; this makes the claim
+/// reclaimable instead of permanent.
+pub const STALE_CLAIM_SECS: i64 = 30 * 60;
+
+/// How many non-terminal tasks one digest lists before it points at
+/// `list_tasks` for the rest. Terminal tasks are counts only.
+pub const MAX_DIGEST_TASK_LINES: usize = 40;
+
+/// The longest help reason stored on a task or posted to the board. A worker
+/// can paste anything into `request_help`; the board is shared state, so the
+/// reason is clipped rather than kept whole.
+pub const MAX_HELP_REASON_CHARS: usize = 400;
+
 /// The structured outcome a worker reports back for a task.
 ///
 /// `status` is the outcome the worker reached, `files_changed` is what it
@@ -146,6 +161,8 @@ pub struct TaskResult {
     pub status: String,
     #[serde(default)]
     pub files_changed: Vec<String>,
+    /// What the worker says it executed. The board cannot run commands, so
+    /// this stays the worker's account, not machine-checked proof.
     #[serde(default)]
     pub tests_run: Vec<String>,
     #[serde(default)]
@@ -159,8 +176,9 @@ pub struct TaskResult {
 /// (`constraints`), and which files the worker owns while it runs.
 ///
 /// Ownership is enforced, not advisory: an active task's `owned_files` block
-/// another task from claiming (or a subagent from spawning over) the same
-/// paths until the task is `done` or `failed`.
+/// another task from claiming, a subagent from spawning over, and
+/// `write_file`/`edit_file` from writing the same paths until the task is
+/// `done` or `failed`. A shell command can still write around the board.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -221,6 +239,9 @@ impl Task {
         }
         if let Some(ref verifier) = self.verified_by {
             line.push_str(&format!(" verified_by: {}", verifier));
+        }
+        if self.is_active() && claim_is_stale(&self.updated_at) {
+            line.push_str(" [stale claim]");
         }
         line
     }
@@ -349,6 +370,64 @@ pub fn normalize_task_path(raw: &str) -> String {
     out
 }
 
+/// Case-insensitive prefix strip on normalized paths, with a `/` boundary.
+fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() || path.len() < prefix.len() {
+        return None;
+    }
+    match path.get(..prefix.len()) {
+        Some(head) if head.eq_ignore_ascii_case(prefix) => {
+            let rest = &path[prefix.len()..];
+            if rest.is_empty() || rest.starts_with('/') {
+                Some(rest)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Normalize one owned path against the workspace roots it can be spelled
+/// against: an absolute path inside a root folds to its root-relative form,
+/// so `C:\repo\src\a.rs`, `C:/repo/src/a.rs` and `src/a.rs` are one claim
+/// instead of three that never meet.
+pub fn normalize_task_path_against_roots(roots: &[std::path::PathBuf], raw: &str) -> String {
+    let cleaned = normalize_task_path(raw);
+    if cleaned.is_empty() || !std::path::Path::new(raw.trim()).is_absolute() {
+        return cleaned;
+    }
+    for root in roots {
+        let root = normalize_task_path(&root.to_string_lossy());
+        if let Some(rest) = strip_path_prefix(&cleaned, &root) {
+            let rest = rest.trim_start_matches('/');
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    cleaned
+}
+
+/// Both spellings of one path that a claim may use: the normalized raw form
+/// and, when it is absolute inside a root, the workspace-relative form.
+///
+/// The tools normalize claims to the relative spelling, but a claim written by
+/// another caller may still be absolute; an ownership check that compares both
+/// meets either one.
+pub fn task_path_candidates(roots: &[std::path::PathBuf], raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for candidate in [
+        normalize_task_path(raw),
+        normalize_task_path_against_roots(roots, raw),
+    ] {
+        if !candidate.is_empty() && !out.iter().any(|c| c.eq_ignore_ascii_case(&candidate)) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// Whether two normalized owned paths name the same file or one contains the
 /// other. Ownership is a claim on a subtree as much as on a file: a task that
 /// owns `src/engine` must also block one that owns `src/engine/swarm.rs`.
@@ -408,6 +487,20 @@ fn clip_chars(s: &str, max: usize) -> String {
     format!("{}...", head)
 }
 
+/// Whether a claim's last update is old enough for an orchestrator takeover.
+/// An unparsable stamp counts as stale: `updated_at` is written on every
+/// mutation, so it can only be an old record - and a takeover still needs an
+/// explicit orchestrator reason.
+fn claim_is_stale(updated_at: &str) -> bool {
+    match chrono::DateTime::parse_from_rfc3339(updated_at) {
+        Ok(stamp) => {
+            let age = chrono::Local::now() - stamp.with_timezone(&chrono::Local);
+            age.num_seconds() >= STALE_CLAIM_SECS
+        }
+        Err(_) => true,
+    }
+}
+
 /// Validate a worker result against the contract: a real outcome status, no
 /// blank entries, blockers named when blocked, and acceptance notes that say
 /// how the task's contract was checked.
@@ -446,7 +539,12 @@ pub fn validate_task_result(result: &TaskResult) -> Result<(), String> {
     Ok(())
 }
 
-/// The whole task board as one compact digest, for the orchestrator.
+/// The task board as one compact digest, for the orchestrator.
+///
+/// Terminal tasks are counts, not lines: a long session's done history used
+/// to crowd the live work out of every status call. Non-terminal tasks are
+/// listed in order, bounded at [`MAX_DIGEST_TASK_LINES`] - the full record of
+/// any task is one `list_tasks` with its id away.
 pub fn format_task_digest(tasks: &[Task]) -> String {
     if tasks.is_empty() {
         return "Task board is empty.".to_string();
@@ -465,9 +563,17 @@ pub fn format_task_digest(tasks: &[Task]) -> String {
         tasks.len(),
         counts.join(", ")
     );
-    for task in tasks {
+    let pending: Vec<&Task> = tasks.iter().filter(|t| !t.is_terminal()).collect();
+    for task in pending.iter().take(MAX_DIGEST_TASK_LINES) {
         out.push('\n');
         out.push_str(&task.digest_line());
+    }
+    let hidden = pending.len().saturating_sub(MAX_DIGEST_TASK_LINES);
+    if hidden > 0 {
+        out.push_str(&format!(
+            "\n... and {} more non-terminal task(s); use list_tasks with a task_id for the full record.",
+            hidden
+        ));
     }
     out
 }
@@ -1194,7 +1300,41 @@ impl SwarmBoard {
             record.pop_front();
         }
         record.push_back(info.clone());
+        drop(record);
+        // A retired worker is not coming back, so its claim must not outlive
+        // it. Runs after the subagent locks are dropped: the task lock is
+        // never held while another board lock is awaited.
+        self.release_tasks_of(&info.id).await;
         Some(info)
+    }
+
+    /// Reopen the tasks a worker still holds when it retires or is cancelled,
+    /// so a dead worker's claim (and its files) do not block the board
+    /// forever. `review` is left alone on purpose: that work is finished and
+    /// waiting on a verifier, not on the worker.
+    async fn release_tasks_of(&self, worker_id: &str) -> usize {
+        let mut lock = self.inner.tasks.write().await;
+        let now = chrono::Local::now().to_rfc3339();
+        let mut released = 0;
+        for task in lock.iter_mut() {
+            if task.is_active()
+                && task.status != "review"
+                && task
+                    .claimed_by
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(worker_id))
+            {
+                task.status = "open".to_string();
+                task.claimed_by = None;
+                task.blocked_reason = None;
+                task.updated_at = now.clone();
+                released += 1;
+            }
+        }
+        if released > 0 {
+            self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        released
     }
 
     /// Signal cancellation for a single subagent and mark active ones as `"stopped"`.
@@ -1210,6 +1350,7 @@ impl SwarmBoard {
             drop(lock);
             self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
             self.inner.notify.notify_waiters();
+            self.release_tasks_of(id).await;
             true
         } else {
             false
@@ -1218,19 +1359,24 @@ impl SwarmBoard {
 
     /// Cancel every active subagent on this board.
     pub async fn cancel_all_subagents(&self) {
-        let mut lock = self.inner.subagents.write().await;
-        let now = chrono::Local::now().to_rfc3339();
-        for handle in lock.values_mut() {
-            handle.cancel_notify.notify_one();
-            if is_active_status(&handle.info.status) {
-                handle.info.status = "stopped".to_string();
-                handle.info.updated_at = now.clone();
-                self.inner.finished_total.fetch_add(1, Ordering::SeqCst);
+        let cancelled: Vec<String> = {
+            let mut lock = self.inner.subagents.write().await;
+            let now = chrono::Local::now().to_rfc3339();
+            for handle in lock.values_mut() {
+                handle.cancel_notify.notify_one();
+                if is_active_status(&handle.info.status) {
+                    handle.info.status = "stopped".to_string();
+                    handle.info.updated_at = now.clone();
+                    self.inner.finished_total.fetch_add(1, Ordering::SeqCst);
+                }
             }
-        }
-        drop(lock);
+            lock.keys().cloned().collect()
+        };
         self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
         self.inner.notify.notify_waiters();
+        for id in cancelled {
+            self.release_tasks_of(&id).await;
+        }
     }
 
     /// Count subagents currently `"running"` or `"waiting"`.
@@ -1303,10 +1449,24 @@ impl SwarmBoard {
 
         let mut lock = self.inner.tasks.write().await;
         if lock.len() >= MAX_TASKS {
-            return Err(format!(
-                "This board already holds the maximum of {} tasks; finish or fail some before creating more.",
-                MAX_TASKS
-            ));
+            // The board is full of history, not of work: reclaim the oldest
+            // terminal task instead of bricking every later create. Only when
+            // nothing is terminal is this a real wall.
+            let victim = lock
+                .iter()
+                .position(|t| t.status == "done")
+                .or_else(|| lock.iter().position(|t| t.is_terminal()));
+            match victim {
+                Some(idx) => {
+                    lock.remove(idx);
+                }
+                None => {
+                    return Err(format!(
+                        "This board already holds the maximum of {} tasks and none is done or failed; finish one before creating more.",
+                        MAX_TASKS
+                    ))
+                }
+            }
         }
 
         let id = match draft.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1359,6 +1519,17 @@ impl SwarmBoard {
             }
             deps
         };
+        // A dependency that does not exist can never be done, and depends_on
+        // is not editable later: a typo would lock the task forever. Refuse it
+        // at creation, while the mistake is still cheap to fix.
+        for dep in &depends_on {
+            if !lock.iter().any(|t| t.id.eq_ignore_ascii_case(dep)) {
+                return Err(format!(
+                    "Task '{}' depends on unknown task '{}'; create '{}' first (dependencies cannot be cleared after creation).",
+                    id, dep, dep
+                ));
+            }
+        }
 
         let now = chrono::Local::now().to_rfc3339();
         let title = draft.title.trim();
@@ -1413,10 +1584,52 @@ impl SwarmBoard {
         lock.clone()
     }
 
+    /// Remove a terminal task from the board (orchestrator only).
+    ///
+    /// Done and failed tasks are history, not work; without a delete the
+    /// board only ever grows to [`MAX_TASKS`] and stays there.
+    pub async fn delete_task(&self, task_id: &str, orchestrator: bool) -> Result<Task, String> {
+        if !orchestrator {
+            return Err("Only the orchestrator can delete a task.".to_string());
+        }
+        let mut lock = self.inner.tasks.write().await;
+        let idx = lock
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+            .ok_or_else(|| format!("No task '{}' on this board.", task_id.trim()))?;
+        if !lock[idx].is_terminal() {
+            return Err(format!(
+                "Task '{}' is {}; only done or failed tasks can be deleted.",
+                lock[idx].id, lock[idx].status
+            ));
+        }
+        let removed = lock.remove(idx);
+        drop(lock);
+        self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
+        Ok(removed)
+    }
+
     /// A worker takes an open task. Refuses when the task is not open, when a
     /// dependency is not done, or when its owned files overlap another ACTIVE
     /// task's - naming both tasks.
     pub async fn claim_task(&self, task_id: &str, worker_id: &str) -> Result<Task, String> {
+        self.claim_task_with_override(task_id, worker_id, false, None)
+            .await
+    }
+
+    /// Claim, or - orchestrator only - take over a claim that has gone stale.
+    ///
+    /// A worker that dies without a retire or cancel leaves its task claimed;
+    /// after [`STALE_CLAIM_SECS`] the orchestrator may hand it to another
+    /// worker with a reason. The takeover is posted to the board, so the
+    /// reason is recorded rather than trusted to a caller's memory.
+    pub async fn claim_task_with_override(
+        &self,
+        task_id: &str,
+        worker_id: &str,
+        orchestrator: bool,
+        takeover_reason: Option<&str>,
+    ) -> Result<Task, String> {
         let worker = worker_id.trim();
         if worker.is_empty() {
             return Err("claim_task needs a non-empty worker id.".to_string());
@@ -1443,15 +1656,26 @@ impl SwarmBoard {
                 id, dep, dep_state
             ));
         }
+
+        let mut takeover_note: Option<String> = None;
+        let mut previous_owner: Option<String> = None;
         if !lock[idx].is_open() {
-            let task = &lock[idx];
-            return Err(match task.claimed_by.as_deref() {
-                Some(owner) if !owner.is_empty() => format!(
-                    "Task '{}' is already {} (claimed by '{}').",
-                    task.id, task.status, owner
-                ),
-                _ => format!("Task '{}' is already {}.", task.id, task.status),
-            });
+            let reason = takeover_reason
+                .map(str::trim)
+                .filter(|r| !r.is_empty());
+            if orchestrator && reason.is_some() && lock[idx].is_active() && claim_is_stale(&lock[idx].updated_at) {
+                takeover_note = reason.map(str::to_string);
+                previous_owner = lock[idx].claimed_by.clone();
+            } else {
+                let task = &lock[idx];
+                return Err(match task.claimed_by.as_deref() {
+                    Some(owner) if !owner.is_empty() => format!(
+                        "Task '{}' is already {} (claimed by '{}').",
+                        task.id, task.status, owner
+                    ),
+                    _ => format!("Task '{}' is already {}.", task.id, task.status),
+                });
+            }
         }
 
         let owned = lock[idx].owned_files.clone();
@@ -1479,6 +1703,23 @@ impl SwarmBoard {
         let claimed = task.clone();
         drop(lock);
         self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(reason) = takeover_note {
+            self.post_message_with_tags(
+                "coordinator",
+                None,
+                format!(
+                    "Task '{}' claim by '{}' was stale (>{}s); taken over by '{}': {}",
+                    claimed.id,
+                    previous_owner.as_deref().unwrap_or("nobody"),
+                    STALE_CLAIM_SECS,
+                    claimed.claimed_by.as_deref().unwrap_or(worker),
+                    reason
+                ),
+                None,
+                None,
+            )
+            .await;
+        }
         Ok(claimed)
     }
 
@@ -1494,6 +1735,9 @@ impl SwarmBoard {
         orchestrator: bool,
         update: TaskUpdate,
     ) -> Result<Task, String> {
+        // Snapshot what may stand as a verifier BEFORE taking the task lock:
+        // update_task must never await on another board lock while holding it.
+        let verifier_pool = self.verifier_pool().await;
         let mut lock = self.inner.tasks.write().await;
         let idx = lock
             .iter()
@@ -1562,11 +1806,43 @@ impl SwarmBoard {
                 )
             })?;
             validate_task_result(result)?;
+            // The consistency check above only sees a result supplied by THIS
+            // call. A stored result still counts - it is what the task would
+            // close with - so the gate checks it too, whichever call set it.
+            if normalize_task_status(&result.status) != Some("done") {
+                return Err(format!(
+                    "Task '{}' cannot be marked done: its stored result says '{}'. Report a done result first.",
+                    lock[idx].id, result.status
+                ));
+            }
             let verified = next_verified.as_deref().unwrap_or("").trim();
             if verified.is_empty() {
                 return Err(format!(
                     "Task '{}' cannot be marked done until its contract is checked: pass verified_by with the verifier's id.",
                     lock[idx].id
+                ));
+            }
+            // A verifier is a claim about independence, so it is checked
+            // against the board, not trusted as prose: the owner cannot sign
+            // off its own work, a worker cannot verify itself, and the name
+            // must be a real specialist or subagent (or the orchestrator).
+            let owner = lock[idx].claimed_by.as_deref().unwrap_or("").trim();
+            if !owner.is_empty() && verified.eq_ignore_ascii_case(owner) {
+                return Err(format!(
+                    "Task '{}' cannot be marked done by its own owner '{}': name an independent verifier.",
+                    lock[idx].id, owner
+                ));
+            }
+            if !orchestrator && verified.eq_ignore_ascii_case(caller.trim()) {
+                return Err(format!(
+                    "Task '{}': '{}' cannot verify its own work; name an independent verifier.",
+                    lock[idx].id, verified
+                ));
+            }
+            if !verifier_pool.iter().any(|v| v.eq_ignore_ascii_case(verified)) {
+                return Err(format!(
+                    "Task '{}': verifier '{}' is not a known specialist or subagent on this board; register one, or name the orchestrator ('coordinator').",
+                    lock[idx].id, verified
                 ));
             }
         }
@@ -1626,6 +1902,34 @@ impl SwarmBoard {
         Ok(updated)
     }
 
+    /// Every name that may stand as a verifier on the done-gate: live and
+    /// finished subagents, specialist tags (id or display name), and the
+    /// orchestrator's own aliases. A snapshot, read before the task lock.
+    async fn verifier_pool(&self) -> Vec<String> {
+        let mut pool = vec![
+            "coordinator".to_string(),
+            "orchestrator".to_string(),
+            "root".to_string(),
+            "harness".to_string(),
+        ];
+        {
+            let subs = self.inner.subagents.read().await;
+            pool.extend(subs.values().map(|h| h.info.id.clone()));
+        }
+        {
+            let finished = self.inner.finished_subagents.read().await;
+            pool.extend(finished.iter().map(|s| s.id.clone()));
+        }
+        {
+            let specialists = self.inner.specialists.read().await;
+            for sp in specialists.iter() {
+                pool.push(sp.id.clone());
+                pool.push(sp.name.clone());
+            }
+        }
+        pool
+    }
+
     /// Post a blocking request tied to a task and wake the target.
     ///
     /// The task is marked `blocked` with the reason (and who it waits on), and
@@ -1647,6 +1951,13 @@ impl SwarmBoard {
         if reason.is_empty() {
             return Err("request_help needs a non-empty reason (use 'content').".to_string());
         }
+        // The board is shared state and the reason is arbitrary model text:
+        // clip it once, here, before it is stored on the task or posted.
+        let reason = clip_chars(reason, MAX_HELP_REASON_CHARS);
+        // A peer that is already gone will never read its inbox. Parking the
+        // task on it would deadlock until an orchestrator noticed, so the
+        // request lands as a report instead of a block.
+        let peer_live = self.peer_is_live(&target).await;
 
         let task = {
             let mut lock = self.inner.tasks.write().await;
@@ -1676,8 +1987,22 @@ impl SwarmBoard {
                 }
             }
             let task = &mut lock[idx];
-            task.status = "blocked".to_string();
-            task.blocked_reason = Some(format!("{} (waiting on @{})", reason, target));
+            if peer_live {
+                task.status = "blocked".to_string();
+                task.blocked_reason = Some(clip_chars(
+                    &format!("{} (waiting on @{})", reason, target),
+                    MAX_HELP_REASON_CHARS,
+                ));
+            } else if task.status == "blocked" {
+                // It was waiting for someone; if that someone is gone, a
+                // newer request must not leave it parked on a dead inbox.
+                task.status = if task.claimed_by.is_some() {
+                    "claimed".to_string()
+                } else {
+                    "open".to_string()
+                };
+                task.blocked_reason = None;
+            }
             task.updated_at = chrono::Local::now().to_rfc3339();
             task.clone()
         };
@@ -1685,13 +2010,45 @@ impl SwarmBoard {
         let msg = self
             .post_message_with_tags(
                 caller.to_string(),
-                Some(target.to_string()),
-                format!("HELP REQUEST [task {}]: {}", task.id, reason),
+                Some(if peer_live {
+                    target.to_string()
+                } else {
+                    "coordinator".to_string()
+                }),
+                if peer_live {
+                    format!("HELP REQUEST [task {}]: {}", task.id, reason)
+                } else {
+                    format!(
+                        "HELP REQUEST [task {}] could not be parked on @{} (not live); task is now {}: {}",
+                        task.id, target, task.status, reason
+                    )
+                },
                 None,
                 None,
             )
             .await;
         Ok((task, msg))
+    }
+
+    /// Whether `target` names something that can still read its inbox: a live
+    /// subagent (by id or role) or the orchestrator's aliases.
+    async fn peer_is_live(&self, target: &str) -> bool {
+        let target = target.trim().trim_start_matches('@');
+        if target.is_empty() {
+            return false;
+        }
+        if matches!(
+            target.to_ascii_lowercase().as_str(),
+            "coordinator" | "orchestrator" | "root" | "harness"
+        ) {
+            return true;
+        }
+        let lock = self.inner.subagents.read().await;
+        lock.values().any(|h| {
+            is_active_status(&h.info.status)
+                && (h.info.id.eq_ignore_ascii_case(target)
+                    || h.info.role.eq_ignore_ascii_case(target))
+        })
     }
 
     /// Refuse a subagent spawn whose files an active task already owns.
@@ -1716,6 +2073,47 @@ impl SwarmBoard {
                     task.status,
                     task.claimed_by.as_deref().unwrap_or("nobody")
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a file write by `agent_id` to a path an ACTIVE task owns unless
+    /// that agent is the task's owner.
+    ///
+    /// This is the write-time half of ownership: `check_file_ownership` guards
+    /// spawns, but a spawned worker gets the whole workspace, so the file tools
+    /// are where an actual write passes. A task that is active with no owner
+    /// vouches for nobody; the orchestrator has to reopen it.
+    pub async fn check_write_ownership(
+        &self,
+        agent_id: &str,
+        files: &[String],
+    ) -> Result<(), String> {
+        let owned = normalize_task_files(files);
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let agent = agent_id.trim();
+        let lock = self.inner.tasks.read().await;
+        for task in lock.iter().filter(|t| t.is_active() && !t.owned_files.is_empty()) {
+            let Some(pair) = first_owned_overlap(&owned, &task.owned_files) else {
+                continue;
+            };
+            match task.claimed_by.as_deref().filter(|o| !o.is_empty()) {
+                Some(owner) if owner.eq_ignore_ascii_case(agent) => continue,
+                Some(owner) => {
+                    return Err(format!(
+                        "{} is owned by ACTIVE task '{}' (\"{}\", status: {}, owner: {}); only that worker may write it.",
+                        pair, task.id, task.title, task.status, owner
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "{} is owned by ACTIVE task '{}' (\"{}\", status: {}, owner: nobody); the orchestrator must release it first.",
+                        pair, task.id, task.title, task.status
+                    ))
+                }
             }
         }
         Ok(())
@@ -2077,6 +2475,9 @@ mod tests {
     async fn claiming_an_overlapping_task_is_refused_and_names_both() {
         let board = SwarmBoard::new();
         board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
             .create_task(task_draft("T1", "First", &["src/shared.rs"]))
             .await
             .unwrap();
@@ -2114,6 +2515,9 @@ mod tests {
     #[tokio::test]
     async fn update_task_enforces_owner_and_validates_the_result_contract() {
         let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
         board
             .create_task(task_draft("T1", "Work", &["src/a.rs"]))
             .await
@@ -2227,6 +2631,9 @@ mod tests {
     async fn claim_refuses_a_task_whose_dependency_is_not_done() {
         let board = SwarmBoard::new();
         board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
             .create_task(task_draft("T1", "Base", &["src/a.rs"]))
             .await
             .unwrap();
@@ -2260,6 +2667,7 @@ mod tests {
         let board = SwarmBoard::new();
         assert_eq!(format_task_digest(&board.list_tasks().await), "Task board is empty.");
 
+        board.register_subagent("sub_a", "helper", "t", None).await;
         board
             .create_task(task_draft("T1", "Parser", &["src/a.rs"]))
             .await
@@ -2286,6 +2694,7 @@ mod tests {
     #[tokio::test]
     async fn request_help_blocks_the_task_and_wakes_the_target() {
         let board = SwarmBoard::new();
+        board.register_subagent("sub_b", "helper", "t", None).await;
         board
             .create_task(task_draft("T1", "Work", &["src/a.rs"]))
             .await
@@ -2339,5 +2748,494 @@ mod tests {
             .check_file_ownership(&["src/other.rs".to_string()])
             .await
             .unwrap();
+    }
+
+    /// F1: a claim is enforced where writes actually pass, not only at spawn.
+    #[tokio::test]
+    async fn write_ownership_refuses_another_workers_active_claim() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
+            .create_task(task_draft("T1", "Parser", &["src/parser.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        // The owner writes its own claim...
+        board
+            .check_write_ownership("sub_a", &["src/parser.rs".to_string()])
+            .await
+            .unwrap();
+        // ...another worker may not.
+        let err = board
+            .check_write_ownership("sub_b", &["src/parser.rs".to_string()])
+            .await
+            .unwrap_err();
+        assert!(err.contains("T1") && err.contains("sub_a"), "{err}");
+        // Disjoint paths are free.
+        board
+            .check_write_ownership("sub_b", &["src/other.rs".to_string()])
+            .await
+            .unwrap();
+
+        // Finishing the task releases the path for everyone.
+        board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(done_result(&["src/parser.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    blocked_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        board
+            .check_write_ownership("sub_b", &["src/parser.rs".to_string()])
+            .await
+            .unwrap();
+    }
+
+    /// F2: the done-gate reads the STORED result too, not only one supplied
+    /// by the same call.
+    #[tokio::test]
+    async fn done_cannot_close_over_a_stale_stored_result() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+        board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    result: Some(TaskResult {
+                        status: "blocked".to_string(),
+                        blockers: vec!["the parser".to_string()],
+                        acceptance_notes: "waiting for the parser".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(board.get_task("T1").await.unwrap().status, "blocked");
+
+        // No new result in this call: the stored blocked result is what the
+        // task would close with, so it is what the gate must check.
+        let err = board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    verified_by: Some("sub_verifier".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("stored result") && err.contains("blocked"), "{err}");
+        assert_eq!(board.get_task("T1").await.unwrap().status, "blocked");
+    }
+
+    /// F3: verified_by is a claim about independence, checked against the
+    /// board instead of trusted as prose.
+    #[tokio::test]
+    async fn done_requires_an_independent_known_verifier() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        let done_update = |verifier: &str| TaskUpdate {
+            status: Some("done".to_string()),
+            result: Some(done_result(&["src/a.rs"])),
+            verified_by: Some(verifier.to_string()),
+            blocked_reason: None,
+        };
+
+        // The owner cannot verify itself.
+        let err = board
+            .update_task("T1", "sub_a", false, done_update("sub_a"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("owner") && err.contains("independent"), "{err}");
+
+        // A name that is not a specialist or subagent is not a verifier.
+        let err = board
+            .update_task("T1", "sub_a", false, done_update("somebody_else"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a known specialist or subagent"), "{err}");
+        assert_eq!(board.get_task("T1").await.unwrap().status, "claimed");
+
+        // A specialist tag may verify.
+        board
+            .create_or_update_specialist(
+                "qa".into(),
+                "QA".into(),
+                "checks contracts".into(),
+                true,
+            )
+            .await;
+        let done = board
+            .update_task("T1", "sub_a", false, done_update("QA"))
+            .await
+            .unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.verified_by.as_deref(), Some("QA"));
+    }
+
+    /// F4: a retiring or cancelled worker gives its claim back.
+    #[tokio::test]
+    async fn retiring_or_cancelling_a_worker_releases_its_claim() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_dead", "worker", "t", None)
+            .await;
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_dead").await.unwrap();
+        board.update_subagent_status("sub_dead", "failed", None).await;
+        board.retire_subagent("sub_dead").await.expect("retires");
+
+        let task = board.get_task("T1").await.unwrap();
+        assert_eq!(task.status, "open", "a dead worker's claim is reopened");
+        assert!(task.claimed_by.is_none());
+        board.claim_task("T1", "sub_next").await.expect("reclaimable");
+
+        board
+            .register_subagent("sub_cancel", "worker", "t", None)
+            .await;
+        board
+            .create_task(task_draft("T2", "Other", &["src/b.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T2", "sub_cancel").await.unwrap();
+        assert!(board.cancel_subagent("sub_cancel").await);
+        let task = board.get_task("T2").await.unwrap();
+        assert_eq!(task.status, "open", "a cancelled worker's claim is reopened");
+        assert!(task.claimed_by.is_none());
+    }
+
+    /// F4: a stale claim is reclaimable by the orchestrator, with a reason
+    /// recorded on the board.
+    #[tokio::test]
+    async fn a_stale_claim_can_be_taken_over_with_a_recorded_reason() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_dead").await.unwrap();
+
+        // Fresh claim: even the orchestrator must wait for staleness.
+        let err = board
+            .claim_task_with_override("T1", "sub_new", true, Some("worker is gone"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("sub_dead"), "{err}");
+
+        {
+            let mut lock = board.inner.tasks.write().await;
+            lock[0].updated_at =
+                (chrono::Local::now() - chrono::Duration::seconds(STALE_CLAIM_SECS + 60))
+                    .to_rfc3339();
+        }
+
+        // A worker cannot take over another worker's claim...
+        assert!(board
+            .claim_task_with_override("T1", "sub_new", false, Some("because"))
+            .await
+            .is_err());
+        // ...the orchestrator can, and the reason is on the board.
+        let task = board
+            .claim_task_with_override("T1", "sub_new", true, Some("worker is gone"))
+            .await
+            .unwrap();
+        assert_eq!(task.claimed_by.as_deref(), Some("sub_new"));
+        let msgs = board.all_messages().await;
+        assert!(
+            msgs.iter().any(|m| m.content.contains("stale")
+                && m.content.contains("sub_dead")
+                && m.content.contains("worker is gone")),
+            "the takeover reason is recorded: {msgs:?}"
+        );
+    }
+
+    /// F5: terminal tasks can be deleted, and a full board reclaims the
+    /// oldest done task instead of refusing forever.
+    #[tokio::test]
+    async fn delete_task_removes_terminal_history_and_a_full_board_evicts_it() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        // Only the orchestrator deletes, and only terminal tasks.
+        assert!(board.delete_task("T1", false).await.is_err());
+        assert!(board.delete_task("T1", true).await.is_err());
+        board
+            .update_task(
+                "T1",
+                "sub_a",
+                false,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(done_result(&["src/a.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    blocked_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        let removed = board.delete_task("T1", true).await.unwrap();
+        assert_eq!(removed.id, "T1");
+        assert!(board.get_task("T1").await.is_none());
+
+        // Fill the board to the cap, then make the oldest task done.
+        for i in 0..MAX_TASKS {
+            let file = format!("src/f{}.rs", i);
+            board
+                .create_task(task_draft(
+                    &format!("F{}", i),
+                    "Filler",
+                    &[file.as_str()],
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(board.list_tasks().await.len(), MAX_TASKS);
+        board
+            .update_task(
+                "F0",
+                "coordinator",
+                true,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(done_result(&["src/f0.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    blocked_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        board
+            .create_task(task_draft("F_next", "Next", &["src/next.rs"]))
+            .await
+            .expect("a full board with terminal history is not a wall");
+        assert!(
+            board.get_task("F0").await.is_none(),
+            "the oldest done task is reclaimed"
+        );
+        assert!(board.get_task("F_next").await.is_some());
+        assert_eq!(board.list_tasks().await.len(), MAX_TASKS);
+    }
+
+    /// F6: help is never parked on an inbox nobody reads.
+    #[tokio::test]
+    async fn request_help_to_a_dead_peer_does_not_park_the_task() {
+        let board = SwarmBoard::new();
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        let (task, msg) = board
+            .request_help("T1", "sub_a", false, "sub_gone", "check this")
+            .await
+            .unwrap();
+        assert_eq!(task.status, "claimed", "a dead peer does not block the task");
+        assert!(task.blocked_reason.is_none());
+        assert_eq!(
+            msg.target.as_deref(),
+            Some("coordinator"),
+            "the report goes where it is read"
+        );
+        assert!(msg.content.contains("not live"), "{}", msg.content);
+
+        // It was blocked on a peer that then retired: a new request to a gone
+        // peer unblocks it instead of leaving it parked.
+        board.register_subagent("sub_live", "helper", "t", None).await;
+        let (task, _) = board
+            .request_help("T1", "sub_a", false, "sub_live", "please")
+            .await
+            .unwrap();
+        assert_eq!(task.status, "blocked");
+        board
+            .update_subagent_status("sub_live", "completed", None)
+            .await;
+        board.retire_subagent("sub_live").await.expect("retires");
+        let (task, _) = board
+            .request_help("T1", "sub_a", false, "sub_gone", "anyone?")
+            .await
+            .unwrap();
+        assert_eq!(task.status, "claimed", "a gone peer unblocks the task");
+        assert!(task.blocked_reason.is_none());
+    }
+
+    /// F6: the stored reason and the posted message are bounded.
+    #[tokio::test]
+    async fn a_help_reason_is_bounded_on_the_task_and_the_message() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_b", "helper", "t", None).await;
+        board
+            .create_task(task_draft("T1", "Work", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_a").await.unwrap();
+
+        let long = "x".repeat(5000);
+        let (task, msg) = board
+            .request_help("T1", "sub_a", false, "sub_b", &long)
+            .await
+            .unwrap();
+        let reason = task.blocked_reason.expect("blocked reason");
+        assert!(
+            reason.chars().count() <= MAX_HELP_REASON_CHARS,
+            "stored reason is {} chars",
+            reason.chars().count()
+        );
+        assert!(
+            msg.content.chars().count() <= MAX_HELP_REASON_CHARS + 64,
+            "message is {} chars",
+            msg.content.chars().count()
+        );
+    }
+
+    /// F7: the digest is a view of live work, not a dump of history.
+    #[tokio::test]
+    async fn the_digest_counts_terminal_tasks_instead_of_listing_them() {
+        let board = SwarmBoard::new();
+        board
+            .register_subagent("sub_verifier", "verifier", "check", None)
+            .await;
+        board
+            .create_task(task_draft("T_done", "Done one", &["src/a.rs"]))
+            .await
+            .unwrap();
+        board
+            .update_task(
+                "T_done",
+                "coordinator",
+                true,
+                TaskUpdate {
+                    status: Some("done".to_string()),
+                    result: Some(done_result(&["src/a.rs"])),
+                    verified_by: Some("sub_verifier".to_string()),
+                    blocked_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        board
+            .create_task(task_draft("T_open", "Open one", &["src/b.rs"]))
+            .await
+            .unwrap();
+
+        let digest = format_task_digest(&board.list_tasks().await);
+        assert!(digest.contains("1/2 done"), "{digest}");
+        assert!(digest.contains("T_open"), "{digest}");
+        assert!(
+            !digest.contains("T_done"),
+            "terminal tasks are counts, not lines: {digest}"
+        );
+
+        // Bounded: more non-terminal tasks than lines become a pointer.
+        for i in 0..(MAX_DIGEST_TASK_LINES + 5) {
+            let file = format!("src/m{}.rs", i);
+            board
+                .create_task(task_draft(
+                    &format!("M{}", i),
+                    "More",
+                    &[file.as_str()],
+                ))
+                .await
+                .unwrap();
+        }
+        let digest = format_task_digest(&board.list_tasks().await);
+        assert!(digest.contains("more non-terminal task(s)"), "{digest}");
+        assert!(digest.lines().count() <= MAX_DIGEST_TASK_LINES + 2, "bounded lines");
+    }
+
+    /// F8: absolute and relative spellings of one path are one claim.
+    #[test]
+    fn an_absolute_claim_is_normalized_against_the_workspace_root() {
+        let root = std::env::temp_dir().join(format!("harness_claim_{}", std::process::id()));
+        let absolute = root.join("src").join("a.rs");
+        assert_eq!(
+            normalize_task_path_against_roots(&[root.clone()], &absolute.to_string_lossy()),
+            "src/a.rs"
+        );
+        assert_eq!(
+            normalize_task_path_against_roots(&[root.clone()], "src/a.rs"),
+            "src/a.rs"
+        );
+        // Both spellings are offered to an ownership check, so a claim
+        // written either way meets this write.
+        let candidates = task_path_candidates(&[root.clone()], &absolute.to_string_lossy());
+        assert!(candidates.iter().any(|c| c == "src/a.rs"), "{candidates:?}");
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c == &normalize_task_path(&absolute.to_string_lossy())),
+            "{candidates:?}"
+        );
+        // A path outside the root keeps its spelling instead of being
+        // mis-stripped into a claim it never made.
+        let outside = std::env::temp_dir().join("elsewhere").join("b.rs");
+        assert_eq!(
+            normalize_task_path_against_roots(&[root], &outside.to_string_lossy()),
+            normalize_task_path(&outside.to_string_lossy())
+        );
+    }
+
+    /// F9: a dependency that does not exist is refused while it is still a
+    /// typo, not left to lock the task forever.
+    #[tokio::test]
+    async fn create_refuses_an_unknown_dependency() {
+        let board = SwarmBoard::new();
+        let mut draft = task_draft("T2", "On top", &["src/b.rs"]);
+        draft.depends_on = vec!["T_missing".to_string()];
+        let err = board.create_task(draft).await.unwrap_err();
+        assert!(err.contains("T_missing"), "{err}");
+        assert!(board.get_task("T2").await.is_none());
+
+        // A dependency created first is accepted.
+        board
+            .create_task(task_draft("T1", "Base", &["src/a.rs"]))
+            .await
+            .unwrap();
+        let mut draft = task_draft("T3", "On top", &["src/c.rs"]);
+        draft.depends_on = vec!["T1".to_string()];
+        board.create_task(draft).await.unwrap();
     }
 }

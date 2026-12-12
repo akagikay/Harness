@@ -7,6 +7,7 @@ use super::contract::{
     OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
 };
 use super::ToolPlugin;
+use crate::engine::swarm::task_path_candidates;
 
 /// Lexically normalize a path without touching the filesystem: `.` components
 /// are dropped and `..` components pop the previous component (an empty result
@@ -176,6 +177,31 @@ pub(crate) fn effective_roots(
         }
     }
     roots
+}
+
+/// Refuse a write to a path another worker's active task owns.
+///
+/// The task board is the ledger of claims, and this is where an actual write
+/// passes: `invoke_subagent`'s spawn check could only ever see an optional
+/// files list. The path is folded back to the workspace-relative spelling
+/// claims use before it is compared. `bash` is a separate tool and can still
+/// write around this - the boundary is stated in the contracts, not hidden.
+async fn check_task_write_ownership(
+    roots: &[PathBuf],
+    full_path: &Path,
+    ctx: Option<&super::SessionToolContext>,
+) -> Result<(), String> {
+    let Some(ctx) = ctx else {
+        return Ok(());
+    };
+    let Some(ref swarm) = ctx.swarm else {
+        return Ok(());
+    };
+    let claim = task_path_candidates(roots, &full_path.to_string_lossy());
+    if claim.is_empty() {
+        return Ok(());
+    }
+    swarm.check_write_ownership(&ctx.agent_id, &claim).await
 }
 
 /// Resolve a workspace path against several allowed roots (multi-folder projects).
@@ -377,7 +403,7 @@ impl ToolPlugin for WriteFilePlugin {
             fields: vec![
                 ToolFieldSpec::required_string(
                     "path",
-                    "Relative or absolute path to the file.",
+                    "Relative or absolute path to the file. A path owned by another active task's worker is refused (write_file and edit_file are guarded by the task board; shell commands are not).",
                     "Provide a non-empty target file path.",
                 )
                 .non_empty(),
@@ -429,7 +455,9 @@ impl ToolPlugin for WriteFilePlugin {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'content'".to_string())?;
 
-        let full_path = resolve_sandboxed_path_multi(&effective_roots(sandbox, ctx), path_str)?;
+        let roots = effective_roots(sandbox, ctx);
+        let full_path = resolve_sandboxed_path_multi(&roots, path_str)?;
+        check_task_write_ownership(&roots, &full_path, ctx).await?;
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent).await
                 .map_err(|e| format!("Failed to create directories for '{}': {}", full_path.display(), e))?;
@@ -483,7 +511,7 @@ impl ToolPlugin for EditFilePlugin {
             fields: vec![
                 ToolFieldSpec::required_string(
                     "path",
-                    "Relative or absolute path to the file.",
+                    "Relative or absolute path to the file. A path owned by another active task's worker is refused (write_file and edit_file are guarded by the task board; shell commands are not).",
                     "Provide a non-empty path to an existing file.",
                 )
                 .non_empty(),
@@ -572,7 +600,9 @@ impl ToolPlugin for EditFilePlugin {
             edit_pairs.push((target, replacement));
         }
 
-        let full_path = resolve_sandboxed_path_multi(&effective_roots(sandbox, ctx), path_str)?;
+        let roots = effective_roots(sandbox, ctx);
+        let full_path = resolve_sandboxed_path_multi(&roots, path_str)?;
+        check_task_write_ownership(&roots, &full_path, ctx).await?;
         let content = fs::read_to_string(&full_path).await
             .map_err(|e| format!("Failed to read file '{}': {}", full_path.display(), e))?;
 
@@ -1072,6 +1102,92 @@ mod harness_tests {
             .unwrap_err();
         assert!(err.contains("Target string not found"), "{err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// F1: the write tools are where an actual write passes, so a claim
+    /// another worker holds is refused here - not only at spawn time.
+    #[tokio::test]
+    async fn write_file_refuses_a_path_another_workers_task_owns() {
+        use crate::engine::swarm::{SwarmBoard, TaskDraft};
+        use crate::plugins::SessionToolContext;
+
+        let sandbox = unique_sandbox("ownership");
+        let board = SwarmBoard::new();
+        board
+            .create_task(TaskDraft {
+                id: Some("T1".into()),
+                title: "Own the file".into(),
+                deliverable: "owned.txt exists".into(),
+                contract: "the owner writes it".into(),
+                owned_files: vec!["owned.txt".into()],
+                created_by: "coordinator".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        board.claim_task("T1", "sub_owner").await.unwrap();
+
+        let cfg = crate::config::HarnessConfig::default();
+        let ctx = SessionToolContext {
+            session_id: "ses_unit".into(),
+            agent_id: "sub_intruder".into(),
+            parent_id: None,
+            depth: 1,
+            max_depth: 4,
+            state: None,
+            swarm: Some(board),
+            event_tx: None,
+            config: cfg.clone(),
+            registry: crate::plugins::PluginRegistry::new(&cfg),
+            model: std::sync::Arc::new(crate::models::mock_client::MockClient),
+            cancel_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            sandbox_roots: Vec::new(),
+            pending_context_evictions: None,
+        };
+
+        let err = WriteFilePlugin
+            .execute_with_context(
+                serde_json::json!({ "path": "owned.txt", "content": "x" }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect_err("another worker's claim is refused");
+        assert!(err.contains("T1") && err.contains("sub_owner"), "{err}");
+        assert!(!sandbox.join("owned.txt").exists(), "nothing was written");
+
+        // The owner writes its own claim, and a disjoint path is free.
+        let mut owner_ctx = ctx.clone();
+        owner_ctx.agent_id = "sub_owner".into();
+        WriteFilePlugin
+            .execute_with_context(
+                serde_json::json!({ "path": "owned.txt", "content": "x" }),
+                &sandbox,
+                Some(&owner_ctx),
+            )
+            .await
+            .expect("the owner writes");
+        WriteFilePlugin
+            .execute_with_context(
+                serde_json::json!({ "path": "free.txt", "content": "ok" }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect("a disjoint path is free");
+
+        // edit_file is guarded by the same hook.
+        let err = EditFilePlugin
+            .execute_with_context(
+                serde_json::json!({ "path": "owned.txt", "target": "x", "replacement": "y" }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect_err("edit_file refuses too");
+        assert!(err.contains("T1"), "{err}");
+
         let _ = std::fs::remove_dir_all(&sandbox);
     }
 }
