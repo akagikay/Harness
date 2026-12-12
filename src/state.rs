@@ -1098,6 +1098,9 @@ pub struct EvictionCandidate {
     pub id: String,
     pub updated_at: String,
     pub status: String,
+    /// Prompts still queued for the session. They exist only in memory, so
+    /// evicting the session silently drops work the user asked for.
+    pub queued_prompts: usize,
 }
 
 /// Statuses that mark a session as actively executing; these must never be evicted from memory.
@@ -1115,7 +1118,9 @@ where
 {
     let mut victim: Option<&'a EvictionCandidate> = None;
     for cand in candidates {
-        if is_session_status_active(&cand.status) {
+        // Queued prompts count as active work even when the status is idle
+        // between turns: the queue is in-memory only and eviction would drop it.
+        if is_session_status_active(&cand.status) || cand.queued_prompts > 0 {
             continue;
         }
         match victim {
@@ -1201,12 +1206,19 @@ const MAX_SESSION_HISTORY_EVENTS: usize = 1000;
 /// replayable, so its checkpoint is dropped rather than left lying about where
 /// the turn is.
 fn cap_history_events(history: &mut Vec<HarnessEvent>, checkpoints: &mut Vec<TurnCheckpoint>) {
-    while history.len() >= MAX_SESSION_HISTORY_EVENTS {
-        history.remove(0);
-        checkpoints.retain(|cp| cp.history_index > 0);
-        for cp in checkpoints.iter_mut() {
-            cp.history_index -= 1;
-        }
+    if history.len() < MAX_SESSION_HISTORY_EVENTS {
+        return;
+    }
+    // Drop the whole front in ONE drain. The old remove(0)-per-event loop moved
+    // the entire vec for every event pushed once the buffer was full, forever.
+    let dropped = history.len() - MAX_SESSION_HISTORY_EVENTS + 1;
+    history.drain(..dropped);
+    // A checkpoint whose opening event went is not replayable. The boundary is
+    // exact: a checkpoint at `dropped` now points at the first surviving event
+    // (index 0), so it stays; only indices below it are dropped.
+    checkpoints.retain(|cp| cp.history_index >= dropped);
+    for cp in checkpoints.iter_mut() {
+        cp.history_index -= dropped;
     }
 }
 
@@ -1672,16 +1684,10 @@ if !saved_conf.onboarded {
     pub async fn persist_session_record(&self, session_id: &str) {
         let Some(ref db) = self.db else { return };
         // Serialize concurrent persists for the SAME session without holding the global
-        // `sessions` write lock across synchronous SQLite disk I/O.
-        let session_lock = {
-            let mut map = self.persist_locks.lock().await;
-            if map.len() > 256 {
-                map.retain(|_, v| Arc::strong_count(v) > 1);
-            }
-            map.entry(session_id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        // `sessions` write lock across synchronous SQLite disk I/O. `delete_session`
+        // takes the same lock, so a snapshot taken before a delete can never land
+        // after it and re-insert the rows.
+        let session_lock = self.session_persist_lock(session_id).await;
         let _persist_guard = session_lock.lock().await;
 
         let snapshot = {
@@ -1730,6 +1736,23 @@ if !saved_conf.onboarded {
                 sid, e
             ),
         }
+    }
+
+    /// The per-session persist mutex.
+    ///
+    /// Shared by `persist_session_record` and `delete_session`: the delete must
+    /// wait for a snapshot that is already on its way to the DB, or that write
+    /// re-inserts the conversation after the delete. Entries are pruned by
+    /// strong count, never removed eagerly - dropping one while a persist holds
+    /// it would let the next persist create a second lock and stop serializing.
+    async fn session_persist_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.persist_locks.lock().await;
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub async fn ensure_session_loaded(&self, session_id: &str) -> bool {
@@ -2002,13 +2025,17 @@ if !saved_conf.onboarded {
 
         {
             let mut lock = self.sessions.write().await;
-            if lock.len() >= 100 {
+            // Evict before insert, but only when the insert actually grows the
+            // map: `id` may be the placeholder reserved by `unique_session_id`,
+            // and replacing it must not cost a live session its in-memory state.
+            if !lock.contains_key(&id) && lock.len() >= 100 {
                 let candidates: Vec<EvictionCandidate> = lock
                     .values()
                     .map(|s| EvictionCandidate {
                         id: s.id.clone(),
                         updated_at: s.updated_at.clone(),
                         status: s.status.clone(),
+                        queued_prompts: s.queued_prompts.len(),
                     })
                     .collect();
                 if let Some(victim) = pick_eviction_victim(&candidates) {
@@ -2597,6 +2624,9 @@ if !saved_conf.onboarded {
     pub async fn forget_session_scoped_state(&self, session_id: &str) {
         self.clear_tool_allowlist(session_id).await;
         self.clear_session_path_grants(session_id).await;
+        // The auto-continue budget is per-session too: left behind it is one
+        // forever-growing map entry per session that ever failed.
+        self.auto_continue_attempts.write().await.remove(session_id);
     }
 
     /// Drop a session's granted folders (e.g. on delete).
@@ -3501,6 +3531,7 @@ if !saved_conf.onboarded {
                         id: s.id.clone(),
                         updated_at: s.updated_at.clone(),
                         status: s.status.clone(),
+                        queued_prompts: s.queued_prompts.len(),
                     })
                     .collect();
                 if let Some(victim) = pick_eviction_victim(&candidates) {
@@ -3718,6 +3749,13 @@ if !saved_conf.onboarded {
 
     pub async fn delete_session(&self, session_id: &str) -> bool {
         self.stop_session(session_id).await;
+        // Serialize with an in-flight persist for this session. A snapshot taken
+        // just before this delete would otherwise re-insert the conversation row
+        // (and its events/messages) AFTER the delete, resurrecting a session the
+        // user removed. Any persist that starts later finds no session in the
+        // map and writes nothing.
+        let persist_lock = self.session_persist_lock(session_id).await;
+        let persist_guard = persist_lock.lock().await;
         // Delete from the DB first; only drop in-memory state (and mark the id as
         // deleted) once the row is actually gone. Otherwise a failed DB delete
         // would leave a row that is invisible in the UI but still persisted.
@@ -3738,33 +3776,40 @@ if !saved_conf.onboarded {
         };
         let removed_mem = {
             let mut lock = self.sessions.write().await;
-            lock.remove(session_id).is_some()
+            let removed = lock.remove(session_id).is_some();
+            // Record the deletion in the SAME critical section as the removal:
+            // `ensure_session_loaded` checks this set under the sessions write
+            // lock, so marking it later (after the config write below) leaves a
+            // window where a stale DB read inserts the session back.
+            let mut deleted = self.recently_deleted_sessions.lock().await;
+            note_session_deleted(&mut deleted, session_id, 1024);
+            removed
         };
+        drop(persist_guard);
         {
             let mut boards = self.swarm_boards.write().await;
             boards.remove(session_id);
         }
-        // A deleted session must not carry its "always allow" trust forward.
-        self.clear_tool_allowlist(session_id).await;
-        self.clear_session_path_grants(session_id).await;
+        // A deleted session must not carry its "always allow" trust, its path
+        // grants, or its retry budget forward.
+        self.forget_session_scoped_state(session_id).await;
         // Nor its standing goal. Ownership is the only thing that may act on a
         // goal (`owned`, apply_goal_directive), so a goal still naming a
         // deleted conversation is one no living session can pause, complete or
         // clear - the slash directive still tells every model to try, and
         // `goal_control` refuses each of them. Releasing the owner keeps the
         // goal itself and hands it to whoever is still here.
-        {
+        let goal_released = {
             let mut conf = self.config.write().await;
             if conf.goal_session_id.trim() == session_id {
                 conf.goal_session_id.clear();
+                true
+            } else {
+                false
             }
-        }
-        self.persist_config().await;
-        // Record the deletion so ensure_session_loaded cannot resurrect this id from a DB read
-        // that raced with the delete.
-        {
-            let mut deleted = self.recently_deleted_sessions.lock().await;
-            note_session_deleted(&mut deleted, session_id, 1024);
+        };
+        if goal_released {
+            self.persist_config().await;
         }
         removed_mem || removed_db
     }
@@ -3871,7 +3916,7 @@ if !saved_conf.onboarded {
 
                 let _ = session.event_tx.send(compact_evt);
             } else if report.is_some() {
-                if session.history.len() < 1000 {
+                if session.history.len() < MAX_SESSION_HISTORY_EVENTS {
                     session.history.push(compact_evt.clone());
                 }
                 let _ = session.event_tx.send(compact_evt);
@@ -3893,7 +3938,8 @@ if !saved_conf.onboarded {
             return 0;
         }
         // Persist the move first so a DB failure leaves memory and storage
-        // consistent (otherwise sessions reappear under a deleted project on restart).
+        // consistent (otherwise sessions reappear under a deleted project on
+        // restart, and the live UI disagrees with the row it will reload).
         let mut reassigned = 0usize;
         if let Some(ref db) = self.db {
             match db.reassign_project_conversations(from_project_id, to_project_id) {
@@ -3903,6 +3949,9 @@ if !saved_conf.onboarded {
                         "[harness-db] failed to reassign conversations {} -> {}: {}",
                         from_project_id, to_project_id, e
                     );
+                    // Do NOT move memory when storage refused: the move would
+                    // vanish on the next restart.
+                    return 0;
                 }
             }
         }
@@ -4823,6 +4872,59 @@ async fn queued_prompts_also_block_an_update() {
         );
     }
 
+    /// The batch trim keeps the loop's exact boundary rule: a checkpoint whose
+    /// opening event is the FIRST surviving one lands at index 0 and must stay
+    /// (Undo at 0 still restores its prompt); one whose opening event was
+    /// dropped must go.
+    #[test]
+    fn a_checkpoint_at_the_drop_boundary_survives_at_zero() {
+        let mut history: Vec<HarnessEvent> = (0..1000)
+            .map(|i| HarnessEvent::SystemCommand {
+                turn_id: 1,
+                command: "chunk".to_string(),
+                args: format!("{i}"),
+                icon: "skill".to_string(),
+                label: format!("chunk {i}"),
+                timestamp: format!("t{i}"),
+            })
+            .collect();
+        let mut cps = vec![
+            TurnCheckpoint {
+                turn_id: 1,
+                prompt: "gone".to_string(),
+                history_index: 0,
+                llm_msg_start_idx: 0,
+                timestamp: "t1".to_string(),
+            },
+            TurnCheckpoint {
+                turn_id: 2,
+                prompt: "boundary".to_string(),
+                history_index: 1,
+                llm_msg_start_idx: 0,
+                timestamp: "t2".to_string(),
+            },
+            TurnCheckpoint {
+                turn_id: 3,
+                prompt: "moved".to_string(),
+                history_index: 10,
+                llm_msg_start_idx: 0,
+                timestamp: "t3".to_string(),
+            },
+        ];
+
+        cap_history_events(&mut history, &mut cps);
+
+        assert_eq!(history.len(), 999);
+        assert_eq!(cps.len(), 2, "only the checkpoint at index 0 was evicted: {cps:?}");
+        assert_eq!(cps[0].turn_id, 2);
+        assert_eq!(
+            cps[0].history_index, 0,
+            "its opening event is now the first surviving one, so it is still replayable"
+        );
+        assert_eq!(cps[1].turn_id, 3);
+        assert_eq!(cps[1].history_index, 9);
+    }
+
     /// Hydration used to assign the DB's event log verbatim, so a pre-fix row
     /// holding more than the cap loaded oversized - and `push_capped_history`,
     /// which drops one and pushes one at the cap, then trimmed nothing net,
@@ -5035,6 +5137,7 @@ async fn queued_prompts_also_block_an_update() {
             id: id.to_string(),
             updated_at: updated_at.to_string(),
             status: status.to_string(),
+            queued_prompts: 0,
         }
     }
 
@@ -5074,6 +5177,24 @@ async fn queued_prompts_also_block_an_update() {
             candidate("c", "2026-03-01T00:00:00+00:00", "stopped"),
         ];
         assert_eq!(pick_eviction_victim(&sessions), Some("a".to_string()));
+    }
+
+    /// A queued prompt lives only in memory, so a session holding one is active
+    /// work no matter what its status says between turns.
+    #[test]
+    fn pick_eviction_victim_skips_sessions_with_queued_work() {
+        let sessions = vec![
+            EvictionCandidate {
+                queued_prompts: 1,
+                ..candidate("ses_queued", "2026-01-01T00:00:00+00:00", "completed")
+            },
+            candidate("ses_idle", "2026-01-02T00:00:00+00:00", "idle"),
+        ];
+        assert_eq!(
+            pick_eviction_victim(&sessions),
+            Some("ses_idle".to_string()),
+            "the oldest session is skipped while it still owes a queued turn"
+        );
     }
 
     // ---------- Finding 6: resurrection guard ----------
@@ -5151,6 +5272,187 @@ async fn queued_prompts_also_block_an_update() {
             !state.ensure_session_loaded("ses_race").await,
             "must not insert a session that was deleted between DB read and insert"
         );
+    }
+
+    /// A delete must not run its DB removal underneath a persist that already
+    /// holds a snapshot: that write would re-insert the conversation afterwards.
+    /// The per-session persist lock is the rendezvous, so a held lock blocks the
+    /// delete until it is released.
+    #[tokio::test]
+    async fn delete_session_waits_for_an_in_flight_persist() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db.clone());
+        let id = "ses_delete_persist_race".to_string();
+        state
+            .create_session_with_options(
+                id.clone(),
+                "Race".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "completed",
+            )
+            .await;
+        // Evicted from memory but still in the DB - the state a persist racing
+        // with a delete can observe. `stop_session` is then a no-op, so the
+        // only thing that can hold the delete up is the persist lock itself.
+        {
+            state.sessions.write().await.remove(&id);
+        }
+        let lock = {
+            let mut map = state.persist_locks.lock().await;
+            map.entry(id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = lock.lock().await;
+
+        let state2 = state.clone();
+        let id2 = id.clone();
+        let handle = tokio::spawn(async move { state2.delete_session(&id2).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !handle.is_finished(),
+            "delete must wait while a persist holds the session lock"
+        );
+        assert!(
+            db.get_conversation(&id).unwrap().is_some(),
+            "the row must not be deleted under the in-flight persist"
+        );
+
+        drop(guard);
+        assert!(handle.await.unwrap(), "the delete completes once the persist is done");
+        assert!(
+            db.get_conversation(&id).unwrap().is_none(),
+            "and removes the row afterwards"
+        );
+    }
+
+    /// Per-session retry budgets must not outlive their session: the map used
+    /// to keep one entry per failed session forever.
+    #[tokio::test]
+    async fn deleting_a_session_drops_its_auto_continue_budget() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let id = "ses_auto_continue_delete".to_string();
+        state
+            .create_session_with_options(
+                id.clone(),
+                "Retry".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "failed",
+            )
+            .await;
+        assert_eq!(state.take_auto_continue_attempt(&id).await, Some(1));
+        assert!(state.auto_continue_attempts.read().await.contains_key(&id));
+
+        assert!(state.delete_session(&id).await);
+        assert!(
+            !state.auto_continue_attempts.read().await.contains_key(&id),
+            "a deleted session's retry budget must be released with it"
+        );
+    }
+
+    /// Reassigning a deleted project's conversations must not move memory when
+    /// the DB write failed: the move would silently disappear on restart.
+    #[tokio::test]
+    async fn a_failed_project_reassign_leaves_memory_alone() {
+        let dir = std::env::temp_dir().join(format!("harness-reassign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("harness.db");
+        let db = HarnessDb::open(&db_path).expect("open file db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let id = "ses_reassign_fail".to_string();
+        state
+            .create_session_with_options(
+                id.clone(),
+                "Move".to_string(),
+                "proj-a".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        // Break the write the way a disk/DB failure would, from a second
+        // connection, so the harness's own UPDATE errors.
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("second connection");
+            raw.execute_batch("ALTER TABLE conversations RENAME TO conversations_broken")
+                .expect("rename the conversations table");
+        }
+
+        let moved = state.reassign_project_sessions("proj-a", "proj-b").await;
+        assert_eq!(moved, 0, "a failed DB move must report zero");
+        let project = state.session_project_id(&id).await;
+        assert_eq!(
+            project.as_deref(),
+            Some("proj-a"),
+            "memory must stay on the project the DB still has"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reservation is a slot, not a new session: replacing it must not evict a
+    /// live conversation to make room for itself.
+    #[tokio::test]
+    async fn replacing_a_reserved_id_does_not_evict_a_live_session() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        for i in 0..99 {
+            state
+                .create_session_with_options(
+                    format!("ses_fill_{i:02}"),
+                    "fill".to_string(),
+                    "harness".to_string(),
+                    None,
+                    None,
+                    None,
+                    "idle",
+                )
+                .await;
+        }
+        // Make every live session strictly older than the reservation, so the
+        // LRU victim is deterministic if the bug is present.
+        {
+            let mut lock = state.sessions.write().await;
+            for session in lock.values_mut() {
+                session.updated_at = "2020-01-01T00:00:00+00:00".to_string();
+            }
+        }
+        let reserved = unique_session_id(&state).await;
+        assert_eq!(
+            state.sessions.read().await.len(),
+            100,
+            "99 live sessions plus the reservation"
+        );
+
+        state
+            .create_session_with_options(
+                reserved.clone(),
+                "real".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        let lock = state.sessions.read().await;
+        assert!(lock.contains_key(&reserved), "the reservation became the session");
+        for i in 0..99 {
+            assert!(
+                lock.contains_key(&format!("ses_fill_{i:02}")),
+                "ses_fill_{i:02} was evicted to make room for a replacement"
+            );
+        }
     }
 
     // ---------- Finding 8: snapshot persists through one transaction ----------
