@@ -550,6 +550,15 @@ pub fn compact_messages_with_extra(
         None => start_idx,
     };
 
+    // The NEWEST RSI directive is never foldable either: it is the run's
+    // standing instruction and its safety stop, and a fold that keeps only its
+    // header silently retires both. Older copies are superseded by the newest
+    // and may fold. Searched from `middle_start` so the pin never duplicates a
+    // copy that already sits in the held-out prefix.
+    let rsi_pin_idx = (middle_start..recent_start)
+        .rev()
+        .find(|&i| is_rsi_directive_msg(&messages[i]));
+
     // The held-out originals, as a concrete list rather than a slice.
     let held_out: Vec<ChatMessage> = messages[start_idx..middle_start]
         .iter()
@@ -722,10 +731,14 @@ pub fn compact_messages_with_extra(
             if let Some(ref c) = messages[i].content {
                 existing_wms.push(c.clone());
             }
-        } else if i >= middle_start {
+        } else if i >= middle_start && Some(i) != rsi_pin_idx {
             middle_idx.push(i);
         }
     }
+
+    // The held-out RSI directive, by index so it is cloned only on rebuild.
+    let pinned: Vec<usize> = rsi_pin_idx.into_iter().collect();
+    let pinned_sum: usize = pinned.iter().map(|&i| per_msg[i]).sum();
 
     let merged_existing_wm = if existing_wms.is_empty() {
         None
@@ -773,7 +786,7 @@ pub fn compact_messages_with_extra(
             acc += t;
             prefix.push(acc);
         }
-        let system_sum = prefix[start_idx] + held_sum;
+        let system_sum = prefix[start_idx] + held_sum + pinned_sum;
         let suffix_sum = prefix[messages.len()] - prefix[recent_start];
         let mut group_sums: Vec<usize> = Vec::with_capacity(groups.len());
         for &(ga, gb) in groups.iter() {
@@ -831,6 +844,7 @@ pub fn compact_messages_with_extra(
 
         let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
         rebuilt.extend_from_slice(&messages[..start_idx]);rebuilt.extend(held_out.iter().cloned());
+        rebuilt.extend(pinned.iter().map(|&i| messages[i].clone()));
         if memory_config.enable_working_memory {
             match candidate {
                 Some(wm) => rebuilt.push(wm),
@@ -865,6 +879,7 @@ pub fn compact_messages_with_extra(
     } else if should_merge_redundant_wm {
         let mut rebuilt: Vec<ChatMessage> = Vec::with_capacity(messages.len());
         rebuilt.extend_from_slice(&messages[..start_idx]);rebuilt.extend(held_out.iter().cloned());
+        rebuilt.extend(pinned.iter().map(|&i| messages[i].clone()));
         if memory_config.enable_working_memory {
             rebuilt.push(ChatMessage::user(build_working_memory_block(
                 merged_existing_wm.as_deref(),
@@ -1023,6 +1038,18 @@ fn is_working_memory_msg(msg: &ChatMessage) -> bool {
     msg.content.as_deref().is_some_and(|c| {
         c.starts_with(WORKING_MEMORY_PREFIX) || c.starts_with(ALT_WORKING_MEMORY_PREFIX)
     })
+}
+
+/// The RSI directive is a run's standing instruction and its safety stop, not a
+/// turn's chatter. A fold that keeps only its header retires the goal and the
+/// cap silently, so the newest copy is held out of compaction like the first
+/// user request.
+fn is_rsi_directive_msg(msg: &ChatMessage) -> bool {
+    msg.role == "system"
+        && msg
+            .content
+            .as_deref()
+            .is_some_and(|c| c.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"))
 }
 
 fn is_deduplicatable_readonly_call(name: &str, raw_args: &str) -> bool {
@@ -2237,6 +2264,67 @@ mod tests {
         );
         // Sanity: the summary does stay bounded.
         assert!(wm.chars().count() <= WORKING_MEMORY_MAX_CHARS);
+    }
+
+    /// The RSI directive is the run's standing instruction AND its safety stop.
+    /// A fold used to keep only its header, so in a long run the goal and the
+    /// cap fell out of the model's view while the loop kept going. It is now
+    /// held live like the first user request, and the newest copy is the one
+    /// held: an older one is superseded and may fold.
+    #[test]
+    fn a_fold_never_drops_the_newest_rsi_directive() {
+        const OLD_RSI: &str = "[SYSTEM COMMAND DIRECTIVE /rsi] old directive: wave cap 10";
+        const NEW_RSI: &str = "[SYSTEM COMMAND DIRECTIVE /rsi] MANDATORY ORCHESTRATOR + SWARM MODE: \
+            the goal is the end condition; 10 waves is the SAFETY STOP for this turn; \
+            at the cap report PARTIAL, never done.";
+
+        fn conversation(new_rsi: &str) -> Vec<ChatMessage> {
+            let mut msgs = vec![ChatMessage::system("system prompt")];
+            msgs.push(ChatMessage::user("ORIGIN: make the RSI loop safe"));
+            msgs.push(ChatMessage::system(OLD_RSI));
+            for i in 0..6 {
+                msgs.push(ChatMessage::user(format!("follow-up {i}")));
+                msgs.push(ChatMessage::assistant(
+                    None,
+                    None,
+                    Some(vec![tc(&format!("c{i}"), "read_file", r#"{"path":"a.rs"}"#)]),
+                ));
+                msgs.push(ChatMessage::tool(format!("c{i}"), "read result ".repeat(40)));
+            }
+            msgs.push(ChatMessage::system(new_rsi));
+            for i in 0..4 {
+                msgs.push(ChatMessage::user(format!("later {i}")));
+                msgs.push(ChatMessage::assistant(Some(format!("answer {i}")), None, None));
+            }
+            msgs
+        }
+
+        // Both fold modes: with working memory the directive would otherwise be
+        // summarized as a header; without it the fold still rebuilds the vector.
+        for enable_working_memory in [true, false] {
+            let mut msgs = conversation(NEW_RSI);
+            let cfg = MemoryConfig {
+                max_context_tokens: 500,
+                auto_compact_threshold_pct: 50,
+                preserve_recent_messages: 2,
+                prune_tool_outputs_over_bytes: 400,
+                summarize_compacted_turns: true,
+                enable_working_memory,
+                ..MemoryConfig::default()
+            };
+            let mut folded = 0usize;
+            for _ in 0..3 {
+                if let Some(rep) = compact_messages_with_config(&mut msgs, &cfg, false) {
+                    folded += rep.messages_folded;
+                }
+                assert!(
+                    msgs.iter().any(|m| m.content.as_deref() == Some(NEW_RSI)),
+                    "the newest RSI directive must survive the fold byte for byte \
+                     (working_memory={enable_working_memory}): {msgs:?}"
+                );
+            }
+            assert!(folded > 0, "this conversation must actually fold");
+        }
     }
 
     /// Index of the working-memory message, if any.

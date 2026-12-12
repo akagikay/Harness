@@ -176,7 +176,7 @@ pub fn canonical_slash_command(cmd: &str) -> String {
 /// undiscoverable on native; one added here and not there 404s.
 pub const BUILTIN_SLASH_OPTIONS: &[SlashOptionSpec] = &[
     SlashOptionSpec { name: "/goal",     label: "Standing Goal",                desc: "Set, inspect, or clear (/goal clear) persistent objective across turns", icon: "plan" },
-    SlashOptionSpec { name: "/rsi",      label: "Recursive Self-Improvement",   desc: "Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources", icon: "review" },
+    SlashOptionSpec { name: "/rsi",      label: "Recursive Self-Improvement",   desc: "Goal-driven RSI waves: work toward your goal (or let the model pick a lens), verify, report", icon: "review" },
     SlashOptionSpec { name: "/swarm",    label: "Multi-Agent Swarm",            desc: "Delegate multi-agent swarm workflow", icon: "swarm" },
     SlashOptionSpec { name: "/plan",     label: "Architecture Plan",            desc: "Formulate step-by-step architecture plan", icon: "plan" },
     SlashOptionSpec { name: "/compact",  label: "Compact Context",              desc: "Summarize and compact active context window", icon: "compact" },
@@ -187,7 +187,7 @@ pub const BUILTIN_SLASH_OPTIONS: &[SlashOptionSpec] = &[
     SlashOptionSpec { name: "/continue", label: "Continue Task",                desc: "Carry an interrupted task forward", icon: "plan" },
 ];
 
-/// The per-conversation SAFETY STOP for `/rsi`, not its target.
+/// The SAFETY STOP for one `/rsi` turn, not its target.
 ///
 /// The goal is the loop's termination condition: RSI keeps running waves until
 /// the stated (or standing, or self-selected) goal is SATISFIED and verified, or
@@ -197,9 +197,13 @@ pub const BUILTIN_SLASH_OPTIONS: &[SlashOptionSpec] = &[
 /// `/rsi` ran model round-trip after round-trip - each one re-sending the full
 /// tool schema - until the model chose to answer.
 ///
-/// It is enforced by the directive (prompt text), not by the engine: the model
-/// is told to stop and report at the cap. Reaching it with the goal unmet is a
-/// partial result to report, never a claim that the goal is done.
+/// It is enforced by the directive (prompt text), not by the engine: there is no
+/// wave counter in the engine, so the model counts its own waves, and the
+/// operator's Stop is the hard stop. The scope is ONE TURN - the directive is
+/// injected once and persists in the transcript, but the count is meant to reset
+/// each turn, and nothing in the engine resets it. Reaching the cap with the
+/// goal unmet is a partial result to report, never a claim that the goal is
+/// done.
 pub const RSI_MAX_WAVES: u32 = 10;
 
 /// True when an argument passed to `/goal` explicitly asks to clear it.
@@ -671,6 +675,22 @@ pub fn apply_goal_directive(
     GoalMutation::Set
 }
 
+/// The wave number a `/rsi` argument pins, if any.
+///
+/// A pin is the WHOLE argument - a bare number, or the explicit `waves N`
+/// form - never a number found inside a goal sentence. The old any-token parse
+/// turned `/rsi fix the 3 flaky tests` into "Pinned wave 3" and dropped the
+/// goal, so the termination condition never reached the model.
+fn rsi_wave_pin(args: &str) -> Option<u32> {
+    let args = args.trim();
+    let rest = if args.to_ascii_lowercase().starts_with("waves ") {
+        args[6..].trim()
+    } else {
+        args
+    };
+    rest.parse::<u32>().ok().filter(|n| (1..=100).contains(n))
+}
+
 pub fn build_slash_command_directive(
     conf: &HarnessConfig,
     sandbox: &std::path::Path,
@@ -876,11 +896,12 @@ pub fn build_slash_command_directive(
         // tree dirty and the next wave starts from a half-finished state. The
         // goal, not the wave count, decides when the loop ends; the count is
         // only the safety stop (see RSI_MAX_WAVES).
+        //
+        // The fold in engine/context.rs holds this message out of compaction:
+        // it is the run's standing instruction AND its safety stop, and a
+        // summary that keeps only its header retires both silently.
         "rsi" => {
-            let wave_hint = trimmed_args
-                .split_whitespace()
-                .find_map(|t| t.parse::<u32>().ok())
-                .filter(|n| *n >= 1 && *n <= 100);
+            let wave_hint = rsi_wave_pin(trimmed_args);
             let wave_line = match wave_hint {
                 Some(n) => format!(
                     "\nPinned wave {n}: execute THAT wave number cleanly."
@@ -890,23 +911,41 @@ pub fn build_slash_command_directive(
                 }
                 None => String::new(),
             };
+            // The standing goal is a real goal source, so the directive names
+            // it instead of leaving the model to correlate the banner with this
+            // command. A paused goal is not live and must not be named.
+            let standing_goal = conf.goal.trim();
+            let standing_line = if standing_goal.is_empty()
+                || conf.goal_status.eq_ignore_ascii_case("paused")
+            {
+                String::new()
+            } else if trimmed_args.is_empty() {
+                format!(
+                    "\nStanding goal (fallback - no goal was given in the arguments): {standing_goal}"
+                )
+            } else {
+                format!(
+                    "\nStanding goal (fallback only - the argument goal wins this turn, and the standing goal stays in force afterwards): {standing_goal}"
+                )
+            };
             (
                 "rsi".to_string(),
                 "Recursive Self-Improvement".to_string(),
                 format!(
                     "[SYSTEM COMMAND DIRECTIVE /rsi] MANDATORY ORCHESTRATOR + SWARM MODE: you are the SOLE ORCHESTRATOR.\n\n\
                      GOAL FIRST - the goal is the end condition:\n\
-                     - A goal stated in the arguments, or a standing goal, is the goal.\n\
-                     - If the goal is AMBIGUOUS (two readings that would change what you fix), ask ONE clarifying question and STOP until it is answered; never guess.\n\
+                     - Goal sources: a goal in the arguments is the goal for THIS turn and wins over the standing goal; a standing goal is the fallback and stays in force after the turn.{standing_line}\n\
+                     - If the goal is AMBIGUOUS (two readings that would change WHAT you fix), ask ONE clarifying question and STOP until it is answered; never guess. A standing goal is never ambiguous - it is the fallback, not a second goal to reconcile.\n\
                      - If no goal is stated, choose the ONE highest-leverage lens yourself and state why in 1 sentence: UI / UX | red team & security | new features & capability gaps | architecture | end-to-end QA | code quality | speed & performance | resource usage (memory, CPU, disk) | database & I/O | test coverage.\n\
-                     - A goal can be unbounded: keep running waves until it is SATISFIED (verified), or the operator stops you. {max_waves} waves is the SAFETY STOP for one turn, not the target - at the cap with the goal unmet, stop and report exactly what remains.{wave_line}\n\n\
+                     - A goal can be unbounded: keep running waves until it is SATISFIED (verified), or the operator stops you. {max_waves} waves is the SAFETY STOP for this turn, not the target - it is prompt-enforced (the engine counts no waves), and the operator's Stop is the hard stop. At the cap with the goal unmet, stop and report it as PARTIAL with exactly what remains - never report the goal as done at the cap.{wave_line}\n\
+                     - Ownership: `goal_control` belongs to the conversation that set the standing goal. If the standing goal came from another conversation, report the result instead of chasing it - you cannot complete it.\n\n\
                      SWARM: you plan, decompose, assign and integrate; workers execute the slices. Do NOT implement while a swarm runs. Give every worker a clear role and disjoint file ownership. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the goal against the acceptance criteria. Coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, `send_message`, `wait` with `wait_all:true`, `complete_job`) and `invoke_subagent` with `wait:false`.\n\n\
                      Per wave: 1. SURVEY via parallel `read_only:true` scouts (`file:line` + baseline numbers) -> \
                      2. FIX root causes cleanly in disjoint files (`undo_read` stale reads) -> \
                      3. VERIFY live + `cargo test` -> 4. CLEAN UP scratch files (`git status` clean) -> \
                      5. REPORT the wave number and exact measured numbers in:\n\n\
                      ```rsi-report\n\
-                     {{\"wave\":<number>,\"lens\":\"<lens>\",\"metric\":{{\"name\":\"<measured>\",\"before\":<num|null>,\"after\":<num|null>,\"unit\":\"<unit>\"}},\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
+                     {{\"wave\":<number>,\"lens\":\"<lens>\",\"goal\":\"met|partial|cap|ambiguous\",\"metric\":{{\"name\":\"<measured>\",\"before\":<num|null>,\"after\":<num|null>,\"unit\":\"<unit>\"}},\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
                      ```",
                     max_waves = RSI_MAX_WAVES
                 ),
@@ -2897,10 +2936,12 @@ if !saved_conf.onboarded {
         preamble: &TurnPreamble,
     ) -> (usize, Vec<ChatMessage>, Arc<Mutex<VecDeque<String>>>) {
         let resolved_cmd = preamble.resolved_cmd.clone();
-        // "Swarm mode" is the session's orchestrator_mode - the flag that
-        // unlocks invoke_subagent/swarm_board - not a separate switch. RSI
-        // forces it by default (rsi_auto_swarm), and the operator can turn
-        // that off; /rsi itself still runs either way, directive unchanged.
+        // "Swarm mode" is the session's orchestrator_mode flag; rsi_auto_swarm
+        // forces it on by default. The flag does NOT gate the swarm tools - the
+        // registry exposes invoke_subagent/swarm_board by depth (loop_runner) -
+        // so with it off /rsi still runs the same directive and keeps the same
+        // tools; only the forced session flag is skipped. The config doc and
+        // the settings caption say exactly this.
         if resolved_cmd.as_ref().is_some_and(|(cmd, _, _, _, _)| cmd == "rsi")
             && preamble.rsi_auto_swarm
         {
@@ -2968,9 +3009,10 @@ if !saved_conf.onboarded {
             let banner = format!(
                 "[STANDING GOAL] The operator set this objective, and it holds across \
                  turns until it is met:\n\n{goal}\n\nWork toward it. Pick up at the \
-                 first unfinished step rather than asking what to do. `goal_control` \
-                 (`pause` when user action is needed, `complete` when verified done) \
-                 belongs to the conversation that set this goal."
+                 first unfinished step; RSI may ask once when the goal itself is \
+                 unclear. `goal_control` (`pause` when user action is needed, \
+                 `complete` when verified done) belongs to the conversation that set \
+                 this goal."
             );
             // ONE banner per conversation, rewritten where the first turn put
             // it. Appending a fresh copy every turn made the model carry N
@@ -5932,7 +5974,8 @@ mod auto_skill_router_tests {
 
     /// The goal, not the wave count, is what ends an RSI run. An ambiguous goal
     /// is a question that stops the loop, a stated goal is carried verbatim, and
-    /// a standing goal counts as stated. The cap is only the safety stop.
+    /// a standing goal is a real fallback the directive names - not just a
+    /// phrase in a bullet. The cap is only the safety stop.
     #[test]
     fn the_rsi_directive_is_goal_driven_not_wave_counted() {
         let conf = default_conf();
@@ -5961,17 +6004,98 @@ mod auto_skill_router_tests {
         );
         assert!(directive.contains("SATISFIED"), "the goal ends the run when satisfied");
 
-        // A standing goal is a goal source even with no arguments.
+        // A goal containing a number keeps its text: the wave pin is the whole
+        // argument, never a token inside a sentence.
+        let (_kind, _label, directive) = build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "rsi",
+            "fix the 3 flaky tests",
+        );
+        assert!(
+            directive.contains("fix the 3 flaky tests"),
+            "the goal must survive a number in it: {directive}"
+        );
+        assert!(
+            !directive.contains("Pinned wave 3"),
+            "a number inside a goal is not a wave pin: {directive}"
+        );
+
+        // A pin is still a pin when the whole argument is the number, or the
+        // explicit `waves N` form.
+        for pinned in ["3", "waves 3"] {
+            let (_kind, _label, directive) = build_slash_command_directive(
+                &conf,
+                std::path::Path::new("."),
+                "rsi",
+                pinned,
+            );
+            assert!(
+                directive.contains("Pinned wave 3"),
+                "'{pinned}' must pin wave 3: {directive}"
+            );
+            assert!(!directive.contains("Operator goal/focus"));
+        }
+
+        // A standing goal is a goal source even with no arguments - and the
+        // directive must carry the GOAL ITSELF, not just the phrase "standing
+        // goal": the banner is a separate message, so asserting the phrase
+        // passed even when this builder never read the goal.
         let mut conf = default_conf();
         conf.goal = "Cut p95 latency in half".to_string();
         conf.goal_status = "active".to_string();
         let (_kind, _label, directive) =
             build_slash_command_directive(&conf, std::path::Path::new("."), "rsi", "");
         assert!(
-            directive.contains("standing goal"),
-            "a standing goal must be treated as the stated goal"
+            directive.contains("Cut p95 latency in half"),
+            "a standing goal must reach the model through the directive: {directive}"
         );
         assert!(directive.contains(&RSI_MAX_WAVES.to_string()));
+
+        // Both sources at once: the argument goal wins this turn, and the
+        // standing goal is named as the fallback that stays in force.
+        let (_kind, _label, directive) = build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "rsi",
+            "fix the login bug",
+        );
+        assert!(
+            directive.contains("fix the login bug")
+                && directive.contains("wins over the standing goal")
+                && directive.contains("Cut p95 latency in half"),
+            "the precedence must be explicit when both goals exist: {directive}"
+        );
+        assert!(
+            directive.contains("A standing goal is never ambiguous"),
+            "the ambiguity rule must not make the fallback a second goal: {directive}"
+        );
+
+        // The safety stop is prompt-enforced and the operator's Stop is the
+        // hard stop; the cap never licenses a success claim.
+        assert!(
+            directive.contains("prompt-enforced") && directive.contains("Stop is the hard stop"),
+            "the directive must not pretend the engine enforces the cap: {directive}"
+        );
+        assert!(
+            directive.contains("PARTIAL") && directive.contains("never report the goal as done at the cap"),
+            "the cap is a partial report, never a success claim: {directive}"
+        );
+
+        // The report schema carries the goal state, so "satisfied" is not prose.
+        for field in ["\"goal\":\"met|partial|cap|ambiguous\"", "\"wave\"", "\"lens\""] {
+            assert!(
+                directive.contains(field),
+                "the rsi-report schema must carry {field}: {directive}"
+            );
+        }
+
+        // A foreign standing goal is reportable, not completable.
+        assert!(
+            directive.contains("report the result instead of chasing it")
+                && directive.contains("cannot complete it"),
+            "the directive must not send a conversation after another's goal: {directive}"
+        );
     }
 
     /// Swarm is a sole-orchestrator model: the main agent plans, assigns and
@@ -6027,12 +6151,13 @@ mod auto_skill_router_tests {
         }
     }
 
-    /// `/rsi` forces swarm (orchestrator) mode by default, and `rsi_auto_swarm`
-    /// is the switch that stops the force. RSI itself still runs with it off:
-    /// the directive is injected either way, only the flag is skipped.
+    /// `/rsi` forces the session's orchestrator flag by default, and
+    /// `rsi_auto_swarm` is the switch that stops the force. The flag is not
+    /// what gates the swarm tools (depth is), so this pins only what it
+    /// actually does: RSI still runs, with the same directive, when off.
     #[tokio::test]
     async fn rsi_forces_orchestrator_mode_only_when_rsi_auto_swarm_is_on() {
-        async fn rsi_turn(rsi_auto_swarm: bool) -> (bool, bool) {
+        async fn rsi_turn(rsi_auto_swarm: bool) -> (bool, Option<String>) {
             let mut cfg = default_conf();
             cfg.mock_mode = true;
             cfg.rsi_auto_swarm = rsi_auto_swarm;
@@ -6058,18 +6183,22 @@ mod auto_skill_router_tests {
             let directive = session
                 .llm_messages
                 .iter()
-                .filter_map(|m| m.content.as_deref())
-                .any(|c| c.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
+                .filter_map(|m| m.content.clone())
+                .find(|c| c.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
             (session.orchestrator_mode, directive)
         }
 
-        let (forced, directive) = rsi_turn(true).await;
+        let (forced, on_directive) = rsi_turn(true).await;
         assert!(forced, "the default is that an RSI wave can fan out to subagents");
-        assert!(directive, "the /rsi directive is injected");
+        let on_directive = on_directive.expect("the /rsi directive is injected");
 
-        let (forced, directive) = rsi_turn(false).await;
+        let (forced, off_directive) = rsi_turn(false).await;
         assert!(!forced, "with rsi_auto_swarm off the forced orchestrator flag is skipped");
-        assert!(directive, "/rsi still runs - only the forced flag is skipped");
+        let off_directive = off_directive.expect("/rsi still runs - only the forced flag is skipped");
+        assert_eq!(
+            on_directive, off_directive,
+            "the switch changes the session flag, not the directive"
+        );
     }
 
     #[tokio::test]
@@ -6348,6 +6477,15 @@ mod auto_skill_router_tests {
         assert!(
             banners[0].contains("conversation that set this goal"),
             "the banner must name who may act on the goal: {banners:?}"
+        );
+        // ...and it must not forbid the one clarifying question `/rsi` allows.
+        assert!(
+            banners[0].contains("RSI may ask once"),
+            "the banner must leave room for RSI's one question: {banners:?}"
+        );
+        assert!(
+            !banners[0].contains("rather than asking what to do"),
+            "the banner must not contradict the RSI ambiguity stop: {banners:?}"
         );
 
         // The operator changes the goal: the one banner is rewritten in place,

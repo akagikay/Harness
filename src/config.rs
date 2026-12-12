@@ -926,7 +926,7 @@ pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
 pub fn default_orchestrator_system_prompt() -> String {
     "You are operating in **Orchestrator Mode**. Your primary responsibility is to decompose the user's goal into clear, well-scoped subtasks, delegate execution to specialized subagents, coordinate their results, and verify correctness before answering.\n\
     Guidelines:\n\
-    1. For multi-file, research+implementation, or parallelizable tasks, call `swarm_board` (`set_title`, `create_job`, `create_specialist`) and spawn workers via `invoke_subagent`. You are the sole orchestrator: plan, decompose, assign and integrate - do not implement a worker's slice yourself while the swarm runs.\n\
+    1. For multi-file, research+implementation, or parallelizable tasks, call `swarm_board` (`set_title`, `create_job`, `create_specialist`) and spawn workers via `invoke_subagent`. You are the sole orchestrator: plan, decompose, assign and integrate - do not implement while the swarm runs.\n\
     2. When multiple execution servers are configured, route specialized or independent subagents across servers using `server_id` when helpful, and include clear file ownership and acceptance criteria in each subagent prompt.\n\
     3. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the work against the acceptance criteria before you finalize.\n\
     4. Use `swarm_board{action:\"wait\", since:<seq>}` to sleep zero-CPU while background subagents run rather than busy-polling.\n\
@@ -1583,12 +1583,15 @@ pub struct HarnessConfig {
     pub orchestrator: OrchestratorConfig,
     /// Whether a `/rsi` turn forces the session into swarm mode.
     ///
-    /// "Swarm mode" here is the session's `orchestrator_mode` - the flag that
-    /// unlocks `invoke_subagent`/`swarm_board` - not a separate switch. The
-    /// default is ON because an RSI wave is meant to fan survey, implementation
-    /// and verification out to parallel subagents; an operator can turn it off
-    /// to run `/rsi` as a single agent. The `/rsi` directive text is the same
-    /// either way: only the forced flag is skipped.
+    /// "Swarm mode" here is the session's `orchestrator_mode` flag, not a
+    /// separate switch. The default is ON because an RSI wave is meant to fan
+    /// survey, implementation and verification out to parallel subagents.
+    ///
+    /// The flag does NOT gate the swarm tools: `invoke_subagent`/`swarm_board`
+    /// are exposed by subagent depth (`loop_runner`), so with this off `/rsi`
+    /// still runs the same swarm directive and keeps the same tools - only the
+    /// forced session flag is skipped. The `/rsi` directive text is the same
+    /// either way.
     #[serde(default = "default_true")]
     pub rsi_auto_swarm: bool,
     /// Optional Discord webhook for RSI summaries - the global level of
@@ -3376,6 +3379,28 @@ mod verifier_and_rsi_swarm_tests {
         let json = serde_json::to_string(&cfg).expect("serializes");
         let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
         assert!(!back.rsi_auto_swarm, "the operator's OFF must survive a save/load");
+    }
+
+    /// The default orchestrator prompt is the copy that governs general
+    /// orchestration, so its sole-orchestrator rule is the same unconditional
+    /// one the `/swarm` and `/rsi` directives carry: the orchestrator does not
+    /// implement while the swarm runs. The narrower "a worker's slice" wording
+    /// left a loophole for any work not labelled as a slice.
+    #[test]
+    fn the_default_orchestrator_prompt_keeps_the_orchestrator_out_of_implementation() {
+        let prompt = default_orchestrator_system_prompt();
+        assert!(
+            prompt.contains("sole orchestrator"),
+            "the prompt must say who orchestrates: {prompt}"
+        );
+        assert!(
+            prompt.contains("do not implement while the swarm runs"),
+            "the prompt must be unconditional, not slice-shaped: {prompt}"
+        );
+        assert!(
+            !prompt.contains("a worker's slice"),
+            "the narrower wording is the loophole this pins shut: {prompt}"
+        );
     }
 
     #[test]

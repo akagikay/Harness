@@ -8856,7 +8856,7 @@ const MENTION_OPTIONS = [
 /// convenience for the autocomplete, not a second source of truth.
 const BUILTIN_SLASH_OPTIONS = [
     { name: '/goal', label: 'Standing Goal', desc: 'Set, inspect, or clear (/goal clear) persistent objective across turns', iconKey: 'plan' },
-    { name: '/rsi', label: 'Recursive Self-Improvement', desc: 'Run an RSI wave: UI/UX, red team, features, architecture, QA, quality, speed, resources', iconKey: 'review' },
+    { name: '/rsi', label: 'Recursive Self-Improvement', desc: 'Goal-driven RSI waves: work toward your goal (or let the model pick a lens), verify, report', iconKey: 'review' },
     { name: '/swarm', label: 'Multi-Agent Swarm', desc: 'Delegate multi-agent swarm workflow', iconKey: 'swarm' },
     { name: '/plan', label: 'Architecture Plan', desc: 'Formulate step-by-step architecture plan', iconKey: 'plan' },
     { name: '/compact', label: 'Compact Context', desc: 'Summarize and compact active context window', iconKey: 'compact' },
