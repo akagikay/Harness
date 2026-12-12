@@ -2728,6 +2728,744 @@ async fn test_slash_command_system_directive_and_no_bogus_user_message() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
+// ---------------------------------------------------------------------------
+// Slash-command E2E coverage
+//
+// `test_slash_command_system_directive_and_no_bogus_user_message` pins the
+// shape of one directive and the `/etc/hosts` guard. The tests below walk the
+// WHOLE builtin table instead of a sample: every kept command through the
+// typed path, both surviving aliases, the retired names that must stay
+// ordinary text, and the picker/typed agreement, because an alias that
+// resolves differently depending on how it was invoked is the exact bug the
+// canonicalisation exists to prevent.
+// ---------------------------------------------------------------------------
+
+/// Poll `/api/sessions` until the session leaves the running state.
+async fn wait_for_session_idle(client: &reqwest::Client, base: &str, session_id: &str) {
+    for _ in 0..400 {
+        let sessions: Vec<Value> = client
+            .get(format!("{}/api/sessions", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if sessions
+            .iter()
+            .any(|s| s["id"] == session_id && s["status"] != "running")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("session {session_id} stayed running for 8s");
+}
+
+async fn session_history(client: &reqwest::Client, base: &str, session_id: &str) -> Vec<Value> {
+    client
+        .get(format!("{}/api/sessions/{}/history", base, session_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// An idle conversation (no prompt, no slash command) to drive turns into.
+async fn create_idle_session(client: &reqwest::Client, base: &str) -> String {
+    let created: Value = client
+        .post(format!("{}/api/sessions", base))
+        .json(&json!({ "task": "", "mock": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    created["session_id"]
+        .as_str()
+        .expect("POST /api/sessions must return a session_id")
+        .to_string()
+}
+
+/// POST one message and wait for the mock turn it starts to finish.
+async fn post_slash_turn(
+    client: &reqwest::Client,
+    base: &str,
+    session_id: &str,
+    body: Value,
+) {
+    let resp = client
+        .post(format!("{}/api/sessions/{}/message", base, session_id))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    assert_eq!(status, 200, "POST /message rejected {body}: {text}");
+    wait_for_session_idle(client, base, session_id).await;
+}
+
+/// The newest `[SYSTEM COMMAND DIRECTIVE ...]` system message the model was
+/// given. The standing-goal banner and the base prompt are deliberately skipped.
+async fn last_slash_directive(state: &AppState, session_id: &str) -> String {
+    let lock = state.sessions.read().await;
+    let session = lock.get(session_id).expect("session must be live");
+    for msg in session.llm_messages.iter().rev() {
+        if msg.role == "system" {
+            if let Some(content) = msg.content.as_deref() {
+                if content.starts_with("[SYSTEM COMMAND DIRECTIVE /") {
+                    return content.to_string();
+                }
+            }
+        }
+    }
+    panic!("no slash directive reached the model for {session_id}");
+}
+
+/// Point the default project at `dir`, so the session's sandbox - and with it
+/// skill discovery and the tool layer - is the temp workspace rather than
+/// whatever `Project/` happens to contain.
+fn point_default_project_at(cfg: &mut HarnessConfig, dir: &std::path::Path) {
+    use deepseek_harness_rs::config::Project;
+    cfg.projects = vec![Project {
+        id: "harness".to_string(),
+        name: "Harness".to_string(),
+        path: dir.to_path_buf(),
+        icon: "\u{1F4C1}".to_string(),
+        created_at: chrono::Local::now().to_rfc3339(),
+        is_active: true,
+        defaults: Default::default(),
+        extra_paths: Vec::new(),
+    }];
+    cfg.active_project_id = "harness".to_string();
+}
+
+#[tokio::test]
+async fn test_every_builtin_slash_command_typed_path_aliases_and_retired_names() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_slash_walk_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    point_default_project_at(&mut cfg, &temp_dir);
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+    let ses_id = create_idle_session(&client, &base).await;
+
+    // Every KEPT builtin, typed with args, next to the canonical name the
+    // model must be told about. Hardcoded rather than derived through
+    // `canonical_slash_command`, so the table itself is the expectation.
+    let builtins: &[(&str, &str)] = &[
+        ("goal", "goal"),
+        ("rsi", "rsi"),
+        ("swarm", "swarm"),
+        ("plan", "plan"),
+        ("compact", "compact"),
+        ("review", "review"),
+        ("diagnose", "diagnose"),
+        ("continue", "continue"),
+    ];
+
+    for (typed, canonical) in builtins {
+        let before = session_history(&client, &base, &ses_id).await.len();
+        post_slash_turn(
+            &client,
+            &base,
+            &ses_id,
+            json!({ "content": format!("/{} focused args", typed), "mock": true }),
+        )
+        .await;
+        let history = session_history(&client, &base, &ses_id).await;
+        let turn = &history[before..];
+        let sys = turn
+            .iter()
+            .find(|e| e["type"] == "SystemCommand")
+            .unwrap_or_else(|| panic!("/{typed} must emit a SystemCommand, got {turn:?}"));
+        assert_eq!(
+            sys["data"]["command"], *canonical,
+            "/{typed} must resolve to the canonical command name"
+        );
+        assert_eq!(sys["data"]["args"], "focused args");
+        assert!(
+            !turn.iter().any(|e| e["type"] == "UserMessage"),
+            "a pure /{typed} typed turn must not inject a bogus user message"
+        );
+        let directive = last_slash_directive(&state, &ses_id).await;
+        assert!(
+            directive.starts_with(&format!("[SYSTEM COMMAND DIRECTIVE /{}]", canonical)),
+            "/{typed} directive must name the canonical command, got: {}",
+            directive.lines().next().unwrap_or("")
+        );
+    }
+
+    // Aliases: same command, old name. The directive names the canonical one.
+    for (alias, canonical) in [("condense", "compact"), ("debug", "diagnose")] {
+        let before = session_history(&client, &base, &ses_id).await.len();
+        post_slash_turn(
+            &client,
+            &base,
+            &ses_id,
+            json!({ "content": format!("/{alias} alias args"), "mock": true }),
+        )
+        .await;
+        let history = session_history(&client, &base, &ses_id).await;
+        let turn = &history[before..];
+        let sys = turn
+            .iter()
+            .find(|e| e["type"] == "SystemCommand")
+            .unwrap_or_else(|| panic!("/{alias} must emit a SystemCommand, got {turn:?}"));
+        assert_eq!(sys["data"]["command"], canonical, "/{alias} must resolve to /{canonical}");
+        assert_eq!(sys["data"]["args"], "alias args");
+        let directive = last_slash_directive(&state, &ses_id).await;
+        assert!(
+            directive.starts_with(&format!("[SYSTEM COMMAND DIRECTIVE /{}]", canonical)),
+            "/{alias} directive must name /{canonical}, got: {}",
+            directive.lines().next().unwrap_or("")
+        );
+    }
+
+    // Retired names are tools or workflow-less verbs now. They must not come
+    // back as builtin directives - a workspace (or builtin) skill may still
+    // claim them through the router, but never as the retired command itself.
+    for retired in ["search", "test", "browser"] {
+        let before = session_history(&client, &base, &ses_id).await.len();
+        post_slash_turn(
+            &client,
+            &base,
+            &ses_id,
+            json!({ "content": format!("/{retired}"), "mock": true }),
+        )
+        .await;
+        let history = session_history(&client, &base, &ses_id).await;
+        let turn = &history[before..];
+        assert!(
+            !turn
+                .iter()
+                .any(|e| e["type"] == "SystemCommand" && e["data"]["command"] == *retired),
+            "/{retired} is retired and must not produce a builtin directive: {turn:?}"
+        );
+        assert!(
+            turn.iter().any(|e| e["type"] == "UserMessage"
+                && e["data"]["content"] == format!("/{retired}")),
+            "/{retired} must survive as ordinary message text"
+        );
+        {
+            let lock = state.sessions.read().await;
+            let sess = lock.get(&ses_id).unwrap();
+            assert!(
+                !sess.llm_messages.iter().any(|m| m.role == "system"
+                    && m.content.as_deref().is_some_and(|c| c
+                        .starts_with(&format!("[SYSTEM COMMAND DIRECTIVE /{}]", retired)))),
+                "/{retired} must not reach the model as a builtin directive"
+            );
+        }
+    }
+
+    // An unknown name degrades to an ordinary message: no SystemCommand, no
+    // directive, and the user's text is kept.
+    {
+        let before = session_history(&client, &base, &ses_id).await.len();
+        post_slash_turn(
+            &client,
+            &base,
+            &ses_id,
+            json!({ "content": "/nosuch", "mock": true }),
+        )
+        .await;
+        let history = session_history(&client, &base, &ses_id).await;
+        let turn = &history[before..];
+        assert!(
+            !turn.iter().any(|e| e["type"] == "SystemCommand"),
+            "an unknown slash command must not emit a SystemCommand: {turn:?}"
+        );
+        assert!(
+            turn.iter().any(|e| e["type"] == "UserMessage"
+                && e["data"]["content"] == "/nosuch"),
+            "an unknown slash command must survive as ordinary message text"
+        );
+        let lock = state.sessions.read().await;
+        let sess = lock.get(&ses_id).unwrap();
+        assert!(
+            !sess.llm_messages.iter().any(|m| m.role == "system"
+                && m.content.as_deref().is_some_and(|c| c
+                    .starts_with("[SYSTEM COMMAND DIRECTIVE /nosuch]"))),
+            "an unknown slash command must not reach the model as a directive"
+        );
+    }
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_slash_picker_and_typed_paths_reach_the_model_with_the_same_directive() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_slash_agree_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    point_default_project_at(&mut cfg, &temp_dir);
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+    let ses_id = create_idle_session(&client, &base).await;
+
+    // All ten advertised options: the eight builtins plus both aliases. The
+    // picker sends name and args as separate fields; the composer sends the
+    // same thing as one string. Both must land on the same directive.
+    let cases: &[(&str, &str)] = &[
+        ("goal", "alpha"),
+        ("rsi", "1"),
+        ("swarm", "alpha"),
+        ("plan", "alpha"),
+        ("compact", "alpha"),
+        ("condense", "alpha"),
+        ("review", "alpha"),
+        ("diagnose", "alpha"),
+        ("debug", "alpha"),
+        ("continue", "alpha"),
+    ];
+
+    for (cmd, args) in cases {
+        // Picker path.
+        let before = session_history(&client, &base, &ses_id).await.len();
+        post_slash_turn(
+            &client,
+            &base,
+            &ses_id,
+            json!({ "content": "", "slash_command": cmd, "slash_args": args, "mock": true }),
+        )
+        .await;
+        let history = session_history(&client, &base, &ses_id).await;
+        let picker_turn = &history[before..];
+        let picker_sys = picker_turn
+            .iter()
+            .find(|e| e["type"] == "SystemCommand")
+            .unwrap_or_else(|| panic!("picker /{cmd} must emit a SystemCommand: {picker_turn:?}"));
+        let picker_directive = last_slash_directive(&state, &ses_id).await;
+
+        // Typed path: the same command written into the composer.
+        let before = session_history(&client, &base, &ses_id).await.len();
+        post_slash_turn(
+            &client,
+            &base,
+            &ses_id,
+            json!({ "content": format!("/{} {}", cmd, args), "mock": true }),
+        )
+        .await;
+        let history = session_history(&client, &base, &ses_id).await;
+        let typed_turn = &history[before..];
+        let typed_sys = typed_turn
+            .iter()
+            .find(|e| e["type"] == "SystemCommand")
+            .unwrap_or_else(|| panic!("typed /{cmd} must emit a SystemCommand: {typed_turn:?}"));
+        let typed_directive = last_slash_directive(&state, &ses_id).await;
+
+        assert_eq!(
+            picker_sys["data"]["command"], typed_sys["data"]["command"],
+            "/{cmd} resolved differently through the picker and the composer"
+        );
+        assert_eq!(
+            picker_sys["data"]["args"], typed_sys["data"]["args"],
+            "/{cmd} args differ between the picker and the composer"
+        );
+        assert_eq!(
+            picker_directive, typed_directive,
+            "picker and typed /{cmd} must hand the model the same directive"
+        );
+    }
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_goal_slash_verbs_set_read_pause_resume_complete_clear() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_goal_verbs_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    point_default_project_at(&mut cfg, &temp_dir);
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+    let ses_id = create_idle_session(&client, &base).await;
+
+    // Set: the goal is stored, owned by this conversation, and stated back.
+    post_slash_turn(
+        &client,
+        &base,
+        &ses_id,
+        json!({ "content": "/goal ship the release", "mock": true }),
+    )
+    .await;
+    {
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.goal, "ship the release");
+        assert_eq!(cfg.goal_status, "active");
+        assert_eq!(cfg.goal_session_id, ses_id, "the setting conversation must own the goal");
+    }
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(
+        directive.contains("Standing objective set:\n\nship the release"),
+        "set directive: {}",
+        directive.lines().next().unwrap_or("")
+    );
+
+    // Read: a bare /goal reports the standing goal instead of overwriting it.
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal", "mock": true })).await;
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(
+        directive.contains("The standing goal is: ship the release"),
+        "read directive must report the goal, got: {directive}"
+    );
+    assert_eq!(state.config.read().await.goal, "ship the release", "a bare /goal is a read");
+
+    // Pause: status and the reason note are recorded, the goal text is kept.
+    post_slash_turn(
+        &client,
+        &base,
+        &ses_id,
+        json!({ "content": "/goal pause waiting on a token", "mock": true }),
+    )
+    .await;
+    {
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.goal_status, "paused");
+        assert_eq!(cfg.goal_note, "waiting on a token");
+        assert_eq!(cfg.goal, "ship the release");
+    }
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(directive.contains("PAUSED: waiting on a token"), "pause directive: {directive}");
+
+    // Resume: back to active, note cleared.
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal resume", "mock": true })).await;
+    {
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.goal_status, "active");
+        assert!(cfg.goal_note.is_empty());
+    }
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(directive.contains("RESUMED: ship the release"), "resume directive: {directive}");
+
+    // Clear: while the goal is still live, everything is reset.
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal clear", "mock": true })).await;
+    {
+        let cfg = state.config.read().await;
+        assert!(cfg.goal.is_empty());
+        assert!(cfg.goal_status.is_empty());
+        assert!(cfg.goal_session_id.is_empty());
+    }
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(directive.contains("cleared the standing"), "clear directive: {directive}");
+
+    // Complete: set again, then mark it done - the goal is cleared and the
+    // status records that it was completed rather than dropped.
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal ship the release", "mock": true })).await;
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal complete", "mock": true })).await;
+    {
+        let cfg = state.config.read().await;
+        assert!(cfg.goal.is_empty(), "a completed goal must be cleared");
+        assert_eq!(cfg.goal_status, "completed");
+    }
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(directive.contains("marked COMPLETE"), "complete directive: {directive}");
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// FINDING (reported, not fixed here): `/goal clear` after `/goal complete` is
+/// refused - `complete` clears `goal_session_id`, so `apply_goal_directive` no
+/// longer treats the caller as the owner and returns `Unchanged` - yet the turn
+/// still injects "The operator cleared the standing objective". `GET /api/goal`
+/// keeps reporting "completed" because the status was never reset. Ignored
+/// rather than asserting the misleading directive as correct.
+#[ignore = "finding: /goal clear after /goal complete is a no-op but still tells the model it cleared"]
+#[tokio::test]
+async fn test_goal_clear_after_complete_is_refused_but_announced_as_cleared() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_goal_clear_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    point_default_project_at(&mut cfg, &temp_dir);
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+    let ses_id = create_idle_session(&client, &base).await;
+
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal ship the release", "mock": true })).await;
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal complete", "mock": true })).await;
+    post_slash_turn(&client, &base, &ses_id, json!({ "content": "/goal clear", "mock": true })).await;
+
+    let cfg = state.config.read().await;
+    assert!(cfg.goal.is_empty());
+    assert_eq!(
+        cfg.goal_status, "completed",
+        "the clear was refused, so the completed status survives"
+    );
+    drop(cfg);
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(
+        directive.contains("cleared the standing"),
+        "yet the model is told the goal was cleared: {directive}"
+    );
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_retired_slash_name_reaches_a_workspace_skill_of_the_same_name() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_slash_skill_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(temp_dir.join(".harness").join("skills"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        temp_dir.join(".harness").join("skills").join("search.md"),
+        "---\nname: search\ndescription: Workspace search workflow\n---\n\n# Search\n\nSearch the workspace carefully.\n",
+    )
+    .await
+    .unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    point_default_project_at(&mut cfg, &temp_dir);
+    let state = AppState::new(cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+    let ses_id = create_idle_session(&client, &base).await;
+
+    // `/search` is retired as a builtin, which is exactly what lets a
+    // workspace skill of that name be reached instead of being shadowed.
+    let before = session_history(&client, &base, &ses_id).await.len();
+    post_slash_turn(
+        &client,
+        &base,
+        &ses_id,
+        json!({ "content": "/search the codebase", "mock": true }),
+    )
+    .await;
+    let history = session_history(&client, &base, &ses_id).await;
+    let turn = &history[before..];
+    let sys = turn
+        .iter()
+        .find(|e| e["type"] == "SystemCommand")
+        .unwrap_or_else(|| panic!("a workspace skill named search must be reachable: {turn:?}"));
+    assert_eq!(sys["data"]["command"], "search");
+    assert_eq!(sys["data"]["args"], "the codebase");
+    let directive = last_slash_directive(&state, &ses_id).await;
+    assert!(
+        directive.starts_with("[SYSTEM COMMAND DIRECTIVE /search] Activate workspace skill 'search'"),
+        "workspace skill directive: {}",
+        directive.lines().next().unwrap_or("")
+    );
+    assert!(
+        directive.contains("Search the workspace carefully."),
+        "the skill body must reach the model"
+    );
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_tools_api_advertises_every_registered_tool_and_sandbox_file_tools() {
+    let temp_dir = std::env::temp_dir().join(format!("harness_tools_surface_{}", std::process::id()));
+    let outside_dir = std::env::temp_dir().join(format!("harness_tools_surface_out_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    let _ = tokio::fs::remove_dir_all(&outside_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+    tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    let state = AppState::new(cfg);
+    let registry = state.get_registry_snapshot().await;
+    let contracts = registry.get_contracts();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // Every registered tool is advertised, once, with a complete contract.
+    let listed: Vec<Value> = client
+        .get(format!("{}/api/tools", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.len(),
+        contracts.len(),
+        "GET /api/tools must expose every registered tool exactly once"
+    );
+    for contract in &contracts {
+        let item = listed
+            .iter()
+            .find(|t| t["name"] == contract.name.as_str())
+            .unwrap_or_else(|| panic!("'{}' is registered but missing from GET /api/tools", contract.name));
+        assert_eq!(item["is_custom"], false, "'{}' is a builtin", contract.name);
+        assert_eq!(
+            item["schema"]["type"], "object",
+            "'{}' must advertise an object schema",
+            contract.name
+        );
+        assert!(
+            !item["description"].as_str().unwrap_or("").trim().is_empty(),
+            "'{}' has an empty description",
+            contract.name
+        );
+        assert!(
+            !item["category"].as_str().unwrap_or("").trim().is_empty(),
+            "'{}' has an empty category",
+            contract.name
+        );
+        assert!(
+            item["timeout_secs"].as_u64().unwrap_or(0) > 0,
+            "'{}' must declare a timeout",
+            contract.name
+        );
+        assert!(
+            !item["failure_modes"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+            "'{}' must declare failure modes",
+            contract.name
+        );
+        assert_eq!(
+            item["fields"].as_array().unwrap().len(),
+            contract.fields.len(),
+            "'{}' field list drifted between the registry and the API",
+            contract.name
+        );
+    }
+    for required in ["read_file", "grep_search", "list_dir"] {
+        assert!(
+            listed.iter().any(|t| t["name"] == required),
+            "{required} must be advertised by GET /api/tools"
+        );
+    }
+
+    // The sandbox round-trip, through the same registry `/api/tools` describes.
+    tokio::fs::write(temp_dir.join("notes.txt"), "alpha\nneedle line\nomega\n")
+        .await
+        .unwrap();
+    let read = registry
+        .execute("read_file", json!({ "path": "notes.txt" }), &temp_dir)
+        .await
+        .expect("read_file inside the sandbox");
+    assert!(read.contains("needle line"), "read_file returned: {read}");
+    let grep = registry
+        .execute("grep_search", json!({ "pattern": "needle", "path": "." }), &temp_dir)
+        .await
+        .expect("grep_search inside the sandbox");
+    assert!(
+        grep.contains("notes.txt") && grep.contains("needle line"),
+        "grep_search returned: {grep}"
+    );
+    let list = registry
+        .execute("list_dir", json!({ "path": "." }), &temp_dir)
+        .await
+        .expect("list_dir inside the sandbox");
+    assert!(list.contains("notes.txt"), "list_dir returned: {list}");
+
+    // A `..` escape and an absolute path outside the sandbox are both refused,
+    // and a refused write leaves nothing behind.
+    let secret = outside_dir.join("secret.txt");
+    tokio::fs::write(&secret, "top secret").await.unwrap();
+    let rel_escape = format!(
+        "../{}/secret.txt",
+        outside_dir.file_name().unwrap().to_string_lossy()
+    );
+    let read_escape = registry
+        .execute("read_file", json!({ "path": rel_escape }), &temp_dir)
+        .await;
+    let err = read_escape.expect_err("a `..` escape must be refused");
+    assert!(
+        err.contains("Path escapes the workspace sandbox"),
+        "unexpected refusal for a `..` escape: {err}"
+    );
+    let abs_escape = registry
+        .execute("read_file", json!({ "path": secret.display().to_string() }), &temp_dir)
+        .await;
+    let err = abs_escape.expect_err("an absolute path outside the sandbox must be refused");
+    assert!(
+        err.contains("Path escapes the workspace sandbox"),
+        "unexpected refusal for an outside absolute path: {err}"
+    );
+    let escaped_write = format!("../escaped_{}.txt", std::process::id());
+    let write_escape = registry
+        .execute("write_file", json!({ "path": escaped_write, "content": "nope" }), &temp_dir)
+        .await;
+    assert!(write_escape.is_err(), "write_file must refuse a `..` escape");
+    assert!(
+        !temp_dir.parent().unwrap().join(format!("escaped_{}.txt", std::process::id())).exists(),
+        "the refused write must not create a file outside the sandbox"
+    );
+
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    let _ = tokio::fs::remove_dir_all(&outside_dir).await;
+}
+
 #[tokio::test]
 async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
     let temp_dir = std::env::temp_dir().join(format!("harness_swarm_tags_{}", std::process::id()));
