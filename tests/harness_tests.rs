@@ -18791,3 +18791,1224 @@ async fn test_sse_lagged_client_receives_a_resync_event() {
         "the marker must name the gap: {text}"
     );
 }
+
+// ============================================================================
+// UI surface E2E
+//
+// The directive: "test all UI UX e2e". This product's UI is one served
+// document (index.html), one script (app.js) and the JSON routes behind them;
+// there is no component-test runner and no browser in this repo. So "e2e" here
+// means: boot the real router, fetch the real assets, drive the real
+// endpoints, and statically verify the one thing a server cannot see - that
+// every element the document ships is actually wired in the script.
+//
+// The settings and overlay walks are DATA-DRIVEN from the served HTML rather
+// than from a hand-kept list: a tab or an overlay that lands tomorrow is
+// covered tomorrow, and one that is removed cannot leave a dead entry behind.
+// ============================================================================
+
+/// One element from the served document. `start` is its byte offset, so a
+/// settings page can be scoped by range.
+#[derive(Debug, Clone)]
+struct HtmlElement {
+    tag: String,
+    id: String,
+    class: String,
+    start: usize,
+}
+
+/// Read one attribute out of a single tag's text. The boundary check keeps
+/// `id="` from matching inside `data-id="`.
+fn html_attr(tag_text: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let mut from = 0;
+    while let Some(rel) = tag_text[from..].find(&needle) {
+        let pos = from + rel;
+        if pos == 0 || tag_text.as_bytes()[pos - 1].is_ascii_whitespace() {
+            let value_start = pos + needle.len();
+            let value_end = value_start + tag_text[value_start..].find('"')?;
+            return Some(tag_text[value_start..value_end].to_string());
+        }
+        from = pos + needle.len();
+    }
+    None
+}
+
+/// The end of a tag, quote-aware so a `>` inside an attribute value cannot
+/// cut the tag in half.
+fn html_tag_end(html: &str, from: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (off, ch) in html[from..].char_indices() {
+        match ch {
+            '"' | '\'' => {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                }
+            }
+            '>' if quote.is_none() => return Some(from + off),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn html_elements(html: &str) -> Vec<HtmlElement> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let Some(end) = html_tag_end(html, name_start) else {
+            break;
+        };
+        let tag_text = &html[name_start..end];
+        let tag_end = tag_text
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag_text.len());
+        if let Some(id) = html_attr(tag_text, "id") {
+            out.push(HtmlElement {
+                tag: tag_text[..tag_end].to_ascii_lowercase(),
+                id,
+                class: html_attr(tag_text, "class").unwrap_or_default(),
+                start: i,
+            });
+        }
+        i = end + 1;
+    }
+    out
+}
+
+/// Every value of `attr="..."` in a chunk of markup, in document order.
+fn markup_attr_values(markup: &str, attr: &str) -> Vec<String> {
+    let needle = format!("{attr}=\"");
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = markup[from..].find(&needle) {
+        let start = from + rel + needle.len();
+        let end = start + markup[start..].find('"').unwrap();
+        out.push(markup[start..end].to_string());
+        from = end + 1;
+    }
+    out
+}
+
+/// Each `settings-page-<name>` section as (name, byte range).
+fn settings_page_ranges(html: &str) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = html[search..].find("id=\"settings-page-") {
+        let id_start = search + rel + "id=\"settings-page-".len();
+        let id_end = id_start + html[id_start..].find('"').unwrap();
+        let name = html[id_start..id_end].to_string();
+        let section_start = html[..search + rel].rfind("<section").unwrap_or(search + rel);
+        let body_start = html[id_end..].find('>').map(|p| id_end + p).unwrap_or(id_end);
+        let section_end = html[body_start..]
+            .find("</section>")
+            .map(|p| body_start + p)
+            .unwrap_or(html.len());
+        out.push((name, section_start, section_end));
+        search = section_end;
+    }
+    out
+}
+
+/// Does app.js name this element at all? Quoted string or CSS selector.
+fn js_mentions(js: &str, id: &str) -> bool {
+    js.contains(&format!("'{id}'"))
+        || js.contains(&format!("\"{id}\""))
+        || js.contains(&format!("#{id}"))
+}
+
+/// The variables app.js assigns `document.getElementById(id)` to.
+fn js_aliases(js: &str, id: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for line in js.lines() {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("const ") || trimmed.starts_with("let ") || trimmed.starts_with("var ")) {
+            continue;
+        }
+        let single = format!("getElementById('{id}')");
+        let double = format!("getElementById(\"{id}\")");
+        if !(line.contains(&single) || line.contains(&double)) {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue };
+        let var = line[..eq].trim().split_whitespace().last().unwrap_or("");
+        if !var.is_empty()
+            && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        {
+            aliases.push(var.to_string());
+        }
+    }
+    aliases
+}
+
+/// The body of a top-level JS function, up to its column-zero closing brace.
+fn js_function_body<'a>(js: &'a str, signature: &str) -> Option<&'a str> {
+    let start = js.find(signature)?;
+    let rest = &js[start..];
+    let end = rest.find("\n}\n").map(|p| p + 3).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Evidence that an overlay id has a close path in app.js. Accepted shapes:
+/// a hide on the direct lookup, a hide on any alias of it, or membership in the
+/// alias list `closeAllPopovers()` hides.
+fn close_binding_evidence(js: &str, id: &str) -> Option<String> {
+    let direct = format!("getElementById('{id}')");
+    for hide in ["?.classList.add('hidden')", ".classList.add('hidden')"] {
+        let pattern = format!("{direct}{hide}");
+        if js.contains(&pattern) {
+            return Some(pattern);
+        }
+    }
+    let popover_closer = js_function_body(js, "function closeAllPopovers").unwrap_or_default();
+    for alias in js_aliases(js, id) {
+        for hide in [
+            format!("{alias}.classList.add('hidden')"),
+            format!("{alias}?.classList.add('hidden')"),
+            format!("{alias}.classList.remove('open')"),
+            format!("{alias}.classList.toggle('hidden'"),
+        ] {
+            if js.contains(&hide) {
+                return Some(hide);
+            }
+        }
+        if popover_closer.contains(&alias) {
+            return Some(format!("closeAllPopovers() hides {alias}"));
+        }
+    }
+    None
+}
+
+/// Overlay ids the document ships: every modal backdrop, every popover menu,
+/// every drawer, plus the three overlays that are neither (auth gate, update
+/// drawer, restart overlay).
+fn overlay_ids(html: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for element in html_elements(html) {
+        let class_tokens: Vec<&str> = element.class.split_whitespace().collect();
+        let is_overlay = class_tokens
+            .iter()
+            .any(|c| *c == "modal-backdrop" || *c == "popover-menu" || c.ends_with("drawer"))
+            || element.id == "auth-gate"
+            || element.id == "update-restart-overlay";
+        if is_overlay && !ids.contains(&element.id) {
+            ids.push(element.id);
+        }
+    }
+    ids
+}
+
+async fn ui_test_server(
+    tag: &str,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    AppState,
+    std::path::PathBuf,
+) {
+    let temp_dir = std::env::temp_dir().join(format!("harness-ui-e2e-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.auth_token = String::new();
+    cfg.mock_mode = true;
+    let state = AppState::new(cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    (format!("http://{addr}"), srv, state, temp_dir)
+}
+
+async fn ui_text(client: &reqwest::Client, url: &str) -> String {
+    let resp = client.get(url).send().await.unwrap();
+    assert_eq!(resp.status(), 200, "GET {url} must succeed");
+    resp.text().await.unwrap()
+}
+
+async fn ui_json(client: &reqwest::Client, url: &str) -> Value {
+    let resp = client.get(url).send().await.unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert_eq!(status, 200, "GET {url} -> {status}: {body}");
+    serde_json::from_str(&body).unwrap_or_else(|e| panic!("GET {url} is not JSON ({e}): {body}"))
+}
+
+async fn ui_post_json(client: &reqwest::Client, url: &str, body: Value) -> Value {
+    let resp = client.post(url).json(&body).send().await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    assert!(status.is_success(), "POST {url} -> {status}: {text}");
+    if text.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("POST {url} answered non-JSON ({e}): {text}"))
+    }
+}
+
+/// The served shell ships every top-level surface, and the walk is not vacuous:
+/// renaming one id makes it fail.
+#[tokio::test]
+async fn test_ui_shell_serves_every_top_level_surface() {
+    let (base, srv, _state, dir) = ui_test_server("shell").await;
+    let client = reqwest::Client::new();
+    let html = ui_text(&client, &format!("{base}/")).await;
+    let app_js = ui_text(&client, &format!("{base}/static/app.js")).await;
+
+    // The surfaces the directive names, one id each: the three columns and the
+    // composer, the inspector and its five tabs, the settings hub, the
+    // permission dock, the context ring, the slash picker, the update drawer,
+    // the onboarding modal and the auth gate.
+    let required = [
+        "sidebar",
+        "stream-scroll-area",
+        "stream-container",
+        "prompt-card",
+        "task-input",
+        "btn-submit",
+        "permission-dock",
+        "permission-dock-cards",
+        "permission-dock-count",
+        "inspector-pane",
+        "inspector-tab-swarm",
+        "inspector-tab-browser",
+        "inspector-tab-workspace",
+        "inspector-tab-rsi",
+        "inspector-tab-stats",
+        "config-modal",
+        "btn-open-settings",
+        "btn-save-config",
+        "settings-save-feedback",
+        "btn-ctx-ring",
+        "ctx-ring-fill",
+        "ctx-ring-label",
+        "composer-slash-row",
+        "composer-slash-chip",
+        "composer-slash-icon",
+        "composer-slash-cmd",
+        "composer-slash-label",
+        "btn-clear-slash-chip",
+        "prompt-autocomplete-menu",
+        "autocomplete-header",
+        "autocomplete-list",
+        "update-drawer",
+        "update-restart-overlay",
+        "onboarding-modal",
+        "auth-gate",
+        "auth-form",
+        "welcome-canvas",
+    ];
+    let ids: std::collections::HashSet<String> =
+        html_elements(&html).into_iter().map(|e| e.id).collect();
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|id| !ids.contains(*id))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the served shell is missing top-level surfaces: {missing:?}"
+    );
+
+    // Every required surface must also be reachable from the script: an id
+    // nobody names is markup, not a surface.
+    for id in required {
+        let bound = js_mentions(&app_js, id)
+            // The inspector panels are resolved by template, not by literal.
+            || (id.starts_with("inspector-tab-") && app_js.contains("inspector-tab-${"));
+        assert!(bound, "top-level surface #{id} exists in index.html but is never wired in app.js");
+    }
+
+    // The inspector's five tabs, by their data attribute and their panel.
+    let inspector_tabs = markup_attr_values(&html, "data-inspector-tab");
+    for tab in ["swarm", "browser", "workspace", "rsi", "stats"] {
+        assert!(
+            inspector_tabs.iter().any(|t| t == tab),
+            "inspector tab button '{tab}' is missing from the shell"
+        );
+        assert!(
+            ids.contains(&format!("inspector-tab-{tab}")),
+            "inspector panel '{tab}' is missing from the shell"
+        );
+    }
+
+    // The settings hub is complete in the shell: every nav entry has a page.
+    let ranges = settings_page_ranges(&html);
+    assert!(
+        ranges.len() >= 11,
+        "expected every settings page, got {:?}",
+        ranges.iter().map(|r| &r.0).collect::<Vec<_>>()
+    );
+    let nav = markup_attr_values(&html, "data-settings-tab");
+    for (page, _, _) in &ranges {
+        assert!(nav.iter().any(|t| t == page), "settings page '{page}' has no nav tab");
+    }
+
+    // Non-vacuity: the same walk must reject a shell with one surface renamed.
+    let broken = html.replacen("id=\"permission-dock\"", "id=\"permission-dock-moved\"", 1);
+    let broken_ids: std::collections::HashSet<String> =
+        html_elements(&broken).into_iter().map(|e| e.id).collect();
+    assert!(
+        !broken_ids.contains("permission-dock"),
+        "the surface walk passed a shell with the permission dock renamed - it would not catch a removal"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every settings tab: its page exists, its representative controls are wired,
+/// every interactive control on every page is wired, and the fields the pages
+/// edit round-trip through the server.
+#[tokio::test]
+async fn test_every_settings_tab_is_bound_and_its_fields_round_trip() {
+    let (base, srv, _state, dir) = ui_test_server("settings").await;
+    let client = reqwest::Client::new();
+    let html = ui_text(&client, &format!("{base}/")).await;
+    let app_js = ui_text(&client, &format!("{base}/static/app.js")).await;
+    let elements = html_elements(&html);
+    let ranges = settings_page_ranges(&html);
+    let nav = markup_attr_values(&html, "data-settings-tab");
+
+    // --- 1. Every tab has a page and every page has a tab ------------------
+    for known in [
+        "memory",
+        "providers",
+        "appearance",
+        "orchestrator",
+        "servers",
+        "mcp",
+        "search",
+        "tools",
+        "skills",
+        "security",
+        "accounts",
+    ] {
+        assert!(nav.iter().any(|t| t == known), "settings hub lost the '{known}' tab");
+        assert!(
+            ranges.iter().any(|(p, _, _)| p == known),
+            "settings hub lost the '{known}' page"
+        );
+    }
+    for tab in &nav {
+        assert!(
+            ranges.iter().any(|(p, _, _)| p == tab),
+            "settings tab '{tab}' opens no page"
+        );
+    }
+    assert!(
+        app_js.contains(".settings-nav-item[data-settings-tab]"),
+        "app.js must bind the settings nav"
+    );
+    assert!(
+        app_js.contains("function switchSettingsTab"),
+        "app.js must define switchSettingsTab"
+    );
+    assert!(
+        app_js.contains("settings-page-${"),
+        "switchSettingsTab must resolve pages by tab name"
+    );
+
+    // --- 2. Each tab's representative controls are shipped and wired ------
+    let must_bind: &[(&str, &[&str])] = &[
+        (
+            "memory",
+            &[
+                "cfg-max-context-tokens",
+                "cfg-auto-compact-pct",
+                "settings-display-verbosity",
+                "settings-send-mode",
+                "settings-ui-motion",
+                "cfg-auto-continue-enabled",
+            ],
+        ),
+        (
+            "providers",
+            &[
+                "cfg-api-base",
+                "cfg-api-key",
+                "cfg-model",
+                "btn-fetch-models",
+                "btn-save-custom-provider",
+            ],
+        ),
+        (
+            "appearance",
+            &[
+                "theme-grid",
+                "theme-editor-groups",
+                "theme-json",
+                "btn-theme-save-custom",
+                "btn-theme-import",
+                "btn-theme-export",
+            ],
+        ),
+        (
+            "orchestrator",
+            &[
+                "orch-enabled",
+                "btn-orch-model-picker",
+                "orch-system-prompt",
+                "btn-save-orchestrator",
+            ],
+        ),
+        (
+            "servers",
+            &[
+                "btn-show-add-server-form",
+                "btn-save-server",
+                "configured-servers-container",
+            ],
+        ),
+        (
+            "mcp",
+            &[
+                "btn-show-add-mcp-form",
+                "btn-save-mcp-server",
+                "configured-mcp-container",
+                "btn-test-google-mcp",
+            ],
+        ),
+        (
+            "search",
+            &[
+                "cfg-search-api-key",
+                "cfg-search-max-results",
+                "btn-save-search-config",
+                "btn-run-search-test",
+            ],
+        ),
+        (
+            "tools",
+            &[
+                "perm-global-mode",
+                "perm-tool-rules",
+                "btn-save-permissions",
+                "btn-reload-perm-policies",
+            ],
+        ),
+        (
+            "skills",
+            &[
+                "btn-new-skill",
+                "btn-save-skill",
+                "skills-list-container",
+                "btn-save-automation",
+                "cfg-auto-skill-router",
+            ],
+        ),
+        ("security", &["cfg-privileged-shell", "privileged-shell-warning"]),
+        (
+            "accounts",
+            &[
+                "btn-sign-out",
+                "btn-create-account",
+                "accounts-list",
+                "btn-change-password",
+            ],
+        ),
+    ];
+    for (tab, controls) in must_bind {
+        let (_, start, end) = ranges
+            .iter()
+            .find(|(p, _, _)| p == tab)
+            .unwrap_or_else(|| panic!("no page for tab '{tab}'"));
+        let page_ids: std::collections::HashSet<&str> = elements
+            .iter()
+            .filter(|e| e.start >= *start && e.start < *end)
+            .map(|e| e.id.as_str())
+            .collect();
+        for control in *controls {
+            assert!(
+                page_ids.contains(control),
+                "the {tab} tab must ship #{control}"
+            );
+            assert!(
+                js_mentions(&app_js, control),
+                "#{control} on the {tab} tab is never wired in app.js"
+            );
+        }
+    }
+
+    // --- 3. EVERY interactive control on EVERY page is wired --------------
+    // Four controls are owned by a parent or a delegated listener instead of
+    // their own id; the owner selector is asserted to exist, so removing the
+    // delegation fails the test just like removing a direct binding.
+    let delegated_owners: &[(&str, &str)] = &[
+        ("ct-http-method-trigger", "ui-select-trigger"),
+        ("ct-out-format-trigger", "ui-select-trigger"),
+        ("ct-permission-trigger", "ui-select-trigger"),
+        ("edit-mcp-transport-trigger", "ui-select-trigger"),
+        ("google-mcp-model-trigger", "ui-select-trigger"),
+    ];
+    let mut checked = 0usize;
+    for element in &elements {
+        if !matches!(element.tag.as_str(), "input" | "select" | "button" | "textarea") {
+            continue;
+        }
+        let Some((page, _, _)) = ranges
+            .iter()
+            .find(|(_, s, e)| element.start >= *s && element.start < *e)
+        else {
+            continue;
+        };
+        checked += 1;
+        if js_mentions(&app_js, &element.id) {
+            continue;
+        }
+        if let Some((_, owner)) = delegated_owners.iter().find(|(id, _)| *id == element.id) {
+            assert!(
+                app_js.contains(&format!(".{owner}")) || app_js.contains(&format!("#{owner}")),
+                "#{} is unbound and its delegated owner '{owner}' is not in app.js",
+                element.id
+            );
+            continue;
+        }
+        panic!(
+            "settings control #{} on page '{page}' is never referenced in app.js",
+            element.id
+        );
+    }
+    assert!(
+        checked > 100,
+        "expected the whole settings surface to be walked, only {checked} controls checked"
+    );
+
+    // Non-vacuity: the binding walk must miss a control whose id is renamed.
+    let broken_js = app_js.replacen(
+        "'cfg-max-context-tokens'",
+        "'cfg-max-context-tokens-renamed'",
+        1,
+    );
+    assert!(
+        !js_mentions(&broken_js, "cfg-max-context-tokens"),
+        "the binding walk would still pass with a control's id renamed"
+    );
+
+    // --- 4. The fields these pages edit round-trip through the server ------
+    // One POST of the whole config, the way the Save button does it, carrying
+    // one field from each config-backed page.
+    let mut cfg = ui_json(&client, &format!("{base}/api/config")).await;
+    assert_eq!(cfg["theme"], "dark");
+    assert_eq!(cfg["display_verbosity"], "compact");
+    assert_eq!(cfg["send_mode"], "queue");
+    assert_eq!(cfg["memory"]["auto_compact_threshold_pct"], 78);
+
+    // NOTE: the search tab is asserted by binding only. `merge_config_update`
+    // pins `search` to the server's stored value (handlers.rs: `merged.search =
+    // existing.search.clone()`), so a POST through /api/config cannot round-trip
+    // it - the tab's controls are checked against app.js above instead.
+    cfg["display_verbosity"] = json!("balanced");
+    cfg["send_mode"] = json!("steer");
+    cfg["ui_motion"] = json!("reduced");
+    cfg["memory"]["auto_compact_threshold_pct"] = json!(66);
+    cfg["memory"]["preserve_recent_messages"] = json!(5);
+    cfg["theme"] = json!("light");
+    cfg["orchestrator"]["subagent_mode"] = json!("multi");
+    cfg["auto_skill_router"] = json!(false);
+    cfg["skill_router_min_confidence"] = json!(0.5);
+    cfg["custom_providers"] = json!([{
+        "id": "e2e-provider",
+        "name": "E2E Provider",
+        "api_base": "http://127.0.0.1:18080/v1",
+        "api_key": "sk-e2e-not-a-real-key",
+        "default_model": "e2e-model",
+        "is_active": false,
+        "enabled": true
+    }]);
+
+    let saved = ui_post_json(&client, &format!("{base}/api/config"), cfg).await;
+    assert_eq!(saved["display_verbosity"], "balanced");
+    assert_eq!(saved["send_mode"], "steer");
+    assert_eq!(saved["ui_motion"], "reduced");
+    assert_eq!(saved["memory"]["auto_compact_threshold_pct"], 66);
+    assert_eq!(saved["memory"]["preserve_recent_messages"], 5);
+    assert_eq!(saved["theme"], "light");
+    assert_eq!(saved["orchestrator"]["subagent_mode"], "multi");
+    assert_eq!(saved["auto_skill_router"], false);
+
+    let after = ui_json(&client, &format!("{base}/api/config")).await;
+    assert_eq!(after["display_verbosity"], "balanced", "the server must keep what the memory tab saved");
+    assert_eq!(after["send_mode"], "steer");
+    assert_eq!(after["ui_motion"], "reduced");
+    assert_eq!(after["memory"]["auto_compact_threshold_pct"], 66);
+    assert_eq!(after["memory"]["preserve_recent_messages"], 5);
+    assert_eq!(after["theme"], "light", "the appearance tab's choice must persist");
+    assert_eq!(after["orchestrator"]["subagent_mode"], "multi");
+    assert_eq!(after["auto_skill_router"], false);
+    assert_eq!(after["skill_router_min_confidence"], 0.5);
+    let provider = after["custom_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "e2e-provider")
+        .expect("the providers tab's saved provider must come back out");
+    assert_eq!(provider["name"], "E2E Provider");
+    assert_eq!(provider["api_base"], "http://127.0.0.1:18080/v1");
+    assert_eq!(provider["default_model"], "e2e-model");
+    assert_eq!(
+        provider["api_key"],
+        deepseek_harness_rs::secret_redaction::SECRET_REDACTED,
+        "a stored key must never be served back in clear"
+    );
+
+    // Servers tab -> /api/servers round-trip.
+    let saved_server = ui_post_json(
+        &client,
+        &format!("{base}/api/servers"),
+        json!({
+            "id": "srv-e2e",
+            "name": "E2E Server",
+            "url": "http://127.0.0.1:18082",
+            "enabled": true,
+            "is_default": false
+        }),
+    )
+    .await;
+    assert_eq!(saved_server["id"], "srv-e2e");
+    let servers = ui_json(&client, &format!("{base}/api/servers")).await;
+    assert!(
+        servers["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "srv-e2e" && s["url"] == "http://127.0.0.1:18082"),
+        "the servers tab's save must round-trip: {servers}"
+    );
+    let del = client.delete(format!("{base}/api/servers/srv-e2e")).send().await.unwrap();
+    assert_eq!(del.status(), 200);
+
+    // MCP tab -> /api/mcp round-trip.
+    let saved_mcp = ui_post_json(
+        &client,
+        &format!("{base}/api/mcp"),
+        json!({
+            "id": "mcp-e2e",
+            "name": "E2E MCP",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["-v"],
+            "env": {},
+            "url": "",
+            "enabled": false
+        }),
+    )
+    .await;
+    assert_eq!(saved_mcp["id"], "mcp-e2e");
+    let mcp_list = ui_json(&client, &format!("{base}/api/mcp")).await;
+    assert!(
+        mcp_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "mcp-e2e" && s["command"] == "node"),
+        "the MCP tab's save must round-trip: {mcp_list}"
+    );
+    let del = client.delete(format!("{base}/api/mcp/mcp-e2e")).send().await.unwrap();
+    assert_eq!(del.status(), 200);
+
+    // Tools tab -> the permission policy endpoint (the only write path for it).
+    let policy = ui_post_json(
+        &client,
+        &format!("{base}/api/security/permissions"),
+        json!({
+            "mode": "autonomous",
+            "bash_policy": "deny",
+            "tool_rules": { "write_file": "deny" }
+        }),
+    )
+    .await;
+    assert_eq!(policy["permissions"]["mode"], "autonomous");
+    assert_eq!(policy["permissions"]["rules"]["write_file"], "deny");
+    let policy_after = ui_json(&client, &format!("{base}/api/security/permissions")).await;
+    assert_eq!(policy_after["mode"], "autonomous");
+    assert_eq!(policy_after["group_policies"]["bash_policy"], "deny");
+
+    // Skills tab -> /api/skills round-trip.
+    let skill = ui_post_json(
+        &client,
+        &format!("{base}/api/skills"),
+        json!({
+            "name": "e2e-skill",
+            "description": "E2E skill",
+            "content": "# Do\nRun the e2e check.",
+            "enabled": true,
+            "triggers": ["e2e"]
+        }),
+    )
+    .await;
+    assert_eq!(skill["name"], "e2e-skill");
+    let skills = ui_json(&client, &format!("{base}/api/skills")).await;
+    assert!(
+        skills
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "e2e-skill"),
+        "the skills tab's save must round-trip: {skills}"
+    );
+    let del = client.delete(format!("{base}/api/skills/e2e-skill")).send().await.unwrap();
+    assert_eq!(del.status(), 200);
+
+    // Security tab -> the pin endpoint, echoed by the status endpoint.
+    let pinned = ui_post_json(
+        &client,
+        &format!("{base}/api/security/update-pin"),
+        json!({ "pin": "1.2.3" }),
+    )
+    .await;
+    assert_eq!(pinned["update_pin_version"], "1.2.3");
+    assert_eq!(pinned["pinned"], true);
+    let status = ui_json(&client, &format!("{base}/api/security/status")).await;
+    assert_eq!(status["update_pin_version"], "1.2.3");
+    assert_eq!(status["permission_mode"], "autonomous");
+    let unpinned = ui_post_json(
+        &client,
+        &format!("{base}/api/security/update-pin"),
+        json!({ "pin": "" }),
+    )
+    .await;
+    assert_eq!(unpinned["pinned"], false);
+
+    // Accounts tab -> identity endpoint. This install has no account database,
+    // so the tab is hidden and the identity is the local trusted principal;
+    // the controls are still asserted to be wired above.
+    let me = ui_json(&client, &format!("{base}/api/auth/me")).await;
+    assert_eq!(me["accounts_exist"], false);
+    assert!(me["capabilities"].as_array().unwrap().len() > 0);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every overlay in index.html has a close path in app.js, and the walk is not
+/// vacuous: dropping one binding from a copy of the script makes it fail.
+#[tokio::test]
+async fn test_every_overlay_has_a_close_binding() {
+    let (base, srv, _state, dir) = ui_test_server("overlays").await;
+    let client = reqwest::Client::new();
+    let html = ui_text(&client, &format!("{base}/")).await;
+    let app_js = ui_text(&client, &format!("{base}/static/app.js")).await;
+
+    let overlays = overlay_ids(&html);
+    // The current shell ships 24: 15 modal backdrops, 8 popover menus and the
+    // auth gate / update drawer / restart overlay. A drop below that means the
+    // walk stopped seeing overlays, not that the UI got simpler.
+    assert!(
+        overlays.len() >= 24,
+        "expected every overlay, found {}: {overlays:?}",
+        overlays.len()
+    );
+
+    for id in &overlays {
+        assert!(
+            js_mentions(&app_js, id),
+            "overlay #{id} is shipped by index.html but never referenced in app.js"
+        );
+        assert!(
+            close_binding_evidence(&app_js, id).is_some(),
+            "overlay #{id} has no close binding (no hide on the element or its alias, and it is not in closeAllPopovers)"
+        );
+    }
+
+    // The two generic close paths a static check can pin: Escape closes the
+    // enumerated overlays, and everything else closes on an outside click.
+    assert!(
+        app_js.contains("e.key !== 'Escape'"),
+        "the document must have an Escape handler for overlays"
+    );
+    assert!(
+        app_js.contains("function closeAllPopovers"),
+        "popovers must be closable in one place"
+    );
+    assert!(
+        app_js.contains("closeAllPopovers();"),
+        "closeAllPopovers must actually be called"
+    );
+
+    // Non-vacuity: rename one lookup in a COPY of the script - the shipped file
+    // is never touched - and the same check must stop finding a binding.
+    let config_modal_evidence = close_binding_evidence(&app_js, "config-modal");
+    assert!(config_modal_evidence.is_some());
+    let broken_js = app_js.replacen(
+        "getElementById('config-modal')",
+        "getElementById('config-modal-renamed')",
+        1,
+    );
+    assert!(
+        close_binding_evidence(&broken_js, "config-modal").is_none(),
+        "the close-binding walk still passed after the config modal's lookup was renamed"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The permission dock: a request reaches the server-side feed the dock renders,
+/// approving resolves the waiter the agent is blocked on, and the feed empties.
+#[tokio::test]
+async fn test_permission_dock_receives_approves_and_denies() {
+    let (base, srv, state, dir) = ui_test_server("permission").await;
+    let client = reqwest::Client::new();
+    let session_id = "ses-ui-permission";
+    state
+        .create_session(session_id.into(), "approve me".into(), "harness".into())
+        .await;
+
+    let html = ui_text(&client, &format!("{base}/")).await;
+    let app_js = ui_text(&client, &format!("{base}/static/app.js")).await;
+    let ids: std::collections::HashSet<String> =
+        html_elements(&html).into_iter().map(|e| e.id).collect();
+    for id in ["permission-dock", "permission-dock-cards", "permission-dock-count"] {
+        assert!(ids.contains(id), "the permission dock container #{id} is missing");
+        assert!(js_mentions(&app_js, id), "the permission dock #{id} is never wired");
+    }
+    // The dock renders what `/api/permissions` reports and posts the decision.
+    assert!(app_js.contains("permissionDockCards.prepend(card)"));
+    assert!(app_js.contains("fetch('/api/permissions')"));
+    assert!(app_js.contains("/api/permissions/${permId}/decision"));
+
+    // A pending request, registered the way the loop runner registers it.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state
+        .register_permission_waiter_with_meta(
+            "perm-ui-1".to_string(),
+            session_id.to_string(),
+            "bash".to_string(),
+            tx,
+        )
+        .await;
+
+    let pending = ui_json(&client, &format!("{base}/api/permissions")).await;
+    let cards = pending["pending"].as_array().expect("pending must be a list");
+    let card = cards
+        .iter()
+        .find(|c| c["perm_id"] == "perm-ui-1")
+        .expect("the dock's server feed must carry the request");
+    assert_eq!(card["tool"], "bash");
+    assert_eq!(card["session_id"], session_id);
+
+    // Approve through the route the dock's buttons call.
+    let decision = ui_post_json(
+        &client,
+        &format!("{base}/api/permissions/perm-ui-1/decision"),
+        json!({ "approved": true, "always_allow": false }),
+    )
+    .await;
+    assert_eq!(decision["status"], "resolved");
+    assert_eq!(decision["approved"], true);
+    let answer = rx.await.expect("the approval must reach the loop's waiter");
+    assert!(answer.approved, "the waiter must see the approval");
+    let after = ui_json(&client, &format!("{base}/api/permissions")).await;
+    assert!(
+        after["pending"].as_array().unwrap().is_empty(),
+        "a resolved request must leave the dock: {after}"
+    );
+
+    // Deny the next one: the decision path carries the refusal too.
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    state
+        .register_permission_waiter_with_meta(
+            "perm-ui-2".to_string(),
+            session_id.to_string(),
+            "write_file".to_string(),
+            tx2,
+        )
+        .await;
+    let denied = ui_post_json(
+        &client,
+        &format!("{base}/api/permissions/perm-ui-2/decision"),
+        json!({ "approved": false, "always_allow": false }),
+    )
+    .await;
+    assert_eq!(denied["approved"], false);
+    assert!(!rx2.await.unwrap().approved, "the waiter must see the denial");
+
+    // An unknown request id is a 404, not a silent success.
+    let unknown = client
+        .post(format!("{base}/api/permissions/perm-does-not-exist/decision"))
+        .json(&json!({ "approved": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The slash commands listed in a chunk of app.js source (`name: '/goal'`).
+fn js_slash_names(block: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = block[from..].find("name: '") {
+        let start = from + rel + "name: '".len();
+        let end = start + block[start..].find('\'').unwrap();
+        out.push(block[start..end].to_string());
+        from = end + 1;
+    }
+    out
+}
+
+/// The slash picker: the manifest advertises every builtin the engine knows,
+/// the picker's elements exist and are wired, and the picker's own list agrees
+/// with the manifest.
+#[tokio::test]
+async fn test_slash_picker_advertises_every_builtin() {
+    use deepseek_harness_rs::state::{is_known_builtin_slash_command, BUILTIN_SLASH_OPTIONS};
+
+    let (base, srv, _state, dir) = ui_test_server("slash").await;
+    let client = reqwest::Client::new();
+
+    let manifest = ui_json(&client, &format!("{base}/api/ui/tokens")).await;
+    let advertised: Vec<String> = manifest["slash_options"]
+        .as_array()
+        .expect("/api/ui/tokens must advertise slash_options")
+        .iter()
+        .map(|o| {
+            o["name"]
+                .as_str()
+                .expect("every slash option has a name")
+                .to_string()
+        })
+        .collect();
+    assert!(!advertised.is_empty(), "the manifest must advertise slash commands");
+    for option in BUILTIN_SLASH_OPTIONS {
+        assert!(
+            advertised.iter().any(|a| a == option.name),
+            "the manifest must advertise the builtin '{}'",
+            option.name
+        );
+        assert!(
+            is_known_builtin_slash_command(&option.name),
+            "the manifest advertised '{}' but the engine refuses it",
+            option.name
+        );
+    }
+    assert_eq!(
+        advertised.len(),
+        BUILTIN_SLASH_OPTIONS.len(),
+        "the manifest must advertise the builtin table exactly, no phantoms: {advertised:?}"
+    );
+
+    let html = ui_text(&client, &format!("{base}/")).await;
+    let app_js = ui_text(&client, &format!("{base}/static/app.js")).await;
+    let ids: std::collections::HashSet<String> =
+        html_elements(&html).into_iter().map(|e| e.id).collect();
+    for id in [
+        "prompt-autocomplete-menu",
+        "autocomplete-header",
+        "autocomplete-list",
+        "composer-slash-row",
+        "composer-slash-chip",
+        "composer-slash-icon",
+        "composer-slash-cmd",
+        "composer-slash-label",
+        "btn-clear-slash-chip",
+    ] {
+        assert!(ids.contains(id), "the slash picker element #{id} is missing");
+        assert!(js_mentions(&app_js, id), "the slash picker element #{id} is never wired");
+    }
+    for binding in [
+        "function getSlashOptions",
+        "function renderAutocompleteDOM",
+        "function checkPromptAutocomplete",
+        "function hideAutocompleteMenu",
+        "renderAutocompleteDOM()",
+        "[...BUILTIN_SLASH_OPTIONS]",
+        "allSkills.filter",
+    ] {
+        assert!(app_js.contains(binding), "app.js is missing '{binding}'");
+    }
+
+    // The picker's builtin list must agree with the manifest: a command in one
+    // and not the other is either undiscoverable or a phantom.
+    let local_block = app_js
+        .split("const BUILTIN_SLASH_OPTIONS = [")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("app.js must keep its builtin slash fallback list");
+    let mut local_sorted = js_slash_names(local_block);
+    local_sorted.sort();
+    let mut advertised_sorted = advertised.clone();
+    advertised_sorted.sort();
+    assert_eq!(
+        local_sorted, advertised_sorted,
+        "the picker's builtin list drifted from /api/ui/tokens"
+    );
+
+    // Non-vacuity: the same comparison must fail when one entry is renamed.
+    let mutated = local_block.replacen("name: '/goal'", "name: '/goal-renamed'", 1);
+    let mut mutated_sorted = js_slash_names(&mutated);
+    mutated_sorted.sort();
+    assert_ne!(
+        mutated_sorted, advertised_sorted,
+        "renaming one picker entry must break the agreement with the manifest"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The theme picker: validation without storing, then a real apply, and the
+/// served document carries the new theme's variables (and not another's).
+#[tokio::test]
+async fn test_theme_picker_round_trips_into_the_served_index() {
+    use deepseek_harness_rs::ui_infra::Theme;
+
+    let (base, srv, _state, dir) = ui_test_server("theme").await;
+    let client = reqwest::Client::new();
+
+    // The default install is dark, and dark injects nothing: `:root` in
+    // style.css IS the palette, so a second copy would only drift.
+    let html = ui_text(&client, &format!("{base}/")).await;
+    assert!(
+        !html.contains("theme-ssr"),
+        "the default dark theme must not inject a second copy of its own palette"
+    );
+    let catalog = ui_json(&client, &format!("{base}/api/themes")).await;
+    assert_eq!(catalog["active"], "dark");
+    let themes = catalog["themes"].as_array().unwrap();
+    assert!(themes.iter().any(|t| t["slug"] == "light"));
+    assert!(themes.iter().any(|t| t["slug"] == "dark" && t["active"] == true));
+
+    // Validate-without-storing is the paste path the picker uses.
+    let light = Theme::by_name("light");
+    let light_vars = light.css_variables();
+    assert!(!light_vars.is_empty(), "a builtin theme must carry variables");
+    let validated = ui_post_json(
+        &client,
+        &format!("{base}/api/themes/validate"),
+        json!({ "slug": "e2e-theme", "json": light.to_json() }),
+    )
+    .await;
+    assert_eq!(validated["ok"], true);
+    assert!(
+        !validated["css"].as_object().unwrap().is_empty(),
+        "validation must return the parsed palette"
+    );
+    let bad = client
+        .post(format!("{base}/api/themes/validate"))
+        .json(&json!({ "slug": "dark", "json": light.to_json() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400, "a builtin slug must be refused on the custom-theme path");
+
+    // Apply through the config endpoint the picker saves to.
+    let mut cfg = ui_json(&client, &format!("{base}/api/config")).await;
+    cfg["theme"] = json!("light");
+    let saved = ui_post_json(&client, &format!("{base}/api/config"), cfg).await;
+    assert_eq!(saved["theme"], "light");
+
+    let served = ui_text(&client, &format!("{base}/")).await;
+    assert!(
+        served.contains("<style id=\"theme-ssr\">"),
+        "the served index must carry the active theme's variables"
+    );
+    assert!(
+        served.contains("<html lang=\"en\" data-theme=\"light\">"),
+        "the light theme must mark the document"
+    );
+    for (name, value) in &light_vars {
+        assert!(
+            served.contains(&format!("{name}:{value};")),
+            "served index is missing {name}:{value}"
+        );
+    }
+    // ...and it is the LIGHT palette that was served, not dark's.
+    let (dark_name, dark_value) = Theme::by_name("dark")
+        .css_variables()
+        .into_iter()
+        .find(|(k, v)| light_vars.iter().any(|(lk, lv)| lk == k && lv != v))
+        .expect("dark and light must differ somewhere");
+    assert!(
+        !served.contains(&format!("{dark_name}:{dark_value};")),
+        "the served index carries dark's {dark_name} while light is active"
+    );
+    let catalog_after = ui_json(&client, &format!("{base}/api/themes")).await;
+    assert_eq!(catalog_after["active"], "light");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The native console harnesses, in-process. `--ui-harness <dir>` is exactly
+/// `tray::run_ui_harness`, and `--wgpu-harness <dir>` is exactly
+/// `wgpu_workspace::run_wgpu_harness`: both drive the real app state machines
+/// and paint with the software `Painter`, opening no window, no GPU adapter, no
+/// socket and no tray. Spawning the BINARY is deliberately not done here - it
+/// would start the HTTP server and the winit event loop - so the scenario entry
+/// points are called directly, which is all the flags do after parsing.
+#[tokio::test]
+async fn test_native_ui_and_workspace_harness_scenarios_pass() {
+    let root = std::env::temp_dir().join(format!("harness-native-e2e-{}", std::process::id()));
+    let ui_dir = root.join("ui");
+    let wgpu_dir = root.join("wgpu");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::create_dir_all(&wgpu_dir).unwrap();
+
+    let ui_status = deepseek_harness_rs::tray::run_ui_harness(&ui_dir);
+    assert_eq!(
+        ui_status,
+        0,
+        "the native console UI harness reported a failed step; its report is in {}",
+        ui_dir.display()
+    );
+    let report = std::fs::read_to_string(ui_dir.join("report.txt"))
+        .expect("run_ui_harness writes report.txt");
+    let steps = report.matches("== step ").count();
+    assert!(steps >= 12, "the console scenario must stay exhaustive, only {steps} steps ran");
+    assert!(
+        !report.lines().any(|l| l.trim_start().starts_with("check   : FAIL")),
+        "a failed check in the console report: {report}"
+    );
+
+    let wgpu_status = deepseek_harness_rs::wgpu_workspace::run_wgpu_harness(&wgpu_dir);
+    assert_eq!(
+        wgpu_status,
+        0,
+        "the workspace UI harness reported a failed step; artifacts in {}",
+        wgpu_dir.display()
+    );
+    for shot in [
+        "01-welcome.png",
+        "02-compact.png",
+        "03-verbose-inspector.png",
+        "04-providers.png",
+        "05-settings.png",
+        "06-theme-picker-dark.png",
+        "07-theme-applied-sepia.png",
+        "08-theme-picker-light.png",
+        "09-theme-applied-light.png",
+    ] {
+        assert!(
+            wgpu_dir.join(shot).exists(),
+            "the workspace harness must write {shot}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
