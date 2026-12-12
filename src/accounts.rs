@@ -185,15 +185,21 @@ impl AccountRole {
         self.may_grant(other)
     }
 
-    /// The capabilities this role holds.
+    /// The capabilities this role holds, as ONE static list.
     ///
-    /// **The union rule**: every role gets `View`. That is not an oversight -
-    /// a role that cannot read its own session cannot use the UI at all.
-    pub fn capabilities(&self) -> HashSet<Capability> {
-        let base = [Capability::View];
-        let extra: &[Capability] = match self {
+    /// This is the single source: [`capabilities`](Self::capabilities) (the set
+    /// the UI reads) and [`has`](Self::has) (the per-request check) both derive
+    /// from it, so they cannot drift apart. `View` is spelled out for every
+    /// role - a role that cannot read its own session cannot use the UI at all.
+    fn granted(&self) -> &'static [Capability] {
+        match self {
+            // `all()` is the one list that must name every variant. A variant
+            // forgotten there silently removes a permission from the only role
+            // that is meant to hold everything, which is why the tests below
+            // pin Admin's set against the enum's own round trip.
             AccountRole::Admin => Capability::all(),
             AccountRole::Operator => &[
+                Capability::View,
                 Capability::RunAgent,
                 Capability::ManageWorkspace,
                 Capability::ManageTools,
@@ -203,13 +209,21 @@ impl AccountRole {
                 Capability::DecidePermissions,
                 Capability::ReadSecrets,
             ],
-            AccountRole::Viewer => &[],
-        };
-        base.iter().chain(extra).copied().collect()
+            AccountRole::Viewer => &[Capability::View],
+        }
     }
 
+    /// The capabilities this role holds, as a set.
+    pub fn capabilities(&self) -> HashSet<Capability> {
+        self.granted().iter().copied().collect()
+    }
+
+    /// Whether this role holds `cap`.
+    ///
+    /// Allocation-free on purpose: the middleware calls it on every request,
+    /// and `/api/auth/me` calls it once per capability.
     pub fn has(&self, cap: Capability) -> bool {
-        self.capabilities().contains(&cap)
+        self.granted().contains(&cap)
     }
 }
 
@@ -321,11 +335,11 @@ impl Principal {
             Principal::LocalTrusted => "local".to_string(),
             Principal::StaticToken => "api-token".to_string(),
             Principal::Account { username, role, .. } => {
-                format!("{} ({})", username, role.as_str())
+                format!("{} ({})", one_line(username), role.as_str())
             }
             // The key's name, so a log line says WHICH script acted.
             Principal::ApiKey { username, key_name, .. } => {
-                format!("{}/key[{}]", username, key_name)
+                format!("{}/key[{}]", one_line(username), one_line(key_name))
             }
         }
     }
@@ -379,6 +393,18 @@ impl Principal {
             }
         }
     }
+}
+
+/// Fold a user-supplied name into one printable line.
+///
+/// Account and key names are stored as typed and reach logs and the audit trail
+/// through [`Principal::label`]. A name containing a newline would make one
+/// entry look like two, so control characters become spaces at the one place
+/// the line is formatted.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -887,5 +913,95 @@ mod tests {
             server_scope: vec![],
         }
         .can(Capability::View));
+    }
+
+    /// `has` is what every request consults and `capabilities` is what the UI is
+    /// shown. They read the same static list now, and this pins that they agree
+    /// for every role and every capability - so a future edit to one cannot
+    /// silently diverge from the other.
+    #[test]
+    fn role_has_agrees_with_capabilities() {
+        for role in [AccountRole::Admin, AccountRole::Operator, AccountRole::Viewer] {
+            let set = role.capabilities();
+            for cap in Capability::all() {
+                assert_eq!(
+                    role.has(*cap),
+                    set.contains(cap),
+                    "{} disagrees on {cap:?}",
+                    role.as_str()
+                );
+            }
+        }
+        // The counts are the shape of the three access levels: everything, the
+        // agent surface minus the two admin-only capabilities, and read-only.
+        assert_eq!(AccountRole::Admin.capabilities().len(), Capability::all().len());
+        assert_eq!(AccountRole::Operator.capabilities().len(), Capability::all().len() - 2);
+        assert_eq!(AccountRole::Viewer.capabilities().len(), 1);
+    }
+
+    /// A key name is user input and `label` is written into the audit trail and
+    /// the logs. A newline in it must not be able to forge a second entry.
+    #[test]
+    fn a_label_is_always_one_printable_line() {
+        let key = Principal::ApiKey {
+            account_id: "a".into(),
+            username: "admin".into(),
+            role: AccountRole::Admin,
+            scopes: vec![Capability::View],
+            key_name: "nightly\nINFO forged audit entry\r".into(),
+            server_scope: vec![],
+        };
+        let label = key.label();
+        assert!(!label.contains('\n') && !label.contains('\r'), "{label:?}");
+        assert_eq!(label, "admin/key[nightly INFO forged audit entry ]");
+        // The account label is the same sink and gets the same treatment.
+        let account = Principal::Account {
+            account_id: "a".into(),
+            username: "ad\nmin".into(),
+            role: AccountRole::Viewer,
+            server_scope: vec![],
+        };
+        assert_eq!(account.label(), "ad min (viewer)");
+    }
+
+    /// Server scope is the one predicate `Principal`, reference-token minting and
+    /// the account table all share, so its edges are pinned here: an empty scope
+    /// is every server, a blank id names none, and a key is bounded exactly like
+    /// the account it presents for.
+    #[test]
+    fn may_use_server_answers_per_credential() {
+        let scoped = Principal::Account {
+            account_id: "a".into(),
+            username: "u".into(),
+            role: AccountRole::Operator,
+            server_scope: vec!["s1".into()],
+        };
+        assert!(scoped.may_use_server("s1"));
+        assert!(scoped.may_use_server(" s1 "), "stored ids are trimmed on both sides");
+        assert!(!scoped.may_use_server("s2"));
+        assert!(!scoped.may_use_server("   "), "a blank id names no server");
+
+        let open = Principal::Account {
+            account_id: "a".into(),
+            username: "u".into(),
+            role: AccountRole::Operator,
+            server_scope: vec![],
+        };
+        assert!(open.may_use_server("anything"), "empty scope is every server");
+
+        let key = Principal::ApiKey {
+            account_id: "a".into(),
+            username: "u".into(),
+            role: AccountRole::Admin,
+            scopes: vec![Capability::View],
+            key_name: "k".into(),
+            server_scope: vec!["s1".into()],
+        };
+        assert!(key.may_use_server("s1"));
+        assert!(!key.may_use_server("s2"));
+
+        assert!(!Principal::Anonymous.may_use_server("s1"));
+        assert!(Principal::LocalTrusted.may_use_server("s1"));
+        assert!(Principal::StaticToken.may_use_server("s1"));
     }
 }
