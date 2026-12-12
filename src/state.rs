@@ -115,6 +115,7 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
         swarm: crate::engine::swarm::SwarmBoard::new(),
         llm_messages: Vec::new(),
         checkpoints: Vec::new(),
+        checkpoint_generation: 0,
         next_turn_id: 0,
         queued_prompts: VecDeque::new(),
         steer_inbox: Arc::new(Mutex::new(VecDeque::<String>::new())),
@@ -1131,6 +1132,12 @@ pub struct SessionState {
     pub swarm: SwarmBoard,
     pub llm_messages: Vec<ChatMessage>,
     pub checkpoints: Vec<TurnCheckpoint>,
+    /// Fold generation: bumped every time a fold remaps this session's
+    /// checkpoints, carried by the owning runner's mid-turn snapshots so one
+    /// queued before a fold is dropped instead of reverting the folded vector
+    /// under the remapped boundaries. Monotonic for the life of the session;
+    /// a new turn starts from the value it reads.
+    pub checkpoint_generation: u64,
     pub next_turn_id: usize,
     pub queued_prompts: VecDeque<QueuedPrompt>,
     pub steer_inbox: Arc<Mutex<VecDeque<String>>>,
@@ -1266,6 +1273,68 @@ fn cap_history_events(history: &mut Vec<HarnessEvent>, checkpoints: &mut Vec<Tur
     }
 }
 
+/// Move every checkpoint down by the messages removed in front of it.
+///
+/// A turn-preamble edit that retires a routed skill directive or clears a goal
+/// banner REMOVES messages from the vector the checkpoints index. Unadjusted,
+/// an Undo truncates N messages late and keeps the tail of the turn it is
+/// undoing. Each boundary moves down by exactly the removed messages before it.
+fn shift_checkpoints_for_removals(checkpoints: &mut [TurnCheckpoint], removed: &[usize]) {
+    if removed.is_empty() {
+        return;
+    }
+    for cp in checkpoints {
+        let removed_before = removed.iter().filter(|&&i| i < cp.llm_msg_start_idx).count();
+        cp.llm_msg_start_idx = cp.llm_msg_start_idx.saturating_sub(removed_before);
+    }
+}
+
+/// The standing-goal banner: a system message the turn preamble owns, updated
+/// in place while a goal is set and removed when none is.
+fn is_standing_goal_banner(m: &ChatMessage) -> bool {
+    m.role == "system"
+        && m.content
+            .as_deref()
+            .is_some_and(|c| c.starts_with("[STANDING GOAL]"))
+}
+
+/// In-band generation stamp for mid-turn checkpoint snapshots.
+///
+/// The checkpoint sink's payload is the conversation itself
+/// (`Fn(Vec<ChatMessage>)`, wired in `web::handlers::spawn_session_turn`), so a
+/// snapshot's fold generation rides as one extra system message at the tail
+/// and [`AppState::checkpoint_turn_messages`] strips it before anything is
+/// stored. It never reaches the session, the DB or a model.
+const CHECKPOINT_GENERATION_PREFIX: &str = "\u{1e}checkpoint-generation:";
+
+/// Append the fold generation a snapshot was taken at (see
+/// [`CHECKPOINT_GENERATION_PREFIX`]).
+pub(crate) fn stamp_checkpoint_generation(
+    mut messages: Vec<ChatMessage>,
+    generation: u64,
+) -> Vec<ChatMessage> {
+    messages.push(ChatMessage::system(format!(
+        "{CHECKPOINT_GENERATION_PREFIX}{generation}"
+    )));
+    messages
+}
+
+/// Take the generation stamp off a snapshot, if it carries one.
+fn take_checkpoint_generation(messages: &mut Vec<ChatMessage>) -> Option<u64> {
+    let last = messages.last()?;
+    if last.role != "system" {
+        return None;
+    }
+    let generation = last
+        .content
+        .as_deref()?
+        .strip_prefix(CHECKPOINT_GENERATION_PREFIX)?
+        .parse()
+        .ok()?;
+    messages.pop();
+    Some(generation)
+}
+
 /// Move every checkpoint onto the message it used to point at after a fold.
 ///
 /// `kept` is [`crate::engine::context::CompactionReport::kept_index_map`]:
@@ -1289,21 +1358,33 @@ fn remap_checkpoints_after_fold(
     // A summary is the thing that can carry folded turns forward past an Undo.
     // Without one, a removed message is simply gone and the boundary is still
     // the honest cut.
-    let has_summary = messages
+    //
+    // Position matters: an Undo truncates the vector AT the boundary, so only a
+    // summary in FRONT of it survives. The check used to be global - any block
+    // anywhere dropped the boundary - which also dropped honest cuts when the
+    // block sat behind them, or when it was an old block kept verbatim by a
+    // fold with working memory disabled.
+    //
+    // What this cannot avoid: after the first mid-turn fold, every boundary
+    // whose material was swallowed is gone for good, so Undo degrades from
+    // turn-granular to recent-window-granular, silently. That is the price of
+    // never keeping the summary of the turns being undone (the turn's request
+    // is pinned and re-emitted AFTER the summary precisely so an Undo at the
+    // request keeps it).
+    let first_summary = messages
         .iter()
-        .any(crate::engine::context::is_working_memory_message);
+        .position(crate::engine::context::is_working_memory_message);
     checkpoints.retain_mut(|cp| {
         if cp.llm_msg_start_idx == 0 {
             return true;
         }
         // Anything after this boundary that the fold swallowed may now be
         // summarized in the block that sits BEFORE the surviving boundary.
-        let folded_after =
-            has_summary && (cp.llm_msg_start_idx + 1..old_len).any(|i| kept[i].is_none());
+        let folded_after = (cp.llm_msg_start_idx + 1..old_len).any(|i| kept[i].is_none());
         let Some(mut idx) = kept.get(cp.llm_msg_start_idx).copied().flatten() else {
             return false;
         };
-        if folded_after {
+        if folded_after && first_summary.is_some_and(|w| w < idx) {
             return false;
         }
         idx = idx.min(new_len);
@@ -1612,6 +1693,7 @@ if !saved_conf.onboarded {
                         swarm,
                         llm_messages: Vec::new(),
                         checkpoints: Vec::new(),
+                        checkpoint_generation: 0,
                         next_turn_id: 0,
                         queued_prompts: VecDeque::new(),
                         steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -1801,7 +1883,12 @@ if !saved_conf.onboarded {
 
     /// Remove a session's swarm board (and stop its subagents). Automation runs
     /// use their run id as the board key and previously leaked one board per run.
+    ///
+    /// The inbox read cursors go with the board: a recreated board restarts its
+    /// seqs at 1, so a cursor from the old generation would look valid and skip
+    /// the new board's earliest messages forever.
     pub async fn remove_swarm_board(&self, session_id: &str) -> bool {
+        self.clear_swarm_inbox_cursors(session_id).await;
         let board = {
             let mut map = self.swarm_boards.write().await;
             map.remove(session_id)
@@ -2004,6 +2091,7 @@ if !saved_conf.onboarded {
                     swarm,
                     llm_messages,
                     checkpoints,
+                    checkpoint_generation: 0,
                     next_turn_id,
                     queued_prompts: VecDeque::new(),
                     steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -2151,6 +2239,7 @@ if !saved_conf.onboarded {
             swarm,
             llm_messages: Vec::new(),
             checkpoints: Vec::new(),
+            checkpoint_generation: 0,
             next_turn_id: 0,
             queued_prompts: VecDeque::new(),
             steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -3141,10 +3230,10 @@ if !saved_conf.onboarded {
             // dedupe below exists to prevent. Updating in place also keeps the
             // banner at a fixed depth, so a changed goal does not move a
             // message the provider's prompt cache has already seen.
-            let existing = session.llm_messages.iter_mut().find(|m| {
-                m.role == "system"
-                    && m.content.as_deref().is_some_and(|c| c.starts_with("[STANDING GOAL]"))
-            });
+            let existing = session
+                .llm_messages
+                .iter_mut()
+                .find(|m| is_standing_goal_banner(m));
             match existing {
                 Some(m) => m.content = Some(banner),
                 None => session.llm_messages.push(ChatMessage::system(banner)),
@@ -3154,12 +3243,21 @@ if !saved_conf.onboarded {
             // latest banner means the latest state, including "none": a
             // cleared or paused goal must not leave its last banner behind
             // still telling the model to work toward it.
-            session.llm_messages.retain(|m| {
-                !(m.role == "system"
-                    && m.content
-                        .as_deref()
-                        .is_some_and(|c| c.starts_with("[STANDING GOAL]")))
-            });
+            //
+            // Like a retired skill directive below, this REMOVAL shifts every
+            // index into the vector - the checkpoint for this very turn was
+            // recorded above - so the boundaries move down with it.
+            let banner_idx: Vec<usize> = session
+                .llm_messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| is_standing_goal_banner(m))
+                .map(|(i, _)| i)
+                .collect();
+            if !banner_idx.is_empty() {
+                session.llm_messages.retain(|m| !is_standing_goal_banner(m));
+                shift_checkpoints_for_removals(&mut session.checkpoints, &banner_idx);
+            }
         }
         if let Some((command, args, icon, label, directive)) = resolved_cmd {
             let sys_evt = HarnessEvent::SystemCommand {
@@ -3198,13 +3296,7 @@ if !saved_conf.onboarded {
             .collect();
         if !routed_idx.is_empty() {
             session.llm_messages.retain(|m| !is_auto_routed_skill_directive(m));
-            for cp in &mut session.checkpoints {
-                let removed_before = routed_idx
-                    .iter()
-                    .filter(|&&i| i < cp.llm_msg_start_idx)
-                    .count();
-                cp.llm_msg_start_idx = cp.llm_msg_start_idx.saturating_sub(removed_before);
-            }
+            shift_checkpoints_for_removals(&mut session.checkpoints, &routed_idx);
         }
         for (command, label, directive) in preamble.auto_skill_directives.clone() {
             let header = format!("[SYSTEM COMMAND DIRECTIVE /{}]", command);
@@ -3425,15 +3517,23 @@ if !saved_conf.onboarded {
         &self,
         session_id: &str,
         turn_cancel: &Arc<tokio::sync::Notify>,
-        messages: Vec<ChatMessage>,
+        mut messages: Vec<ChatMessage>,
         persist: bool,
     ) -> bool {
+        let generation = take_checkpoint_generation(&mut messages);
         let live = {
             let mut lock = self.sessions.write().await;
             let Some(session) = lock.get_mut(session_id) else {
                 return false;
             };
             if !Arc::ptr_eq(&session.cancel_notify, turn_cancel) {
+                return false;
+            }
+            // A snapshot taken before a fold indexes the pre-fold vector while
+            // the checkpoints already index the folded one: applying it would
+            // revert the vector under remapped boundaries. Snapshots without a
+            // stamp (direct callers) are not judged.
+            if generation.is_some_and(|g| g < session.checkpoint_generation) {
                 return false;
             }
             session.llm_messages = messages;
@@ -3455,20 +3555,35 @@ if !saved_conf.onboarded {
     /// turns being undone, or cuts an assistant call away from its tool replies.
     /// `messages` is the folded vector, used to refuse a boundary that would
     /// land mid tool pair.
+    ///
+    /// Bumps (and returns) the session's fold generation: any snapshot the
+    /// owning runner queued before this fold is now stale and
+    /// [`Self::checkpoint_turn_messages`] drops it by its stamp.
     pub async fn apply_fold_to_checkpoints(
         &self,
         session_id: &str,
         kept_index_map: &[Option<usize>],
         messages: &[ChatMessage],
-    ) {
-        if kept_index_map.is_empty() {
-            return;
-        }
+    ) -> u64 {
         let mut lock = self.sessions.write().await;
         let Some(session) = lock.get_mut(session_id) else {
-            return;
+            return 0;
         };
+        if kept_index_map.is_empty() {
+            return session.checkpoint_generation;
+        }
         remap_checkpoints_after_fold(&mut session.checkpoints, kept_index_map, messages);
+        session.checkpoint_generation += 1;
+        session.checkpoint_generation
+    }
+
+    /// The fold generation of a session - the value a runner stamps its
+    /// snapshots with at run start (see [`SessionState::checkpoint_generation`]).
+    pub async fn checkpoint_generation(&self, session_id: &str) -> u64 {
+        let lock = self.sessions.read().await;
+        lock.get(session_id)
+            .map(|s| s.checkpoint_generation)
+            .unwrap_or(0)
     }
 
     /// Append a prompt to the session's FIFO queue, returning `(item, 1_based_position, full_queue)`.
@@ -3798,6 +3913,10 @@ if !saved_conf.onboarded {
                 swarm,
                 llm_messages: forked_llm,
                 checkpoints: forked_checkpoints,
+                // A fork is a new conversation with its own turn token: no
+                // snapshot from the source turn can be live here, so the
+                // generation starts over.
+                checkpoint_generation: 0,
                 next_turn_id,
                 queued_prompts: VecDeque::new(),
                 steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -4037,6 +4156,13 @@ if !saved_conf.onboarded {
     /// Compact a session's LLM message context and archive older UI history events while
     /// updating `TurnCheckpoint` indices so Undo/Fork remain valid.
     /// Returns `(events_compacted, before_tokens, after_tokens, messages_folded)`.
+    ///
+    /// Refused (`None`) while a turn is running: the runner holds its own
+    /// pre-fold copy of the conversation, and its next checkpoint would write
+    /// that copy back wholesale over the folded vector while the checkpoints
+    /// stay remapped to the folded layout. The runner's own fold path is the
+    /// one that coordinates both writes; this entry point is for an idle
+    /// session.
     pub async fn compact_session_memory(
         &self,
         session_id: &str,
@@ -4056,6 +4182,16 @@ if !saved_conf.onboarded {
         let result = {
             let mut lock = self.sessions.write().await;
             let session = lock.get_mut(session_id)?;
+            if is_session_status_active(&session.status) {
+                // Tell the stream why nothing happened: the HTTP answer for
+                // `None` is a bare "not found", which is not the reason.
+                let _ = session.event_tx.send(HarnessEvent::Warning {
+                    message: "Manual compaction is not available while a turn is running: \
+                              it would desync the Undo boundaries. Try again when the turn ends."
+                        .to_string(),
+                });
+                return None;
+            }
 
             let mut ctx = ConversationContext::from_messages(
                 session.llm_messages.clone(),
@@ -4675,6 +4811,50 @@ fn a_fold_remap_never_leaves_a_checkpoint_mid_pair() {
     assert_eq!(cps[0].turn_id, 1);
 }
 
+/// An Undo truncates at the boundary, so a summary BEHIND it is removed by
+/// that Undo and cannot carry the undone turns forward. Such a boundary is an
+/// honest cut and survives even when the fold swallowed material after it -
+/// only a boundary that would keep a summary in front of it is dropped.
+#[test]
+fn a_checkpoint_before_the_summary_survives_a_fold_behind_it() {
+    let messages = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("early boundary"),
+        ChatMessage::user("[COMPRESSED WORKING MEMORY]\nGoals: carried"),
+        ChatMessage::user("later turn"),
+        ChatMessage::assistant(Some("tail".into()), None, None),
+    ];
+    let mk = |turn_id: usize, idx: usize| TurnCheckpoint {
+        turn_id,
+        prompt: format!("turn {turn_id}"),
+        history_index: 0,
+        llm_msg_start_idx: idx,
+        timestamp: "t".to_string(),
+    };
+    // old: 0 sys, 1 early, 2 summary, 3 folded, 4 later turn, 5 tail
+    let kept = vec![
+        Some(0),
+        Some(1),
+        Some(2),
+        None,
+        Some(3),
+        None,
+        Some(5),
+    ];
+    let mut cps = vec![mk(1, 1), mk(2, 4)];
+    remap_checkpoints_after_fold(&mut cps, &kept, &messages);
+    assert_eq!(
+        cps.len(),
+        1,
+        "the boundary after the summary keeps it and must go: {cps:?}"
+    );
+    assert_eq!(cps[0].turn_id, 1);
+    assert_eq!(
+        cps[0].llm_msg_start_idx, 1,
+        "the summary sits after this boundary, so an Undo removes it too"
+    );
+}
+
 /// End-to-end memory behaviour over a long conversation: several real folds,
 /// a checkpoint recorded before the last one, and an Undo after it. The origin
 /// goal, the first-opened file and the constraint survive in the working
@@ -4887,6 +5067,119 @@ async fn undo_after_a_fold_lands_on_a_turn_boundary_and_keeps_the_contract() {
     );
 }
 
+/// A manual compact during a live turn would fold the vector the runner is
+/// still writing, while its next snapshot writes the pre-fold copy back over
+/// it. It is refused while the session is running, and runs once idle.
+#[tokio::test]
+async fn a_manual_compact_is_refused_while_a_turn_is_running() {
+    let db = HarnessDb::open_in_memory().expect("open in-memory db");
+    let mut cfg = HarnessConfig::default();
+    cfg.auto_skill_router = false;
+    cfg.memory = crate::config::MemoryConfig {
+        max_context_tokens: 900,
+        auto_compact_threshold_pct: 50,
+        preserve_recent_messages: 3,
+        prune_tool_outputs_over_bytes: 1_000_000,
+        summarize_compacted_turns: true,
+        enable_working_memory: true,
+        ..Default::default()
+    };
+    let state = AppState::with_db(cfg, db);
+    let id = "ses_manual_compact";
+    state
+        .create_session_with_options(id.into(), "mc".into(), "project".into(), None, None, None, "running")
+        .await;
+
+    let mut msgs = vec![
+        ChatMessage::system("system prompt"),
+        ChatMessage::user("ORIGIN: keep the ledger"),
+    ];
+    for i in 0..20 {
+        msgs.push(ChatMessage::user(format!("step {i}: {}", "work ".repeat(20))));
+        msgs.push(ChatMessage::assistant(
+            Some(format!("answer {i}: {}", "detail ".repeat(20))),
+            None,
+            None,
+        ));
+    }
+    state.save_llm_messages(id, msgs).await;
+    let snapshot = || async {
+        let lock = state.sessions.read().await;
+        let s = lock.get(id).unwrap();
+        (
+            serde_json::to_string(&s.llm_messages).unwrap(),
+            serde_json::to_string(&s.checkpoints).unwrap(),
+        )
+    };
+    let before = snapshot().await;
+
+    assert!(
+        state.compact_session_memory(id).await.is_none(),
+        "a running turn owns the vector; a manual fold would desync it"
+    );
+    assert_eq!(
+        snapshot().await,
+        before,
+        "a refused compact must not touch messages or checkpoints"
+    );
+
+    state.update_session_status(id, "idle").await;
+    let (_, _, _, folded) = state
+        .compact_session_memory(id)
+        .await
+        .expect("an idle session compacts");
+    assert!(folded > 0, "the fold must actually fold: {folded}");
+}
+
+/// A snapshot queued before a fold carries the pre-fold vector; applied after
+/// the fold it would revert the folded vector under the remapped checkpoints.
+/// The runner's generation stamp makes it a no-op, while a current one lands.
+#[tokio::test]
+async fn a_snapshot_from_before_a_fold_is_dropped_by_its_generation() {
+    let db = HarnessDb::open_in_memory().expect("open in-memory db");
+    let state = AppState::with_db(HarnessConfig::default(), db);
+    let id = "ses_fold_generation";
+    state
+        .create_session_with_options(id.into(), "gen".into(), "project".into(), None, None, None, "running")
+        .await;
+    let _turn_id = state
+        .begin_turn_with_command_and_attachments(id, "go", Vec::new(), None, None)
+        .await
+        .map(|(tid, _, _)| tid)
+        .expect("turn starts");
+    let turn_cancel = {
+        let lock = state.sessions.read().await;
+        lock.get(id).unwrap().cancel_notify.clone()
+    };
+
+    // What the runner queued at generation 0, before the fold.
+    let stale = stamp_checkpoint_generation(vec![ChatMessage::user("pre-fold")], 0);
+    let generation = state
+        .apply_fold_to_checkpoints(id, &[Some(0), None], &[ChatMessage::user("folded")])
+        .await;
+    assert_eq!(generation, 1, "one fold, one generation");
+
+    assert!(
+        !state
+            .checkpoint_turn_messages(id, &turn_cancel, stale, false)
+            .await,
+        "a pre-fold snapshot must not overwrite the folded vector"
+    );
+    let current = stamp_checkpoint_generation(vec![ChatMessage::user("post-fold")], generation);
+    assert!(
+        state
+            .checkpoint_turn_messages(id, &turn_cancel, current, false)
+            .await,
+        "a snapshot from the current generation is applied"
+    );
+    let stored = {
+        let lock = state.sessions.read().await;
+        lock.get(id).unwrap().llm_messages.clone()
+    };
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].content.as_deref(), Some("post-fold"));
+}
+
 /// The swarm read cursor is per session and is dropped with the session's other
 /// scoped state, so nothing survives a session switch.
 #[tokio::test]
@@ -4906,6 +5199,25 @@ async fn the_swarm_inbox_cursor_is_session_scoped_and_forgotten() {
         state.swarm_inbox_cursor("ses_b", "coordinator").await,
         Some(9),
         "another session's cursor is untouched"
+    );
+}
+
+/// A recreated board restarts its seqs at 1. A cursor from the previous
+/// generation would look valid (`<= latest`) and skip the new board's earliest
+/// messages forever, so removing the board forgets its cursors.
+#[tokio::test]
+async fn removing_a_swarm_board_forgets_its_inbox_cursors() {
+    let state = AppState::new(HarnessConfig::default());
+    state.set_swarm_inbox_cursor("ses_a", "coordinator", 7).await;
+    state.set_swarm_inbox_cursor("ses_b", "coordinator", 9).await;
+    state.get_or_create_swarm("ses_a").await;
+    assert!(state.remove_swarm_board("ses_a").await);
+
+    assert_eq!(state.swarm_inbox_cursor("ses_a", "coordinator").await, None);
+    assert_eq!(
+        state.swarm_inbox_cursor("ses_b", "coordinator").await,
+        Some(9),
+        "another session's board is untouched"
     );
 }
 
@@ -4959,6 +5271,58 @@ async fn retiring_a_routed_skill_directive_shifts_checkpoint_boundaries() {
     assert!(
         !messages.iter().any(is_auto_routed_skill_directive),
         "the earlier turn's routed directive is retired"
+    );
+}
+
+/// Clearing a standing goal REMOVES its banner from the preamble, the same
+/// index shift as a retired skill directive - and the turn's own checkpoint
+/// was recorded before the removal. Unadjusted, Undo truncates one message
+/// late and keeps the undone turn's prompt.
+#[tokio::test]
+async fn removing_a_standing_goal_banner_shifts_checkpoint_boundaries() {
+    let mut cfg = HarnessConfig::default();
+    cfg.auto_skill_router = false;
+    let state = AppState::new(cfg);
+    let id = "ses_goal_banner_shift";
+    state
+        .create_session_with_options(id.into(), "g".into(), "project".into(), None, None, None, "idle")
+        .await;
+    state
+        .save_llm_messages(
+            id,
+            vec![
+                ChatMessage::system("sys"),
+                ChatMessage::user("earlier request"),
+                ChatMessage::system("[STANDING GOAL] an objective that was cleared"),
+                ChatMessage::assistant(Some("reply".into()), None, None),
+            ],
+        )
+        .await;
+
+    // No goal is configured, so the preamble clears the old banner. The
+    // checkpoint is recorded at index 4 first, then the banner at 2 goes.
+    state
+        .begin_turn_with_command(id, "next", None, None)
+        .await
+        .expect("turn starts");
+
+    let (cp_idx, messages) = {
+        let lock = state.sessions.read().await;
+        let s = lock.get(id).unwrap();
+        (s.checkpoints.last().unwrap().llm_msg_start_idx, s.llm_messages.clone())
+    };
+    assert_eq!(
+        cp_idx, 3,
+        "the boundary must move down with the removed banner: {messages:?}"
+    );
+    assert_eq!(
+        messages[cp_idx].content.as_deref(),
+        Some("next"),
+        "the boundary must point at the turn's own prompt, not past it"
+    );
+    assert!(
+        !messages.iter().any(is_standing_goal_banner),
+        "the cleared goal's banner is removed"
     );
 }
 

@@ -580,18 +580,70 @@ impl AgentLoopRunner {
     /// to the DB, the session stayed wedged forever. The very feature built to
     /// survive a failed turn was wedging the session in the exact case it was
     /// built for.
-    fn checkpoint_context(&self, context: &ConversationContext) {
+    fn checkpoint_context(&self, context: &ConversationContext, generation: u64) {
         if let Some(ref sink) = self.context_checkpoint {
-            sink(sanitize_checkpoint_messages(&context.messages));
+            // The fold generation rides in-band as one extra system message at
+            // the tail: the sink's payload is the conversation itself, and
+            // `checkpoint_turn_messages` strips the marker before anything is
+            // stored. A snapshot taken before a fold must be recognisable as
+            // stale when it is finally drained - applying it would revert the
+            // folded vector under the already-remapped checkpoints.
+            sink(crate::state::stamp_checkpoint_generation(
+                sanitize_checkpoint_messages(&context.messages),
+                generation,
+            ));
         }
     }
 
+    /// Hand a fold this runner just made to the session: move its checkpoints
+    /// with the old-to-new map, install the folded vector, and return the new
+    /// checkpoint generation.
+    ///
+    /// Only the runner that owns the session may do this. A subagent runs with
+    /// the parent's `session_id` and the shared `AppState`
+    /// (`build_local_child_runner` in `plugins::swarm_tools`) but folds a
+    /// context of its own - a different vector, with its own system prompt,
+    /// task and tool traffic - so applying its map to the parent's
+    /// `TurnCheckpoint` list would drop or move boundaries it knows nothing
+    /// about. It still folds its own context; it just never touches the
+    /// parent's Undo list. The sibling snapshot write has the same ownership
+    /// rule through the live-turn guard inside `checkpoint_turn_messages`;
+    /// this path is a direct state write, so the depth gate is its guard.
+    async fn reconcile_fold_with_session(
+        &self,
+        kept_index_map: &[Option<usize>],
+        folded: &[ChatMessage],
+    ) -> Option<u64> {
+        if self.depth > 0 || kept_index_map.is_empty() {
+            return None;
+        }
+        let st = self.state.as_ref()?;
+        let generation = st
+            .apply_fold_to_checkpoints(&self.session_id, kept_index_map, folded)
+            .await;
+        // The checkpoints now index the FOLDED vector, so the session's copy
+        // has to be the folded one too: an Undo landing before the next
+        // checkpoint would otherwise truncate the pre-fold vector at a folded
+        // offset. Sanitizing is unnecessary - a fold never splits a pair - and
+        // the DB write stays debounced.
+        st.checkpoint_turn_messages(&self.session_id, &self.cancel_notify, folded.to_vec(), false)
+            .await;
+        Some(generation)
+    }
+
     /// Persist the swarm read cursor once the context that consumed the
-    /// messages has been checkpointed.
+    /// messages is checkpointed.
     ///
     /// Persisting at READ time would mark a message read before it survives
     /// anywhere: a turn that then fails would lose it for good. Saving after
     /// the checkpoint means a failed turn redelivers it instead.
+    ///
+    /// Only the terminal checkpoint qualifies. Every other checkpoint is a
+    /// fire-and-forget `try_send` that a full queue drops, so a cursor saved
+    /// beside it could outlive the only copy of the inbox notes it claims were
+    /// read. The terminal one is different: the vector it carries is the
+    /// turn's return value, which the caller saves regardless of whether the
+    /// snapshot made it through the queue.
     async fn persist_board_cursor(&self, seq: usize) {
         if let Some(ref st) = self.state {
             st.set_swarm_inbox_cursor(&self.session_id, &self.agent_id, seq)
@@ -1060,6 +1112,14 @@ impl AgentLoopRunner {
         let mut session_prompt_tokens = 0usize;
         let mut session_completion_tokens = 0usize;
         let mut session_cached_tokens = 0usize;
+        // Fold generation of this session, stamped on every mid-turn snapshot
+        // so one queued before a fold is dropped when it is finally drained.
+        // Read once: the running turn is the only writer while it runs (a
+        // subagent's fold is refused by depth, a manual compact by status).
+        let mut checkpoint_generation = match &self.state {
+            Some(st) => st.checkpoint_generation(&self.session_id).await,
+            None => 0,
+        };
         // The board cursor is per (session, agent), not per run. It used to be
         // a run-local variable seeded at the board's latest seq, so a worker
         // result posted between two turns - the normal shape of an async
@@ -1186,29 +1246,14 @@ impl AgentLoopRunner {
                 // A fold rewrote the vector the turn checkpoints index. Move
                 // them with it now, while the old-to-new map is in hand: an
                 // Undo after this turn must not keep the summary of the turns
-                // it is undoing, or cut a tool pair in half.
-                if !report.kept_index_map.is_empty() {
-                    if let Some(ref st) = self.state {
-                        st.apply_fold_to_checkpoints(
-                            &self.session_id,
-                            &report.kept_index_map,
-                            &context.messages,
-                        )
-                        .await;
-                        // The checkpoints now index the FOLDED vector, so the
-                        // session's copy has to be the folded one too: an Undo
-                        // landing before the next checkpoint would otherwise
-                        // truncate the pre-fold vector at a folded offset.
-                        // Sanitizing is unnecessary - a fold never splits a
-                        // pair - and the DB write stays debounced.
-                        st.checkpoint_turn_messages(
-                            &self.session_id,
-                            &self.cancel_notify,
-                            context.messages.clone(),
-                            false,
-                        )
-                        .await;
-                    }
+                // it is undoing, or cut a tool pair in half. The helper also
+                // gates the write on ownership - a subagent folds its own
+                // context here, never the parent's Undo list.
+                if let Some(generation) = self
+                    .reconcile_fold_with_session(&report.kept_index_map, &context.messages)
+                    .await
+                {
+                    checkpoint_generation = generation;
                 }
                 // If compaction ran and the request is STILL over the configured
                 // window once the schemas are counted, the limit is unreachable
@@ -1418,8 +1463,7 @@ impl AgentLoopRunner {
             // present, `sanitize_checkpoint_messages` would strip the unanswered assistant call
             // anyway, and the post-tool checkpoint at the end of the round saves the complete pair.
             if turn_result.tool_calls.is_empty() {
-                self.checkpoint_context(&context);
-                self.persist_board_cursor(board_inbox_seq).await;
+                self.checkpoint_context(&context, checkpoint_generation);
             }
 
             if let Some(ref c) = turn_result.content {
@@ -1702,7 +1746,13 @@ impl AgentLoopRunner {
                     total_steps: step,
                     duration_secs,
                 }).await;
-                self.checkpoint_context(&context);
+                self.checkpoint_context(&context, checkpoint_generation);
+                // This is the only cursor save: the checkpoint above is
+                // fire-and-forget too, but the vector it carries is the turn's
+                // return value, which the caller always saves. A failed turn
+                // never reaches here, so its cursor stays put and the inbox
+                // notes redeliver instead of being lost with a dropped
+                // snapshot.
                 self.persist_board_cursor(board_inbox_seq).await;
                 return Ok((final_answer, context.messages));
             }
@@ -2324,8 +2374,10 @@ impl AgentLoopRunner {
             // the pair the previous checkpoint could not have is complete, so a
             // turn that dies on the NEXT round still leaves a resumable history
             // (the sanitizer is idempotent, so emitting twice is harmless).
-            self.checkpoint_context(&context);
-            self.persist_board_cursor(board_inbox_seq).await;
+            // No cursor save here: this snapshot can be dropped when the queue
+            // is full, and a turn that then dies would have marked the inbox
+            // read for a context that never survived anywhere.
+            self.checkpoint_context(&context, checkpoint_generation);
         }
     }
 }
@@ -3726,6 +3778,89 @@ mod swarm_guard_tests {
             "read once, delivered once"
         );
     }
+
+    /// Empty first, then a dead stream: enough to emit one mid-turn checkpoint
+    /// and then fail the turn before any terminal save.
+    struct EmptyThenFailModel {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for EmptyThenFailModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            // The runner's empty-reply nudge makes exactly one more call.
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(ModelTurnResult {
+                    content: Some(String::new()),
+                    finish_reason: Some("stop".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                })
+            } else {
+                Err("stream died".to_string())
+            }
+        }
+    }
+
+    /// The inbox cursor is saved beside a checkpoint that is a fire-and-forget
+    /// `try_send`. If the queue drops that snapshot and the turn then dies, a
+    /// saved cursor would skip the worker result forever - it exists nowhere
+    /// else. With no cursor saved, the next run redelivers it.
+    #[tokio::test]
+    async fn a_dropped_checkpoint_does_not_advance_the_inbox_cursor() {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        let id = "ses_guard_dropped_cursor";
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "guard".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let swarm = state.get_or_create_swarm(id).await;
+        swarm
+            .post_message("sub_1", Some("coordinator".into()), "WORKER RESULT: 7")
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let (tx, _rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            Arc::new(EmptyThenFailModel {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer)
+        .with_context_checkpoint(|_snapshot| {
+            // The checkpoint queue is full: every snapshot is dropped.
+        });
+
+        assert!(runner.run_with_messages(tx).await.is_err(), "the turn must die");
+        assert_eq!(
+            state.swarm_inbox_cursor(id, "coordinator").await,
+            None,
+            "the cursor must stay put so the dropped result redelivers"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3872,5 +4007,135 @@ mod context_meter_tests {
             None,
             "a deadline cut is never retried: the stream may already have emitted part of an answer"
         );
+    }
+}
+
+#[cfg(test)]
+mod fold_ownership_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    struct NoopModel;
+
+    #[async_trait]
+    impl ModelAdapter for NoopModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            Ok(ModelTurnResult::default())
+        }
+    }
+
+    fn runner_for(
+        state: &AppState,
+        cfg: &HarnessConfig,
+        registry: &PluginRegistry,
+        cancel: Arc<tokio::sync::Notify>,
+    ) -> AgentLoopRunner {
+        AgentLoopRunner::new(
+            "ses_fold_owner".to_string(),
+            "go".to_string(),
+            cfg.clone(),
+            registry.clone(),
+            Arc::new(NoopModel),
+            Some(state.clone()),
+        )
+        .with_cancel_notify(cancel)
+    }
+
+    /// A subagent shares the parent's session id and state, but folds a
+    /// different vector. Applying its map to the parent's checkpoints would
+    /// drop boundaries it knows nothing about; the depth gate must leave them
+    /// byte-identical. The owning runner is the positive control.
+    #[tokio::test]
+    async fn a_subagent_fold_never_remaps_the_parents_checkpoints() {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = AppState::new(cfg.clone());
+        let id = "ses_fold_owner";
+        state
+            .create_session_with_options(
+                id.into(),
+                "fold".into(),
+                "project".into(),
+                None,
+                None,
+                None,
+                "running",
+            )
+            .await;
+        state
+            .save_llm_messages(
+                id,
+                vec![
+                    ChatMessage::system("sys"),
+                    ChatMessage::user("keep me"),
+                    ChatMessage::assistant(Some("reply".into()), None, None),
+                    ChatMessage::user("next"),
+                ],
+            )
+            .await;
+        state
+            .begin_turn_with_command(id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let parent_cancel = {
+            let lock = state.sessions.read().await;
+            lock.get(id).unwrap().cancel_notify.clone()
+        };
+        let registry = state.get_registry_snapshot().await;
+        let parent = runner_for(&state, &cfg, &registry, parent_cancel);
+        let child = runner_for(
+            &state,
+            &cfg,
+            &registry,
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .with_subagent(
+            "sub_1".into(),
+            "worker".into(),
+            Some("coordinator".into()),
+            1,
+        );
+
+        // A map from the CHILD's own fold: it keeps the first message and
+        // drops every boundary after it.
+        let child_folded = vec![ChatMessage::system("child summary")];
+        let child_map = vec![Some(0), None, None, None, None, None];
+
+        let snapshot = || async {
+            let lock = state.sessions.read().await;
+            let s = lock.get(id).unwrap();
+            (
+                serde_json::to_string(&s.checkpoints).unwrap(),
+                serde_json::to_string(&s.llm_messages).unwrap(),
+            )
+        };
+        let before = snapshot().await;
+        assert!(!before.0.is_empty() && before.0 != "[]", "there is a checkpoint to protect");
+
+        assert!(
+            child.reconcile_fold_with_session(&child_map, &child_folded).await.is_none(),
+            "a subagent's fold is not applied to the session"
+        );
+        assert_eq!(
+            snapshot().await,
+            before,
+            "a subagent's fold must leave the parent's checkpoints and vector byte-identical"
+        );
+
+        // The owning runner may: the same map now moves the parent's state.
+        assert!(parent
+            .reconcile_fold_with_session(&child_map, &child_folded)
+            .await
+            .is_some());
+        let after = snapshot().await;
+        assert_eq!(after.1, serde_json::to_string(&child_folded).unwrap());
+        let cps: Vec<crate::state::TurnCheckpoint> = serde_json::from_str(&after.0).unwrap();
+        assert!(cps.is_empty(), "the map dropped every boundary: {cps:?}");
     }
 }

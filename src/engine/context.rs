@@ -973,8 +973,12 @@ pub fn compact_messages_with_extra_and_pins(
         }
         if memory_config.enable_working_memory {
             let wm_new_idx = rebuilt.len();
-            for &i in existing_wm_idx.iter() {
-                map[i] = Some(wm_new_idx);
+            // The old blocks MERGE into this one: only the first still has a
+            // slot of its own, the rest were folded into it. Mapping them all
+            // onto the merged index made the map many-to-one while its
+            // contract promises one old message, one new slot.
+            for (n, &i) in existing_wm_idx.iter().enumerate() {
+                map[i] = if n == 0 { Some(wm_new_idx) } else { None };
             }
             match candidate {
                 Some(wm) => rebuilt.push(wm),
@@ -1037,8 +1041,9 @@ pub fn compact_messages_with_extra_and_pins(
             rebuilt.push(messages[i].clone());
         }
         let wm_new_idx = rebuilt.len();
-        for &i in existing_wm_idx.iter() {
-            map[i] = Some(wm_new_idx);
+        // As above: one merged block, one old block that owns it.
+        for (n, &i) in existing_wm_idx.iter().enumerate() {
+            map[i] = if n == 0 { Some(wm_new_idx) } else { None };
         }
         rebuilt.push(ChatMessage::user(build_working_memory_block(
             merged_existing_wm.as_deref(),
@@ -1648,7 +1653,7 @@ fn working_memory_fold_line(count: usize, summarize_turns: bool) -> String {
 /// section now has its own cap and their sum stays under the block cap, so the
 /// skeleton is stable across folds and nothing important is cut mid-section.
 const WM_GOALS_CAP: usize = 560;
-const WM_CONSTRAINTS_CAP: usize = 400;
+const WM_CONSTRAINTS_CAP: usize = 560;
 const WM_DECISIONS_CAP: usize = 400;
 const WM_FILES_CAP: usize = 400;
 const WM_TOOLS_CAP: usize = 220;
@@ -1831,6 +1836,15 @@ fn looks_like_constraint(clean: &str) -> bool {
         "at most",
         "no more than",
         "avoid ",
+        // Standing rules are usually phrased as an instruction to keep or
+        // respect something, not as a prohibition. Without these "respect the
+        // 30-minute cap" landed in Goals only, where the 4-slot trim can
+        // evict it on a long run.
+        "keep ",
+        "respect ",
+        "always ",
+        "ensure ",
+        "make sure",
     ]
     .iter()
     .any(|k| lower.contains(k))
@@ -3072,6 +3086,72 @@ mod tests {
             }
         }
         assert!(none_count > 0, "this conversation must have folded something");
+    }
+
+    /// Two existing summary blocks merge into ONE new block. The map is
+    /// old-index -> new-slot: claiming the merged slot for both old blocks is a
+    /// lie the checkpoint remap would trust. The first block owns the merged
+    /// slot; the rest were folded into it and map to nothing.
+    #[test]
+    fn a_merged_working_memory_block_owns_one_old_index() {
+        let mut msgs = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("ORIGIN: keep this"),
+            ChatMessage::user(format!(
+                "{WORKING_MEMORY_PREFIX}\nGoals: first {}",
+                "detail ".repeat(30)
+            )),
+            ChatMessage::user(format!(
+                "{WORKING_MEMORY_PREFIX}\nGoals: second {}",
+                "detail ".repeat(30)
+            )),
+        ];
+        msgs.extend(long_conversation(12, 0));
+        let old = msgs.clone();
+        let cfg = MemoryConfig {
+            max_context_tokens: 200_000,
+            auto_compact_threshold_pct: 50,
+            preserve_recent_messages: 3,
+            prune_tool_outputs_over_bytes: 1_000_000,
+            summarize_compacted_turns: true,
+            enable_working_memory: true,
+            ..MemoryConfig::default()
+        };
+        let rep = compact_messages_with_config(&mut msgs, &cfg, true).expect("must fold");
+
+        let wm_old: Vec<usize> = (0..old.len())
+            .filter(|&i| is_working_memory_message(&old[i]))
+            .collect();
+        assert_eq!(wm_old.len(), 2, "the fixture must carry two old blocks");
+        let survivors = wm_old
+            .iter()
+            .filter(|&&i| rep.kept_index_map[i].is_some())
+            .count();
+        assert_eq!(
+            survivors, 1,
+            "one merged block cannot be the destination of two old messages"
+        );
+
+        let mut seen = std::collections::HashSet::new();
+        for (i, slot) in rep.kept_index_map.iter().enumerate().take(old.len()) {
+            if let Some(j) = slot {
+                assert!(seen.insert(*j), "old index {i} claims slot {j} twice");
+            }
+        }
+    }
+
+    /// The constraint classifier is a keyword net, and it is lossy in both
+    /// directions: a standing rule phrased without any keyword lands only in
+    /// Goals, where the origin-plus-recent trim can evict it on a long run.
+    /// These are the documented cases, not an oracle.
+    #[test]
+    fn constraint_classification_recognises_keep_and_respect_phrasing() {
+        assert!(looks_like_constraint("respect the 30-minute cap"));
+        assert!(looks_like_constraint("always keep the ledger intact"));
+        assert!(looks_like_constraint("ensure found.txt is written last"));
+        assert!(looks_like_constraint("never delete the ledger"));
+        // The known gap: no keyword, so no constraint bucket - it stays a Goal.
+        assert!(!looks_like_constraint("the ledger stays intact"));
     }
 
     /// The block is the only thing that outlives a fold, and it is re-parsed
