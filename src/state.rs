@@ -95,6 +95,7 @@ pub async fn unique_session_id(state: &AppState) -> String {
 /// which treats any existing key as "taken".
 fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
     let (tx, _rx) = tokio::sync::broadcast::channel(1);
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
     crate::state::SessionState {
         id: id.to_string(),
         project_id: String::new(),
@@ -111,11 +112,17 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
         last_turn_command: None,
         event_tx: tx,
         history: Vec::new(),
-        cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        turn_tokens: vec![TurnToken {
+            token: cancel_notify.clone(),
+            generation: 0,
+        }],
+        cancel_notify,
         swarm: crate::engine::swarm::SwarmBoard::new(),
         llm_messages: Vec::new(),
         checkpoints: Vec::new(),
         checkpoint_generation: 0,
+        turn_generation: 0,
+        context_generation: 0,
         next_turn_id: 0,
         queued_prompts: VecDeque::new(),
         steer_inbox: Arc::new(Mutex::new(VecDeque::<String>::new())),
@@ -1138,9 +1145,65 @@ pub struct SessionState {
     /// under the remapped boundaries. Monotonic for the life of the session;
     /// a new turn starts from the value it reads.
     pub checkpoint_generation: u64,
+    /// Turn generation: the identity of the run that owns this session. It
+    /// moves only when a run is INSTALLED (the gate starts a turn, a reset or
+    /// an undo swaps the token) - never on Stop, so a stopped turn that is
+    /// still winding down keeps ownership until something replaces it.
+    /// Appends carry the generation they were made under and are refused once
+    /// it moved, which is what keeps a replaced runner out of the next turn.
+    pub turn_generation: u64,
+    /// Every token this session has installed, with the generation it was
+    /// installed at. An old runner still holds its old token; keeping the pair
+    /// lets it name its own generation after the session moved on, instead of
+    /// reading "the current generation" and being handed the winner's.
+    turn_tokens: Vec<TurnToken>,
+    /// Context generation: bumped by every write to the conversation, its
+    /// checkpoints, its replay history, its status or its queue. Jobs that
+    /// snapshot under a read lock and apply later (manual compaction, LRU
+    /// eviction) re-check it before applying, so they never overwrite a change
+    /// they did not see.
+    pub context_generation: u64,
     pub next_turn_id: usize,
     pub queued_prompts: VecDeque<QueuedPrompt>,
     pub steer_inbox: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// One installed cancellation token and the turn generation it belongs to.
+#[derive(Clone)]
+struct TurnToken {
+    token: Arc<tokio::sync::Notify>,
+    generation: u64,
+}
+
+impl SessionState {
+    /// Mark the conversation as changed (see [`SessionState::context_generation`]).
+    fn touch(&mut self) {
+        self.context_generation = self.context_generation.wrapping_add(1);
+    }
+
+    /// Install `fresh` as the run-owning token and return it, advancing the
+    /// turn generation. The previous token stays nameable while anyone still
+    /// holds it, so its runner can tell it is stale rather than current.
+    fn install_turn_token(&mut self, fresh: Arc<tokio::sync::Notify>) -> Arc<tokio::sync::Notify> {
+        self.turn_generation = self.turn_generation.wrapping_add(1);
+        self.cancel_notify = fresh.clone();
+        self.turn_tokens.push(TurnToken {
+            token: fresh.clone(),
+            generation: self.turn_generation,
+        });
+        // Drop tokens nobody holds any more; the current one is always kept.
+        self.turn_tokens
+            .retain(|t| Arc::strong_count(&t.token) > 1 || Arc::ptr_eq(&t.token, &self.cancel_notify));
+        fresh
+    }
+
+    /// The generation `token` was installed at, if this session issued it.
+    fn turn_generation_of(&self, token: &Arc<tokio::sync::Notify>) -> Option<u64> {
+        self.turn_tokens
+            .iter()
+            .find(|t| Arc::ptr_eq(&t.token, token))
+            .map(|t| t.generation)
+    }
 }
 
 /// Minimal view of a loaded session used by the running-aware LRU eviction policy.
@@ -1181,6 +1244,9 @@ where
     }
     victim.map(|v| v.id.clone())
 }
+
+/// How many loaded sessions the in-memory map keeps before LRU eviction runs.
+const MAX_LIVE_SESSIONS: usize = 100;
 
 /// Decision for what to do with the config row stored in the DB at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1671,6 +1737,7 @@ if !saved_conf.onboarded {
                     }
                 }
                 boards_map.insert(record.id.clone(), swarm.clone());
+                let cancel_notify = Arc::new(tokio::sync::Notify::new());
                 sessions_map.insert(
                     record.id.clone(),
                     SessionState {
@@ -1689,11 +1756,17 @@ if !saved_conf.onboarded {
                         last_turn_command: None,
                         event_tx: tx,
                         history: Vec::new(),
-                        cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                        turn_tokens: vec![TurnToken {
+                            token: cancel_notify.clone(),
+                            generation: 0,
+                        }],
+                        cancel_notify,
                         swarm,
                         llm_messages: Vec::new(),
                         checkpoints: Vec::new(),
                         checkpoint_generation: 0,
+                        turn_generation: 0,
+                        context_generation: 0,
                         next_turn_id: 0,
                         queued_prompts: VecDeque::new(),
                         steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -1975,6 +2048,79 @@ if !saved_conf.onboarded {
             .clone()
     }
 
+    /// True when the session map is at its cap and `id` is not already in it.
+    async fn needs_eviction(&self, id: Option<&str>) -> bool {
+        let lock = self.sessions.read().await;
+        lock.len() >= MAX_LIVE_SESSIONS && !id.is_some_and(|id| lock.contains_key(id))
+    }
+
+    /// Evict one inactive session, making it durable before dropping it.
+    ///
+    /// Eviction used to remove the entry straight out of the map. "Inactive"
+    /// is not "durable": a stopped turn can still be winding down with a
+    /// checkpoint on its way, and that work would vanish with the entry. So
+    /// the decision is taken under the lock, the snapshot is written with no
+    /// session lock held, and the entry is removed only if nothing changed it
+    /// while that write was in flight - otherwise it is left alone and the
+    /// caller may pick another victim.
+    async fn evict_one_session(&self) -> bool {
+        let (victim, created_at, generation) = {
+            let lock = self.sessions.read().await;
+            let candidates: Vec<EvictionCandidate> = lock
+                .values()
+                // A reserved id is a claim held for a create that has not
+                // inserted the real session yet; evicting it would hand the
+                // same id out twice and persist an empty row.
+                .filter(|s| s.status != "reserved")
+                .map(|s| EvictionCandidate {
+                    id: s.id.clone(),
+                    updated_at: s.updated_at.clone(),
+                    status: s.status.clone(),
+                    queued_prompts: s.queued_prompts.len(),
+                })
+                .collect();
+            let Some(victim) = pick_eviction_victim(&candidates) else {
+                return false;
+            };
+            let Some(session) = lock.get(&victim) else {
+                return false;
+            };
+            (
+                victim,
+                session.created_at.clone(),
+                session.context_generation,
+            )
+        };
+
+        // No session lock here: the persist takes its own and must see a
+        // quiescent map, not one parked behind us.
+        self.persist_session_record(&victim).await;
+
+        let removed = {
+            let mut lock = self.sessions.write().await;
+            match lock.get(&victim) {
+                Some(s) if s.created_at == created_at && s.context_generation == generation => {
+                    lock.remove(&victim);
+                    true
+                }
+                // A write (or a fresh turn) landed while the snapshot was on
+                // its way: the entry is no longer the one we judged, so the
+                // persistence above is a bonus, not a licence to drop it.
+                _ => false,
+            }
+        };
+        if removed {
+            let board = self.swarm_boards.write().await.remove(&victim);
+            if let Some(board) = board {
+                board.cancel_all_subagents().await;
+            }
+            // The eviction maps are per-session: drop them too, or the
+            // session cap would leak them forever.
+            self.forget_session_scoped_state(&victim).await;
+        }
+        removed
+    }
+
     pub async fn ensure_session_loaded(&self, session_id: &str) -> bool {
         let already_loaded = {
             let lock = self.sessions.read().await;
@@ -2042,18 +2188,21 @@ if !saved_conf.onboarded {
                 // trimmed nothing net, forever. Trim once, here.
                 cap_history_events(&mut events, &mut session.checkpoints);
                 session.history = events;
+                session.touch();
             }
             if session.llm_messages.is_empty() {
                 let (msgs, cps, turn_id) = msgs_tuple;
                 session.llm_messages = msgs;
                 session.checkpoints = cps;
                 session.next_turn_id = turn_id;
+                session.touch();
             }
             return true;
         }
         if let Some(c) = db_rec {
             let (tx, _) = broadcast::channel(100);
             let swarm = SwarmBoard::new();
+            let cancel_notify = Arc::new(tokio::sync::Notify::new());
             let (llm_messages, mut checkpoints, next_turn_id) = msgs_tuple;
             // Same cap the live path enforces: a pre-fix DB row can hold more
             // than the replay buffer ever should.
@@ -2087,11 +2236,17 @@ if !saved_conf.onboarded {
                     last_turn_command: None,
                     event_tx: tx,
                     history: events,
-                    cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                    turn_tokens: vec![TurnToken {
+                        token: cancel_notify.clone(),
+                        generation: 0,
+                    }],
+                    cancel_notify,
                     swarm,
                     llm_messages,
                     checkpoints,
                     checkpoint_generation: 0,
+                    turn_generation: 0,
+                    context_generation: 0,
                     next_turn_id,
                     queued_prompts: VecDeque::new(),
                     steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -2235,41 +2390,36 @@ if !saved_conf.onboarded {
             last_turn_command: None,
             event_tx: tx.clone(),
             history: Vec::with_capacity(64),
+            turn_tokens: vec![TurnToken {
+                token: cancel_notify.clone(),
+                generation: 0,
+            }],
             cancel_notify: cancel_notify.clone(),
             swarm,
             llm_messages: Vec::new(),
             checkpoints: Vec::new(),
             checkpoint_generation: 0,
+            turn_generation: 0,
+            context_generation: 0,
             next_turn_id: 0,
             queued_prompts: VecDeque::new(),
             steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
         };
 
+        // Make room BEFORE the insert, but never hold the session map across
+        // the victim's disk write: `evict_one_session` persists first and only
+        // then drops the entry, so an inactive-but-not-yet-durable session is
+        // not lost to the cap. Bounded: a victim that changes under the write
+        // is left alone, and a later pass may pick it once it settles.
+        let mut attempts = 0;
+        while attempts < 3 && self.needs_eviction(Some(&id)).await {
+            attempts += 1;
+            if !self.evict_one_session().await {
+                break;
+            }
+        }
         {
             let mut lock = self.sessions.write().await;
-            // Evict before insert, but only when the insert actually grows the
-            // map: `id` may be the placeholder reserved by `unique_session_id`,
-            // and replacing it must not cost a live session its in-memory state.
-            if !lock.contains_key(&id) && lock.len() >= 100 {
-                let candidates: Vec<EvictionCandidate> = lock
-                    .values()
-                    .map(|s| EvictionCandidate {
-                        id: s.id.clone(),
-                        updated_at: s.updated_at.clone(),
-                        status: s.status.clone(),
-                        queued_prompts: s.queued_prompts.len(),
-                    })
-                    .collect();
-                if let Some(victim) = pick_eviction_victim(&candidates) {
-                    lock.remove(&victim);
-                    let mut boards = self.swarm_boards.write().await;
-                    boards.remove(&victim);
-                    // The eviction maps are per-session: drop them too, or the
-                    // 100-session cap would leak them forever.
-                    drop(boards);
-                    self.forget_session_scoped_state(&victim).await;
-                }
-            }
             // `insert` (not `entry().or_insert()`): the id may be the placeholder
             // reserved by `unique_session_id`, which this call now replaces. A
             // second creator holding the same id must not be able to overwrite a
@@ -2287,6 +2437,7 @@ if !saved_conf.onboarded {
             if let Some(session) = lock.get_mut(id) {
                 session.status = status.to_string();
                 session.updated_at = now;
+                session.touch();
             }
         }
         // Persist on every terminal transition. Previously `failed`/`panic` were
@@ -2328,6 +2479,7 @@ if !saved_conf.onboarded {
             if let Some(session) = lock.get_mut(id) {
                 session.model = model;
                 session.updated_at = chrono::Local::now().to_rfc3339();
+                session.touch();
                 true
             } else {
                 false
@@ -2339,61 +2491,92 @@ if !saved_conf.onboarded {
     }
 
     pub async fn append_session_event(&self, id: &str, event: HarnessEvent) {
-        let mut lock = self.sessions.write().await;
-        if let Some(session) = lock.get_mut(id) {
-            // Coalesce streaming text deltas to conserve memory and preserve full session history
-            match (&event, session.history.last_mut()) {
-                (
-                    HarnessEvent::ThoughtDelta { delta: new_d },
-                    Some(HarnessEvent::ThoughtDelta { delta: ref mut last_d }),
-                ) => {
-                    last_d.push_str(new_d);
-                    return;
-                }
-                (
-                    HarnessEvent::MessageDelta { delta: new_d },
-                    Some(HarnessEvent::MessageDelta { delta: ref mut last_d }),
-                ) => {
-                    last_d.push_str(new_d);
-                    return;
-                }
-                _ => {}
-            }
+        self.append_event_inner(id, None, event, false).await;
+    }
 
-            // Bounded replay buffer. At capacity the OLDEST event goes, never the newest:
-            // a reconnecting client needs the tail of the run, and silently
-            // dropping the newest (as a `len() < 1000` check did) left a session
-            // whose replay stopped mid-conversation with nothing saying so
-            // (round-17 critic P3). The cap itself lives in `push_capped_history`,
-            // because this is not the only place a session's history is pushed.
-            push_capped_history(session, event);
-        }
+    /// Append an event only while `generation` still owns the session.
+    ///
+    /// The stamp is the turn generation a runner was started at (see
+    /// [`Self::turn_generation_for_token`]). A stopped turn that is winding
+    /// down keeps its generation, so its last work still lands; once a new
+    /// turn installs its token, the old runner's appends are dropped instead
+    /// of interleaving with the new turn's history.
+    pub async fn append_session_event_at(
+        &self,
+        id: &str,
+        generation: u64,
+        event: HarnessEvent,
+    ) -> bool {
+        self.append_event_inner(id, Some(generation), event, false)
+            .await
     }
 
     /// Append an event to the session history and broadcast it to live SSE listeners in one lock.
     pub async fn emit_session_event(&self, id: &str, event: HarnessEvent) {
+        self.append_event_inner(id, None, event, true).await;
+    }
+
+    /// [`Self::emit_session_event`], only while `generation` still owns the session.
+    pub async fn emit_session_event_at(
+        &self,
+        id: &str,
+        generation: u64,
+        event: HarnessEvent,
+    ) -> bool {
+        self.append_event_inner(id, Some(generation), event, true)
+            .await
+    }
+
+    /// The one append path: the staleness check, the coalescing and the capped
+    /// push share a single write lock, so a turn cannot be replaced between
+    /// the check and the write.
+    async fn append_event_inner(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        event: HarnessEvent,
+        broadcast: bool,
+    ) -> bool {
         let mut lock = self.sessions.write().await;
-        if let Some(session) = lock.get_mut(id) {
-            let _ = session.event_tx.send(event.clone());
-            match (&event, session.history.last_mut()) {
-                (
-                    HarnessEvent::ThoughtDelta { delta: new_d },
-                    Some(HarnessEvent::ThoughtDelta { delta: ref mut last_d }),
-                ) => {
-                    last_d.push_str(new_d);
-                    return;
-                }
-                (
-                    HarnessEvent::MessageDelta { delta: new_d },
-                    Some(HarnessEvent::MessageDelta { delta: ref mut last_d }),
-                ) => {
-                    last_d.push_str(new_d);
-                    return;
-                }
-                _ => {}
-            }
-            push_capped_history(session, event);
+        let Some(session) = lock.get_mut(id) else {
+            return false;
+        };
+        if generation.is_some_and(|g| g != session.turn_generation) {
+            return false;
         }
+        if broadcast {
+            let _ = session.event_tx.send(event.clone());
+        }
+        // Coalesce streaming text deltas to conserve memory and preserve full session history
+        match (&event, session.history.last_mut()) {
+            (
+                HarnessEvent::ThoughtDelta { delta: new_d },
+                Some(HarnessEvent::ThoughtDelta { delta: ref mut last_d }),
+            ) => {
+                last_d.push_str(new_d);
+                session.touch();
+                return true;
+            }
+            (
+                HarnessEvent::MessageDelta { delta: new_d },
+                Some(HarnessEvent::MessageDelta { delta: ref mut last_d }),
+            ) => {
+                last_d.push_str(new_d);
+                session.touch();
+                return true;
+            }
+            _ => {}
+        }
+
+        // Bounded replay buffer. At capacity the OLDEST event goes, never the newest:
+        // a reconnecting client needs the tail of the run, and silently
+        // dropping the newest (as a `len() < 1000` check did) left a session
+        // whose replay stopped mid-conversation with nothing saying so
+        // (round-17 critic P3). The cap itself lives in `push_capped_history`,
+        // because this is not the only place a session's history is pushed.
+        push_capped_history(session, event);
+        session.touch();
+        true
     }
 
     /// Get a session's `SwarmBoard` if the session exists.
@@ -2522,6 +2705,11 @@ if !saved_conf.onboarded {
     }
 
     /// Cancel the session loop and all active subagents belonging to `session_id`.
+    ///
+    /// Deliberately does NOT advance the turn generation: the runner is still
+    /// the owner while it winds down, and its final checkpoint is work worth
+    /// keeping. A new turn through the gate installs a new generation, and that
+    /// is what retires the old runner's appends.
     pub async fn stop_session(&self, session_id: &str) -> bool {
         let swarm_opt = {
             let mut lock = self.sessions.write().await;
@@ -2532,6 +2720,7 @@ if !saved_conf.onboarded {
                 // only wake already-parked waiters and silently swallow the request.
                 session.cancel_notify.notify_one();
                 session.status = "stopped".to_string();
+                session.touch();
                 Some(session.swarm.clone())
             } else {
                 None
@@ -2926,8 +3115,7 @@ if !saved_conf.onboarded {
         if session.status == "running" {
             return None;
         }
-        let fresh = Arc::new(tokio::sync::Notify::new());
-        session.cancel_notify = fresh.clone();
+        let fresh = session.install_turn_token(Arc::new(tokio::sync::Notify::new()));
         Some((session.event_tx.clone(), fresh, session.project_id.clone()))
     }
 
@@ -2942,6 +3130,7 @@ if !saved_conf.onboarded {
             return false;
         };
         session.queued_prompts.push_front(item);
+        session.touch();
         true
     }
 
@@ -2956,6 +3145,10 @@ if !saved_conf.onboarded {
     /// own queued prompts passes it: the next prompt is a continuation of the
     /// same run, so the gate accepts it and REUSES the token instead of
     /// replacing it (the loop is still holding that handle).
+    ///
+    /// A non-resumed start INSTALLS a fresh token and advances the turn
+    /// generation: appends stamped with the old generation are refused from
+    /// then on, even if the old runner is still winding down.
     pub async fn begin_turn_exclusive(
         &self,
         session_id: &str,
@@ -2980,9 +3173,7 @@ if !saved_conf.onboarded {
             let live = if resuming {
                 session.cancel_notify.clone()
             } else {
-                let fresh = Arc::new(tokio::sync::Notify::new());
-                session.cancel_notify = fresh.clone();
-                fresh
+                session.install_turn_token(Arc::new(tokio::sync::Notify::new()))
             };
             let (turn_id, prior_messages, steer_inbox) = self
                 .finish_turn_locked(session, prompt, attachments, &preamble)
@@ -3399,6 +3590,7 @@ if !saved_conf.onboarded {
         // Bump updated_at so an actively-executing session is never the stale-oldest victim of
         // the running-aware LRU eviction.
         session.updated_at = chrono::Local::now().to_rfc3339();
+        session.touch();
 
         (
             turn_id,
@@ -3459,6 +3651,7 @@ if !saved_conf.onboarded {
             if let Some(session) = lock.get_mut(session_id) {
                 session.llm_messages = messages;
                 session.updated_at = chrono::Local::now().to_rfc3339();
+                session.touch();
             }
         }
         self.persist_session_record(session_id).await;
@@ -3478,6 +3671,7 @@ if !saved_conf.onboarded {
         if let Some(session) = lock.get_mut(session_id) {
             session.llm_messages = messages;
             session.updated_at = chrono::Local::now().to_rfc3339();
+            session.touch();
         }
     }
 
@@ -3538,6 +3732,7 @@ if !saved_conf.onboarded {
             }
             session.llm_messages = messages;
             session.updated_at = chrono::Local::now().to_rfc3339();
+            session.touch();
             true
         };
         if live && persist {
@@ -3574,6 +3769,7 @@ if !saved_conf.onboarded {
         }
         remap_checkpoints_after_fold(&mut session.checkpoints, kept_index_map, messages);
         session.checkpoint_generation += 1;
+        session.touch();
         session.checkpoint_generation
     }
 
@@ -3584,6 +3780,30 @@ if !saved_conf.onboarded {
         lock.get(session_id)
             .map(|s| s.checkpoint_generation)
             .unwrap_or(0)
+    }
+
+    /// The turn generation that currently owns a session.
+    ///
+    /// Only meaningful to a caller that just installed it; a runner that may
+    /// have been replaced resolves ITS OWN generation through
+    /// [`Self::turn_generation_for_token`] instead.
+    pub async fn turn_generation(&self, session_id: &str) -> u64 {
+        let lock = self.sessions.read().await;
+        lock.get(session_id).map(|s| s.turn_generation).unwrap_or(0)
+    }
+
+    /// The turn generation the run holding `turn_cancel` was installed at.
+    ///
+    /// Answers for an OLD token too, not just the live one: that is what lets
+    /// a winding-down runner prove it is stale instead of reading the current
+    /// generation and being told it is the winner.
+    pub async fn turn_generation_for_token(
+        &self,
+        session_id: &str,
+        turn_cancel: &Arc<tokio::sync::Notify>,
+    ) -> Option<u64> {
+        let lock = self.sessions.read().await;
+        lock.get(session_id)?.turn_generation_of(turn_cancel)
     }
 
     /// Append a prompt to the session's FIFO queue, returning `(item, 1_based_position, full_queue)`.
@@ -3640,6 +3860,7 @@ if !saved_conf.onboarded {
         session.queued_prompts.push_back(item.clone());
         let position = session.queued_prompts.len();
         let queue: Vec<QueuedPrompt> = session.queued_prompts.iter().cloned().collect();
+        session.touch();
         Some((item, position, queue))
     }
 
@@ -3652,6 +3873,7 @@ if !saved_conf.onboarded {
         let session = lock.get_mut(session_id)?;
         let popped = session.queued_prompts.pop_front()?;
         let remaining: Vec<QueuedPrompt> = session.queued_prompts.iter().cloned().collect();
+        session.touch();
         Some((popped, remaining))
     }
 
@@ -3665,6 +3887,7 @@ if !saved_conf.onboarded {
         let session = lock.get_mut(session_id)?;
         let pos = session.queued_prompts.iter().position(|q| q.id == queue_id)?;
         session.queued_prompts.remove(pos);
+        session.touch();
         Some(session.queued_prompts.iter().cloned().collect())
     }
 
@@ -3700,6 +3923,7 @@ if !saved_conf.onboarded {
             let pos = session.queued_prompts.iter().position(|q| q.id == queue_id)?;
             let item = session.queued_prompts.remove(pos)?;
             let remaining: Vec<QueuedPrompt> = session.queued_prompts.iter().cloned().collect();
+            session.touch();
             (item, remaining, session.steer_inbox.clone())
         };
         let steer_text = if let Some(ref cmd) = item.slash_command {
@@ -3782,8 +4006,9 @@ if !saved_conf.onboarded {
             session.checkpoints.retain(|c| c.turn_id < turn_id);
             session.next_turn_id = session.checkpoints.last().map(|c| c.turn_id).unwrap_or(0);
             session.queued_prompts.clear();
-            session.cancel_notify = Arc::new(tokio::sync::Notify::new());
+            session.install_turn_token(Arc::new(tokio::sync::Notify::new()));
             session.status = "completed".to_string();
+            session.touch();
 
             (session.history.clone(), session.steer_inbox.clone())
         };
@@ -3850,39 +4075,22 @@ if !saved_conf.onboarded {
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let next_turn_id = forked_checkpoints.last().map(|c| c.turn_id).unwrap_or(0);
 
+        // Same two-phase eviction as session creation: the victim is persisted
+        // before it leaves memory, and only dropped if nothing changed it while
+        // that write was in flight.
+        let mut attempts = 0;
+        while attempts < 3 && self.needs_eviction(None).await {
+            attempts += 1;
+            if !self.evict_one_session().await {
+                break;
+            }
+        }
+
         let new_id = {
             let mut lock = self.sessions.write().await;
             let mut new_id = format!("ses_fork_{}", ts);
             if lock.contains_key(&new_id) {
                 new_id = format!("ses_fork_{}_{}", ts, seq);
-            }
-
-            if lock.len() >= 100 {
-                // Evict before insert using the same running-aware LRU policy as session
-                // creation so a live (running) session is never dropped from memory.
-                let candidates: Vec<EvictionCandidate> = lock
-                    .values()
-                    .map(|s| EvictionCandidate {
-                        id: s.id.clone(),
-                        updated_at: s.updated_at.clone(),
-                        status: s.status.clone(),
-                        queued_prompts: s.queued_prompts.len(),
-                    })
-                    .collect();
-                if let Some(victim) = pick_eviction_victim(&candidates) {
-                    lock.remove(&victim);
-                    let mut boards = self.swarm_boards.write().await;
-                    boards.remove(&victim);
-                    // The cleanup the CREATE path runs and this copy used to drop:
-                    // without it, `session_tool_allowlist` and `session_path_grants`
-                    // gain one entry per forked victim forever, and the 100-session
-                    // memory cap buys nothing. It is worse than a leak on its own -
-                    // a leaked PATH GRANT is exactly the state the reparse-point
-                    // policy has to be able to reason about. Round-11 architecture
-                    // finding #4.
-                    drop(boards);
-                    self.forget_session_scoped_state(&victim).await;
-                }
             }
 
             let swarm = {
@@ -3909,6 +4117,10 @@ if !saved_conf.onboarded {
                 last_turn_command: None,
                 event_tx: tx,
                 history: forked_history,
+                turn_tokens: vec![TurnToken {
+                    token: cancel_notify.clone(),
+                    generation: 0,
+                }],
                 cancel_notify,
                 swarm,
                 llm_messages: forked_llm,
@@ -3917,6 +4129,8 @@ if !saved_conf.onboarded {
                 // snapshot from the source turn can be live here, so the
                 // generation starts over.
                 checkpoint_generation: 0,
+                turn_generation: 0,
+                context_generation: 0,
                 next_turn_id,
                 queued_prompts: VecDeque::new(),
                 steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -3936,6 +4150,7 @@ if !saved_conf.onboarded {
             if let Some(session) = lock.get_mut(session_id) {
                 session.task = title;
                 session.updated_at = chrono::Local::now().to_rfc3339();
+                session.touch();
                 true
             } else {
                 false
@@ -4003,6 +4218,7 @@ if !saved_conf.onboarded {
                     }
                 }
                 session.updated_at = chrono::Local::now().to_rfc3339();
+                session.touch();
                 true
             } else {
                 false
@@ -4163,10 +4379,37 @@ if !saved_conf.onboarded {
     /// stay remapped to the folded layout. The runner's own fold path is the
     /// one that coordinates both writes; this entry point is for an idle
     /// session.
+    ///
+    /// The fold is CPU-heavy (it estimates and rewrites the whole message
+    /// list), so the session map is held only long enough to snapshot it and
+    /// to re-apply the result. The re-apply is refused when the session moved
+    /// on in between: a fold computed from a vector that no longer exists must
+    /// never overwrite the change that replaced it.
     pub async fn compact_session_memory(
         &self,
         session_id: &str,
     ) -> Option<(usize, usize, usize, usize)> {
+        self.compact_session_memory_with(session_id, |ctx, extra| {
+            ctx.force_compact_with_extra_tokens(extra)
+        })
+        .await
+    }
+
+    /// [`Self::compact_session_memory`] with the fold itself as a parameter.
+    ///
+    /// The fold runs with no session lock held; the seam exists so tests can
+    /// prove that and can write the session between snapshot and re-apply.
+    async fn compact_session_memory_with<F>(
+        &self,
+        session_id: &str,
+        fold: F,
+    ) -> Option<(usize, usize, usize, usize)>
+    where
+        F: FnOnce(
+            &mut ConversationContext,
+            usize,
+        ) -> Option<crate::engine::context::CompactionReport>,
+    {
         let conf = self.config.read().await.clone();
         let mut mem_cfg = conf.memory.clone();
         mem_cfg.max_context_tokens = crate::models::capabilities::effective_max_context_tokens(
@@ -4179,9 +4422,11 @@ if !saved_conf.onboarded {
             .get_registry_snapshot()
             .await
             .get_tools_schema_for_mode_cached(true, conf.knowledge_only);
-        let result = {
-            let mut lock = self.sessions.write().await;
-            let session = lock.get_mut(session_id)?;
+
+        // Snapshot under a read lock; the fold below is pure CPU.
+        let (messages, created_at, generation) = {
+            let lock = self.sessions.read().await;
+            let session = lock.get(session_id)?;
             if is_session_status_active(&session.status) {
                 // Tell the stream why nothing happened: the HTTP answer for
                 // `None` is a bare "not found", which is not the reason.
@@ -4192,20 +4437,41 @@ if !saved_conf.onboarded {
                 });
                 return None;
             }
-
-            let mut ctx = ConversationContext::from_messages(
+            (
                 session.llm_messages.clone(),
-                conf.max_tool_output_bytes,
+                session.created_at.clone(),
+                session.context_generation,
             )
+        };
+
+        let mut ctx = ConversationContext::from_messages(messages, conf.max_tool_output_bytes)
             .with_memory_config(mem_cfg.clone());
+        let before_tokens = ctx.estimate_tokens();
+        let report = fold(&mut ctx, tools_schema_tokens);
+        let after_tokens = ctx.estimate_tokens();
+        let messages_folded = report.as_ref().map(|r| r.messages_folded).unwrap_or(0);
+        let folded_messages = ctx.messages;
 
-            let before_tokens = ctx.estimate_tokens();
-            let report = ctx.force_compact_with_extra_tokens(tools_schema_tokens);
-            let after_tokens = ctx.estimate_tokens();
-            let messages_folded = report.as_ref().map(|r| r.messages_folded).unwrap_or(0);
+        let result = {
+            let mut lock = self.sessions.write().await;
+            let Some(session) = lock.get_mut(session_id) else {
+                return None;
+            };
+            // Same session, same conversation, no write in between: otherwise
+            // this fold describes a vector that is no longer the live one.
+            if session.created_at != created_at || session.context_generation != generation {
+                let _ = session.event_tx.send(HarnessEvent::Warning {
+                    message: "Manual compaction was superseded by another change to this \
+                              conversation and was not applied. Try again."
+                        .to_string(),
+                });
+                return None;
+            }
 
+            let mut changed = false;
             if let Some(ref report) = report {
-                session.llm_messages = ctx.messages;
+                session.llm_messages = folded_messages;
+                changed = true;
                 if !report.kept_index_map.is_empty() {
                     // The fold rebuilt the vector; every checkpoint moves with
                     // it or is dropped. The old code guessed from the LENGTH
@@ -4259,11 +4525,16 @@ if !saved_conf.onboarded {
                 }
 
                 let _ = session.event_tx.send(compact_evt);
+                changed = true;
             } else if report.is_some() {
                 if session.history.len() < MAX_SESSION_HISTORY_EVENTS {
                     session.history.push(compact_evt.clone());
                 }
                 let _ = session.event_tx.send(compact_evt);
+                changed = true;
+            }
+            if changed {
+                session.touch();
             }
 
             (events_compacted, before_tokens, after_tokens, messages_folded)
@@ -4305,6 +4576,7 @@ if !saved_conf.onboarded {
             for session in lock.values_mut() {
                 if session.project_id == from_project_id {
                     session.project_id = to_project_id.to_string();
+                    session.touch();
                     count += 1;
                 }
             }
@@ -5131,6 +5403,81 @@ async fn a_manual_compact_is_refused_while_a_turn_is_running() {
     assert!(folded > 0, "the fold must actually fold: {folded}");
 }
 
+/// The fold is CPU-heavy and must run with the session map released. A write
+/// that lands while it runs replaces the vector it was computed from, so the
+/// result must be dropped rather than applied over it.
+#[tokio::test]
+async fn a_fold_runs_unlocked_and_a_superseded_one_is_not_applied() {
+    let db = HarnessDb::open_in_memory().expect("open in-memory db");
+    let mut cfg = HarnessConfig::default();
+    cfg.auto_skill_router = false;
+    cfg.memory = crate::config::MemoryConfig {
+        max_context_tokens: 900,
+        auto_compact_threshold_pct: 50,
+        preserve_recent_messages: 3,
+        prune_tool_outputs_over_bytes: 1_000_000,
+        summarize_compacted_turns: true,
+        enable_working_memory: true,
+        ..Default::default()
+    };
+    let state = AppState::with_db(cfg, db);
+    let id = "ses_compact_race";
+    state
+        .create_session_with_options(id.into(), "race".into(), "project".into(), None, None, None, "idle")
+        .await;
+    let mut msgs = vec![
+        ChatMessage::system("system prompt"),
+        ChatMessage::user("ORIGIN: keep the ledger"),
+    ];
+    for i in 0..20 {
+        msgs.push(ChatMessage::user(format!("step {i}: {}", "work ".repeat(20))));
+        msgs.push(ChatMessage::assistant(
+            Some(format!("answer {i}: {}", "detail ".repeat(20))),
+            None,
+            None,
+        ));
+    }
+    state.save_llm_messages(id, msgs).await;
+
+    let racer = state.clone();
+    let racer_id = id.to_string();
+    let result = state
+        .compact_session_memory_with(id, move |ctx, extra| {
+            // No session lock may be held while the fold runs: a writer has to
+            // get in, exactly like a concurrent turn or undo would.
+            let mut lock = match racer.sessions.try_write() {
+                Ok(guard) => guard,
+                Err(_) => panic!("the fold must not hold the session map"),
+            };
+            let session = lock.get_mut(&racer_id).unwrap();
+            session
+                .llm_messages
+                .push(ChatMessage::user("landed during the fold"));
+            session.touch();
+            drop(lock);
+            ctx.force_compact_with_extra_tokens(extra)
+        })
+        .await;
+
+    assert!(result.is_none(), "a fold from a superseded snapshot must not be applied");
+    let stored = {
+        let lock = state.sessions.read().await;
+        lock.get(id).unwrap().llm_messages.clone()
+    };
+    assert!(
+        stored
+            .iter()
+            .any(|m| m.content.as_deref() == Some("landed during the fold")),
+        "the write that landed during the fold must survive"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|m| m.content.as_deref() == Some("ORIGIN: keep the ledger")),
+        "and the conversation it wrote into must be intact"
+    );
+}
+
 /// A snapshot queued before a fold carries the pre-fold vector; applied after
 /// the fold it would revert the folded vector under the remapped checkpoints.
 /// The runner's generation stamp makes it a no-op, while a current one lands.
@@ -5647,6 +5994,120 @@ async fn queued_prompts_also_block_an_update() {
         );
     }
 
+    /// Liveness is a generation, not the status string. Stop leaves the old
+    /// runner owning the session while it winds down; a new turn then replaces
+    /// the token, and the old runner's appends must be refused from then on.
+    #[tokio::test]
+    async fn a_replaced_turn_cannot_append_events() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let id = "ses_turn_generation";
+        state
+            .create_session_with_options(id.into(), "gen".into(), "project".into(), None, None, None, "idle")
+            .await;
+
+        let first_token = match state
+            .begin_turn_exclusive(id, "first", Vec::new(), None, None, None)
+            .await
+        {
+            crate::state::TurnStart::Started { cancel_notify, .. } => cancel_notify,
+            _ => panic!("the first turn must start"),
+        };
+        let first_gen = state
+            .turn_generation_for_token(id, &first_token)
+            .await
+            .expect("the first token is known");
+
+        // Stop does not retire the runner: it still owns the session while it
+        // winds down, so its last event may land.
+        assert!(state.stop_session(id).await);
+        assert_eq!(
+            state.turn_generation(id).await,
+            first_gen,
+            "Stop must not move the generation"
+        );
+        assert!(
+            state
+                .append_session_event_at(
+                    id,
+                    first_gen,
+                    HarnessEvent::Warning {
+                        message: "winding down".into()
+                    }
+                )
+                .await
+        );
+
+        // A new turn replaces the token, and with it the generation.
+        let second_token = match state
+            .begin_turn_exclusive(id, "second", Vec::new(), None, None, None)
+            .await
+        {
+            crate::state::TurnStart::Started { cancel_notify, .. } => cancel_notify,
+            _ => panic!("a stopped session may start a new turn"),
+        };
+        let second_gen = state
+            .turn_generation_for_token(id, &second_token)
+            .await
+            .expect("the second token is known");
+        assert_ne!(first_gen, second_gen);
+        assert_eq!(
+            state.turn_generation_for_token(id, &first_token).await,
+            Some(first_gen),
+            "the old token still names ITS generation, not the winner's"
+        );
+
+        assert!(
+            !state
+                .append_session_event_at(
+                    id,
+                    first_gen,
+                    HarnessEvent::Warning {
+                        message: "stale".into()
+                    }
+                )
+                .await,
+            "a replaced turn must not append"
+        );
+        assert!(
+            !state
+                .emit_session_event_at(
+                    id,
+                    first_gen,
+                    HarnessEvent::Warning {
+                        message: "stale broadcast".into()
+                    }
+                )
+                .await,
+            "nor broadcast"
+        );
+        assert!(
+            state
+                .append_session_event_at(
+                    id,
+                    second_gen,
+                    HarnessEvent::Warning {
+                        message: "current".into()
+                    }
+                )
+                .await,
+            "the live turn appends"
+        );
+
+        let history = {
+            let lock = state.sessions.read().await;
+            lock.get(id).unwrap().history.clone()
+        };
+        let has = |needle: &str| {
+            history.iter().any(
+                |e| matches!(e, HarnessEvent::Warning { message } if message.contains(needle)),
+            )
+        };
+        assert!(has("winding down"), "the stopped owner's last event is kept");
+        assert!(has("current"), "the new owner's event is kept");
+        assert!(!has("stale"), "a replaced turn's events are dropped");
+    }
+
     // ---------- History cap vs TurnCheckpoint.history_index ----------
 
     /// The 1000-event cap drops the OLDEST event, which shifts every index into
@@ -6155,6 +6616,84 @@ async fn queued_prompts_also_block_an_update() {
             pick_eviction_victim(&sessions),
             Some("ses_idle".to_string()),
             "the oldest session is skipped while it still owes a queued turn"
+        );
+    }
+
+    /// "Inactive" is not "durable": a stopped turn may still be winding down
+    /// with its last checkpoint only in memory. Eviction must persist the
+    /// session before it drops it.
+    #[tokio::test]
+    async fn eviction_persists_a_session_before_dropping_it() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db.clone());
+        let id = "ses_evict_durable";
+        state
+            .create_session_with_options(id.into(), "evict".into(), "project".into(), None, None, None, "stopped")
+            .await;
+        // A checkpoint that only lives in memory, as a stopped turn that is
+        // still winding down leaves it.
+        state
+            .update_llm_messages_in_memory(id, vec![ChatMessage::user("last work")])
+            .await;
+
+        assert!(state.evict_one_session().await, "an inactive session is evictable");
+        assert!(
+            !state.sessions.read().await.contains_key(id),
+            "the evicted session leaves memory"
+        );
+
+        let stored = db
+            .load_messages_and_checkpoints(id)
+            .expect("db read")
+            .expect("the evicted session must have been persisted");
+        assert!(
+            stored
+                .0
+                .iter()
+                .any(|m| m.content.as_deref() == Some("last work")),
+            "the in-memory checkpoint must be durable before eviction: {:?}",
+            stored.0
+        );
+    }
+
+    /// A session that changes while its eviction snapshot is being written is
+    /// no longer the session the eviction judged: it must stay in memory.
+    #[tokio::test]
+    async fn eviction_leaves_a_session_that_changed_while_persisting() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db);
+        let id = "ses_evict_race";
+        state
+            .create_session_with_options(id.into(), "race".into(), "project".into(), None, None, None, "stopped")
+            .await;
+
+        // Hold the session's persist lock so the eviction parks after it chose
+        // its victim and before it can remove it.
+        let persist_lock = state.session_persist_lock(id).await;
+        let held = persist_lock.lock().await;
+        let evictor = state.clone();
+        let mut task = tokio::spawn(async move { evictor.evict_one_session().await });
+        let parked = tokio::time::timeout(Duration::from_millis(150), &mut task).await;
+        assert!(parked.is_err(), "eviction must wait for the in-flight persist");
+
+        // A write lands in that window.
+        state
+            .append_session_event(
+                id,
+                HarnessEvent::Warning {
+                    message: "arrived late".into(),
+                },
+            )
+            .await;
+        drop(held);
+
+        assert!(
+            !task.await.expect("eviction task joins"),
+            "the session changed, so it must not be dropped"
+        );
+        assert!(
+            state.sessions.read().await.contains_key(id),
+            "the changed session stays in memory"
         );
     }
 
