@@ -1593,6 +1593,20 @@ pub struct HarnessConfig {
     /// First-class automations: scheduled agent runs, standalone or project-bound.
     #[serde(default)]
     pub automations: Vec<crate::automation::Automation>,
+    /// Always-on swarm stall monitor (see `crate::stall_monitor`): every five
+    /// minutes it looks at `running`/`waiting` subagents and flags one that has
+    /// made no progress for fifteen. It costs nothing when no swarm runs, so it
+    /// is on by default and only an explicit operator OFF disables it.
+    #[serde(default = "default_true")]
+    pub stall_monitor_enabled: bool,
+    /// Optional model for the monitor's one-line summary of a suspected stall.
+    ///
+    /// Empty (the default) means NO model call at all: the deterministic check
+    /// is the whole monitor. There is no per-model price table in this codebase,
+    /// so "cheapest" cannot be computed and is never guessed - the operator
+    /// names the model, or the monitor stays free.
+    #[serde(default)]
+    pub stall_monitor_model: String,
     /// Global ceiling on concurrently RUNNING subagents, across every session.
     ///
     /// A batch cap (8) bounds one `invoke_subagent` call and `max_depth` bounds
@@ -1825,6 +1839,8 @@ impl Default for HarnessConfig {
             auto_update_apply: true,
             update_pin_version: std::env::var("HARNESS_UPDATE_PIN").unwrap_or_default(),
             automations: Vec::new(),
+            stall_monitor_enabled: true,
+            stall_monitor_model: String::new(),
             max_active_subagents: default_max_active_subagents(),
             extra_access_roots: Vec::new(),
             account_provider: None,
@@ -3240,6 +3256,34 @@ mod verifier_and_rsi_swarm_tests {
         let json = serde_json::to_string(&cfg).expect("serializes");
         let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
         assert!(!back.rsi_auto_swarm, "the operator's OFF must survive a save/load");
+    }
+
+    #[test]
+    fn stall_monitor_defaults_are_on_and_model_free_for_a_config_that_predates_them() {
+        let mut value = serde_json::to_value(HarnessConfig::default()).expect("serializes");
+        let obj = value.as_object_mut().expect("object");
+        obj.remove("stall_monitor_enabled");
+        obj.remove("stall_monitor_model");
+        let cfg: HarnessConfig = serde_json::from_value(value).expect("legacy config parses");
+        assert!(
+            cfg.stall_monitor_enabled,
+            "the monitor is always on unless the operator turns it off"
+        );
+        assert!(
+            cfg.stall_monitor_model.is_empty(),
+            "no model is ever guessed for the monitor"
+        );
+    }
+
+    #[test]
+    fn stall_monitor_fields_round_trip() {
+        let mut cfg = HarnessConfig::default();
+        cfg.stall_monitor_enabled = false;
+        cfg.stall_monitor_model = "cheap-model".to_string();
+        let json = serde_json::to_string(&cfg).expect("serializes");
+        let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
+        assert!(!back.stall_monitor_enabled, "the operator's OFF must survive");
+        assert_eq!(back.stall_monitor_model, "cheap-model");
     }
 
     /// The fleet-model guidance is one line, because the prompt is paid for on

@@ -1057,6 +1057,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start the automation scheduler and automatic restart recovery (not in pure execution-server mode).
     if !is_server_only {
         deepseek_harness_rs::automation_runner::spawn_scheduler(std::sync::Arc::new(state.clone()));
+        // The always-on stall monitor rides the same server lifetime: its task
+        // ends when this runtime does, and it does nothing without a swarm.
+        deepseek_harness_rs::stall_monitor::spawn(std::sync::Arc::new(state.clone()));
         deepseek_harness_rs::web::handlers::spawn_boot_recovery(state.clone());
     }
 

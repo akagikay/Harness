@@ -73,6 +73,12 @@ pub struct SubagentInfo {
     /// One of: "running", "waiting", "completed", "stopped", "failed".
     pub status: String,
     pub created_at: String,
+    /// RFC3339 time of the last progress on this handle: registration, a
+    /// status change, or a board message it sent. It is what tells the stall
+    /// monitor a slow worker from a wedged one; `created_at` alone would make
+    /// every long-running worker look stalled.
+    #[serde(default)]
+    pub updated_at: String,
     pub summary: String,
     #[serde(default)]
     pub job_tag: Option<String>,
@@ -257,6 +263,9 @@ impl SwarmBoard {
             let mut subs = self.inner.subagents.write().await;
             if let Some(handle) = subs.get_mut(&msg.sender) {
                 handle.info.last_seq = Some(msg.seq);
+                // A worker speaking on the board is a worker making progress;
+                // the stall monitor reads exactly this stamp.
+                handle.info.updated_at = msg.timestamp.clone();
             }
         }
 
@@ -545,6 +554,7 @@ impl SwarmBoard {
         specialist: Option<String>,
     ) -> SubagentHandle {
         let id_str = id.into();
+        let now = chrono::Local::now().to_rfc3339();
         let handle = SubagentHandle {
             info: SubagentInfo {
                 id: id_str.clone(),
@@ -552,7 +562,8 @@ impl SwarmBoard {
                 task: task.into(),
                 parent_id,
                 status: "running".to_string(),
-                created_at: chrono::Local::now().to_rfc3339(),
+                created_at: now.clone(),
+                updated_at: now,
                 summary: String::new(),
                 job_tag: normalize_opt_tag(job_tag),
                 specialist: normalize_opt_tag(specialist),
@@ -807,6 +818,7 @@ impl SwarmBoard {
         let mut lock = self.inner.subagents.write().await;
         if let Some(handle) = lock.get_mut(id) {
             handle.info.status = status.to_string();
+            handle.info.updated_at = chrono::Local::now().to_rfc3339();
             if let Some(s) = summary {
                 handle.info.summary = s;
             }
@@ -840,6 +852,7 @@ impl SwarmBoard {
             handle.cancel_notify.notify_one();
             if matches!(handle.info.status.as_str(), "running" | "waiting") {
                 handle.info.status = "stopped".to_string();
+                handle.info.updated_at = chrono::Local::now().to_rfc3339();
             }
             drop(lock);
             self.inner.state_seq.fetch_add(1, Ordering::SeqCst);
@@ -853,10 +866,12 @@ impl SwarmBoard {
     /// Cancel every active subagent on this board.
     pub async fn cancel_all_subagents(&self) {
         let mut lock = self.inner.subagents.write().await;
+        let now = chrono::Local::now().to_rfc3339();
         for handle in lock.values_mut() {
             handle.cancel_notify.notify_one();
             if matches!(handle.info.status.as_str(), "running" | "waiting") {
                 handle.info.status = "stopped".to_string();
+                handle.info.updated_at = now.clone();
             }
         }
         drop(lock);

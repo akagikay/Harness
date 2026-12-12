@@ -23,4 +23,5 @@ pub mod builtin_skills;
 pub mod crypto;
 pub mod secret_redaction;
 pub mod secrets;
+pub mod stall_monitor;
 pub mod updater;
