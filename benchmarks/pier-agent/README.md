@@ -64,6 +64,22 @@ container and fails setup if the image cannot exec the binary.
 `benchmarks/pier-agent` goes on `PYTHONPATH`; the directory name has a hyphen,
 matching the other benchmarks, so it is not an importable package path.
 
+### Windows note: the egress proxy CRLF bug
+
+Pier 0.3.1 writes its Squid bootstrap script with `Path.write_text` on Windows,
+which emits CRLF - bash then fails on `set -eu\r` and the egress-proxy container
+exits 1 before any trial starts (`dependency failed to start ... exited (1)`).
+Local workaround applied to the installed tool (not this repo):
+
+```python
+# pier/environments/agent_setup.py, the start-squid.sh write
+(proxy_dir / "start-squid.sh").write_text(squid_bootstrap_command(), newline="\n")
+```
+
+Re-apply after any `uv tool upgrade datacurve-pier`. Also set
+`PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`: pier's rich console crashes on its
+spinner glyphs when stdout is piped through a cp1252 console.
+
 ```powershell
 $env:PYTHONPATH = "benchmarks\pier-agent"
 $env:MODEL_API_BASE = "https://api.example.com/v1"

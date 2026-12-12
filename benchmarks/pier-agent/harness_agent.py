@@ -28,21 +28,22 @@ import json
 import os
 import re
 import shlex
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, override
 
-from harbor.agents.capabilities import AgentCapabilities
-from harbor.agents.installed.base import (
-    ApiRateLimitError,
-    BaseInstalledAgent,
-    NonZeroAgentExitCodeError,
-    with_prompt_template,
-)
-from harbor.environments.base import BaseEnvironment
-from harbor.models.agent.context import AgentContext
-from harbor.models.trajectories import Agent, FinalMetrics, Metrics, Step, Trajectory
-from harbor.utils.trajectory_utils import format_trajectory_json
+from pier.agents.installed.base import BaseInstalledAgent, NonZeroAgentExitCodeError, with_prompt_template
+from pier.environments.base import BaseEnvironment
+from pier.models.agent.context import AgentContext
+from pier.models.trajectories import Agent, FinalMetrics, Metrics, Step, Trajectory
+from pier.utils.trajectory_utils import format_trajectory_json
+
+# Pier owns the runtime classes (its TrialResult validates against pier's own
+# AgentInfo and its execution calls pier's install_spec/network_allowlist), so
+# the adapter subclasses PIER's BaseInstalledAgent. Importing harbor's copy
+# compiles but produces objects pydantic rejects at trial creation.
+
 
 # benchmarks/pier-agent/harness_agent.py -> repository root.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -84,7 +85,49 @@ class HarnessDeadlineExceededError(NonZeroAgentExitCodeError):
 class Harness(BaseInstalledAgent):
     """Run the harness one-shot inside a harbor task container."""
 
-    capabilities = AgentCapabilities(atif=True)
+    # Pier marks ATIF support with this class attribute; its agent base has no
+    # `capabilities` object (that is harbor's shape).
+    SUPPORTS_ATIF: bool = True
+
+    def install_spec(self):
+        """No build-time install: the release binary is uploaded at setup.
+
+        Pier's own agent base offers this hook for agents installed while the
+        image is built; the harness is a single static-ish binary copied in by
+        `install()`, so there is nothing to build here.
+        """
+        return None
+
+    def network_allowlist(self):
+        """Allow exactly the model endpoint's host from inside the task container.
+
+        The task runs the agent with `no-network`; Pier turns that into a policy
+        proxy whose allowlist is this method's answer (pier/agents/base.py).
+        The harness needs one host - the model API it calls - and nothing else,
+        so a task image can never reach more than the endpoint it is scoring
+        against.
+        """
+        from urllib.parse import urlparse
+
+        from pier.models.agent.network import NetworkAllowlist
+
+        base = self._first_env(
+            "MODEL_API_BASE", "OPENAI_BASE_URL", "OPENAI_API_BASE"
+        )
+        host = urlparse(base or "").hostname
+        return NetworkAllowlist(domains=[host] if host else [])
+
+    def _first_env(self, *keys: str) -> str | None:
+        """The first non-empty env value among ``keys``.
+
+        Pier's own ``_get_env`` takes exactly one key; this keeps the
+        fallback chain in one place for the model endpoint.
+        """
+        for key in keys:
+            value = self._get_env(key)
+            if value:
+                return value
+        return None
 
     # Copying a large release binary over the docker API plus the version
     # probe is the only setup work; 360s is tight on a cold daemon, 600 is not
@@ -98,6 +141,7 @@ class Harness(BaseInstalledAgent):
         harness_libs: str | os.PathLike[str] | None = None,
         project_dir: str = "/app",
         deadline_secs: int = 1800,
+        base_url: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -107,6 +151,10 @@ class Harness(BaseInstalledAgent):
         self._harness_libs = Path(harness_libs) if harness_libs else _DEFAULT_LIB_BUNDLE
         self._project_dir = project_dir
         self._deadline_secs = int(deadline_secs)
+        # Pier's base agent has no _base_url field; keep the endpoint the
+        # operator passed (--base-url) so both the run env and the network
+        # allowlist resolve it the same way.
+        self._base_url = base_url
         self._instruction = ""
         self._report: dict[str, Any] | None = None
         self._exec_result: Any = None
@@ -224,10 +272,10 @@ class Harness(BaseInstalledAgent):
         scope is absent (e.g. a direct call in a test).
         """
         env: dict[str, str] = {}
-        base_url = self._base_url or self._get_env(
+        base_url = self._first_env(
             "MODEL_API_BASE", "OPENAI_BASE_URL", "OPENAI_API_BASE"
         )
-        api_key = self._get_env("MODEL_API_KEY", "OPENAI_API_KEY")
+        api_key = self._first_env("MODEL_API_KEY", "OPENAI_API_KEY")
         model = self.model_name or self._get_env("MODEL_NAME")
         if base_url:
             env["MODEL_API_BASE"] = base_url
@@ -252,12 +300,13 @@ class Harness(BaseInstalledAgent):
             command=f"mkdir -p {_RUN_DIR}",
             timeout_sec=_PROBE_TIMEOUT_SEC,
         )
-        await self._upload_config_text(
-            environment,
-            content=instruction,
-            remote_path=instruction_path,
-            filename="instruction.md",
+        # Pier's environment has upload_file, not harbor's text writer: stage
+        # the instruction locally and ship the file.
+        local_instruction = (
+            Path(tempfile.mkdtemp(prefix="harness-instruction-")) / "instruction.md"
         )
+        local_instruction.write_text(instruction, encoding="utf-8")
+        await environment.upload_file(local_instruction, instruction_path)
 
         command = " ".join(
             shlex.quote(part)
@@ -286,7 +335,10 @@ class Harness(BaseInstalledAgent):
         result = await environment.exec(
             command=command,
             cwd=self._project_dir,
-            env=self._model_env(),
+            # The egress-proxy env (HTTP(S)_PROXY with the policy token) is
+            # merged only by agent_process_env; without it the task's
+            # no-network policy has no route to the model endpoint.
+            env=environment.agent_process_env(self._model_env()),
             timeout_sec=timeout_sec,
         )
         self._exec_result = result
@@ -320,9 +372,10 @@ class Harness(BaseInstalledAgent):
         if code == 4:
             raise HarnessDeadlineExceededError(detail)
         if re.search(r"rate.?limit|too many requests", reason, re.IGNORECASE):
-            # The reason is harness-authored (its stderr), not model text, so
-            # this classification cannot be spoofed by the model's answer.
-            raise ApiRateLimitError(detail)
+            # Pier 0.3 has no dedicated rate-limit exception; keep the words in
+            # the message so `--retry-include` can target it. The reason is
+            # harness-authored (its stderr), never model text.
+            raise NonZeroAgentExitCodeError("rate limit: " + detail)
         raise NonZeroAgentExitCodeError(detail)
 
     async def _record_git_state(self, environment: BaseEnvironment) -> None:
