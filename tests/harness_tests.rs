@@ -3208,13 +3208,6 @@ async fn test_goal_slash_verbs_set_read_pause_resume_complete_clear() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
-/// FINDING (reported, not fixed here): `/goal clear` after `/goal complete` is
-/// refused - `complete` clears `goal_session_id`, so `apply_goal_directive` no
-/// longer treats the caller as the owner and returns `Unchanged` - yet the turn
-/// still injects "The operator cleared the standing objective". `GET /api/goal`
-/// keeps reporting "completed" because the status was never reset. Ignored
-/// rather than asserting the misleading directive as correct.
-#[ignore = "finding: /goal clear after /goal complete is a no-op but still tells the model it cleared"]
 #[tokio::test]
 async fn test_goal_clear_after_complete_is_refused_but_announced_as_cleared() {
     let temp_dir = std::env::temp_dir().join(format!("harness_goal_clear_{}", std::process::id()));
@@ -3243,15 +3236,28 @@ async fn test_goal_clear_after_complete_is_refused_but_announced_as_cleared() {
 
     let cfg = state.config.read().await;
     assert!(cfg.goal.is_empty());
-    assert_eq!(
-        cfg.goal_status, "completed",
-        "the clear was refused, so the completed status survives"
+    assert!(
+        cfg.goal_status.is_empty(),
+        "clearing a completed goal removes the completed record"
     );
     drop(cfg);
+
+    // GET /api/goal must report the same truth the directive claims: no
+    // "completed" may survive a successful clear.
+    let goal: Value = client
+        .get(format!("{}/api/goal", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(goal["status"], "none", "GET /api/goal: {goal}");
+
     let directive = last_slash_directive(&state, &ses_id).await;
     assert!(
         directive.contains("cleared the standing"),
-        "yet the model is told the goal was cleared: {directive}"
+        "the model must be told the goal was cleared: {directive}"
     );
 
     server.abort();

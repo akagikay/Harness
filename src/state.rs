@@ -130,7 +130,7 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
 /// invocation the server then refused to honour. Removing those names from the
 /// builtin list is what makes a workspace skill of the same name reachable.
 ///
-/// Six keep their meaning distinct and are all exercised:
+/// Eight keep their meaning distinct and are all exercised:
 /// - `/rsi`       - a self-improvement wave (the only one that loops, and bounded)
 /// - `/compact`   - shrink the live context without ending the task
 /// - `/review`    - a code review of the current diff
@@ -314,6 +314,58 @@ mod goal_ownership_tests {
         assert_eq!(apply_goal_directive(&mut c, "ses-A", "pause"), GoalMutation::Unchanged);
         assert_eq!(apply_goal_directive(&mut c, "ses-A", "resume"), GoalMutation::Unchanged);
         assert_eq!(apply_goal_directive(&mut c, "ses-A", "complete"), GoalMutation::Unchanged);
+    }
+
+    /// A COMPLETED goal is dead state: `complete` emptied the goal and dropped
+    /// its owner, but left the status at "completed". A later `/goal clear` was
+    /// then refused by the ownership check while the directive still told the
+    /// model it had cleared something. Clearing now removes the record - any
+    /// conversation may, because a completed record has no owner - and the
+    /// announcement follows the mutation.
+    #[test]
+    fn clearing_a_completed_goal_removes_the_record_and_announces_it() {
+        let mut c = conf();
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "Ship the release"), GoalMutation::Set);
+        assert_eq!(apply_goal_directive(&mut c, "ses-A", "complete"), GoalMutation::Completed);
+        assert!(c.goal.is_empty());
+        assert_eq!(c.goal_status, "completed");
+
+        assert_eq!(
+            apply_goal_directive(&mut c, "ses-B", "clear"),
+            GoalMutation::Cleared,
+            "a completed record must not be un-clearable dead state"
+        );
+        assert!(c.goal_status.is_empty(), "the completed status must be gone");
+        assert!(c.goal_note.is_empty());
+        assert!(c.goal_session_id.is_empty());
+
+        let (_kind, _label, directive) =
+            build_slash_command_directive(&c, std::path::Path::new("."), "goal", "clear");
+        assert!(
+            directive.contains("cleared the standing objective"),
+            "the announcement must match the mutation: {directive}"
+        );
+    }
+
+    /// The other half of the honesty rule: a clear REFUSED for lack of
+    /// ownership is announced as refused, never as cleared.
+    #[test]
+    fn a_refused_clear_is_not_announced_as_cleared() {
+        let mut c = conf();
+        apply_goal_directive(&mut c, "ses-A", "Ship the release");
+        assert_eq!(
+            apply_goal_directive(&mut c, "ses-B", "clear"),
+            GoalMutation::Unchanged
+        );
+        assert_eq!(c.goal, "Ship the release", "the owner's goal must survive");
+
+        let (_kind, _label, directive) =
+            build_slash_command_directive(&c, std::path::Path::new("."), "goal", "clear");
+        assert!(directive.contains("NOT cleared"), "{directive}");
+        assert!(
+            !directive.contains("cleared the standing objective"),
+            "a refused clear must not be announced as done: {directive}"
+        );
     }
 
     // ---------- Through the TURN path (the preamble must not write) ----------
@@ -548,7 +600,17 @@ pub fn apply_goal_directive(
         || (conf.goal_session_id.trim().is_empty() && !conf.goal.trim().is_empty());
 
     if is_goal_clear_arg(trimmed) {
-        if !owned {
+        // CHOSEN SEMANTICS: a clear on a COMPLETED goal removes the record
+        // instead of being refused. `complete` already emptied `goal` and
+        // dropped `goal_session_id`, so the ownership check below would refuse
+        // this clear forever while the directive still announced one - the
+        // completed status was dead state nobody could get rid of. A completed
+        // record has no owner, which is the documented "any conversation may
+        // act" state, so any conversation may clear it; the status goes back to
+        // empty, which is what GET /api/goal then reports.
+        let completed_record =
+            conf.goal.trim().is_empty() && conf.goal_status.eq_ignore_ascii_case("completed");
+        if !owned && !completed_record {
             return GoalMutation::Unchanged;
         }
         conf.goal.clear();
@@ -729,13 +791,39 @@ pub fn build_slash_command_directive(
                     ),
                 )
             } else if is_goal_clear_arg(trimmed_args) {
+                // The mutation has already run by the time a turn resolves this
+                // directive, so report what the CONFIG now says, not what was
+                // typed. Announcing "cleared" for a clear that was refused
+                // (another conversation owns the goal) is the model being told
+                // something happened that did not.
+                let goal = conf.goal.trim();
+                let status = conf.goal_status.trim();
+                let body = if !goal.is_empty() && !conf.goal_session_id.trim().is_empty() {
+                    format!(
+                        "The standing objective was NOT cleared: it belongs to another \
+                         conversation, which is the only one that may clear it. Current goal: {goal}"
+                    )
+                } else if goal.is_empty() && status.eq_ignore_ascii_case("completed") {
+                    // Reachable only when the builder is called without the
+                    // mutation (a direct caller): `apply_goal_directive` clears
+                    // a completed record, status and all.
+                    "The standing goal is already completed and cleared; no objective is active."
+                        .to_string()
+                } else if goal.is_empty() && status.is_empty() {
+                    "The operator cleared the standing objective. Acknowledge briefly that no \
+                     standing goal is currently active and continue with the user's current request."
+                        .to_string()
+                } else {
+                    format!(
+                        "The operator asked to clear the standing goal, but it is still set \
+                         (status: {}). Do not claim it was cleared.",
+                        if status.is_empty() { "active" } else { status }
+                    )
+                };
                 (
                     "goal".to_string(),
                     "Standing Goal".to_string(),
-                    "[SYSTEM COMMAND DIRECTIVE /goal] The operator cleared the standing \
-                     objective. Acknowledge briefly that no standing goal is currently \
-                     active and continue with the user's current request."
-                        .to_string(),
+                    format!("[SYSTEM COMMAND DIRECTIVE /goal] {body}"),
                 )
             } else if trimmed_args.eq_ignore_ascii_case("complete") || trimmed_args.eq_ignore_ascii_case("done") {
                 (
@@ -5104,9 +5192,20 @@ mod auto_skill_router_tests {
         assert!(directive.contains("No goal is set."), "{directive}");
         assert!(directive.contains("`/goal <what you want done>`"), "{directive}");
 
-        // Clear keywords map cleanly to clearing the standing goal.
-        let (_kind, _label, cleared) =
-            build_slash_command_directive(&conf, std::path::Path::new("."), "goal", "clear");
+        // Clear keywords map cleanly to clearing the standing goal. The
+        // handler applies the mutation BEFORE the directive is built, so this
+        // does too: the announcement reports the result, not the typed word.
+        let mut cleared_conf = conf.clone();
+        assert_eq!(
+            apply_goal_directive(&mut cleared_conf, "ses-A", "clear"),
+            GoalMutation::Cleared
+        );
+        let (_kind, _label, cleared) = build_slash_command_directive(
+            &cleared_conf,
+            std::path::Path::new("."),
+            "goal",
+            "clear",
+        );
         assert!(cleared.contains("cleared the standing"), "{cleared}");
         assert!(is_goal_clear_arg("OFF"));
         assert!(is_goal_clear_arg("reset"));
