@@ -26,6 +26,61 @@ use tokio::io::AsyncWriteExt;
 pub const DEFAULT_REPO: &str = "akagikay/Harness";
 const USER_AGENT: &str = "harness-updater";
 
+/// Why an update step failed, and what the caller should do about it.
+///
+/// The helpers used to answer with a bare `String`, so the auto-update loop
+/// could only guess and retried EVERY failure on the ten-minute timer: a
+/// checksum mismatch, or a release that publishes no `SHA256SUMS`, was fetched
+/// again and again while the real reason scrolled past in the log. The category
+/// is part of the answer, not a prefix in the message:
+///
+/// * [`Transient`](UpdateError::Transient) - the request may succeed if sent
+///   again: timeout, connection reset, GitHub 5xx/429.
+/// * [`Permanent`](UpdateError::Permanent) - the same request can never
+///   succeed: invalid pin, no matching asset, missing checksums, digest
+///   mismatch. Retrying only repeats the reason.
+/// * [`Touched`](UpdateError::Touched) - the executable may already have been
+///   swapped, so a retry could install twice; callers keep their install
+///   marker instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    Transient(String),
+    Permanent(String),
+    Touched(String),
+}
+
+impl UpdateError {
+    /// The human-readable reason, without the category.
+    pub fn message(&self) -> &str {
+        match self {
+            UpdateError::Transient(m) | UpdateError::Permanent(m) | UpdateError::Touched(m) => m,
+        }
+    }
+
+    /// True when sending the same request again may succeed.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, UpdateError::Transient(_))
+    }
+
+    /// Prefix the reason with what was being attempted, keeping the category.
+    fn context(self, prefix: &str) -> Self {
+        let wrap = |m: String| format!("{prefix}: {m}");
+        match self {
+            UpdateError::Transient(m) => UpdateError::Transient(wrap(m)),
+            UpdateError::Permanent(m) => UpdateError::Permanent(wrap(m)),
+            UpdateError::Touched(m) => UpdateError::Touched(wrap(m)),
+        }
+    }
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
@@ -233,13 +288,13 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-fn client() -> Result<reqwest::Client, String> {
+fn client() -> Result<reqwest::Client, UpdateError> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| UpdateError::Permanent(format!("Failed to build the HTTP client: {e}")))
 }
 
 /// How many times a transient failure is retried before giving up.
@@ -256,6 +311,17 @@ fn is_retryable_status(code: u16) -> bool {
 
 fn retryable_error(e: &reqwest::Error) -> bool {
     e.is_timeout() || e.is_connect()
+}
+
+/// Classify an HTTP status: GitHub overload (5xx, 429) heals on its own, any
+/// other status is this request's final answer.
+fn status_error(context: &str, status: reqwest::StatusCode) -> UpdateError {
+    let message = format!("{context}: GitHub returned {}", status_phrase(status));
+    if is_retryable_status(status.as_u16()) {
+        UpdateError::Transient(message)
+    } else {
+        UpdateError::Permanent(message)
+    }
 }
 
 /// Describe a response status the way a human wants to read it.
@@ -279,7 +345,7 @@ fn status_phrase(status: reqwest::StatusCode) -> String {
 pub async fn get_with_retry(
     url: &str,
     accept: Option<&str>,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, UpdateError> {
     // One client for every attempt: it pools the connection and the retries are
     // the same host anyway.
     let client = client()?;
@@ -299,7 +365,9 @@ pub async fn get_with_retry(
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
                 continue;
             }
-            Err(e) => return Err(format!("Request to GitHub failed: {e}")),
+            // A transport error is the one failure that is worth the short
+            // retry: DNS, a reset connection or a timeout heals on its own.
+            Err(e) => return Err(UpdateError::Transient(format!("Request to GitHub failed: {e}"))),
         };
         let status = resp.status();
         if is_retryable_status(status.as_u16()) && attempt < MAX_ATTEMPTS {
@@ -368,7 +436,7 @@ pub fn is_valid_version_pin(v: &str) -> bool {
 }
 
 /// Query the latest GitHub release and compare it with the running version.
-pub async fn check(repo: &str, current_version: &str) -> Result<UpdateInfo, String> {
+pub async fn check(repo: &str, current_version: &str) -> Result<UpdateInfo, UpdateError> {
     check_for_exe(repo, current_version, &current_exe_name()).await
 }
 
@@ -379,7 +447,7 @@ pub async fn check_pinned(
     repo: &str,
     current_version: &str,
     pin: &str,
-) -> Result<UpdateInfo, String> {
+) -> Result<UpdateInfo, UpdateError> {
     check_for_exe_pinned(repo, current_version, &current_exe_name(), pin).await
 }
 
@@ -389,7 +457,7 @@ pub async fn check_for_exe(
     repo: &str,
     current_version: &str,
     exe_name: &str,
-) -> Result<UpdateInfo, String> {
+) -> Result<UpdateInfo, UpdateError> {
     check_for_exe_pinned(repo, current_version, exe_name, "").await
 }
 
@@ -399,15 +467,17 @@ pub async fn check_for_exe_pinned(
     current_version: &str,
     exe_name: &str,
     pin: &str,
-) -> Result<UpdateInfo, String> {
+) -> Result<UpdateInfo, UpdateError> {
     let repo = if repo.trim().is_empty() { DEFAULT_REPO } else { repo.trim() };
     let raw_pin = pin.trim().to_string();
     // Fail closed on a malformed pin rather than interpolating it into a URL:
     // `/`, `?`, `#`, `..` and `%2f` would let a caller re-shape the request path.
     if !raw_pin.is_empty() && !is_valid_version_pin(&raw_pin) {
-        return Err(format!(
+        // Permanent: the pin text decides the URL, so the same pin can never
+        // resolve no matter how often it is retried - the operator must fix it.
+        return Err(UpdateError::Permanent(format!(
             "Invalid update pin '{raw_pin}': expected a dotted version such as 1.2.3 (optionally v-prefixed)."
-        ));
+        )));
     }
     let pin = normalize_version(&raw_pin);
     let pinned = !pin.is_empty();
@@ -428,34 +498,37 @@ pub async fn check_for_exe_pinned(
         };
         let resp = get_with_retry(&endpoint, Some("application/vnd.github+json"))
             .await
-            .map_err(|e| format!("Update check failed: {e}"))?;
+            .map_err(|e| e.context("Update check failed"))?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             last_status = Some(status);
             continue;
         }
         if !status.is_success() {
-            return Err(format!(
-                "Update check failed: GitHub API returned {}",
-                status_phrase(status)
-            ));
+            return Err(status_error("Update check failed", status));
         }
-        body = Some(
-            resp.json()
-                .await
-                .map_err(|e| format!("Invalid GitHub response: {e}"))?,
-        );
+        body = Some(resp.json().await.map_err(|e| {
+            // A body that is not the API's JSON is usually a proxy/captcha page
+            // or a dropped transfer, not a statement about this release.
+            UpdateError::Transient(format!("Invalid GitHub response: {e}"))
+        })?);
         break;
     }
     let body = match body {
         Some(b) => b,
+        // Permanent: the tag does not exist (or the repo has no releases), so
+        // the same URL will answer the same way forever.
         None if pinned => {
-            return Err(format!(
+            return Err(UpdateError::Permanent(format!(
                 "Pinned release v{pin} was not found in {repo} (HTTP {}).",
                 last_status.map(|s| s.as_u16()).unwrap_or(404)
-            ));
+            )));
         }
-        None => return Err(format!("No published releases found for {repo}")),
+        None => {
+            return Err(UpdateError::Permanent(format!(
+                "No published releases found for {repo}"
+            )))
+        }
     };
 
     Ok(info_from_release(&body, current_version, exe_name, pinned))
@@ -593,7 +666,7 @@ fn digest_for(sums: &str, asset_name: &str) -> Option<String> {
 /// Download the release binary to `dest_dir`, verifying its checksum against the
 /// release's `SHA256SUMS`. A release without checksums is refused (fail closed).
 /// Returns the written path.
-pub async fn download(info: &UpdateInfo, dest_dir: &Path) -> Result<PathBuf, String> {
+pub async fn download(info: &UpdateInfo, dest_dir: &Path) -> Result<PathBuf, UpdateError> {
     download_with_progress(info, dest_dir, |_, _| {}).await
 }
 
@@ -634,26 +707,29 @@ pub async fn download_with_progress<F>(
     info: &UpdateInfo,
     dest_dir: &Path,
     mut on_progress: F,
-) -> Result<PathBuf, String>
+) -> Result<PathBuf, UpdateError>
 where
     F: FnMut(u64, Option<u64>),
 {
-    let asset = info
-        .asset
-        .as_ref()
-        .ok_or_else(|| format!("Release {} has no asset named {}", info.latest_version, current_exe_name()))?;
-    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    // Permanent: the release simply does not carry a binary for this platform,
+    // and no number of retries adds one.
+    let asset = info.asset.as_ref().ok_or_else(|| {
+        UpdateError::Permanent(format!(
+            "Release {} has no asset named {}",
+            info.latest_version,
+            current_exe_name()
+        ))
+    })?;
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| UpdateError::Permanent(format!("Failed to prepare the update directory: {e}")))?;
 
     let resp = get_with_retry(&asset.url, None)
         .await
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| e.context("Download failed"))?;
     let status = resp.status();
-    let resp = resp.error_for_status().map_err(|_| {
-        format!(
-            "Download failed: GitHub returned {}",
-            status_phrase(status)
-        )
-    })?;
+    let resp = resp
+        .error_for_status()
+        .map_err(|_| status_error("Download failed", status))?;
 
     let total = if asset.size > 0 {
         Some(asset.size)
@@ -665,25 +741,29 @@ where
     let part = dest_dir.join(format!("{}.part", asset.name));
     // Declared before `file` so the handle drops first on an early return.
     let mut part_guard = PartFileGuard::new(part.clone());
+    // Local-disk failures are permanent: the operator has to free space or fix
+    // permissions, and retrying the same write only repeats the error.
     let mut file = tokio::fs::File::create(&part)
         .await
-        .map_err(|e| format!("Failed to create update file: {e}"))?;
+        .map_err(|e| UpdateError::Permanent(format!("Failed to create update file: {e}")))?;
     let mut hasher = Sha256::new();
     let mut done: u64 = 0;
     let mut stream = resp.bytes_stream();
     on_progress(0, total);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download failed: {e}"))?;
+        // A dropped connection mid-stream is transient; the next attempt
+        // re-reads the payload from the start.
+        let chunk = chunk.map_err(|e| UpdateError::Transient(format!("Download failed: {e}")))?;
         file.write_all(&chunk)
             .await
-            .map_err(|e| format!("Failed to write update: {e}"))?;
+            .map_err(|e| UpdateError::Permanent(format!("Failed to write update: {e}")))?;
         hasher.update(&chunk);
         done += chunk.len() as u64;
         on_progress(done, total);
     }
     file.flush()
         .await
-        .map_err(|e| format!("Failed to flush update: {e}"))?;
+        .map_err(|e| UpdateError::Permanent(format!("Failed to flush update: {e}")))?;
     // Nothing reads the handle after this; close it before the rename.
     drop(file);
 
@@ -691,9 +771,11 @@ where
     // asset size, or Content-Length when the API reported 0.
     if let Some(expected) = total {
         if expected > 0 && done != expected {
-            return Err(format!(
+            // Usually a body cut short by the network, so retrying is fair;
+            // the checksum below still refuses anything that arrives wrong.
+            return Err(UpdateError::Transient(format!(
                 "Downloaded size {done} does not match expected size {expected}"
-            ));
+            )));
         }
     }
 
@@ -704,35 +786,46 @@ where
     //
     // No explicit cleanup below: `part_guard` deletes the partial file on every
     // `return Err` and is disarmed only once it has been renamed into place.
+    // Permanent: an unsigned release stays unsigned until a human re-publishes
+    // it, and the next step would execute this file.
     let Some(sums_asset) = &info.checksums else {
-        return Err(format!(
+        return Err(UpdateError::Permanent(format!(
             "Release {} publishes no SHA256SUMS; refusing to install an unverified {}",
             info.latest_version, asset.name
-        ));
+        )));
     };
     let sums = get_with_retry(&sums_asset.url, None)
         .await
-        .map_err(|e| format!("Checksum download failed: {e}"))?
+        .map_err(|e| e.context("Checksum download failed"))?
         .text()
         .await
-        .map_err(|e| format!("Checksum download failed: {e}"))?;
+        .map_err(|e| {
+            UpdateError::Transient(format!("Checksum download failed: {e}"))
+        })?;
     match digest_for(&sums, &asset.name) {
         Some(expected) => {
             let actual = hex::encode(hasher.finalize());
             if actual != expected {
-                return Err(format!(
+                // Permanent: the bytes on offer do not match what was
+                // published, so downloading them again cannot help.
+                return Err(UpdateError::Permanent(format!(
                     "Checksum mismatch for {}: expected {expected}, got {actual}",
                     asset.name
-                ));
+                )));
             }
         }
-        None => return Err(format!("{} missing from SHA256SUMS", asset.name)),
+        None => {
+            return Err(UpdateError::Permanent(format!(
+                "{} missing from SHA256SUMS",
+                asset.name
+            )))
+        }
     }
 
     // Only now is the payload trusted; publish it under its final name.
     tokio::fs::rename(&part, &dest)
         .await
-        .map_err(|e| format!("Failed to stage update: {e}"))?;
+        .map_err(|e| UpdateError::Permanent(format!("Failed to stage update: {e}")))?;
     part_guard.disarm();
     #[cfg(unix)]
     {
@@ -882,15 +975,22 @@ fn prune_old_backups(current: &Path) {
 /// On Windows a running executable cannot be overwritten but *can* be renamed,
 /// so the current binary is moved aside first. The caller should exit right
 /// after this returns `Ok`.
-pub fn apply_and_restart(new_exe: &Path) -> Result<PathBuf, String> {
+pub fn apply_and_restart(new_exe: &Path) -> Result<PathBuf, UpdateError> {
     let args = relaunch_args();
     apply_and_restart_with_args(new_exe, &args)
 }
 
-pub fn apply_and_restart_with_args(new_exe: &Path, args: &[String]) -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?;
+pub fn apply_and_restart_with_args(
+    new_exe: &Path,
+    args: &[String],
+) -> Result<PathBuf, UpdateError> {
+    let current = std::env::current_exe()
+        .map_err(|e| UpdateError::Permanent(format!("Cannot locate current exe: {e}")))?;
     if !new_exe.is_file() {
-        return Err(format!("Update file not found: {}", new_exe.display()));
+        return Err(UpdateError::Permanent(format!(
+            "Update file not found: {}",
+            new_exe.display()
+        )));
     }
 
     let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
@@ -902,11 +1002,16 @@ pub fn apply_and_restart_with_args(new_exe: &Path, args: &[String]) -> Result<Pa
         // back at the install path: otherwise this process keeps running from a
         // renamed `.old-*` file and the next attempt would install over THAT,
         // leaving the real launch path in a half-updated state.
+        //
+        // Touched either way: the executable WAS swapped, and even a successful
+        // restore must not be retried blindly by the next pass.
         return Err(match restore_binary(&current, &backup) {
-            Ok(()) => format!(
+            Ok(()) => UpdateError::Touched(format!(
                 "Update installed but restart failed: {e}; the previous executable was restored"
-            ),
-            Err(restore) => format!("Update installed but restart failed: {e}; {restore}"),
+            )),
+            Err(restore) => UpdateError::Touched(format!(
+                "Update installed but restart failed: {e}; {restore}"
+            )),
         });
     }
     prune_old_backups(&current);
@@ -930,17 +1035,22 @@ fn backup_path(current: &Path, stamp: &str) -> PathBuf {
 ///
 /// A failed copy puts the old binary back, because a user must never be left
 /// without one at the install path.
-fn install_binary(current: &Path, new_exe: &Path, stamp: &str) -> Result<PathBuf, String> {
+fn install_binary(current: &Path, new_exe: &Path, stamp: &str) -> Result<PathBuf, UpdateError> {
     let backup = backup_path(current, stamp);
     // Allowed on Windows even while the file is executing.
-    std::fs::rename(current, &backup)
-        .map_err(|e| format!("Failed to move current executable aside: {e}"))?;
+    std::fs::rename(current, &backup).map_err(|e| {
+        // Nothing has been swapped yet, so a retry is safe - and a sharing
+        // violation from a scanner usually clears on its own.
+        UpdateError::Transient(format!("Failed to move current executable aside: {e}"))
+    })?;
     if let Err(e) = std::fs::copy(new_exe, current) {
         return Err(match std::fs::rename(&backup, current) {
-            Ok(()) => format!("Failed to install update: {e}"),
-            Err(rollback) => format!(
+            // The old binary is back in place: a retry cannot make this worse.
+            Ok(()) => UpdateError::Permanent(format!("Failed to install update: {e}")),
+            // The install path is now in an unknown state - keep the marker.
+            Err(rollback) => UpdateError::Touched(format!(
                 "Failed to install update: {e}; also failed to restore the previous executable: {rollback}"
-            ),
+            )),
         });
     }
     #[cfg(unix)]
@@ -998,7 +1108,11 @@ fn is_addr_in_use(err: &std::io::Error) -> bool {
 }
 
 /// Convenience: check, download to `dest_dir`, and install.
-pub async fn update_now(repo: &str, current_version: &str, dest_dir: &Path) -> Result<UpdateInfo, String> {
+pub async fn update_now(
+    repo: &str,
+    current_version: &str,
+    dest_dir: &Path,
+) -> Result<UpdateInfo, UpdateError> {
     update_now_pinned(repo, current_version, "", dest_dir).await
 }
 
@@ -1009,7 +1123,7 @@ pub async fn update_now_pinned(
     current_version: &str,
     pin: &str,
     dest_dir: &Path,
-) -> Result<UpdateInfo, String> {
+) -> Result<UpdateInfo, UpdateError> {
     let info = check_pinned(repo, current_version, pin).await?;
     if !info.available {
         return Ok(info);
@@ -1246,6 +1360,54 @@ mod tests {
         assert!(digest_for("abc123  harness.exe\n", "harness.exe").is_none());
     }
 
+    /// The category, not the wording, is what callers act on: GitHub being
+    /// busy must be retried, a 404/403 must not.
+    #[test]
+    fn http_statuses_map_to_transient_or_permanent() {
+        use reqwest::StatusCode;
+        for busy in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(
+                matches!(
+                    status_error("Download failed", busy),
+                    UpdateError::Transient(_)
+                ),
+                "{busy} is GitHub under load and must be retried"
+            );
+        }
+        for final_answer in [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN] {
+            assert!(
+                matches!(
+                    status_error("Download failed", final_answer),
+                    UpdateError::Permanent(_)
+                ),
+                "{final_answer} will not change on a retry"
+            );
+        }
+    }
+
+    /// Display delegates to the reason, so the HTTP and CLI call sites that
+    /// stringify the error read exactly as they did before.
+    #[test]
+    fn update_errors_display_only_the_reason() {
+        let e = UpdateError::Permanent("Checksum mismatch".to_string());
+        assert_eq!(e.to_string(), "Checksum mismatch");
+        assert_eq!(e.message(), "Checksum mismatch");
+        assert!(!e.is_transient());
+        assert!(UpdateError::Transient("timeout".into()).is_transient());
+    }
+
+    /// Adding context to a message must not lose the category.
+    #[test]
+    fn context_prefixes_the_reason_without_changing_the_category() {
+        let e = UpdateError::Transient("timeout".into()).context("Download failed");
+        assert!(matches!(&e, UpdateError::Transient(m) if m == "Download failed: timeout"));
+    }
+
     /// One malformed line must not hide a valid digest further down: the old
     /// parser returned `None` from the whole file on a one-token line.
     #[test]
@@ -1266,7 +1428,10 @@ mod tests {
         let dir = TempDir::new("no-sums");
         let info = update_info(format!("{base}/harness.exe"), 7, None);
         let err = download(&info, dir.path()).await.unwrap_err();
-        assert!(err.contains("no SHA256SUMS"), "{err}");
+        assert!(
+            matches!(&err, UpdateError::Permanent(m) if m.contains("no SHA256SUMS")),
+            "{err:?}"
+        );
         assert_eq!(dir_entries(dir.path()), 0, "the .part file must be removed");
     }
 
@@ -1289,7 +1454,11 @@ mod tests {
             Some(format!("{base}/SHA256SUMS")),
         );
         let err = download(&info, dir.path()).await.unwrap_err();
-        assert!(err.contains("Checksum mismatch"), "{err}");
+        // A wrong digest is permanent: the same bytes will hash the same way.
+        assert!(
+            matches!(&err, UpdateError::Permanent(m) if m.contains("Checksum mismatch")),
+            "{err:?}"
+        );
         assert_eq!(dir_entries(dir.path()), 0);
     }
 
@@ -1323,7 +1492,11 @@ mod tests {
         // The release says the asset is bigger than what the server sent.
         let info = update_info(format!("{base}/harness.exe"), 50, None);
         let err = download(&info, dir.path()).await.unwrap_err();
-        assert!(err.contains("does not match expected size"), "{err}");
+        // A short body is usually the connection dropping, so it is retried.
+        assert!(
+            matches!(&err, UpdateError::Transient(m) if m.contains("does not match expected size")),
+            "{err:?}"
+        );
         assert_eq!(dir_entries(dir.path()), 0);
     }
 
@@ -1348,7 +1521,10 @@ mod tests {
             Some(format!("{base}/SHA256SUMS")),
         );
         let err = download(&info, dir.path()).await.unwrap_err();
-        assert!(err.contains("Failed to stage update"), "{err}");
+        assert!(
+            matches!(&err, UpdateError::Permanent(m) if m.contains("Failed to stage update")),
+            "{err:?}"
+        );
         assert!(!dir.path().join("harness.exe.part").exists());
     }
 
@@ -1582,7 +1758,10 @@ mod tests {
         std::fs::write(&current, b"old").unwrap();
         let missing = dir.path().join("missing.exe");
         let err = install_binary(&current, &missing, "20260101000000").unwrap_err();
-        assert!(err.contains("Failed to install update"), "{err}");
+        assert!(
+            matches!(&err, UpdateError::Permanent(m) if m.contains("Failed to install update")),
+            "{err:?}"
+        );
         assert_eq!(std::fs::read(&current).unwrap(), b"old");
         assert!(!dir.path().join("harness.exe.old-20260101000000").exists());
     }

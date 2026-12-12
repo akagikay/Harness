@@ -78,23 +78,23 @@ async fn run_once(
     let info = match updater::check_pinned(repo, current_version, pin).await {
         Ok(info) => info,
         Err(e) => {
-            // A malformed pin can never resolve, so retrying it every ten
-            // minutes only repeats the same error forever; everything else
-            // (network, GitHub 5xx, rate limit) can heal on its own.
-            let retry = check_failure_is_retryable(pin);
-            let msg = e.clone();
+            // The updater already decided whether the same request can
+            // succeed again: a network/GitHub blip is retried on the short
+            // timer, a bad pin or a missing release is not.
+            let retry = e.is_transient();
+            let msg = e.to_string();
             state
                 .set_update_status(|s| {
                     if retry {
-                        s.fail_transient(e)
+                        s.fail_transient(msg.clone())
                     } else {
-                        s.fail(e)
+                        s.fail(msg.clone())
                     }
                 })
                 .await;
             eprintln!(
                 "[harness-update] check failed ({}): {msg}",
-                if retry { "will retry" } else { "fix the update pin" }
+                if retry { "will retry" } else { "not retrying soon" }
             );
             return retry;
         }
@@ -206,17 +206,6 @@ async fn run_once(
     false
 }
 
-/// Whether a failed check deserves the short retry.
-///
-/// A pin that [`updater::is_valid_version_pin`] rejects can never resolve, so
-/// retrying it every ten minutes only repeats the same error forever; it is a
-/// config mistake the operator has to fix. Everything else is network/GitHub
-/// state that can heal on its own.
-fn check_failure_is_retryable(pin: &str) -> bool {
-    let pin = pin.trim();
-    pin.is_empty() || updater::is_valid_version_pin(pin)
-}
-
 /// Whether the install marker already covers this target and pin.
 ///
 /// The pin is compared after [`updater::normalize_version`], the same way
@@ -254,37 +243,65 @@ async fn clear_install_marker(state: &AppState) {
 /// Why an install stopped, and whether the executable may already be swapped.
 #[derive(Debug)]
 enum InstallFailure {
-    /// Nothing on disk changed (download, checksum, staging): retrying is safe.
-    Retryable(String),
+    /// Nothing on disk changed and the same attempt may succeed: short retry.
+    Transient(String),
+    /// Nothing on disk changed but the same attempt cannot succeed (bad
+    /// checksum, unsigned release, no asset): no short retry.
+    Permanent(String),
     /// `apply_and_restart` was attempted and failed: the binary may already be
     /// the new one, so the auto-update loop guard must stay set.
     Touched(String),
 }
 
-/// Record a failed install and answer whether to retry soon.
+impl From<updater::UpdateError> for InstallFailure {
+    fn from(e: updater::UpdateError) -> Self {
+        match e {
+            updater::UpdateError::Transient(m) => InstallFailure::Transient(m),
+            updater::UpdateError::Permanent(m) => InstallFailure::Permanent(m),
+            updater::UpdateError::Touched(m) => InstallFailure::Touched(m),
+        }
+    }
+}
+
+impl InstallFailure {
+    fn message(&self) -> &str {
+        match self {
+            InstallFailure::Transient(m) | InstallFailure::Permanent(m) | InstallFailure::Touched(m) => m,
+        }
+    }
+
+    /// Record the failure in the shared status, with the transient flag only
+    /// when the loop really intends to retry.
+    fn record(&self, status: &mut updater::UpdateStatus) {
+        match self {
+            InstallFailure::Transient(m) => status.fail_transient(m.clone()),
+            InstallFailure::Permanent(m) | InstallFailure::Touched(m) => status.fail(m.clone()),
+        }
+    }
+}
+
+/// Record a failed install and answer whether to retry on the short timer.
 ///
-/// A retryable failure clears the loop guard: the marker is written before the
-/// install starts, so leaving it set made the "will retry" log line a lie - the
-/// next pass matched [`marker_covers`] and skipped the release forever. A
-/// touched failure keeps the marker and waits for the next release instead of
-/// re-installing a possibly-already-applied one every ten minutes.
+/// Only a transient failure is retried, and it clears the loop guard: the
+/// marker is written before the install starts, so leaving it set would make
+/// the "will retry" log line a lie - the next pass matched [`marker_covers`]
+/// and skipped the release forever.
+///
+/// A touched failure keeps the marker: the executable may already be the new
+/// one, and re-installing it every ten minutes is exactly the loop the marker
+/// exists to stop. A permanent failure also clears it - the reason is kept in
+/// the status, but the normal six-hour recheck may try again if a human fixes
+/// the release, and it must not be blocked by the marker forever.
 async fn fail_install(state: &AppState, failure: InstallFailure) -> bool {
-    let (message, retry) = match failure {
-        InstallFailure::Retryable(m) => (m, true),
-        InstallFailure::Touched(m) => (m, false),
-    };
-    if retry {
+    let retry = matches!(failure, InstallFailure::Transient(_));
+    let keep_marker = matches!(failure, InstallFailure::Touched(_));
+    let message = failure.message().to_string();
+    if !keep_marker {
         clear_install_marker(state).await;
     }
     let shown = message.clone();
     state
-        .set_update_status(|s| {
-            if retry {
-                s.fail_transient(message)
-            } else {
-                s.fail(message)
-            }
-        })
+        .set_update_status(|s| failure.record(s))
         .await;
     eprintln!(
         "[harness-update] auto-update failed ({}): {shown}",
@@ -328,9 +345,7 @@ pub async fn install(state: &AppState, info: &UpdateInfo) -> Result<(), String> 
     };
     install_locked(state, info, slot)
         .await
-        .map_err(|failure| match failure {
-            InstallFailure::Retryable(m) | InstallFailure::Touched(m) => m,
-        })
+        .map_err(|failure| failure.message().to_string())
 }
 
 /// The install pipeline; `_slot` holds [`INSTALL_IN_PROGRESS`] until this
@@ -382,8 +397,11 @@ async fn install_locked(
     let staged = match staged {
         Ok(p) => p,
         Err(e) => {
-            state.set_update_status(|s| s.fail(e.clone())).await;
-            return Err(InstallFailure::Retryable(e));
+            // The updater's category is the whole point: a checksum mismatch
+            // must not be retried like a network blip.
+            let failure = InstallFailure::from(e);
+            state.set_update_status(|s| failure.record(s)).await;
+            return Err(failure);
         }
     };
 
@@ -405,8 +423,9 @@ async fn install_locked(
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // From here on the executable may already be renamed aside even if this
-    // returns an error, so the caller must keep the loop guard.
-    let backup = updater::apply_and_restart(&staged).map_err(InstallFailure::Touched)?;
+    // returns an error, so the caller must keep the loop guard. `apply`
+    // classifies its own failures: anything after the swap is `Touched`.
+    let backup = updater::apply_and_restart(&staged).map_err(InstallFailure::from)?;
     eprintln!(
         "[harness-update] installed v{}; previous binary kept at {}",
         info.latest_version,
@@ -498,10 +517,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retryable_install_failure_releases_the_loop_guard() {
+    async fn a_network_error_is_retried() {
         let st = fresh_state();
         set_marker(&st, "1.1.3", "1.1.3").await;
-        let retry = fail_install(&st, InstallFailure::Retryable("network down".into())).await;
+        let retry = fail_install(&st, InstallFailure::Transient("network down".into())).await;
         assert!(retry, "a download failure must be retried");
         assert_eq!(
             marker(&st).await,
@@ -515,7 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failure_after_apply_keeps_the_loop_guard() {
+    async fn a_touched_failure_keeps_the_marker() {
         let st = fresh_state();
         set_marker(&st, "1.1.3", "1.1.3").await;
         let retry = fail_install(&st, InstallFailure::Touched("restart failed".into())).await;
@@ -525,9 +544,49 @@ mod tests {
         );
         assert_eq!(
             marker(&st).await,
-            ("1.1.3".to_string(), "1.1.3".to_string())
+            ("1.1.3".to_string(), "1.1.3".to_string()),
+            "the executable may already be the new one; the marker must survive"
         );
         assert!(!st.update_status().await.transient);
+    }
+
+    /// A checksum mismatch is not a network blip: no ten-minute retry, and the
+    /// reason stays readable in the status instead of being re-downloaded.
+    #[tokio::test]
+    async fn a_checksum_mismatch_is_not_retried() {
+        let st = fresh_state();
+        set_marker(&st, "1.1.3", "1.1.3").await;
+        let retry = fail_install(
+            &st,
+            InstallFailure::Permanent("Checksum mismatch for harness.exe".into()),
+        )
+        .await;
+        assert!(!retry, "a wrong digest cannot heal by downloading it again");
+        assert_eq!(
+            marker(&st).await,
+            (String::new(), String::new()),
+            "the six-hour recheck may try again once a human fixes the release"
+        );
+        let status = st.update_status().await;
+        assert_eq!(status.phase, UpdatePhase::Failed);
+        assert!(!status.transient);
+        assert_eq!(
+            status.error.as_deref(),
+            Some("Checksum mismatch for harness.exe")
+        );
+    }
+
+    /// The updater's three categories land on the loop's three decisions.
+    #[test]
+    fn updater_errors_keep_their_category() {
+        let transient: InstallFailure =
+            updater::UpdateError::Transient("timeout".into()).into();
+        let permanent: InstallFailure =
+            updater::UpdateError::Permanent("bad digest".into()).into();
+        let touched: InstallFailure = updater::UpdateError::Touched("swapped".into()).into();
+        assert!(matches!(transient, InstallFailure::Transient(_)));
+        assert!(matches!(permanent, InstallFailure::Permanent(_)));
+        assert!(matches!(touched, InstallFailure::Touched(_)));
     }
 
     #[tokio::test]
@@ -544,15 +603,6 @@ mod tests {
             .error
             .unwrap_or_default()
             .contains("Invalid update pin"));
-    }
-
-    #[test]
-    fn pin_validity_decides_whether_a_check_retries() {
-        assert!(check_failure_is_retryable(""));
-        assert!(check_failure_is_retryable("1.2.3"));
-        assert!(check_failure_is_retryable("v1.2.3"));
-        assert!(!check_failure_is_retryable("not/a/version"));
-        assert!(!check_failure_is_retryable("../1.2.3"));
     }
 
     #[test]
