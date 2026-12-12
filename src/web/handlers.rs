@@ -1859,7 +1859,21 @@ pub async fn stream_session_events(
                     let json_data = serde_json::to_string(&event).unwrap_or_default();
                     return Some((Ok(Event::default().data(json_data)), st));
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(missed))) => {
+                    // A slow subscriber is not a reason to lie. The broadcast
+                    // dropped `missed` events, and silently continuing lost
+                    // deltas with no indicator on screen. Tell the client to
+                    // re-sync instead: persisted history is coalesced and
+                    // complete, so a refetch heals the transcript. Synthetic -
+                    // it describes the stream, not the session - so it never
+                    // enters history.
+                    let json_data = serde_json::json!({
+                        "type": "StreamResync",
+                        "data": { "reason": "lagged", "missed": missed },
+                    })
+                    .to_string();
+                    return Some((Ok(Event::default().data(json_data)), st));
+                }
                 // No event within the poll window. If the session has reached a
                 // terminal status there is nothing left to send - the terminal
                 // event is broadcast before the status flip - so end the stream.

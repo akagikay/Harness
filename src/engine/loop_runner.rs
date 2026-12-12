@@ -813,6 +813,10 @@ impl AgentLoopRunner {
         let mut total_tool_calls = 0;
         let mut total_tokens = 0;
         let mut swarm_exit_nudges = 0usize;
+        // Wall clock for the current Swarm Guard wait sequence: every 25 s slice
+        // reports the elapsed total so the UI shows 42s, not 17s again. Reset
+        // when the last worker finishes.
+        let mut swarm_guard_started: Option<Instant> = None;
         // The "context budget is unreachable" notice fires once per turn-run, not
         // once per step: the floor does not move, and a repeating warning is
         // noise the user learns to ignore.
@@ -985,6 +989,33 @@ impl AgentLoopRunner {
             // than the meter reports - and at the far end it keeps compacting on
             // every turn for an estimate that never reaches the limit, because the
             // part it cannot reach is the part it never counted.
+            // The fold itself is synchronous and can take a moment on a large
+            // conversation, and `MemoryCompacted` only arrives AFTER it is done.
+            // Announce the phase first (the event sink runs on another task, so
+            // it reaches the UI while this task folds) and clear it if nothing
+            // was actually folded; otherwise the row would claim compaction
+            // that never happened. The trigger math mirrors
+            // `trigger_tokens_for`, and a false negative only loses the
+            // announcement - the fold and its report are unchanged.
+            let compaction_trigger = {
+                let max = effective_mem.max_context_tokens.max(1);
+                let pct = (effective_mem.auto_compact_threshold_pct as usize).clamp(1, 100);
+                (max.saturating_mul(pct) / 100).max(1)
+            };
+            let compaction_expected = context
+                .estimate_tokens()
+                .saturating_add(tools_schema_tokens)
+                > compaction_trigger;
+            if compaction_expected {
+                let _ = event_tx
+                    .send(HarnessEvent::CompactionPhase {
+                        active: true,
+                        estimated_tokens: context
+                            .estimate_tokens()
+                            .saturating_add(tools_schema_tokens),
+                    })
+                    .await;
+            }
             if let Some(report) = context.compact_if_needed_with_extra_tokens(tools_schema_tokens) {
                 // If compaction ran and the request is STILL over the configured
                 // window once the schemas are counted, the limit is unreachable
@@ -1015,6 +1046,13 @@ impl AgentLoopRunner {
                         after_tokens: report.after_tokens,
                         messages_folded: report.messages_folded,
                         reason: "auto_threshold".into(),
+                    })
+                    .await;
+            } else if compaction_expected {
+                let _ = event_tx
+                    .send(HarnessEvent::CompactionPhase {
+                        active: false,
+                        estimated_tokens: 0,
                     })
                     .await;
             }
@@ -1116,6 +1154,15 @@ impl AgentLoopRunner {
                                     model_attempt + 1,
                                     max_model_retries + 1
                                 ),
+                            }).await;
+                            // The Warning is prose; this is the state a row can
+                            // count down. `model_attempt` was just incremented,
+                            // so the next attempt is `model_attempt + 1`.
+                            let _ = event_tx.send(HarnessEvent::ModelRetryScheduled {
+                                attempt: model_attempt + 1,
+                                max_attempts: max_model_retries + 1,
+                                delay_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                                reason: err.to_string(),
                             }).await;
                             tokio::select! {
                                 _ = self.cancel_notify.notified() => {
@@ -1259,6 +1306,26 @@ impl AgentLoopRunner {
                             let active = swarm.active_subagent_count().await;
                             if active > 0 {
                                 swarm_exit_nudges += 1;
+                                // Announce the wait BEFORE going quiet for up
+                                // to 25 s: this block can repeat 24 times after
+                                // the answer already looks final, and with no
+                                // event the UI cannot tell "waiting" from
+                                // "hung". The clock spans every slice of this
+                                // guard so the row shows 42s, not 17s again.
+                                let guard_started =
+                                    *swarm_guard_started.get_or_insert_with(Instant::now);
+                                let sub_list = swarm.list_subagents().await;
+                                let running = sub_list
+                                    .iter()
+                                    .filter(|s| matches!(s.status.as_str(), "running" | "waiting"))
+                                    .count();
+                                let _ = event_tx
+                                    .send(HarnessEvent::SwarmWaiting {
+                                        active: running,
+                                        finished: sub_list.len().saturating_sub(running),
+                                        elapsed_secs: guard_started.elapsed().as_secs(),
+                                    })
+                                    .await;
                                 let since_seq = swarm.latest_seq();
                                 let wait_res = swarm
                                     .wait_for_activity_or_cancel(
@@ -1275,6 +1342,23 @@ impl AgentLoopRunner {
                                     }
                                     Some((new_msgs, remaining_active, timed_out)) => {
                                         let sub_list = swarm.list_subagents().await;
+                                        if remaining_active == 0 {
+                                            // Last slice: clear the waiting row
+                                            // before the "all finished" note
+                                            // turns into another model call, so
+                                            // the next thing the UI hears is
+                                            // never a stale "3 running".
+                                            let _ = event_tx
+                                                .send(HarnessEvent::SwarmWaiting {
+                                                    active: 0,
+                                                    finished: sub_list.len(),
+                                                    elapsed_secs: guard_started
+                                                        .elapsed()
+                                                        .as_secs(),
+                                                })
+                                                .await;
+                                            swarm_guard_started = None;
+                                        }
                                         let active_names: Vec<String> = sub_list
                                             .iter()
                                             .filter(|s| matches!(s.status.as_str(), "running" | "waiting"))
@@ -1714,12 +1798,23 @@ impl AgentLoopRunner {
                             .await;
 
                             let desc = self.tool_permission_description(tool_name, &parsed_args);
+                            // A worker's prompt must name the worker: at depth 0
+                            // this is the main agent and the fields stay None
+                            // (and off the wire). The child runner carries the
+                            // owning subagent's id and role from `with_subagent`.
+                            let (subagent_id, subagent_role) = if self.depth > 0 {
+                                (Some(self.agent_id.clone()), self.role.clone())
+                            } else {
+                                (None, None)
+                            };
                             let _ = event_tx.send(HarnessEvent::PermissionRequested {
                                 perm_id: perm_id.clone(),
                                 session_id: self.session_id.clone(),
                                 tool: tool_name.clone(),
                                 description: desc,
                                 args: parsed_args.clone(),
+                                subagent_id,
+                                subagent_role,
                             }).await;
 
                             // Wait for a user decision with the shared timeout,

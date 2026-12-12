@@ -3783,6 +3783,25 @@ impl WorkspaceApp {
                     text: format!("Retrying {tool} (attempt {attempt} of {max_attempts}): {reason}"),
                 });
             }
+            HarnessEvent::SwarmWaiting { .. } => {
+                // The progress row that renders this lives on the web surface
+                // (wave U6). The native swarm view is driven by the per-worker
+                // `SubagentUpdate` events that keep arriving during the same
+                // wait, so there is nothing extra to paint here - but the arm
+                // is explicit rather than a silent drop.
+            }
+            HarnessEvent::CompactionPhase { .. } => {
+                // An in-progress state has no native surface to live on: the
+                // window has no progress row, and the fold's own
+                // `MemoryCompacted` Notice below already reports the result.
+                // A transient Notice here could also outlive a no-op fold.
+            }
+            HarnessEvent::ModelRetryScheduled { .. } => {
+                // The `Warning` emitted beside it already lands as a Notice
+                // ("Transient model stream error ... retrying"). Drawing this
+                // too would duplicate the line; the web progress row is where
+                // the countdown is useful.
+            }
             HarnessEvent::MetricsUpdate { .. } => {
                 // Host telemetry. The top-nav strip is the only native surface
                 // that could show it and it is already crowded with context

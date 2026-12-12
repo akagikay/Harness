@@ -7889,6 +7889,8 @@ async fn test_permission_prompt_survives_a_reload_via_session_history() {
                 tool: "bash".to_string(),
                 description: "Run `rm -rf build`".to_string(),
                 args: serde_json::json!({ "command": "rm -rf build" }),
+                subagent_id: None,
+                subagent_role: None,
             },
         )
         .await;
@@ -18315,4 +18317,382 @@ async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path()
 
     ai_handle.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// A background worker's approval prompt must name the worker.
+///
+/// `PermissionRequested` carried only the tool and the session, so with six
+/// workers asking at once every card read as "the agent" and an operator could
+/// not tell which worker would stall. The child runner knows its own id and
+/// role from `with_subagent`, so it stamps them on the prompt it raises.
+#[tokio::test]
+async fn test_permission_request_carries_the_asking_subagent() {
+    use deepseek_harness_rs::config::PermissionMode;
+    use deepseek_harness_rs::db::HarnessDb;
+
+    let temp_dir = std::env::temp_dir().join(format!("harness-l4-subagent-perm-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    cfg.allow_privileged_shell = true;
+    cfg.permissions.mode = PermissionMode::Safe;
+    cfg.permissions.bash_policy = PermissionLevel::Ask;
+    let state = AppState::with_db(cfg.clone(), HarnessDb::open_in_memory().unwrap());
+    let session_id = "ses-l4-subagent-perm".to_string();
+    state
+        .create_session_with_options(
+            session_id.clone(),
+            "run a shell command".into(),
+            "project".into(),
+            None,
+            None,
+            None,
+            "running",
+        )
+        .await;
+
+    let registry = state.get_registry_snapshot().await;
+    assert!(
+        registry.get_contract("bash").is_some(),
+        "bash must be registered for this test to exercise the approval path"
+    );
+    let (tx, mut rx) = mpsc::channel::<HarnessEvent>(64);
+    let runner = AgentLoopRunner::new(
+        session_id.clone(),
+        "run a shell command".into(),
+        cfg,
+        registry,
+        Arc::new(MockClient),
+        Some(state.clone()),
+    )
+    .with_subagent(
+        "sub_verifier_1".into(),
+        "verifier".into(),
+        Some("coordinator".into()),
+        1,
+    );
+    let handle = tokio::spawn(async move { runner.run(tx).await });
+
+    let mut prompt = None;
+    for _ in 0..100 {
+        match rx.try_recv() {
+            Ok(HarnessEvent::PermissionRequested {
+                perm_id,
+                subagent_id,
+                subagent_role,
+                ..
+            }) => {
+                prompt = Some((perm_id, subagent_id, subagent_role));
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let (perm_id, subagent_id, subagent_role) =
+        prompt.expect("the worker must raise an approval prompt");
+    assert_eq!(
+        subagent_id.as_deref(),
+        Some("sub_verifier_1"),
+        "the prompt must name the asking worker"
+    );
+    assert_eq!(subagent_role.as_deref(), Some("verifier"));
+
+    assert!(state.resolve_permission(&perm_id, true, false).await);
+    tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .expect("the worker run must finish once approved")
+        .expect("runner task panicked")
+        .expect("the approved run must complete");
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// The post-answer Swarm Guard wait must not be silent.
+///
+/// The guard can wait 24 x 25 s while workers finish, with no event at all: a
+/// finished-looking answer and nothing moving. Each slice now reports how many
+/// workers are running/finished and how long the guard has waited, and the
+/// final slice clears the row.
+#[tokio::test]
+async fn test_swarm_guard_wait_emits_progress_events() {
+    let temp_dir = std::env::temp_dir().join(format!("harness-l4-guard-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+
+    let mut cfg = HarnessConfig::default();
+    cfg.sandbox_root = temp_dir.clone();
+    cfg.mock_mode = true;
+    let state = AppState::new(cfg.clone());
+    let session_id = "ses-l4-guard-progress".to_string();
+    state
+        .create_session(session_id.clone(), "Wait on a worker".into(), "default".into())
+        .await;
+    let swarm = state.get_session_swarm(&session_id).await.unwrap();
+    swarm
+        .register_subagent("sub_slow_1", "researcher", "long task", None)
+        .await;
+    let finisher = swarm.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        finisher
+            .update_subagent_status("sub_slow_1", "completed", Some("done".into()))
+            .await;
+    });
+
+    let registry = state.get_registry_snapshot().await;
+    let runner = AgentLoopRunner::new(
+        session_id.clone(),
+        "Wait on a worker".into(),
+        cfg,
+        registry,
+        Arc::new(MockClient),
+        Some(state.clone()),
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    let handle = tokio::spawn(async move { runner.run(tx).await });
+    let mut events = Vec::new();
+    while let Some(evt) = rx.recv().await {
+        events.push(evt);
+    }
+    tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .expect("the guard must wake on worker completion, not sit out its 25s slice")
+        .expect("runner task panicked")
+        .expect("the run must complete");
+
+    let waits: Vec<(usize, usize, u64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::SwarmWaiting {
+                active,
+                finished,
+                elapsed_secs,
+            } => Some((*active, *finished, *elapsed_secs)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !waits.is_empty(),
+        "the guard wait must not be silent: no SwarmWaiting in {} events",
+        events.len()
+    );
+    assert!(
+        waits.iter().any(|(active, finished, _)| *active == 1 && *finished == 0),
+        "a running worker must be counted: {waits:?}"
+    );
+    assert_eq!(
+        waits.last().unwrap().0,
+        0,
+        "the final slice must clear the waiting row: {waits:?}"
+    );
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// A fold must be announced while it runs, not only reported afterwards.
+#[tokio::test]
+async fn test_compaction_emits_an_in_progress_event_before_the_fold() {
+    let mut cfg = HarnessConfig::default();
+    cfg.memory = MemoryConfig {
+        max_context_tokens: 500,
+        auto_compact_threshold_pct: 50,
+        preserve_recent_messages: 2,
+        prune_tool_outputs_over_bytes: 512,
+        summarize_compacted_turns: true,
+        enable_working_memory: true,
+        max_tool_retries: 0,
+        auto_detect_context: false,
+    };
+    let registry = PluginRegistry::new(&cfg);
+    let runner = AgentLoopRunner::new(
+        "ses-l4-compaction-phase".into(),
+        "Compact then answer".into(),
+        cfg,
+        registry,
+        Arc::new(MockClient),
+        None,
+    )
+    .with_prior_messages(vec![
+        ChatMessage::user("a".repeat(2000)),
+        ChatMessage::user("b".repeat(2000)),
+        ChatMessage::user("c".repeat(2000)),
+        ChatMessage::user("d".repeat(2000)),
+    ]);
+    let (tx, mut rx) = mpsc::channel(256);
+    let handle = tokio::spawn(async move { runner.run(tx).await });
+    let mut events = Vec::new();
+    while let Some(evt) = rx.recv().await {
+        events.push(evt);
+    }
+    handle.await.unwrap().unwrap();
+
+    let start = events.iter().position(|e| {
+        matches!(
+            e,
+            HarnessEvent::CompactionPhase {
+                active: true,
+                estimated_tokens
+            } if *estimated_tokens > 0
+        )
+    });
+    let folded = events
+        .iter()
+        .position(|e| matches!(e, HarnessEvent::MemoryCompacted { .. }));
+    assert!(
+        start.is_some(),
+        "a fold must be announced while it runs, not only after"
+    );
+    assert!(folded.is_some(), "the low budget must actually fold");
+    assert!(
+        start.unwrap() < folded.unwrap(),
+        "the in-progress event must precede the result"
+    );
+}
+
+/// A transient model failure must reach the row as a phase, not only as prose.
+#[tokio::test]
+async fn test_model_retry_emits_a_phase_event() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlakyModel {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelAdapter for FlakyModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err("stream read error: connection reset".to_string())
+            } else {
+                Ok(ModelTurnResult {
+                    content: Some("Recovered after one retry.".into()),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    finish_reason: Some("stop".into()),
+                    estimated_tokens: 10,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    let cfg = HarnessConfig::default();
+    let registry = PluginRegistry::new(&cfg);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(FlakyModel { calls: calls.clone() });
+    let runner = AgentLoopRunner::new(
+        "ses-l4-retry-phase".into(),
+        "Retry once".into(),
+        cfg,
+        registry,
+        model,
+        None,
+    );
+    let (tx, mut rx) = mpsc::channel(128);
+    let handle = tokio::spawn(async move { runner.run(tx).await });
+    let mut events = Vec::new();
+    while let Some(evt) = rx.recv().await {
+        events.push(evt);
+    }
+    let answer = handle.await.unwrap().unwrap();
+    assert_eq!(answer, "Recovered after one retry.");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "one failure, one success");
+
+    let retry = events
+        .iter()
+        .find_map(|e| match e {
+            HarnessEvent::ModelRetryScheduled {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => Some((*attempt, *max_attempts, *delay_ms, reason.clone())),
+            _ => None,
+        })
+        .expect("a transient model error must be announced as a phase, not just prose");
+    assert_eq!(retry.0, 2, "the first retry starts attempt 2 (attempt 1 failed)");
+    assert_eq!(retry.1, 6, "five retries plus the original attempt");
+    assert_eq!(retry.2, 1500, "the first backoff is the base");
+    assert!(retry.3.contains("connection reset"), "{}", retry.3);
+}
+
+/// A lagged SSE subscriber must be told to re-sync, not silently lose deltas.
+#[tokio::test]
+async fn test_sse_lagged_client_receives_a_resync_event() {
+    use axum::extract::{Path, State as AxumState};
+    use axum::response::IntoResponse;
+    use deepseek_harness_rs::db::HarnessDb;
+    use futures_util::StreamExt;
+
+    let mut cfg = HarnessConfig::default();
+    cfg.auth_token = String::new();
+    let state = AppState::with_db(cfg, HarnessDb::open_in_memory().unwrap());
+    let session_id = "ses-l4-sse-lag".to_string();
+    state
+        .create_session_with_options(
+            session_id.clone(),
+            "lag".into(),
+            "project".into(),
+            None,
+            None,
+            None,
+            "running",
+        )
+        .await;
+
+    let sse = deepseek_harness_rs::web::handlers::stream_session_events(
+        AxumState(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("the SSE stream must open for a live session");
+    let mut body = sse.into_response().into_body().into_data_stream();
+
+    // More events than the 100-slot broadcast buffer, sent before the client
+    // reads: exactly what a slow browser does, and the broadcast drops the
+    // oldest deltas.
+    let tx = state
+        .sessions
+        .read()
+        .await
+        .get(&session_id)
+        .expect("session")
+        .event_tx
+        .clone();
+    for i in 0..150 {
+        let _ = tx.send(HarnessEvent::MessageDelta {
+            delta: format!("delta {i}"),
+        });
+    }
+
+    let mut text = String::new();
+    let saw = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.expect("stream chunk");
+            text.push_str(&String::from_utf8_lossy(&chunk));
+            if text.contains("StreamResync") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("the resync marker must arrive without waiting for the stream to close");
+    assert!(
+        saw,
+        "a lagged subscriber must be told to resync instead of silently losing deltas: {text}"
+    );
+    assert!(text.contains("\"reason\":\"lagged\""), "{text}");
+    assert!(
+        text.contains("\"missed\":"),
+        "the marker must name the gap: {text}"
+    );
 }

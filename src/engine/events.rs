@@ -23,6 +23,15 @@ pub enum HarnessEvent {
         tool: String,
         description: String,
         args: serde_json::Value,
+        /// The subagent asking, when the prompt comes from a background worker
+        /// rather than the main agent. Six workers asking at once were all
+        /// indistinguishable ("the agent"), so the card could not say which one
+        /// would stall. Optional and skipped when absent: sessions replayed
+        /// from before these fields existed still deserialize.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_role: Option<String>,
     },
     PermissionDecided {
         perm_id: String,
@@ -176,4 +185,99 @@ pub enum HarnessEvent {
         max_attempts: usize,
         reason: String,
     },
+    /// Progress for the post-answer Swarm Guard wait. The loop can sit there
+    /// for 24 x 25 s after the answer already looks finished; one event per
+    /// wait slice keeps the transcript moving ("Waiting for swarm workers
+    /// (3 running, 42s)"). `active: 0` is the final slice and clears the
+    /// row; `elapsed_secs` spans every slice of the current guard, not just
+    /// the last one.
+    SwarmWaiting {
+        active: usize,
+        finished: usize,
+        elapsed_secs: u64,
+    },
+    /// A memory fold is about to run, or ran without folding anything.
+    /// `active: true` opens the "Compacting context…" state; the fold's own
+    /// `MemoryCompacted` closes it, and `active: false` closes a no-op so the
+    /// row never claims work that did not happen.
+    CompactionPhase {
+        active: bool,
+        /// Conversation plus tool-schema estimate when the fold was
+        /// announced; 0 on the closing event.
+        estimated_tokens: usize,
+    },
+    /// The model request failed transiently and the loop is backing off
+    /// before the next attempt. The `Warning` beside it says why; this event
+    /// is the in-progress state, carrying the numbers a row needs to count
+    /// down instead of parsing the prose.
+    ModelRetryScheduled {
+        /// 1-based number of the attempt about to start.
+        attempt: usize,
+        max_attempts: usize,
+        delay_ms: u64,
+        reason: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HarnessEvent;
+
+    /// Replayed sessions and stored history predate the subagent fields, so
+    /// their absence must deserialize to `None`; and a main-agent prompt must
+    /// not grow empty keys on the wire.
+    #[test]
+    fn permission_requested_subagent_fields_are_optional() {
+        let old = r#"{"type":"PermissionRequested","data":{"perm_id":"p1","session_id":"s1","tool":"bash","description":"run","args":{}}}"#;
+        match serde_json::from_str::<HarnessEvent>(old).expect("old payload must still deserialize")
+        {
+            HarnessEvent::PermissionRequested {
+                subagent_id,
+                subagent_role,
+                ..
+            } => {
+                assert!(subagent_id.is_none());
+                assert!(subagent_role.is_none());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        let worker = HarnessEvent::PermissionRequested {
+            perm_id: "p2".into(),
+            session_id: "s1".into(),
+            tool: "bash".into(),
+            description: "run".into(),
+            args: serde_json::json!({}),
+            subagent_id: Some("sub_verifier_1".into()),
+            subagent_role: Some("verifier".into()),
+        };
+        let json = serde_json::to_string(&worker).unwrap();
+        assert!(json.contains("\"subagent_id\":\"sub_verifier_1\""), "{json}");
+        match serde_json::from_str::<HarnessEvent>(&json).unwrap() {
+            HarnessEvent::PermissionRequested {
+                subagent_id,
+                subagent_role,
+                ..
+            } => {
+                assert_eq!(subagent_id.as_deref(), Some("sub_verifier_1"));
+                assert_eq!(subagent_role.as_deref(), Some("verifier"));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        let main = HarnessEvent::PermissionRequested {
+            perm_id: "p3".into(),
+            session_id: "s1".into(),
+            tool: "bash".into(),
+            description: "run".into(),
+            args: serde_json::json!({}),
+            subagent_id: None,
+            subagent_role: None,
+        };
+        let json = serde_json::to_string(&main).unwrap();
+        assert!(
+            !json.contains("subagent_id"),
+            "None must be skipped on the wire: {json}"
+        );
+    }
 }
