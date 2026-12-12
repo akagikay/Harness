@@ -8,6 +8,7 @@ use crate::config::SearchConfig;
 use super::contract::{
     OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
 };
+use super::web_fetch::{read_body_capped, with_truncation_notice, MAX_FETCH_BODY_BYTES};
 use super::ToolPlugin;
 
 /// Clamp an optional `max_results` argument into the contract's advertised
@@ -182,7 +183,10 @@ async fn search_tinyfish(
     match res {
         Ok(response) => {
             if response.status().is_success() {
-                let text = response.text().await.unwrap_or_default();
+                let (text, truncated) = read_body_capped(response, MAX_FETCH_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+                let text = with_truncation_notice(text, truncated, MAX_FETCH_BODY_BYTES);
                 if let Ok(json_val) = serde_json::from_str::<Value>(&text) {
                     let mut formatted = format!("### Web Search Results (TinyFish) for: '{}'\n\n", query);
                     let items = json_val.get("results")
@@ -205,7 +209,9 @@ async fn search_tinyfish(
                 }
             } else {
                 let status = response.status();
-                let err_body = response.text().await.unwrap_or_default();
+                let (err_body, _) = read_body_capped(response, MAX_FETCH_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
                 // Fallback to DuckDuckGo on quota/key error
                 if status.as_u16() == 401 || status.as_u16() == 429 {
                     return search_duckduckgo(client, query, max_results).await;
@@ -240,7 +246,10 @@ async fn search_duckduckgo(
 
     match res {
         Ok(response) if response.status().is_success() => {
-            let val = response.json::<Value>().await.unwrap_or_default();
+            let (text, _) = read_body_capped(response, MAX_FETCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let val = serde_json::from_str::<Value>(&text).unwrap_or_default();
             let mut formatted = format!("### Web Search Results (DuckDuckGo) for: '{}'\n\n", query);
             let mut count = 0;
 
@@ -304,14 +313,19 @@ async fn search_tavily(
 
     if !res.status().is_success() {
         let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+        let (body, _) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(format!(
             "Tavily API error: {}",
             redact_provider_error(status, &body)
         ));
     }
 
-    let val = res.json::<Value>().await
+    let (text, _) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| format!("Failed to read Tavily response: {}", e))?;
+    let val = serde_json::from_str::<Value>(&text)
         .map_err(|e| format!("Failed to parse Tavily JSON: {}", e))?;
 
     let mut formatted = format!("### Web Search Results (Tavily) for: '{}'\n\n", query);
@@ -353,14 +367,19 @@ async fn search_brave(
 
     if !res.status().is_success() {
         let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+        let (body, _) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(format!(
             "Brave Search API error: {}",
             redact_provider_error(status, &body)
         ));
     }
 
-    let val = res.json::<Value>().await
+    let (text, _) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| format!("Failed to read Brave response: {}", e))?;
+    let val = serde_json::from_str::<Value>(&text)
         .map_err(|e| format!("Failed to parse Brave JSON: {}", e))?;
 
     let mut formatted = format!("### Web Search Results (Brave) for: '{}'\n\n", query);
@@ -402,7 +421,10 @@ async fn search_searxng(
         return Err(format!("SearXNG API error {}", status));
     }
 
-    let val = res.json::<Value>().await
+    let (text, _) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| format!("Failed to read SearXNG response: {}", e))?;
+    let val = serde_json::from_str::<Value>(&text)
         .map_err(|e| format!("Failed to parse SearXNG JSON: {}", e))?;
 
     let mut formatted = format!("### Web Search Results (SearXNG) for: '{}'\n\n", query);
@@ -463,6 +485,43 @@ mod harness_tests {
         let html_body = "<html><body>Access denied</body></html>";
         let html_err = redact_provider_error(reqwest::StatusCode::FORBIDDEN, html_body);
         assert_eq!(html_err, "403 Forbidden (response body withheld)");
+    }
+
+    /// SearXNG's base URL is configurable, so this drives the real provider
+    /// path against a mock server: a normal JSON answer still formats, and a
+    /// body beyond the cap is read under the cap and rejected as incomplete
+    /// JSON - it is never buffered whole.
+    #[tokio::test]
+    async fn searxng_bodies_are_read_under_the_cap() {
+        let base = crate::plugins::web_fetch::test_http::spawn_once(
+            json!({
+                "results": [
+                    { "title": "Capped result", "url": "https://example.com/a", "content": "snippet" }
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        let mut config = SearchConfig::default();
+        config.active_provider = "searxng".to_string();
+        config.searxng_url = base;
+        let out = execute_search(&config, "rust", 5)
+            .await
+            .expect("the mock provider should answer");
+        assert!(out.contains("Capped result"), "got: {}", out);
+        assert!(out.contains("https://example.com/a"), "got: {}", out);
+
+        let huge_base = crate::plugins::web_fetch::test_http::spawn_once(
+            "x".repeat(MAX_FETCH_BODY_BYTES + 1024),
+        )
+        .await;
+        let mut huge = SearchConfig::default();
+        huge.active_provider = "searxng".to_string();
+        huge.searxng_url = huge_base;
+        let err = execute_search(&huge, "rust", 5)
+            .await
+            .expect_err("a body truncated at the cap is not valid JSON");
+        assert!(err.contains("SearXNG"), "got: {}", err);
     }
 }
 

@@ -569,6 +569,44 @@ async fn read_capped_custom<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, 
     }
 }
 
+/// Remove the harness's own credentials from a child's inherited environment.
+///
+/// A privileged runner's child starts with the parent's whole environment, so a
+/// custom shell tool could read `HARNESS_MASTER_KEY` (the AES key for every
+/// provider key in harness.db) with one `$env:` dump. This is the same targeted
+/// denylist `bash.rs` and `mcp.rs` apply - not a blanket `env_clear()`, which
+/// starves legitimate children (`npx`, Node) of what they need to start.
+///
+/// It is a mirror rather than a shared helper because the natural home for one
+/// is `plugins/mod.rs`; keep the three lists in sync until that helper lands.
+pub(crate) fn scrub_secret_env(cmd: &mut Command) {
+    const SECRET_ENV: &[&str] = &[
+        "HARNESS_AUTH_TOKEN",
+        "HARNESS_MASTER_KEY",
+        "MODEL_API_KEY",
+        "MODEL_API_BASE",
+        "TINYFISH_API_KEY",
+    ];
+    for name in SECRET_ENV {
+        cmd.env_remove(name);
+    }
+    // And anything else that names itself like a credential: a provider key the
+    // operator exported as e.g. `NVIDIA_API_KEY` is just as much of a secret.
+    for (name, _) in std::env::vars() {
+        let upper = name.to_ascii_uppercase();
+        let looks_secret = upper.ends_with("API_KEY")
+            || upper.ends_with("_TOKEN")
+            || upper.ends_with("SECRET")
+            || upper.ends_with("PASSWORD")
+            || upper.ends_with("_CREDENTIAL")
+            || upper.ends_with("CREDENTIALS");
+        let is_lookup = upper == "PATH" || upper == "PATHEXT" || upper.contains("SYSTEMROOT");
+        if looks_secret && !is_lookup {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
 async fn execute_shell_runner(
     command_template: &str,
     resolved_args: &Map<String, Value>,
@@ -622,6 +660,10 @@ async fn execute_shell_runner(
         .stdin(std::process::Stdio::null());
 
     cmd.current_dir(sandbox);
+    // Before the tool's own values are set: a resolved field named `api_key`
+    // becomes `HARNESS_ARG_API_KEY`, which the credential denylist would strip
+    // if it ran after this point.
+    scrub_secret_env(&mut cmd);
     cmd.env("HARNESS_ARGS_JSON", raw_args.to_string());
     for (k, v) in resolved_args {
         cmd.env(to_env_var_name(k), value_to_template_string(v));
@@ -756,10 +798,17 @@ async fn execute_http_runner(
         .await
         .map_err(|e| format!("HTTP request to '{}' failed: {}", url, e))?;
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read HTTP response body from '{}': {}", url, e))?;
+    // A custom tool's endpoint is arbitrary, so the body is read under the same
+    // hard cap as web_fetch: an endless response must not grow harness memory.
+    let (body, truncated) =
+        super::web_fetch::read_body_capped(resp, super::web_fetch::MAX_FETCH_BODY_BYTES)
+            .await
+            .map_err(|e| format!("Failed to read HTTP response body from '{}': {}", url, e))?;
+    let body = super::web_fetch::with_truncation_notice(
+        body,
+        truncated,
+        super::web_fetch::MAX_FETCH_BODY_BYTES,
+    );
 
     if status.is_success() {
         Ok(format!("HTTP {}\n{}", status.as_u16(), body))
@@ -1200,5 +1249,81 @@ mod tests {
         let extra_args = json!({ "known2": "x" }).as_object().cloned().unwrap();
         let shuffled = render_template("{{known2}}{{missing}}", &extra_args, opts);
         assert_eq!(shuffled, "x");
+    }
+
+    /// A custom shell tool is as privileged as `bash`: its child must not
+    /// inherit the harness's credentials. Proves both halves - secrets named
+    /// like credentials disappear, and a non-secret variable survives.
+    #[tokio::test]
+    async fn shell_runner_does_not_inherit_harness_secrets() {
+        std::env::set_var("HARNESS_TEST_CHILD_API_KEY", "sk-test-must-not-leak");
+        std::env::set_var("HARNESS_TEST_CHILD_TOKEN", "tok-test-must-not-leak");
+        std::env::set_var("HARNESS_TEST_CHILD_KEEP", "keep-me");
+
+        #[cfg(target_os = "windows")]
+        let cmd = "Write-Output \"$env:HARNESS_TEST_CHILD_API_KEY|$env:HARNESS_TEST_CHILD_TOKEN|$env:HARNESS_TEST_CHILD_KEEP\"";
+        #[cfg(not(target_os = "windows"))]
+        let cmd = "printf '%s|%s|%s' \"$HARNESS_TEST_CHILD_API_KEY\" \"$HARNESS_TEST_CHILD_TOKEN\" \"$HARNESS_TEST_CHILD_KEEP\"";
+
+        let sandbox = std::env::temp_dir().join(format!(
+            "harness_custom_env_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let out = execute_shell_runner(cmd, &Map::new(), &json!({}), &[], &sandbox, 30)
+            .await
+            .expect("the probe command should succeed");
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::env::remove_var("HARNESS_TEST_CHILD_API_KEY");
+        std::env::remove_var("HARNESS_TEST_CHILD_TOKEN");
+        std::env::remove_var("HARNESS_TEST_CHILD_KEEP");
+
+        assert!(
+            !out.contains("sk-test-must-not-leak"),
+            "a *_API_KEY secret reached the child: {out}"
+        );
+        assert!(
+            !out.contains("tok-test-must-not-leak"),
+            "a *_TOKEN secret reached the child: {out}"
+        );
+        assert!(
+            out.contains("keep-me"),
+            "a non-secret variable must survive the denylist: {out}"
+        );
+    }
+
+    /// The HTTP runner's endpoint is arbitrary, so a body larger than the cap
+    /// is cut at the cap and reported, not buffered whole.
+    #[tokio::test]
+    async fn http_runner_body_is_read_under_the_cap() {
+        let body = "z".repeat(crate::plugins::web_fetch::MAX_FETCH_BODY_BYTES + 1024);
+        let base = crate::plugins::web_fetch::test_http::spawn_once(body).await;
+        let opts = RenderOptions {
+            declared_unused: &[],
+            shell_quote: false,
+            already_quoted: false,
+        };
+        let out = execute_http_runner(
+            "GET",
+            &format!("{}/", base),
+            &HashMap::new(),
+            None,
+            &Map::new(),
+            opts,
+            30,
+        )
+        .await
+        .expect("the mock HTTP server answers");
+        assert!(
+            out.len() <= crate::plugins::web_fetch::MAX_FETCH_BODY_BYTES + 128,
+            "the body must stop at the cap, got {} bytes",
+            out.len()
+        );
+        assert!(
+            out.contains("[truncated: response exceeded"),
+            "truncation must be visible: {}",
+            &out[out.len().saturating_sub(120)..]
+        );
     }
 }

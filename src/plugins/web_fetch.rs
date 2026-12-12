@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, LOCATION};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,6 +14,9 @@ use super::ToolPlugin;
 /// Hard cap on the buffered response body (4 MB). Anything larger is read
 /// partially and reported back with a visible truncation notice.
 pub(crate) const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Redirects followed by hand, each one re-resolved and re-checked.
+const MAX_REDIRECTS: usize = 5;
 
 /// True when a host must not be fetched without an explicit opt-out.
 ///
@@ -69,6 +73,131 @@ pub(crate) fn private_hosts_allowed() -> bool {
     std::env::var("HARNESS_FETCH_ALLOW_PRIVATE")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
         .unwrap_or(false)
+}
+
+/// Judge every address a hostname resolved to, not just the spelling of the
+/// host.
+///
+/// `host_is_internal` only sees a literal: `http://public.example/` is harmless
+/// as a string and 127.0.0.1 on the wire, which is the SSRF the literal check
+/// cannot see. ANY internal answer refuses the whole name - a split-horizon
+/// record that includes one must not be followed.
+pub(crate) fn check_resolved_addrs(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    for addr in addrs {
+        if host_is_internal(&addr.ip().to_string()) {
+            return Err(format!(
+                "Refusing to fetch '{}': it resolves to '{}', a loopback, link-local or \
+                 private address, and web_fetch must not read the machine this harness runs \
+                 on or the network it is inside. Set HARNESS_FETCH_ALLOW_PRIVATE=1 to allow it.",
+                host,
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a URL's host once, and only once.
+///
+/// The addresses are checked here and then pinned on the client, so the
+/// connection goes to exactly what was judged: resolving again inside reqwest
+/// would let a rebinding answer pass the check and connect elsewhere. A literal
+/// IP needs no resolution (and was already judged by `validate_fetch_url`).
+async fn resolve_and_check(
+    url: &reqwest::Url,
+) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("Failed to resolve '{}': {}", host, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Failed to resolve '{}': no addresses returned", host));
+    }
+    check_resolved_addrs(host, &addrs)?;
+    Ok(Some((host.to_string(), addrs)))
+}
+
+/// Pin the already-checked addresses on the client, so reqwest cannot resolve
+/// the name a second time.
+fn pin_resolved(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> reqwest::ClientBuilder {
+    builder.resolve_to_addrs(host, addrs)
+}
+
+/// The next URL a redirect names, judged with the same gates as the original:
+/// scheme and literal host here, resolved addresses on the next loop turn.
+fn next_redirect_url(current: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    let next = current
+        .join(location)
+        .map_err(|e| format!("Invalid redirect location '{}': {}", location, e))?;
+    validate_fetch_url(next.as_str())
+}
+
+fn redirect_location(res: &reqwest::Response) -> Option<String> {
+    if !res.status().is_redirection() {
+        return None;
+    }
+    res.headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// GET `url`, following redirects by hand.
+///
+/// reqwest's redirect policy runs in a synchronous closure, so it cannot
+/// resolve a name: re-checking each hop's host as a literal leaves a redirect
+/// to a public name that answers 127.0.0.1 unblocked. Following here keeps
+/// every hop on the same resolve-once-and-pin path as the first request.
+async fn fetch_http(
+    url: &reqwest::Url,
+    headers: &HeaderMap,
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    let mut current = url.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            // Redirects are decided below, where resolution is possible.
+            .redirect(reqwest::redirect::Policy::none())
+            // A proxy resolves the name on the far side, so the pinned answer
+            // would not be the address actually connected to. Talking directly
+            // is what makes the check binding.
+            .no_proxy();
+        if !private_hosts_allowed() {
+            if let Some((host, addrs)) = resolve_and_check(&current).await? {
+                builder = pin_resolved(builder, &host, &addrs);
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+        let res = client
+            .get(current.clone())
+            .headers(headers.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch URL '{}': {}", current, e))?;
+        let Some(location) = redirect_location(&res) else {
+            return Ok(res);
+        };
+        current = next_redirect_url(&current, &location)?;
+    }
+    Err(format!(
+        "Failed to fetch URL '{}': too many redirects (more than {})",
+        url, MAX_REDIRECTS
+    ))
 }
 
 /// Validate a fetch target URL: only http/https may be requested, which keeps
@@ -136,7 +265,7 @@ pub(crate) async fn read_body_capped(
 }
 
 /// Append the truncation notice when a body hit the hard byte cap.
-fn with_truncation_notice(body: String, truncated: bool, cap: usize) -> String {
+pub(crate) fn with_truncation_notice(body: String, truncated: bool, cap: usize) -> String {
     if truncated {
         let mut out = body;
         if !out.is_empty() && !out.ends_with('\n') {
@@ -241,41 +370,10 @@ impl ToolPlugin for WebFetchPlugin {
         // loopback / link-local / private hosts unless the operator opted in.
         let target_url = validate_fetch_url(url_str)?;
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            // A redirect is a second request the caller never named: `http://public/`
-            // 302-ing to `http://127.0.0.1:<port>/api/config` is the classic SSRF
-            // bypass. Bounded, and every hop is re-validated by the policy below.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    return attempt.error("too many redirects");
-                }
-                // Clone the target before deciding: `attempt.url()` borrows the
-                // attempt, and `attempt.error(...)` consumes it.
-                let url = attempt.url().clone();
-                let scheme = url.scheme().to_string();
-                if scheme != "http" && scheme != "https" {
-                    return attempt.error(format!(
-                        "redirect to unsupported scheme '{}:'",
-                        scheme
-                    ));
-                }
-                if !private_hosts_allowed() {
-                    if let Some(host) = url.host_str() {
-                        if host_is_internal(host) {
-                            return attempt.error(format!(
-                                "redirect to '{}' ({}), a loopback, link-local or private address",
-                                url, host
-                            ));
-                        }
-                    }
-                }
-                attempt.follow()
-            }))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-        // 1. Try TinyFish Fetch if API key is provided
+        // 1. Try TinyFish Fetch if API key is provided. TinyFish receives the URL
+        // as a payload and does its own fetching, so this client only talks to
+        // the fixed TinyFish endpoint - the SSRF guard applies to the native
+        // fetch below, which is where this process opens the socket.
         if !self.api_key.is_empty() {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -291,40 +389,42 @@ impl ToolPlugin for WebFetchPlugin {
                 "image_links": false
             });
 
-            if let Ok(res) = client.post("https://api.fetch.tinyfish.ai")
-                .headers(headers)
-                .json(&payload)
-                .send()
-                .await
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
             {
-                if res.status().is_success() {
-                    let (text, truncated) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
-                        .await
-                        .unwrap_or_default();
-                    let text = with_truncation_notice(text, truncated, MAX_FETCH_BODY_BYTES);
-                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        if let Some(content) = val.get("content")
-                            .or_else(|| val.get("markdown"))
-                            .or_else(|| val.get("results").and_then(|r| r.get(0)).and_then(|r| r.get("content")))
-                            .and_then(|c| c.as_str())
-                        {
-                            return Ok(content.to_string());
+                if let Ok(res) = client.post("https://api.fetch.tinyfish.ai")
+                    .headers(headers)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    if res.status().is_success() {
+                        let (text, truncated) = read_body_capped(res, MAX_FETCH_BODY_BYTES)
+                            .await
+                            .unwrap_or_default();
+                        let text = with_truncation_notice(text, truncated, MAX_FETCH_BODY_BYTES);
+                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                            if let Some(content) = val.get("content")
+                                .or_else(|| val.get("markdown"))
+                                .or_else(|| val.get("results").and_then(|r| r.get(0)).and_then(|r| r.get("content")))
+                                .and_then(|c| c.as_str())
+                            {
+                                return Ok(content.to_string());
+                            }
                         }
+                        return Ok(text);
                     }
-                    return Ok(text);
                 }
             }
         }
 
-        // 2. High-performance native fallback HTTP fetch
+        // 2. High-performance native fallback HTTP fetch: every hop is
+        // resolved once, judged, and pinned before it is contacted.
         let mut headers = HeaderMap::new();
         headers.insert("User-Agent", HeaderValue::from_static("DeepSeek-Harness-Agent/0.1.0"));
 
-        let res = client.get(target_url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to fetch URL '{}': {}", url_str, e))?;
+        let res = fetch_http(&target_url, &headers, Duration::from_secs(30)).await?;
 
         if !res.status().is_success() {
             return Err(format!("HTTP error {}: {}", res.status(), url_str));
@@ -350,8 +450,17 @@ impl ToolPlugin for WebFetchPlugin {
 mod harness_tests {
     use super::*;
 
+    /// `HARNESS_FETCH_ALLOW_PRIVATE` is process-global, so the tests that read
+    /// or write it must not interleave under the default parallel runner.
+    static PRIVATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_private_env() -> std::sync::MutexGuard<'static, ()> {
+        PRIVATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn only_http_https_urls_are_accepted() {
+        let _guard = lock_private_env();
         for ok in [
             "https://example.com",
             "http://example.com/docs?a=1#frag",
@@ -451,6 +560,156 @@ mod harness_tests {
             with_truncation_notice(String::new(), true, 4),
             "[truncated: response exceeded 4 bytes]"
         );
+    }
+
+    /// The literal check sees a string; this one sees what the name answers.
+    /// A public hostname resolving to loopback (or the metadata address) is the
+    /// SSRF the old guard could not see, and a mapped v6 address is that same
+    /// answer in another spelling.
+    #[test]
+    fn resolved_addresses_are_judged_not_just_the_hostname() {
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert!(check_resolved_addrs("example.com", &[public]).is_ok());
+
+        for internal in [
+            "127.0.0.1:80",
+            "[::ffff:127.0.0.1]:80",
+            "169.254.169.254:80",
+            "[::1]:80",
+            "10.0.0.5:80",
+        ] {
+            let addr: SocketAddr = internal.parse().unwrap();
+            let err = check_resolved_addrs("public.example", &[public, addr])
+                .expect_err(&format!("a resolution including {} must be refused", internal));
+            assert!(
+                err.contains("Refusing to fetch") && err.contains("resolves to"),
+                "the refusal must name the resolved address, got: {}",
+                err
+            );
+        }
+    }
+
+    /// End of the same path with the real (local) resolver: `localhost` is a
+    /// hostname whose answer is loopback, and the resolve check must refuse it
+    /// before any socket opens. This is the name a redirect could point at.
+    #[tokio::test]
+    async fn localhost_resolution_is_refused_before_connecting() {
+        let url = reqwest::Url::parse("http://localhost:9/").unwrap();
+        let err = resolve_and_check(&url)
+            .await
+            .expect_err("localhost resolves to loopback and must be refused");
+        assert!(err.contains("Refusing to fetch"), "got: {}", err);
+    }
+
+    /// Each redirect is re-judged: an internal literal (or a non-http scheme)
+    /// is refused there exactly as it is for the first URL.
+    #[test]
+    fn redirect_targets_get_the_same_gates() {
+        let _guard = lock_private_env();
+        let start = reqwest::Url::parse("https://public.example/start").unwrap();
+        assert!(next_redirect_url(&start, "/docs").is_ok());
+        assert_eq!(
+            next_redirect_url(&start, "/docs").unwrap().as_str(),
+            "https://public.example/docs"
+        );
+        for refused in [
+            "http://127.0.0.1:8080/api/config",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///etc/passwd",
+        ] {
+            let err = next_redirect_url(&start, refused)
+                .expect_err(&format!("redirect to '{}' must be refused", refused));
+            assert!(
+                err.contains("Refusing to fetch") || err.contains("Invalid URL"),
+                "redirect to '{}' must be refused, got: {}",
+                refused,
+                err
+            );
+        }
+    }
+
+    /// A public host still works, and the mock resolver is the pin: the name
+    /// `mock.test` has no DNS record, yet the request reaches the loopback
+    /// server because `pin_resolved` (the same helper the fetch uses) binds it
+    /// to the address the check approved. No real internet is involved.
+    #[tokio::test]
+    async fn a_public_host_is_fetched_through_the_pinned_resolution() {
+        let body = "pinned-resolution-ok".to_string();
+        let base = test_http::spawn_once(body.clone()).await;
+        let addr: SocketAddr = base
+            .trim_start_matches("http://")
+            .parse()
+            .expect("mock server base URL is host:port");
+        let client = pin_resolved(reqwest::Client::builder().no_proxy(), "mock.test", &[addr])
+            .build()
+            .unwrap();
+        let res = client
+            .get(format!("http://mock.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect("the pinned name must reach the mock server");
+        let (text, truncated) = read_body_capped(res, MAX_FETCH_BODY_BYTES).await.unwrap();
+        assert_eq!(text, body);
+        assert!(!truncated);
+    }
+
+    /// A response far larger than the cap is cut at the cap, not buffered whole.
+    #[tokio::test]
+    async fn read_body_capped_stops_at_the_cap() {
+        let base = test_http::spawn_once("x".repeat(1_000_000)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let res = client.get(format!("{}/", base)).send().await.unwrap();
+        let (text, truncated) = read_body_capped(res, 1024).await.unwrap();
+        assert_eq!(text.len(), 1024);
+        assert!(truncated, "a 1MB body read with a 1KB cap is truncated");
+
+        let res = client.get(format!("{}/", base)).send().await.unwrap();
+        let (text, truncated) = read_body_capped(res, 2_000_000).await.unwrap();
+        assert_eq!(text.len(), 1_000_000);
+        assert!(!truncated, "a body under the cap is complete");
+    }
+}
+
+/// Minimal one-response HTTP server for the tests above and in sibling plugin
+/// modules.
+///
+/// The DNS/SSRF and response-cap tests need a real socket that is not the
+/// internet; tokio's `TcpListener` is already a dependency, so no test crate is
+/// added. Each accepted connection is answered once and then closed.
+#[cfg(test)]
+pub(crate) mod test_http {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve `body` with HTTP 200 on a loopback port and return the base URL.
+    pub(crate) async fn spawn_once(body: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                // Chunked so a client that stops at its cap closes the socket
+                // instead of leaving this task blocked on a full pipe. A write
+                // error only drops this connection; the listener keeps serving.
+                'write: for part in [head.as_bytes(), body.as_bytes()] {
+                    for chunk in part.chunks(64 * 1024) {
+                        if sock.write_all(chunk).await.is_err() {
+                            break 'write;
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{}", addr)
     }
 }
 

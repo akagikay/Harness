@@ -12,6 +12,7 @@ use crate::config::McpServerConfig;
 use super::contract::{
     FieldType, OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
 };
+use super::web_fetch::{read_body_capped, with_truncation_notice, MAX_FETCH_BODY_BYTES};
 use super::ToolPlugin;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,7 +732,8 @@ async fn try_gemini_grounded_search(
         return None;
     }
 
-    let body: Value = resp.json().await.ok()?;
+    let (text, _) = read_body_capped(resp, MAX_FETCH_BODY_BYTES).await.ok()?;
+    let body: Value = serde_json::from_str(&text).ok()?;
     let candidate = body.get("candidates")?.as_array()?.first()?;
 
     let mut summary_parts = Vec::new();
@@ -940,7 +942,9 @@ async fn fetch_google_web_results(
         return Err(format!("HTTP {}", resp.status()));
     }
 
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let (html, _) = read_body_capped(resp, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     let marker = "href=\"/url?q=";
     let mut rest = html.as_str();
@@ -1008,7 +1012,10 @@ async fn fetch_duckduckgo_instant(
         return Err(format!("HTTP {}", resp.status()));
     }
 
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let (text, _) = read_body_capped(resp, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     let mut abstract_text = None;
 
@@ -1086,7 +1093,9 @@ async fn fetch_duckduckgo_html(
         return Err(format!("HTTP {}", resp.status()));
     }
 
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let (html, _) = read_body_capped(resp, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     let mut rest = html.as_str();
 
@@ -1172,7 +1181,10 @@ async fn fetch_wikipedia_search(
         return Err(format!("HTTP {}", resp.status()));
     }
 
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let (text, _) = read_body_capped(resp, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     if let Some(items) = val
         .get("query")
@@ -1466,7 +1478,10 @@ async fn test_mcp_sse(cfg: &McpServerConfig, start: Instant) -> McpTestResult {
     let test_url = format!("{}/tools/list", cfg.url.trim_end_matches('/'));
     match client.get(&test_url).send().await {
         Ok(resp) if resp.status().is_success() => {
-            let val = resp.json::<Value>().await.unwrap_or_default();
+            let (text, _) = read_body_capped(resp, MAX_FETCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let val = serde_json::from_str::<Value>(&text).unwrap_or_default();
             let mut tools = Vec::new();
             if let Some(arr) = val.get("tools").and_then(|t| t.as_array()) {
                 for t in arr {
@@ -1522,6 +1537,65 @@ async fn execute_mcp_sse(cfg: &McpServerConfig, tool_name: &str, args: Value) ->
         return Err(format!("MCP Server HTTP error {}", resp.status()));
     }
 
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(text)
+    let (text, truncated) = read_body_capped(resp, MAX_FETCH_BODY_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(with_truncation_notice(text, truncated, MAX_FETCH_BODY_BYTES))
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use super::*;
+
+    fn sse_config(base: &str) -> McpServerConfig {
+        McpServerConfig {
+            id: "mock-sse".to_string(),
+            name: "Mock SSE".to_string(),
+            transport: "sse".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::HashMap::new(),
+            url: base.to_string(),
+            enabled: true,
+        }
+    }
+
+    /// An MCP server is an arbitrary remote endpoint: an endless response must
+    /// stop at the cap and say so, not be buffered whole.
+    #[tokio::test]
+    async fn sse_tool_output_is_read_under_the_cap() {
+        let base = crate::plugins::web_fetch::test_http::spawn_once(
+            "y".repeat(MAX_FETCH_BODY_BYTES + 1024),
+        )
+        .await;
+        let cfg = sse_config(&base);
+        let out = execute_mcp_sse(&cfg, "echo", serde_json::json!({}))
+            .await
+            .expect("the mock SSE server answers");
+        assert!(
+            out.len() <= MAX_FETCH_BODY_BYTES + 128,
+            "the body must stop at the cap, got {} bytes",
+            out.len()
+        );
+        assert!(
+            out.contains("[truncated: response exceeded"),
+            "truncation must be visible"
+        );
+    }
+
+    /// The connection test reads its tools list through the same capped path.
+    #[tokio::test]
+    async fn sse_test_lists_tools_from_the_capped_body() {
+        let base = crate::plugins::web_fetch::test_http::spawn_once(
+            serde_json::json!({
+                "tools": [{ "name": "echo", "description": "Echo", "inputSchema": { "type": "object" } }]
+            })
+            .to_string(),
+        )
+        .await;
+        let res = test_mcp_server(&sse_config(&base)).await;
+        assert!(res.success, "error: {:?}", res.error);
+        assert_eq!(res.tools.len(), 1);
+        assert_eq!(res.tools[0].name, "echo");
+    }
 }
