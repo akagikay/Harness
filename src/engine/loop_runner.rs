@@ -323,6 +323,41 @@ fn is_mutating_tool_call(tool_name: &str, args: &serde_json::Value) -> bool {
     !is_concurrent_safe_tool_call(tool_name, args, None) && tool_name != "swarm_board"
 }
 
+/// Split subagent statuses into (active, finished).
+///
+/// The list this is fed from is the live registry, not history:
+/// `retire_subagent` moves a finished worker to the bounded archive as soon
+/// as it completes, so nothing historical is there to inflate the count.
+/// "Finished" is the documented terminal set, counted by name - `len - active`
+/// also called any unknown status finished, which is a claim about a worker
+/// that may never have run.
+fn swarm_wait_counts<'a>(statuses: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
+    let mut active = 0usize;
+    let mut finished = 0usize;
+    for status in statuses {
+        match status {
+            "running" | "waiting" => active += 1,
+            "completed" | "stopped" | "failed" => finished += 1,
+            _ => {}
+        }
+    }
+    (active, finished)
+}
+
+/// Drain the `undo_read` eviction queue, recovering a poisoned lock.
+///
+/// A tool that panicked while holding this mutex poisons it; the queue's
+/// contents are still valid (a `Vec` is not left half-written by a panic), so
+/// `unwrap_or_default` silently discarded every eviction the turn had queued.
+fn drain_evictions(
+    queue: &std::sync::Mutex<Vec<crate::engine::context::ContextEvictionRequest>>,
+) -> Vec<crate::engine::context::ContextEvictionRequest> {
+    match queue.lock() {
+        Ok(mut queued) => queued.drain(..).collect(),
+        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+    }
+}
+
 fn tool_timeout_secs(
     config: &HarnessConfig,
     tool_name: &str,
@@ -346,12 +381,59 @@ fn tool_timeout_secs(
     }
 }
 
+/// The last OS sample of this process, carried between metric updates.
+///
+/// `sysinfo` reports CPU as a delta against the previous refresh of the same
+/// `System`: the first refresh of a process has nothing to subtract and
+/// answers 0.0. That zero is "not measured yet", not "no CPU", and the loop
+/// used to send it as fact on every `MetricsUpdate` - the UI's "0.0% CPU" was
+/// a fabricated constant. Keeping the last sample means the first row still
+/// reads 0 (nothing measured yet) but later ones report what the OS said, and
+/// a process that briefly disappears from the table keeps its last value
+/// instead of being reset to zero.
+#[derive(Default)]
+struct ProcessMetrics {
+    rss_mb: f64,
+    cpu_pct: f32,
+}
+
+impl ProcessMetrics {
+    /// Refresh from the OS. When the process cannot be found both fields keep
+    /// their last sample; returns whether it was found.
+    fn refresh(&mut self, sys: &mut System, pid: Pid) -> bool {
+        if !sys.refresh_process(pid) {
+            return false;
+        }
+        if let Some(process) = sys.process(pid) {
+            self.rss_mb = process.memory() as f64 / 1024.0 / 1024.0;
+            self.cpu_pct = process.cpu_usage();
+        }
+        true
+    }
+}
+
 enum ToolRetryRunResult {
     Completed {
         duration_ms: u64,
         result: Result<String, (String, recovery::ToolErrorDiagnosis)>,
     },
     Cancelled,
+}
+
+/// What is left of a tool call's one budget, or `None` once it is spent.
+///
+/// Kept separate from the call so the bound is testable without a clock: an
+/// attempt and a retry pause both ask here, and neither can spend more than
+/// the call has left.
+fn tool_budget_left(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+/// The pause before a tool retry, clamped to the call's remaining budget.
+/// `None` means the budget is spent and no further attempt can start.
+fn tool_retry_pause(deadline: Instant) -> Option<Duration> {
+    tool_budget_left(deadline).map(|left| left.min(Duration::from_millis(500)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,18 +451,31 @@ async fn execute_tool_with_retries(
     max_tool_attempts: usize,
 ) -> ToolRetryRunResult {
     let tool_start = Instant::now();
+    // ONE budget for the whole tool call, shared by every attempt - the same
+    // shape as the model call's one deadline. Each attempt used to get the
+    // full timeout_secs, so a single call could run (1 + max_tool_retries) x
+    // timeout_secs while the UI showed one tool row. The retry pause spends
+    // the same budget: it is time this call took, not a free gap.
+    let tool_deadline = tool_start + Duration::from_secs(timeout_secs);
     let mut final_exec: Result<String, (String, recovery::ToolErrorDiagnosis)> = Err((
         "Tool execution did not run".to_string(),
         recovery::diagnose_tool_error(tool_name, "Tool execution did not run", tool_contract),
     ));
 
     for attempt in 1..=max_tool_attempts {
+        let Some(remaining) = tool_budget_left(tool_deadline) else {
+            final_exec = Err((
+                format!("Tool '{}' execution timed out after {} seconds", tool_name, timeout_secs),
+                recovery::diagnose_tool_error(tool_name, "timed out", tool_contract),
+            ));
+            break;
+        };
         let exec_result = tokio::select! {
             _ = cancel_notify.notified() => {
                 return ToolRetryRunResult::Cancelled;
             }
             res = tokio::time::timeout(
-                Duration::from_secs(timeout_secs),
+                remaining,
                 // Isolate a panicking tool so it fails the call, not the process.
                 std::panic::AssertUnwindSafe(
                     exec_registry.execute_with_context(
@@ -412,6 +507,12 @@ async fn execute_tool_with_retries(
             Err(err) => {
                 let diagnosis = recovery::diagnose_tool_error(tool_name, &err, tool_contract);
                 if diagnosis.is_retryable && attempt < max_tool_attempts {
+                    let Some(pause) = tool_retry_pause(tool_deadline) else {
+                        // A retry that cannot run is not announced: the row
+                        // would count down to an attempt the budget refuses.
+                        final_exec = Err((err, diagnosis));
+                        break;
+                    };
                     let _ = event_tx
                         .send(HarnessEvent::ToolRetryScheduled {
                             call_id: call_id.to_string(),
@@ -426,7 +527,7 @@ async fn execute_tool_with_retries(
                         _ = cancel_notify.notified() => {
                             return ToolRetryRunResult::Cancelled;
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        _ = tokio::time::sleep(pause) => {}
                     }
                     continue;
                 }
@@ -1132,8 +1233,8 @@ impl AgentLoopRunner {
         // don't add multi-ms syscall overhead on every rapid tool-call step).
         let mut sys = System::new();
         let pid = Pid::from_u32(std::process::id());
-        let mut last_rss_refresh: Option<Instant> = None;
-        let mut cached_rss_mb: f64 = 0.0;
+        let mut last_process_refresh: Option<Instant> = None;
+        let mut process_metrics = ProcessMetrics::default();
         let mut step = 0usize;
 
         loop {
@@ -1480,20 +1581,21 @@ impl AgentLoopRunner {
                 empty_answer_nudged = false;
             }
 
-            // Emit live metrics (refresh OS process RSS at most once every 3s)
-            if last_rss_refresh.map_or(true, |t| t.elapsed() >= Duration::from_secs(3)) {
-                sys.refresh_process(pid);
-                cached_rss_mb = sys
-                    .process(pid)
-                    .map(|p| p.memory() as f64 / 1024.0 / 1024.0)
-                    .unwrap_or(cached_rss_mb);
-                last_rss_refresh = Some(Instant::now());
+            // Emit live metrics (refresh the OS sample at most once every 3s).
+            // A refresh is the only thing that moves these numbers: the CPU
+            // figure is a delta against the previous one, so reporting it from
+            // a fresh sample is what makes it meaningful from the second
+            // refresh on - and keeping the last one is what stops a failed
+            // lookup from being reported as 0% CPU.
+            if last_process_refresh.map_or(true, |t| t.elapsed() >= Duration::from_secs(3)) {
+                process_metrics.refresh(&mut sys, pid);
+                last_process_refresh = Some(Instant::now());
             }
-            let rss_mb = cached_rss_mb;
+            let rss_mb = process_metrics.rss_mb;
 
             let _ = event_tx.send(HarnessEvent::MetricsUpdate {
                 rss_memory_mb: rss_mb,
-                cpu_usage_pct: 0.0,
+                cpu_usage_pct: process_metrics.cpu_pct,
                 total_tokens_est: total_tokens,
                 elapsed_secs: start_time.elapsed().as_secs_f64(),
                 tool_invocations: total_tool_calls,
@@ -1561,14 +1663,12 @@ impl AgentLoopRunner {
                                 let guard_started =
                                     *swarm_guard_started.get_or_insert_with(Instant::now);
                                 let sub_list = swarm.list_subagents().await;
-                                let running = sub_list
-                                    .iter()
-                                    .filter(|s| matches!(s.status.as_str(), "running" | "waiting"))
-                                    .count();
+                                let (running, finished) =
+                                    swarm_wait_counts(sub_list.iter().map(|s| s.status.as_str()));
                                 let _ = event_tx
                                     .send(HarnessEvent::SwarmWaiting {
                                         active: running,
-                                        finished: sub_list.len().saturating_sub(running),
+                                        finished,
                                         elapsed_secs: guard_started.elapsed().as_secs(),
                                     })
                                     .await;
@@ -1634,10 +1734,13 @@ impl AgentLoopRunner {
                                             // turns into another model call, so
                                             // the next thing the UI hears is
                                             // never a stale "3 running".
+                                            let (_, finished) = swarm_wait_counts(
+                                                sub_list.iter().map(|s| s.status.as_str()),
+                                            );
                                             let _ = event_tx
                                                 .send(HarnessEvent::SwarmWaiting {
                                                     active: 0,
-                                                    finished: sub_list.len(),
+                                                    finished,
                                                     elapsed_secs: guard_started
                                                         .elapsed()
                                                         .as_secs(),
@@ -2112,7 +2215,11 @@ impl AgentLoopRunner {
 
                             // Wait for a user decision with the shared timeout,
                             // but let Stop interrupt immediately instead of
-                            // appearing dead.
+                            // appearing dead - and stop waiting when the event
+                            // stream itself is gone: it is the only way the
+                            // prompt reaches an operator, so a closed one
+                            // means nobody can answer and the 120s would be
+                            // spent on an invisible card.
                             let decision = tokio::select! {
                                 _ = self.cancel_notify.notified() => {
                                     st.cancel_permission_waiter(&perm_id).await;
@@ -2129,6 +2236,21 @@ impl AgentLoopRunner {
                                         reason: Some("stopped".to_string()),
                                     }).await;
                                     return Err("Stopped while awaiting approval.".to_string());
+                                }
+                                _ = event_tx.closed() => {
+                                    // The UI is gone. Clean the waiter up like every
+                                    // other non-approved path and end the turn with a
+                                    // reason instead of holding the worker slot for
+                                    // the full timeout.
+                                    st.cancel_permission_waiter(&perm_id).await;
+                                    let _ = event_tx.send(HarnessEvent::PermissionDecided {
+                                        perm_id: perm_id.clone(),
+                                        tool: tool_name.clone(),
+                                        approved: false,
+                                        always_allow: false,
+                                        reason: Some("ui_closed".to_string()),
+                                    }).await;
+                                    return Err("Stopped while awaiting approval: the UI is no longer connected.".to_string());
                                 }
                                 d = tokio::time::timeout(Duration::from_secs(PERMISSION_TIMEOUT_SECS), perm_rx) => d,
                             };
@@ -2342,10 +2464,8 @@ impl AgentLoopRunner {
 
             // Apply any queued `undo_read` context evictions immediately before the next LLM call
             {
-                let reqs: Vec<crate::engine::context::ContextEvictionRequest> = pending_context_evictions
-                    .lock()
-                    .map(|mut q| q.drain(..).collect())
-                    .unwrap_or_default();
+                let reqs: Vec<crate::engine::context::ContextEvictionRequest> =
+                    drain_evictions(&pending_context_evictions);
                 if !reqs.is_empty() {
                     let before_evict_tokens = context.estimate_tokens();
                     let (evicted, _freed) = context.apply_evictions(&reqs);
@@ -4131,5 +4251,357 @@ mod fold_ownership_tests {
         assert_eq!(after.1, serde_json::to_string(&child_folded).unwrap());
         let cps: Vec<crate::state::TurnCheckpoint> = serde_json::from_str(&after.0).unwrap();
         assert!(cps.is_empty(), "the map dropped every boundary: {cps:?}");
+    }
+}
+
+#[cfg(test)]
+mod tool_budget_tests {
+    use super::*;
+    use crate::plugins::ToolPlugin;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum Behavior {
+        Hang,
+        FailOnce,
+    }
+
+    /// A tool that spends the call's budget: either it never answers within an
+    /// attempt, or it fails once and recovers.
+    struct BudgetTool {
+        attempts: AtomicUsize,
+        behavior: Behavior,
+    }
+
+    #[async_trait]
+    impl ToolPlugin for BudgetTool {
+        fn name(&self) -> &str {
+            "read_file"
+        }
+
+        fn description(&self) -> &str {
+            "a test tool that spends the call budget"
+        }
+
+        fn contract(&self) -> ToolContract {
+            ToolContract {
+                name: "read_file".into(),
+                description: "a test tool that spends the call budget".into(),
+                category: "test".into(),
+                permission_level: ToolPermission::ReadOnly,
+                fields: Vec::new(),
+                expected_output: Default::default(),
+                failure_modes: Vec::new(),
+                timeout_secs: 1,
+                is_custom: true,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _sandbox: &std::path::Path,
+        ) -> Result<String, String> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            match self.behavior {
+                Behavior::Hang => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok("late".to_string())
+                }
+                Behavior::FailOnce => {
+                    if attempt == 1 {
+                        Err("connection reset by peer".to_string())
+                    } else {
+                        Ok("recovered".to_string())
+                    }
+                }
+            }
+        }
+    }
+
+    struct Run {
+        outcome: ToolRetryRunResult,
+        elapsed: Duration,
+        attempts: usize,
+        retries: usize,
+    }
+
+    async fn run_budget_tool(behavior: Behavior, timeout_secs: u64, max_attempts: usize) -> Run {
+        let cfg = HarnessConfig::default();
+        let mut registry = PluginRegistry::new(&cfg);
+        let tool = Arc::new(BudgetTool {
+            attempts: AtomicUsize::new(0),
+            behavior,
+        });
+        registry.register(tool.clone());
+        let contract = registry.get_contract("read_file");
+        let ctx = SessionToolContext {
+            session_id: "ses_tool_budget".into(),
+            agent_id: "coordinator".into(),
+            parent_id: None,
+            depth: 0,
+            max_depth: 2,
+            state: None,
+            swarm: None,
+            event_tx: None,
+            config: cfg,
+            registry: registry.clone(),
+            model: Arc::new(crate::models::mock_client::MockClient),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            sandbox_roots: Vec::new(),
+            pending_context_evictions: None,
+        };
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (tx, mut rx) = mpsc::channel(64);
+        let started = Instant::now();
+        let outcome = execute_tool_with_retries(
+            &registry,
+            contract.as_ref(),
+            "read_file",
+            "call_budget",
+            &serde_json::json!({}),
+            &std::env::temp_dir(),
+            &ctx,
+            &cancel,
+            &tx,
+            timeout_secs,
+            max_attempts,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let mut retries = 0usize;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, HarnessEvent::ToolRetryScheduled { .. }) {
+                retries += 1;
+            }
+        }
+        Run {
+            outcome,
+            elapsed,
+            attempts: tool.attempts.load(Ordering::SeqCst),
+            retries,
+        }
+    }
+
+    /// One tool call has one budget: a hanging attempt must not hand the next
+    /// attempt a fresh timeout_secs. Five attempts at one second each used to
+    /// run five seconds under a single UI row.
+    #[tokio::test]
+    async fn tool_retries_share_one_budget_per_call() {
+        let run = run_budget_tool(Behavior::Hang, 1, 5).await;
+        assert_eq!(run.attempts, 1, "the first attempt spends the whole budget");
+        assert_eq!(run.retries, 0, "a retry the budget refuses must not be announced");
+        assert!(
+            run.elapsed < Duration::from_secs(3),
+            "one call must not run 5 x 1s: {:?}",
+            run.elapsed
+        );
+        match run.outcome {
+            ToolRetryRunResult::Completed {
+                result: Err((err, _)),
+                ..
+            } => assert!(err.contains("timed out"), "unexpected error: {err}"),
+            _ => panic!("a hanging tool must end as a timed-out error"),
+        }
+    }
+
+    /// The shared budget must not kill retries that fit inside it.
+    #[tokio::test]
+    async fn a_retryable_failure_still_retries_inside_the_budget() {
+        let run = run_budget_tool(Behavior::FailOnce, 5, 3).await;
+        assert_eq!(run.attempts, 2, "the first failure retries while budget remains");
+        assert_eq!(run.retries, 1);
+        match run.outcome {
+            ToolRetryRunResult::Completed {
+                result: Ok(output), ..
+            } => assert_eq!(output, "recovered"),
+            _ => panic!("the retry should succeed"),
+        }
+    }
+
+    /// An attempt gets what is left, never the full timeout again - and a
+    /// retry pause never outlives the budget it is paid from.
+    #[test]
+    fn an_attempt_gets_what_the_call_has_left() {
+        let fresh = Instant::now() + Duration::from_secs(10);
+        let left = tool_budget_left(fresh).expect("the budget is not spent");
+        assert!(!left.is_zero() && left <= Duration::from_secs(10));
+        assert_eq!(
+            tool_budget_left(Instant::now() - Duration::from_millis(1)),
+            None,
+            "a spent budget permits no attempt"
+        );
+
+        let nearly = Instant::now() + Duration::from_millis(30);
+        let pause = tool_retry_pause(nearly).expect("some budget is left");
+        assert!(
+            pause <= Duration::from_millis(30),
+            "the pause {pause:?} must not outlive the budget"
+        );
+        assert_eq!(tool_retry_pause(fresh), Some(Duration::from_millis(500)));
+    }
+}
+
+#[cfg(test)]
+mod process_metrics_tests {
+    use super::*;
+
+    /// A refresh that finds no process must not overwrite the last sample
+    /// with zeros - that is exactly the "0.0% CPU" the UI was printing.
+    #[test]
+    fn a_missing_process_keeps_the_last_sample() {
+        let mut metrics = ProcessMetrics {
+            rss_mb: 12.5,
+            cpu_pct: 37.5,
+        };
+        let mut sys = System::new();
+        assert!(!metrics.refresh(&mut sys, Pid::from_u32(u32::MAX)));
+        assert_eq!(metrics.cpu_pct, 37.5, "an absent sample is not 0% CPU");
+        assert_eq!(metrics.rss_mb, 12.5);
+
+        // A process that IS there updates the sample.
+        assert!(metrics.refresh(&mut sys, Pid::from_u32(std::process::id())));
+        assert!(metrics.rss_mb > 0.0, "a live process has a memory footprint");
+    }
+}
+
+#[cfg(test)]
+mod swarm_wait_count_tests {
+    use super::*;
+
+    /// The guard's "finished" is the terminal set, not "everything that is not
+    /// running": an unknown status is a worker whose state nobody defined, and
+    /// calling it finished is a claim the guard cannot make.
+    #[test]
+    fn only_terminal_statuses_count_as_finished() {
+        let statuses = ["running", "waiting", "completed", "stopped", "failed", "queued"];
+        let (active, finished) = swarm_wait_counts(statuses.iter().copied());
+        assert_eq!(active, 2, "running and waiting are the live states");
+        assert_eq!(finished, 3, "every terminal status is counted, and only those");
+    }
+}
+
+#[cfg(test)]
+mod eviction_queue_tests {
+    use super::*;
+    use crate::engine::context::ContextEvictionRequest;
+
+    /// A tool that panicked while holding the queue poisons it. The requests
+    /// are still in the Vec, so the drain must recover them instead of
+    /// reporting none.
+    #[test]
+    fn a_poisoned_queue_still_drains() {
+        let queue = std::sync::Mutex::new(vec![ContextEvictionRequest {
+            mode: "stale".to_string(),
+            ..Default::default()
+        }]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = queue.lock().expect("fresh lock");
+            panic!("a tool panicked while holding the queue");
+        }));
+        assert!(queue.is_poisoned());
+        let drained = drain_evictions(&queue);
+        assert_eq!(
+            drained.len(),
+            1,
+            "a poisoned queue must not silently drop its requests"
+        );
+        assert_eq!(drained[0].mode, "stale");
+    }
+}
+
+#[cfg(test)]
+mod permission_wait_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    /// Asks for one permission-gated tool call.
+    struct OneToolCallModel;
+
+    #[async_trait]
+    impl ModelAdapter for OneToolCallModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            Ok(ModelTurnResult {
+                content: Some("calling".to_string()),
+                tool_calls: vec![crate::engine::context::ToolCall {
+                    id: "call_perm".to_string(),
+                    r#type: "function".to_string(),
+                    function: crate::engine::context::ToolFunctionCall {
+                        name: "write_file".to_string(),
+                        arguments: serde_json::json!({ "path": "x.txt", "content": "x" })
+                            .to_string(),
+                    },
+                }],
+                finish_reason: Some("tool_calls".to_string()),
+                estimated_tokens: 1,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// A dead event stream means nobody can answer the prompt. The wait must
+    /// end then and there - with the waiter cleaned up - instead of holding
+    /// the turn for PERMISSION_TIMEOUT_SECS.
+    #[tokio::test]
+    async fn a_closed_event_stream_ends_the_permission_wait() {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        cfg.permissions
+            .rules
+            .insert("write_file".to_string(), PermissionLevel::Ask);
+        let state = crate::state::AppState::new(cfg.clone());
+        let id = "ses_perm_closed";
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "perm".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let (tx, rx) = mpsc::channel(256);
+        // The UI is gone: nothing can answer the prompt.
+        drop(rx);
+        let runner = AgentLoopRunner::new(
+            id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            Arc::new(OneToolCallModel),
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), runner.run_with_messages(tx))
+            .await
+            .expect("a closed UI must not leave the loop waiting out the 120s timeout");
+        let err = outcome.expect_err("the turn stops when the prompt cannot be delivered");
+        assert!(
+            err.contains("UI is no longer connected"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            state.pending_permissions.read().await.is_empty(),
+            "the waiter must be removed on the closed path"
+        );
+        assert!(
+            state.pending_permission_meta.read().await.is_empty(),
+            "the prompt metadata must be removed too"
+        );
     }
 }
