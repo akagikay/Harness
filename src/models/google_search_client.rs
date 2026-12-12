@@ -326,34 +326,47 @@ pub fn build_google_search_prompt(messages: &[ChatMessage], tools: &Value) -> St
         return initial;
     }
 
-    // Fit within Google AI Mode's 8192-char textarea maxlength while preserving User Request.
-    let req_chars = req_section.chars().count();
+    // Fit within Google AI Mode's 8192-char textarea maxlength. The request is
+    // the reason for the call, the system prompt is instructions, history is
+    // context: they are funded in that order, and the system prompt keeps up
+    // to 600 chars even when the request alone is huge. The old code trimmed
+    // only system and history, so a long request overflowed the textarea, and
+    // its `.max(600)` could exceed the budget it was supposed to fit.
     let wrapper_overhead = 260usize;
-    let remaining_for_ctx = MAX_AI_MODE_PROMPT_CHARS
-        .saturating_sub(req_chars)
-        .saturating_sub(wrapper_overhead);
+    let budget = MAX_AI_MODE_PROMPT_CHARS.saturating_sub(wrapper_overhead);
 
-    let trimmed_history = merged_history.as_ref().map(|hb| {
-        let hist_budget = if merged_system.is_some() {
-            (remaining_for_ctx / 3).max(400).min(remaining_for_ctx)
-        } else {
-            remaining_for_ctx
-        };
-        truncate_middle_for_budget(hb, hist_budget)
-    });
-    let hist_used = trimmed_history
+    let sys_len = merged_system
         .as_ref()
-        .map(|h| h.chars().count())
+        .map(|s| s.chars().count())
         .unwrap_or(0);
-    let trimmed_system = merged_system.as_ref().map(|sb| {
-        let sys_budget = remaining_for_ctx.saturating_sub(hist_used).max(600);
-        truncate_middle_for_budget(sb, sys_budget)
-    });
+    let sys_reserve = sys_len.min(600);
+    let req_budget = budget.saturating_sub(sys_reserve);
+    let req_chars = req_section.chars().count();
+    let req_used = req_chars.min(req_budget);
+    let req_trimmed = if req_chars <= req_budget {
+        req_section
+    } else {
+        truncate_middle_for_budget(&req_section, req_budget)
+    };
+
+    let mut rest = budget.saturating_sub(req_used);
+    let sys_budget = rest.min(sys_len);
+    rest = rest.saturating_sub(sys_budget);
+    let hist_budget = rest;
+
+    let trimmed_system = merged_system
+        .as_ref()
+        .filter(|_| sys_budget > 0)
+        .map(|sb| truncate_middle_for_budget(sb, sys_budget));
+    let trimmed_history = merged_history
+        .as_ref()
+        .filter(|_| hist_budget > 0)
+        .map(|hb| truncate_middle_for_budget(hb, hist_budget));
 
     assemble(
         trimmed_system.as_deref(),
         trimmed_history.as_deref(),
-        &req_section,
+        &req_trimmed,
     )
 }
 
@@ -1238,11 +1251,14 @@ fn isolate_after_echoed_prompt<'a>(text: &'a str, submitted_prompt: &str) -> &'a
 fn strip_optional_current_request_header(text: &str) -> Option<&str> {
     let trimmed = text.trim_start();
     for marker in ["User Request:", "[CURRENT USER REQUEST]"] {
-        if trimmed.len() >= marker.len()
-            && trimmed[..marker.len()].eq_ignore_ascii_case(marker)
-        {
-            let after = &trimmed[marker.len()..];
-            return Some(after.trim_start());
+        // `get` instead of `[..marker.len()]`: the page text is arbitrary
+        // UTF-8, and slicing at a byte count can land inside a multi-byte
+        // character and panic.
+        if let Some(head) = trimmed.get(..marker.len()) {
+            if head.eq_ignore_ascii_case(marker) {
+                let after = &trimmed[marker.len()..];
+                return Some(after.trim_start());
+            }
         }
     }
     None
@@ -1709,6 +1725,42 @@ async fn run_google_search_session(
     poll_ai_mode_response(session, prompt, allow_tool_calls, event_tx).await
 }
 
+/// Assemble the turn result for one AI Mode answer.
+///
+/// `estimated_tokens` is the COMPLETION only: `loop_runner` adds
+/// `prompt_tokens` to the session prompt separately and then adds
+/// `estimated_tokens` to the session completion, so folding the prompt into it
+/// billed every prompt token twice (in `total_tokens` and in the cost).
+fn google_search_turn_result(
+    messages: &[ChatMessage],
+    content: Option<String>,
+    tool_calls: Vec<ToolCall>,
+) -> ModelTurnResult {
+    let prompt_tokens: usize = messages.iter().map(estimate_message_tokens).sum();
+    let completion_msg = ChatMessage::assistant(
+        content.clone(),
+        None,
+        (!tool_calls.is_empty()).then(|| tool_calls.clone()),
+    );
+    let completion_tokens = estimate_message_tokens(&completion_msg);
+    let finish_reason = if tool_calls.is_empty() {
+        Some("stop".to_string())
+    } else {
+        Some("tool_calls".to_string())
+    };
+
+    ModelTurnResult {
+        content,
+        reasoning_content: None,
+        tool_calls,
+        finish_reason,
+        estimated_tokens: completion_tokens,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens: 0,
+    }
+}
+
 #[async_trait]
 impl ModelAdapter for GoogleSearchClient {
     async fn stream_completion(
@@ -1739,30 +1791,7 @@ impl ModelAdapter for GoogleSearchClient {
             return Err("Google Search AI Mode returned an empty response.".to_string());
         }
 
-        let prompt_tokens: usize = messages.iter().map(estimate_message_tokens).sum();
-        let completion_msg = ChatMessage::assistant(
-            content.clone(),
-            None,
-            (!tool_calls.is_empty()).then(|| tool_calls.clone()),
-        );
-        let completion_tokens = estimate_message_tokens(&completion_msg);
-
-        let finish_reason = if tool_calls.is_empty() {
-            Some("stop".to_string())
-        } else {
-            Some("tool_calls".to_string())
-        };
-
-        Ok(ModelTurnResult {
-            content,
-            reasoning_content: None,
-            tool_calls,
-            finish_reason,
-            estimated_tokens: prompt_tokens + completion_tokens,
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens: 0,
-        })
+        Ok(google_search_turn_result(messages, content, tool_calls))
     }
 }
 
@@ -2123,5 +2152,93 @@ mod tests {
             safe_streamable_prefix("Plain answer <not_a_tool>", false),
             "Plain answer <not_a_tool>"
         );
+    }
+
+    /// A user request longer than the whole AI Mode window is truncated, not
+    /// left to overflow the textarea: the budget code used to trim only the
+    /// system prompt and history.
+    #[test]
+    fn test_build_prompt_budget_survives_a_huge_user_request() {
+        let huge = "word ".repeat(6000);
+        let messages = vec![
+            ChatMessage::system("Follow the rules."),
+            ChatMessage::user(&huge),
+        ];
+        let prompt = build_google_search_prompt(&messages, &json!([]));
+        assert!(
+            prompt.chars().count() <= MAX_AI_MODE_PROMPT_CHARS,
+            "prompt is {} chars, over the {} limit",
+            prompt.chars().count(),
+            MAX_AI_MODE_PROMPT_CHARS
+        );
+        assert!(prompt.starts_with("User Request:"));
+        assert!(prompt.contains("word word"));
+        assert!(prompt.contains("truncated for Google AI Mode input limit"));
+        assert!(prompt.contains("Follow the rules."));
+        assert!(
+            !prompt.contains(&huge),
+            "the whole request cannot fit, so it must be truncated"
+        );
+    }
+
+    /// System prompt and history together are trimmed to the same budget.
+    #[test]
+    fn test_build_prompt_budget_with_huge_system_and_history() {
+        let messages = vec![
+            ChatMessage::system(&"rule ".repeat(3000)),
+            ChatMessage::user("first question"),
+            ChatMessage::assistant(Some("older answer ".repeat(2000)), None, None),
+            ChatMessage::user("second question"),
+        ];
+        let prompt = build_google_search_prompt(&messages, &json!([]));
+        assert!(
+            prompt.chars().count() <= MAX_AI_MODE_PROMPT_CHARS,
+            "prompt is {} chars, over the {} limit",
+            prompt.chars().count(),
+            MAX_AI_MODE_PROMPT_CHARS
+        );
+        assert!(prompt.contains("User Request:\nsecond question"));
+        assert!(prompt.contains("rule rule"));
+    }
+
+    /// The header helper sees arbitrary page text; a byte slice at the marker
+    /// length must not split a multi-byte character.
+    #[test]
+    fn test_strip_optional_current_request_header_is_char_boundary_safe() {
+        assert_eq!(
+            strip_optional_current_request_header("User Request: hi"),
+            Some("hi")
+        );
+        assert_eq!(
+            strip_optional_current_request_header("[current user request]\nbody"),
+            Some("body")
+        );
+        // 14 bytes: the 13-byte marker length lands inside the 7th 'é'.
+        assert_eq!(strip_optional_current_request_header("ééééééé"), None);
+        assert_eq!(strip_optional_current_request_header("no marker here"), None);
+    }
+
+    /// `estimated_tokens` is the completion; the runner adds the prompt
+    /// separately, so it must not already include it.
+    #[test]
+    fn test_turn_result_does_not_double_count_prompt_tokens() {
+        let messages = vec![ChatMessage::user("hello there")];
+        let result = google_search_turn_result(
+            &messages,
+            Some("a reply".to_string()),
+            Vec::new(),
+        );
+        assert!(result.prompt_tokens > 0);
+        assert!(result.completion_tokens > 0);
+        assert_eq!(
+            result.estimated_tokens, result.completion_tokens,
+            "estimated_tokens must be the completion only"
+        );
+        assert_ne!(
+            result.estimated_tokens,
+            result.prompt_tokens + result.completion_tokens,
+            "the prompt is billed from prompt_tokens, not folded into the completion"
+        );
+        assert_eq!(result.finish_reason.as_deref(), Some("stop"));
     }
 }

@@ -17,6 +17,10 @@ pub struct ModelTurnResult {
     pub tool_calls: Vec<ToolCall>,
     #[allow(dead_code)]
     pub finish_reason: Option<String>,
+    /// Completion tokens for this turn: a provider count when one was
+    /// reported, an estimate otherwise. The prompt rides separately in
+    /// `prompt_tokens`; consumers add the two, so folding the prompt in here
+    /// would count it twice.
     pub estimated_tokens: usize,
     pub prompt_tokens: usize,
     #[allow(dead_code)]

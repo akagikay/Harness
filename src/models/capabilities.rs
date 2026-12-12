@@ -303,10 +303,13 @@ const LIMITS_ARRAY_KEYS: &[&str] = &["limits", "limits_sequences", "quota"];
 /// Compare a JSON key against a known spelling, ignoring separators and case so
 /// `maxModelLen`, `max-model-len` and `max_model_len` all match one entry.
 fn key_matches_known(known: &str, actual: &str) -> bool {
-    if known == actual {
-        return true;
-    }
-    known.chars().filter(|c| *c != '_' && *c != '-').eq(actual.chars().filter(|c| *c != '_' && *c != '-'))
+    let normalize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c != '_' && *c != '-')
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    normalize(known) == normalize(actual)
 }
 
 /// Read one `{key|name, value|maximum}` descriptor list, e.g. NVIDIA's
@@ -348,6 +351,18 @@ fn context_from_object(obj: &Value) -> Option<usize> {
             }
         }
     }
+    // Providers also spell the same keys in camelCase (`maxModelLen`). Only
+    // after every exact spelling has been tried, so no existing answer moves.
+    let map = obj.as_object()?;
+    for known in FLAT_CONTEXT_KEYS.iter().chain(WIDE_CONTEXT_KEYS.iter()) {
+        for (actual, v) in map {
+            if key_matches_known(known, actual) {
+                if let Some(len) = parse_plausible_context_len(v) {
+                    return Some(len);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -364,16 +379,18 @@ fn context_from_object(obj: &Value) -> Option<usize> {
 /// Every candidate still goes through `parse_plausible_context_len`, so an
 /// implausible value is skipped rather than accepted.
 fn extract_reported_context_window(item: &Value) -> Option<usize> {
-    // (a) The existing flat keys, in their existing order - and only the original
-    //     pairing of `top_provider.context_length` for the nested-`context_length`
-    //     provider shape.
+    // (a) The existing flat keys, in their existing order - so every answer the
+    //     flat-only reader gave stays byte-for-byte the same.
+    if let Some(len) = context_from_object(item) {
+        return Some(len);
+    }
+    // ...and only then the nested `top_provider.context_length` pairing, which
+    // was the LAST candidate in the original reader. It used to sit first here,
+    // silently flipping precedence for providers that state both.
     if let Some(v) = item.get("top_provider").and_then(|tp| tp.get("context_length")) {
         if let Some(len) = parse_plausible_context_len(v) {
             return Some(len);
         }
-    }
-    if let Some(len) = context_from_object(item) {
-        return Some(len);
     }
 
     // (b) Nested metadata objects.
@@ -1462,5 +1479,35 @@ mod tests {
             Some(&json!({ "context_length": 65_536 })),
         );
         assert_eq!(reported.max_context_tokens, 65_536);
+    }
+
+    /// Precedence inside the reported-context reader: the original flat keys
+    /// stay first, `top_provider.context_length` stays last, and camelCase
+    /// spellings of the known keys are read instead of ignored.
+    #[test]
+    fn ctx_4_window_precedence_and_key_spellings() {
+        let both = json!({
+            "context_length": 200_000,
+            "top_provider": { "context_length": 32_768 },
+        });
+        assert_eq!(
+            reported_model_context_window(Some(&both)),
+            Some(200_000),
+            "the flat key was the original first candidate and must stay first"
+        );
+
+        let camel = json!({ "metadata": { "maxModelLen": 1_048_576 } });
+        assert_eq!(
+            reported_model_context_window(Some(&camel)),
+            Some(1_048_576),
+            "camelCase is the same key with different separators"
+        );
+
+        let limits = json!({ "limits": [{ "key": "maxModelLen", "value": 524_288 }] });
+        assert_eq!(reported_model_context_window(Some(&limits)), Some(524_288));
+
+        // Exact spellings still win over fuzzy ones in the same object.
+        let mixed = json!({ "metadata": { "max_model_len": 65_536, "maxModelLen": 1_048_576 } });
+        assert_eq!(reported_model_context_window(Some(&mixed)), Some(65_536));
     }
 }

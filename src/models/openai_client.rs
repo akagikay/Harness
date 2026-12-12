@@ -33,6 +33,133 @@ pub fn is_partial_stream_error(err: &str) -> bool {
     err.starts_with(PARTIAL_STREAM_ERROR)
 }
 
+const THINK_OPEN_TAG: &str = "<think>";
+const THINK_CLOSE_TAG: &str = "</think>";
+
+/// One classified piece of streamed content.
+#[derive(Debug, PartialEq, Eq)]
+enum ContentSegment {
+    Answer(String),
+    Reasoning(String),
+}
+
+/// The text of a `delta.content` value.
+///
+/// The OpenAI schema says string, but several OpenAI-compatible gateways send
+/// the parts array (`[{"type":"text","text":"..."}]`) instead. Reading only
+/// `as_str()` dropped every such delta, so the answer arrived empty.
+fn delta_content_text(delta: &Value) -> Option<String> {
+    match delta.get("content")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    out.push_str(s);
+                } else if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(t);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Length of the longest suffix of `s` that is a proper prefix of `tag`.
+///
+/// A tag can be split across two network chunks (`"<thi"` + `"nk>"`). Without
+/// holding the first half back it is emitted as answer text: the tag leaks and
+/// the reasoning it opens is lost. Byte comparison on purpose - a matched
+/// suffix of an ASCII tag is ASCII, and slicing a String at a guessed char
+/// index can panic.
+fn held_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let bytes = s.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let limit = tag_bytes.len().min(bytes.len() + 1);
+    for len in (1..limit).rev() {
+        if bytes[bytes.len() - len..] == tag_bytes[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+/// Split buffered content into answer/reasoning segments, stripping
+/// `<think>` / `</think>` tags that may be split across chunks.
+///
+/// `pending` carries the bytes not yet classified. When `flush` is false a
+/// suffix that could be half of the active tag stays behind for the next
+/// chunk; when true (stream ended) everything is classified.
+fn drain_content_segments(
+    pending: &mut String,
+    in_think_tag: &mut bool,
+    flush: bool,
+) -> Vec<ContentSegment> {
+    let mut out = Vec::new();
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let (tag, opening) = if *in_think_tag {
+            (THINK_CLOSE_TAG, false)
+        } else {
+            (THINK_OPEN_TAG, true)
+        };
+        let make = |text: String| {
+            if opening {
+                ContentSegment::Answer(text)
+            } else {
+                ContentSegment::Reasoning(text)
+            }
+        };
+        if let Some(idx) = pending.find(tag) {
+            if idx > 0 {
+                out.push(make(pending[..idx].to_string()));
+            }
+            *in_think_tag = opening;
+            pending.drain(..idx + tag.len());
+            continue;
+        }
+        let hold = if flush { 0 } else { held_tag_prefix_len(pending, tag) };
+        let take = pending.len() - hold;
+        if take > 0 {
+            out.push(make(pending[..take].to_string()));
+            pending.drain(..take);
+        }
+        break;
+    }
+    out
+}
+
+/// Append classified segments to the turn's accumulators and stream them out.
+async fn emit_content_segments(
+    segments: Vec<ContentSegment>,
+    full_content: &mut String,
+    full_reasoning: &mut String,
+    emitted_any: &mut bool,
+    event_tx: &mpsc::Sender<HarnessEvent>,
+) {
+    for segment in segments {
+        match segment {
+            ContentSegment::Answer(text) => {
+                *emitted_any = true;
+                full_content.push_str(&text);
+                let _ = event_tx
+                    .send(HarnessEvent::MessageDelta { delta: text })
+                    .await;
+            }
+            ContentSegment::Reasoning(text) => {
+                *emitted_any = true;
+                full_reasoning.push_str(&text);
+                let _ = event_tx
+                    .send(HarnessEvent::ThoughtDelta { delta: text })
+                    .await;
+            }
+        }
+    }
+}
+
 tokio::task_local! {
     /// The instant by which the CURRENT model call must be finished.
     ///
@@ -399,6 +526,15 @@ impl ModelAdapter for OpenAiClient {
             let mut raw_buffer = SseLineBuffer::new();
             let mut is_done = false;
             let mut in_think_tag = false;
+            // Content not yet classified: it may end with half of a think tag.
+            let mut pending_content = String::new();
+            // A `data:` line that did not parse yet: SSE allows one event's
+            // JSON to span several data lines, and silently dropping it lost
+            // the whole event.
+            let mut pending_data: Option<String> = None;
+            // An error object sent inside a 200 stream. It used to be ignored,
+            // turning a provider failure into an "empty answer" turn.
+            let mut stream_error: Option<String> = None;
             let mut prompt_tokens = 0usize;
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
@@ -444,18 +580,54 @@ impl ModelAdapter for OpenAiClient {
                 while let Some(line) = raw_buffer.next_line() {
                     let trimmed = line.trim();
 
-                    if trimmed.is_empty() || trimmed.starts_with(':') {
+                    if trimmed.is_empty() {
+                        // SSE event boundary: a fragment that never parsed
+                        // must not swallow the next event.
+                        pending_data = None;
+                        continue;
+                    }
+                    if trimmed.starts_with(':') {
                         continue;
                     }
 
                     if let Some(data) = trimmed.strip_prefix("data:") {
-                        let data = data.trim_start();
+                        let data = data.trim();
                         if data == "[DONE]" {
                             is_done = true;
+                            pending_data = None;
                             break;
                         }
 
-                        if let Ok(val) = serde_json::from_str::<Value>(data) {
+                        // SSE joins an event's `data:` lines with newlines, so
+                        // one JSON object may span several lines. Keep a failed
+                        // fragment only while it still looks like unfinished
+                        // JSON; the blank line above drops anything else.
+                        let joined: std::borrow::Cow<'_, str> = match pending_data.take() {
+                            Some(prev) => std::borrow::Cow::Owned(format!("{}\n{}", prev, data)),
+                            None => std::borrow::Cow::Borrowed(data),
+                        };
+                        let parsed = serde_json::from_str::<Value>(&joined);
+                        if parsed.is_err() {
+                            let head = joined.trim_start();
+                            let looks_unfinished = (head.starts_with('{') || head.starts_with('['))
+                                && !head.ends_with('}')
+                                && !head.ends_with(']');
+                            if looks_unfinished && joined.len() <= MAX_SSE_LINE_BYTES {
+                                pending_data = Some(joined.into_owned());
+                            }
+                        }
+
+                        if let Ok(val) = parsed {
+                            // A provider error can ride a 200 stream as a JSON
+                            // object; recording it keeps the failure visible.
+                            if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+                                stream_error = Some(
+                                    err.get("message")
+                                        .and_then(|m| m.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| err.to_string()),
+                                );
+                            }
                             // Parse usage details if returned in stream (OpenAI, DeepSeek, Anthropic proxies)
                             if let Some(usage) = val.get("usage") {
                                 if let Some(pt) = usage
@@ -504,67 +676,61 @@ impl ModelAdapter for OpenAiClient {
                                     }
 
                                     if let Some(delta) = first.get("delta") {
-                                        // 1. Explicit reasoning fields (DeepSeek, NVIDIA, Groq, OpenRouter, Gemini)
-                                        let explicit_reasoning = delta.get("reasoning_content")
-                                            .or_else(|| delta.get("reasoning"))
-                                            .or_else(|| delta.get("thought"))
-                                            .and_then(|r| r.as_str());
+                                        // 1. Explicit reasoning fields (DeepSeek, NVIDIA, Groq, OpenRouter, Gemini).
+                                        // Each key is tried as a STRING: a provider that sends
+                                        // `reasoning_content: null` next to a real `reasoning`
+                                        // used to stop the chain at the null.
+                                        let explicit_reasoning: Option<String> =
+                                            ["reasoning_content", "reasoning", "thought"]
+                                                .iter()
+                                                .find_map(|key| {
+                                                    delta
+                                                        .get(*key)
+                                                        .and_then(|r| r.as_str())
+                                                        .map(str::to_string)
+                                                })
+                                                .or_else(|| {
+                                                    delta
+                                                        .get("reasoning_details")
+                                                        .and_then(|d| d.as_array())
+                                                        .map(|parts| {
+                                                            parts
+                                                                .iter()
+                                                                .filter_map(|p| {
+                                                                    p.get("text")
+                                                                        .and_then(|t| t.as_str())
+                                                                })
+                                                                .collect::<String>()
+                                                        })
+                                                        .filter(|text| !text.is_empty())
+                                                });
 
-                                        if let Some(reasoning) = explicit_reasoning {
-                                            if !reasoning.is_empty() {
-                                                emitted_any = true;
-                                                full_reasoning.push_str(reasoning);
-                                                let _ = event_tx.send(HarnessEvent::ThoughtDelta {
-                                                    delta: reasoning.to_string(),
-                                                }).await;
-                                            }
+                                        if let Some(reasoning) =
+                                            explicit_reasoning.filter(|r| !r.is_empty())
+                                        {
+                                            emitted_any = true;
+                                            full_reasoning.push_str(&reasoning);
+                                            let _ = event_tx.send(HarnessEvent::ThoughtDelta {
+                                                delta: reasoning,
+                                            }).await;
                                         }
 
                                         // 2. Standard content stream with dynamic <think> tag extraction
-                                        if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                                        if let Some(content) = delta_content_text(delta) {
                                             if !content.is_empty() {
-                                                let mut remaining = content;
-                                                while !remaining.is_empty() {
-                                                    if in_think_tag {
-                                                        if let Some(end_idx) = remaining.find("</think>") {
-                                                            let think_part = &remaining[..end_idx];
-                                                            if !think_part.is_empty() {
-                                                                emitted_any = true;
-                                                                full_reasoning.push_str(think_part);
-                                                                let _ = event_tx.send(HarnessEvent::ThoughtDelta {
-                                                                    delta: think_part.to_string(),
-                                                                }).await;
-                                                            }
-                                                            in_think_tag = false;
-                                                            remaining = &remaining[end_idx + 8..];
-                                                        } else {
-                                                            emitted_any = true;
-                                                            full_reasoning.push_str(remaining);
-                                                            let _ = event_tx.send(HarnessEvent::ThoughtDelta {
-                                                                delta: remaining.to_string(),
-                                                            }).await;
-                                                            break;
-                                                        }
-                                                    } else if let Some(start_idx) = remaining.find("<think>") {
-                                                        let normal_part = &remaining[..start_idx];
-                                                        if !normal_part.is_empty() {
-                                                            emitted_any = true;
-                                                            full_content.push_str(normal_part);
-                                                            let _ = event_tx.send(HarnessEvent::MessageDelta {
-                                                                delta: normal_part.to_string(),
-                                                            }).await;
-                                                        }
-                                                        in_think_tag = true;
-                                                        remaining = &remaining[start_idx + 7..];
-                                                    } else {
-                                                        emitted_any = true;
-                                                        full_content.push_str(remaining);
-                                                        let _ = event_tx.send(HarnessEvent::MessageDelta {
-                                                            delta: remaining.to_string(),
-                                                        }).await;
-                                                        break;
-                                                    }
-                                                }
+                                                pending_content.push_str(&content);
+                                                let segments = drain_content_segments(
+                                                    &mut pending_content,
+                                                    &mut in_think_tag,
+                                                    false,
+                                                );
+                                                emit_content_segments(
+                                                    segments,
+                                                    &mut full_content,
+                                                    &mut full_reasoning,
+                                                    &mut emitted_any,
+                                                    event_tx,
+                                                ).await;
                                             }
                                         }
 
@@ -680,6 +846,30 @@ impl ModelAdapter for OpenAiClient {
             if retry_pre_stream {
                 sleep_with_cancel(PRE_STREAM_RETRY_BACKOFF, event_tx).await?;
                 continue;
+            }
+
+            // Classify what the last chunk left behind: a held tag prefix is
+            // real text once the stream is over.
+            let tail_segments =
+                drain_content_segments(&mut pending_content, &mut in_think_tag, true);
+            emit_content_segments(
+                tail_segments,
+                &mut full_content,
+                &mut full_reasoning,
+                &mut emitted_any,
+                event_tx,
+            )
+            .await;
+
+            // An error object that rode the 200 stream is a failed call, not
+            // an empty answer. Once deltas went out a retry would duplicate
+            // them, so it carries the partial marker the runner checks.
+            if let Some(err) = stream_error {
+                return Err(if emitted_any {
+                    format!("{}{}", PARTIAL_STREAM_ERROR, err)
+                } else {
+                    format!("Model API stream error: {}", err)
+                });
             }
 
             // Convert accumulated tool calls
@@ -864,7 +1054,14 @@ fn parse_xml_tool_call(text: &str) -> Option<ToolCall> {
 
     if let Ok(val) = serde_json::from_str::<Value>(snippet) {
         let name = val.get("name").and_then(|n| n.as_str())?.to_string();
-        let args = val.get("arguments").or_else(|| val.get("args")).map(|a| a.to_string()).unwrap_or_else(|| "{}".to_string());
+        // A string argument is already the JSON the tool expects. Calling
+        // `to_string()` on it re-encodes it as a quoted JSON string, so the
+        // tool received "\"{\\\"k\\\":1}\"" instead of {"k":1}.
+        let args = match val.get("arguments").or_else(|| val.get("args")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".to_string(),
+        };
         return Some(ToolCall {
             id: "xml_call_1".into(),
             r#type: "function".into(),
@@ -1267,6 +1464,192 @@ mod tests {
         assert_eq!(result.tool_calls[1].id, "call_b");
         assert_eq!(result.tool_calls[1].function.name, "beta");
         assert_eq!(result.tool_calls[1].function.arguments, "{\"y\":2}");
+    }
+
+    /// A think tag split across two chunks must not leak into the answer.
+    ///
+    /// The old per-chunk scanner only recognised a COMPLETE tag, so a chunk
+    /// ending in "<thi" was emitted as answer text and the reasoning after it
+    /// was appended to the answer instead.
+    #[test]
+    fn think_tags_split_across_chunks_are_held_then_classified() {
+        let mut pending = String::new();
+        let mut in_tag = false;
+        let mut segments: Vec<ContentSegment> = Vec::new();
+
+        fn feed(
+            pending: &mut String,
+            in_tag: &mut bool,
+            chunk: &str,
+            flush: bool,
+            segments: &mut Vec<ContentSegment>,
+        ) {
+            pending.push_str(chunk);
+            segments.extend(drain_content_segments(pending, in_tag, flush));
+        }
+
+        feed(&mut pending, &mut in_tag, "hello <thi", false, &mut segments);
+        assert_eq!(
+            segments,
+            vec![ContentSegment::Answer("hello ".into())],
+            "nothing after an incomplete tag may be emitted yet"
+        );
+        segments.clear();
+
+        feed(&mut pending, &mut in_tag, "nk>inside</thi", false, &mut segments);
+        assert_eq!(segments, vec![ContentSegment::Reasoning("inside".into())]);
+        segments.clear();
+
+        feed(&mut pending, &mut in_tag, "nk> after", false, &mut segments);
+        assert_eq!(segments, vec![ContentSegment::Answer(" after".into())]);
+        assert!(!in_tag);
+        segments.clear();
+
+        // A stream that ends mid-tag flushes the held bytes as plain text.
+        feed(&mut pending, &mut in_tag, " tail <thi", false, &mut segments);
+        assert_eq!(segments, vec![ContentSegment::Answer(" tail ".into())]);
+        segments.clear();
+        feed(&mut pending, &mut in_tag, "", true, &mut segments);
+        assert_eq!(segments, vec![ContentSegment::Answer("<thi".into())]);
+    }
+
+    /// Some gateways stream `delta.content` as a parts array; reading only
+    /// `as_str()` dropped the whole delta.
+    #[test]
+    fn delta_content_parts_arrays_are_concatenated() {
+        assert_eq!(
+            delta_content_text(&json!({ "content": "plain" })).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            delta_content_text(&json!({
+                "content": [
+                    { "type": "text", "text": "a" },
+                    { "type": "text", "text": "b" },
+                    "c"
+                ]
+            }))
+            .as_deref(),
+            Some("abc")
+        );
+        assert_eq!(delta_content_text(&json!({ "content": null })), None);
+        assert_eq!(delta_content_text(&json!({})), None);
+    }
+
+    /// XML-fallback arguments that arrive as a JSON string must be passed
+    /// through, not re-encoded into a quoted string.
+    #[test]
+    fn xml_tool_call_string_arguments_are_not_double_encoded() {
+        let call = parse_xml_tool_call(
+            "<tool_call>{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}</tool_call>",
+        )
+        .unwrap();
+        assert_eq!(call.function.name, "read_file");
+        assert_eq!(call.function.arguments, "{\"path\":\"a.rs\"}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+            json!({ "path": "a.rs" })
+        );
+
+        // Non-string arguments keep their JSON form.
+        let obj = parse_xml_tool_call(
+            "<tool_call>{\"name\":\"t\",\"arguments\":{\"k\":1}}</tool_call>",
+        )
+        .unwrap();
+        assert_eq!(obj.function.arguments, "{\"k\":1}");
+    }
+
+    /// SSE joins an event's `data:` lines with newlines; one JSON object split
+    /// over two lines must still be parsed, not silently dropped.
+    #[tokio::test]
+    async fn a_data_event_split_over_two_lines_is_parsed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Some((mut socket, _)) = accept_one(&listener).await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\n",
+                "data: \"split answer\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
+        assert_eq!(result.content.as_deref(), Some("split answer"));
+    }
+
+    /// A provider error object inside a 200 stream is a failed call, not an
+    /// empty answer.
+    #[tokio::test]
+    async fn an_error_object_in_a_200_stream_fails_the_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Some((mut socket, _)) = accept_one(&listener).await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            let sse = "data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit\"}}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&[], &json!([]), &tx)
+            .await
+            .unwrap_err();
+        assert!(err.contains("rate limited"), "unexpected err: {}", err);
+        assert!(
+            !is_partial_stream_error(&err),
+            "nothing was emitted, so a retry is safe: {}",
+            err
+        );
+    }
+
+    /// A stream that ends inside a think tag keeps the held bytes.
+    #[tokio::test]
+    async fn a_stream_ending_mid_tag_keeps_the_held_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Some((mut socket, _)) = accept_one(&listener).await else {
+                return;
+            };
+            read_http_request(&mut socket).await;
+            // No trailing newline, no [DONE]: ends right after "<thi".
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"x <thi\"}}]}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = OpenAiClient::new(test_config(format!("http://{}", addr)));
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.stream_completion(&[], &json!([]), &tx).await.unwrap();
+        assert_eq!(result.content.as_deref(), Some("x <thi"));
     }
 
     /// Retry sleeps share the model call's one deadline.
