@@ -52,8 +52,14 @@ const RATE_LIMIT_BACKOFF_BASE_MS: u64 = 4_000;
 /// model call alive for minutes - each layer spending its own budget and
 /// multiplying the other's. The runner scopes this deadline around the call
 /// (`MODEL_CALL_DEADLINE_AT`) and the client clamps its retry sleeps to it, so
-/// the documented "fails in tens of seconds" is enforced rather than hoped for.
-const MODEL_CALL_DEADLINE: Duration = Duration::from_secs(60);
+/// the total is bounded rather than hoped for.
+///
+/// Three minutes, not one: measured on a real endpoint under load, a busy
+/// provider can answer with retryable errors (429/5xx) for over a minute and a
+/// 60s budget turned a working turn into "retry budget spent" at turn 20 of a
+/// benchmark run. The deadline still bounds the call - it just does not punish
+/// a provider that is merely slow to recover.
+const MODEL_CALL_DEADLINE: Duration = Duration::from_secs(180);
 
 /// The permission wait. Three surfaces must agree on this number: the
 /// engine's timeout here, the web's "timed out after Ns" label, and the
