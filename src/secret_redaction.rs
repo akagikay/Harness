@@ -7,8 +7,13 @@
 //! Contract:
 //! * [`SECRET_REDACTED`] is returned in place of any non-empty secret.
 //! * An empty secret stays empty (no credential configured).
-//! * On input, a field equal to [`SECRET_REDACTED`] restores the stored value;
-//!   an explicit `""` clears it.
+//! * On input, a field equal to [`SECRET_REDACTED`] restores the stored value.
+//! * An empty input keeps the stored value for fields a turn cannot run
+//!   without (keys, tokens, search keys - see `restore_value`) and clears
+//!   optional ones (the Discord webhooks - see `restore_marker_only`).
+//! * A marker is never persisted as a credential: with nothing stored to
+//!   restore it becomes empty, and a stored value that is itself the marker is
+//!   treated as "nothing stored".
 
 use crate::config::{
     CustomProvider, HarnessConfig, McpServerConfig, ProjectDefaults, SearchConfig,
@@ -33,11 +38,36 @@ fn redact_value(value: &mut String) {
     }
 }
 
+/// True when `value` is the redaction marker, whitespace aside.
+///
+/// `crate::config::is_redaction_marker` already tolerates surrounding
+/// whitespace when it refuses to store a marker as a provider key; a round trip
+/// that recognised only the exact literal would happily persist
+/// `"  __harness_redacted__"` as the credential instead.
+fn is_marker(value: &str) -> bool {
+    value.trim() == SECRET_REDACTED
+}
+
+/// A stored value that is itself the marker is not a credential.
+///
+/// The marker-as-secret round trip is the exact failure this module exists to
+/// prevent, but it has happened before (see `AccountProviderSummary`). Treating
+/// such a stored value as empty lets the next round trip heal it instead of
+/// re-persisting the placeholder forever.
+fn stored_value(existing: &str) -> &str {
+    if is_marker(existing) {
+        ""
+    } else {
+        existing
+    }
+}
+
 fn restore_value(value: &mut String, existing: &str) {
-    if value == SECRET_REDACTED {
+    let stored = stored_value(existing);
+    if is_marker(value) {
         // A placeholder with no matching stored secret (e.g. a renamed provider)
         // must never be persisted or sent upstream - clear it instead.
-        *value = existing.to_string();
+        *value = stored.to_string();
         return;
     }
     // An EMPTY incoming value must not wipe a stored secret either. `POST
@@ -45,8 +75,8 @@ fn restore_value(value: &mut String, existing: &str) {
     // echo the redacted placeholder (curl, a script, a form that was never
     // filled in) would otherwise silently delete the provider key and break
     // every later turn with "No model provider configured".
-    if value.is_empty() && !existing.is_empty() {
-        *value = existing.to_string();
+    if value.is_empty() && !stored.is_empty() {
+        *value = stored.to_string();
     }
 }
 
@@ -57,8 +87,8 @@ fn restore_value(value: &mut String, existing: &str) {
 /// POST that everything else uses. A stale client that omits the field clears
 /// it - the price of a switch that can actually be turned off.
 fn restore_marker_only(value: &mut String, existing: &str) {
-    if value == SECRET_REDACTED {
-        *value = existing.to_string();
+    if is_marker(value) {
+        *value = stored_value(existing).to_string();
     }
 }
 
@@ -88,10 +118,16 @@ impl McpServerConfig {
 
     pub fn restore_secrets(&mut self, existing: &McpServerConfig) {
         for (k, v) in self.env.iter_mut() {
-            if *v == SECRET_REDACTED {
-                if let Some(orig) = existing.env.get(k) {
-                    *v = orig.clone();
-                }
+            if is_marker(v) {
+                // An env key the stored server does not have (renamed, or added
+                // while its value field still showed the marker) has nothing to
+                // restore. Keeping the marker would persist it and later hand
+                // it to the MCP process as if it were the credential.
+                *v = existing
+                    .env
+                    .get(k)
+                    .map(|orig| stored_value(orig).to_string())
+                    .unwrap_or_default();
             }
         }
     }
@@ -166,10 +202,11 @@ impl HarnessConfig {
             match existing.custom_providers.iter().find(|o| o.id == p.id) {
                 Some(old) => p.restore_secrets(old),
                 // New or renamed provider: a placeholder is not a real key.
-                None => p.restore_secrets(&CustomProvider {
-                    api_key: String::new(),
-                    ..p.clone()
-                }),
+                None => {
+                    if is_marker(&p.api_key) {
+                        p.api_key.clear();
+                    }
+                }
             }
         }
         for m in self.mcp_servers.iter_mut() {
@@ -177,7 +214,7 @@ impl HarnessConfig {
                 Some(old) => m.restore_secrets(old),
                 None => {
                     for v in m.env.values_mut() {
-                        if v == SECRET_REDACTED {
+                        if is_marker(v) {
                             v.clear();
                         }
                     }
@@ -188,7 +225,7 @@ impl HarnessConfig {
             match existing.servers.iter().find(|o| o.id == s.id) {
                 Some(old) => s.restore_secrets(old),
                 None => {
-                    if s.api_token == SECRET_REDACTED {
+                    if is_marker(&s.api_token) {
                         s.api_token.clear();
                     }
                 }
@@ -206,14 +243,28 @@ impl HarnessConfig {
     }
 
     /// True when at least one credential is configured (for `has_credentials` UI hints).
+    ///
+    /// Covers every field [`HarnessConfig::redact_secrets`] hides, so the hint
+    /// cannot say "no credentials" about an install whose only credential is,
+    /// say, an MCP env token or the auth token.
     pub fn has_any_credentials(&self) -> bool {
         !self.api_key.is_empty()
-            || self.custom_providers.iter().any(|p| !p.api_key.is_empty())
             || !self.tinyfish_api_key.is_empty()
+            || !self.auth_token.is_empty()
+            || !self.discord_webhook_url.is_empty()
             || !self.search.tinyfish_api_key.is_empty()
             || !self.search.tavily_api_key.is_empty()
             || !self.search.brave_api_key.is_empty()
+            || self.custom_providers.iter().any(|p| !p.api_key.is_empty())
+            || self
+                .mcp_servers
+                .iter()
+                .any(|m| m.env.iter().any(|(k, v)| looks_secret_key(k) && !v.is_empty()))
             || self.servers.iter().any(|s| !s.api_token.is_empty())
+            || self
+                .projects
+                .iter()
+                .any(|p| !p.defaults.discord_webhook_url.is_empty())
     }
 }
 
@@ -226,7 +277,10 @@ mod tests {
         let mut existing = HarnessConfig::default();
         existing.api_key = "sk-live-1".into();
         existing.tinyfish_api_key = "tf-1".into();
+        existing.auth_token = "auth-1".into();
+        existing.search.tinyfish_api_key = "tf-search".into();
         existing.search.tavily_api_key = "tv-1".into();
+        existing.search.brave_api_key = "bv-1".into();
         existing.custom_providers.push(CustomProvider {
             id: "acme".into(),
             name: "Acme".into(),
@@ -250,9 +304,12 @@ mod tests {
             transport: "stdio".into(),
             command: "x".into(),
             args: vec![],
-            env: [("GEMINI_API_KEY".to_string(), "gem-1".to_string())]
-                .into_iter()
-                .collect(),
+            env: [
+                ("GEMINI_API_KEY".to_string(), "gem-1".to_string()),
+                ("GOOGLE_AI_MODEL".to_string(), "gemini-2.5-flash".to_string()),
+            ]
+            .into_iter()
+            .collect(),
             url: String::new(),
             enabled: true,
         });
@@ -263,7 +320,11 @@ mod tests {
         let mut out = existing.clone();
         out.redact_secrets();
         assert_eq!(out.api_key, SECRET_REDACTED);
+        assert_eq!(out.tinyfish_api_key, SECRET_REDACTED);
+        assert_eq!(out.auth_token, SECRET_REDACTED);
+        assert_eq!(out.search.tinyfish_api_key, SECRET_REDACTED);
         assert_eq!(out.search.tavily_api_key, SECRET_REDACTED);
+        assert_eq!(out.search.brave_api_key, SECRET_REDACTED);
         // A webhook is a credential: it carries a token that can post into the
         // operator's channel, at the global level and per project.
         assert_eq!(out.discord_webhook_url, SECRET_REDACTED);
@@ -274,12 +335,16 @@ mod tests {
         assert_eq!(node.api_token, SECRET_REDACTED);
         let srv = out.mcp_servers.iter().find(|m| m.id == "srv").unwrap();
         assert_eq!(srv.env["GEMINI_API_KEY"], SECRET_REDACTED);
+        assert_eq!(srv.env["GOOGLE_AI_MODEL"], "gemini-2.5-flash");
 
         // Simulate the client re-POSTing the redacted snapshot unchanged.
         out.restore_secrets(&existing);
         assert_eq!(out.api_key, "sk-live-1");
         assert_eq!(out.tinyfish_api_key, "tf-1");
+        assert_eq!(out.auth_token, "auth-1");
+        assert_eq!(out.search.tinyfish_api_key, "tf-search");
         assert_eq!(out.search.tavily_api_key, "tv-1");
+        assert_eq!(out.search.brave_api_key, "bv-1");
         assert_eq!(out.discord_webhook_url, "https://discord.com/api/webhooks/global");
         assert_eq!(
             out.projects[0].defaults.discord_webhook_url,
@@ -294,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_explicit_clear_are_preserved() {
+    fn empty_input_keeps_the_stored_credential() {
         let mut existing = HarnessConfig::default();
         existing.api_key = "sk-live-1".into();
 
@@ -361,7 +426,6 @@ mod tests {
         assert_eq!(cleared.discord_webhook_url, "");
         assert_eq!(cleared.projects[0].defaults.discord_webhook_url, "");
     }
-}
 
     #[test]
     fn placeholder_for_unknown_provider_is_cleared_not_persisted() {
@@ -387,9 +451,145 @@ mod tests {
             enabled: true,
             is_default: false,
         }];
+        incoming.mcp_servers = vec![McpServerConfig {
+            id: "new-mcp".into(),
+            name: "New MCP".into(),
+            transport: "stdio".into(),
+            command: "x".into(),
+            args: vec![],
+            env: [("GEMINI_API_KEY".to_string(), SECRET_REDACTED.to_string())]
+                .into_iter()
+                .collect(),
+            url: String::new(),
+            enabled: true,
+        }];
+        incoming.projects[0].defaults.discord_webhook_url = SECRET_REDACTED.into();
         incoming.restore_secrets(&existing);
         assert_eq!(incoming.custom_providers[0].api_key, "");
         assert_eq!(incoming.servers[0].api_token, "");
+        assert_eq!(incoming.mcp_servers[0].env["GEMINI_API_KEY"], "");
+        assert_eq!(incoming.projects[0].defaults.discord_webhook_url, "");
+    }
+
+    #[test]
+    fn mcp_marker_for_unknown_env_key_is_cleared_not_persisted() {
+        // The stored server has GEMINI_API_KEY; the client renamed the entry
+        // while the value field still showed the marker. There is nothing to
+        // restore for the new name, so the marker must become empty - keeping
+        // it would hand "__harness_redacted__" to the MCP process as the token.
+        let mut existing = McpServerConfig {
+            id: "srv".into(),
+            name: "srv".into(),
+            transport: "stdio".into(),
+            command: "x".into(),
+            args: vec![],
+            env: [("GEMINI_API_KEY".to_string(), "gem-1".to_string())]
+                .into_iter()
+                .collect(),
+            url: String::new(),
+            enabled: true,
+        };
+        existing.env.insert("EMPTY_TOKEN".to_string(), String::new());
+        let mut incoming = existing.clone();
+        incoming.env.insert("GEMINI_API_KEY".to_string(), SECRET_REDACTED.to_string());
+        incoming.env.insert("RENAMED_API_KEY".to_string(), SECRET_REDACTED.to_string());
+        incoming.env.insert("EMPTY_TOKEN".to_string(), SECRET_REDACTED.to_string());
+
+        incoming.restore_secrets(&existing);
+        assert_eq!(incoming.env["GEMINI_API_KEY"], "gem-1");
+        assert_eq!(incoming.env["RENAMED_API_KEY"], "");
+        assert_eq!(incoming.env["EMPTY_TOKEN"], "");
+    }
+
+    #[test]
+    fn marker_with_surrounding_whitespace_is_recognised() {
+        // `config::is_redaction_marker` trims; a round trip that did not would
+        // store the padded placeholder as the credential.
+        let mut existing = HarnessConfig::default();
+        existing.api_key = "sk-live-1".into();
+        existing.discord_webhook_url = "https://discord.com/api/webhooks/g".into();
+
+        let mut incoming = existing.clone();
+        incoming.api_key = format!("  {SECRET_REDACTED}  ");
+        incoming.discord_webhook_url = format!("\t{SECRET_REDACTED}\n");
+        incoming.restore_secrets(&existing);
+        assert_eq!(incoming.api_key, "sk-live-1");
+        assert_eq!(incoming.discord_webhook_url, "https://discord.com/api/webhooks/g");
+    }
+
+    #[test]
+    fn a_stored_marker_is_treated_as_no_credential() {
+        // A database that already stored the placeholder (the documented past
+        // failure) must heal on the next round trip, not re-store it forever.
+        let mut existing = HarnessConfig::default();
+        existing.api_key = SECRET_REDACTED.into();
+        existing.discord_webhook_url = SECRET_REDACTED.into();
+
+        let mut incoming = existing.clone();
+        incoming.restore_secrets(&existing);
+        assert_eq!(incoming.api_key, "");
+        assert_eq!(incoming.discord_webhook_url, "");
+
+        // A real key supplied by the client is never discarded.
+        let mut fresh = existing.clone();
+        fresh.api_key = "sk-real".into();
+        fresh.restore_secrets(&existing);
+        assert_eq!(fresh.api_key, "sk-real");
+    }
+
+    #[test]
+    fn has_any_credentials_covers_every_redacted_field() {
+        assert!(!HarnessConfig::default().has_any_credentials());
+        let cases: Vec<fn(&mut HarnessConfig)> = vec![
+            |c| c.api_key = "k".into(),
+            |c| c.tinyfish_api_key = "k".into(),
+            |c| c.auth_token = "k".into(),
+            |c| c.discord_webhook_url = "k".into(),
+            |c| c.search.tinyfish_api_key = "k".into(),
+            |c| c.search.tavily_api_key = "k".into(),
+            |c| c.search.brave_api_key = "k".into(),
+            |c| {
+                c.custom_providers.push(CustomProvider {
+                    id: "p".into(),
+                    name: "p".into(),
+                    api_base: "http://x".into(),
+                    api_key: "k".into(),
+                    default_model: "m".into(),
+                    is_active: false,
+                    enabled: true,
+                })
+            },
+            |c| {
+                c.mcp_servers.push(McpServerConfig {
+                    id: "m".into(),
+                    name: "m".into(),
+                    transport: "stdio".into(),
+                    command: "x".into(),
+                    args: vec![],
+                    env: [("MY_TOKEN".to_string(), "k".to_string())]
+                        .into_iter()
+                        .collect(),
+                    url: String::new(),
+                    enabled: true,
+                })
+            },
+            |c| {
+                c.servers.push(ServerNodeConfig {
+                    id: "s".into(),
+                    name: "s".into(),
+                    url: "http://n".into(),
+                    api_token: "k".into(),
+                    enabled: true,
+                    is_default: false,
+                })
+            },
+            |c| c.projects[0].defaults.discord_webhook_url = "k".into(),
+        ];
+        for (i, set) in cases.iter().enumerate() {
+            let mut cfg = HarnessConfig::default();
+            set(&mut cfg);
+            assert!(cfg.has_any_credentials(), "credential case {i} not detected");
+        }
     }
 
     #[test]
@@ -404,3 +604,4 @@ mod tests {
         assert_eq!(cfg.api_base, "");
         assert!(!cfg.has_any_credentials());
     }
+}
