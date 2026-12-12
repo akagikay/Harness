@@ -168,10 +168,28 @@ pub trait ToolPlugin: Send + Sync {
     }
 }
 
+/// One memoised tool schema: what was built, for which mode, and the exact tool
+/// map it was built from.
+///
+/// The map is held STRONGLY, and that is load-bearing rather than an oversight.
+/// The cache key is map identity (`Arc::ptr_eq`), and an identity check is only
+/// sound while the cached map cannot be freed: a freed map's address can be
+/// handed to a new allocation (ABA), and the cache would then answer with the
+/// old schema for a different tool set. Keeping the map alive keeps its address
+/// occupied, so an identity match really is the same map. The cost is one extra
+/// map reference per registry until the next schema is built.
+struct SchemaCacheEntry {
+    tools: Arc<HashMap<String, Arc<dyn ToolPlugin>>>,
+    allow_subagents: bool,
+    knowledge_only: bool,
+    schema: Arc<Value>,
+    tokens: usize,
+}
+
 #[derive(Clone)]
 pub struct PluginRegistry {
     tools: Arc<HashMap<String, Arc<dyn ToolPlugin>>>,
-    /// The last schema this registry built, keyed by the ADDRESS of `tools` and
+    /// The last schema this registry built, keyed by the IDENTITY of `tools` and
     /// the two mode flags the schema is a function of.
     ///
     /// Wave 14, the performance round. `get_tools_schema_for_mode` rebuilds the
@@ -182,16 +200,18 @@ pub struct PluginRegistry {
     /// snapshot is not the problem; the REBUILD is, and it grows with the tool
     /// count, which an agent can increase at runtime.
     ///
-    /// The key is the `Arc`'s address rather than a counter, and that is the whole
-    /// trick: every mutation in this registry (`register`, `unregister`,
+    /// The key is the `Arc`'s identity rather than a counter, and that is the
+    /// whole trick: every mutation in this registry (`register`, `unregister`,
     /// `register_custom_tool`, `unregister_mcp_server_tools`, ...) installs a NEW
     /// `Arc` rather than mutating in place, so a changed registry has a different
-    /// address and the cache misses by itself. No invalidation to forget, and no
+    /// identity and the cache misses by itself. No invalidation to forget, and no
     /// way for the cache to go stale - a stale tool schema would send the model a
     /// tool list that no longer matches what it can call.
-    schema_cache: std::sync::Arc<
-        std::sync::Mutex<Option<(usize, bool, bool, Arc<serde_json::Value>, usize)>>,
-    >,
+    ///
+    /// Each entry also holds the map it was built from (`SchemaCacheEntry`), so
+    /// the address being compared can never be reused by a later allocation
+    /// between the time it was cached and the time it is checked.
+    schema_cache: std::sync::Arc<std::sync::Mutex<Option<SchemaCacheEntry>>>,
 }
 
 impl PluginRegistry {
@@ -210,8 +230,8 @@ impl PluginRegistry {
         //
         // This is an INVARIANT, and it is load-bearing for
         // `get_tools_schema_for_mode`'s memoisation, whose cache key is the
-        // address of this `Arc`: a mutation that changed the map without
-        // changing the address would leave a stale tool schema in place, and a
+        // identity of this `Arc`: a mutation that changed the map without
+        // changing the identity would leave a stale tool schema in place, and a
         // stale schema sends the model a tool list that no longer matches what
         // it can call - a tool it can no longer run, or one it has never seen.
         // The clone is cheaper than that and it is not on a hot path: mutation
@@ -228,7 +248,7 @@ impl PluginRegistry {
     }
 
     pub fn unregister(&mut self, name: &str) -> bool {
-        // Same invariant as `register`: always a new `Arc`, so the address moves
+        // Same invariant as `register`: always a new `Arc`, so the identity moves
         // and a memoised schema cannot outlive the tool set it was built from.
         let mut map = (*self.tools).clone();
         let removed = map.remove(name).is_some();
@@ -354,27 +374,19 @@ impl PluginRegistry {
         allow_subagents: bool,
         knowledge_only: bool,
     ) -> (Arc<Value>, usize) {
-        // The memoisation, and why the key is an ADDRESS rather than a counter: see
-        // the doc comment on `schema_cache`. Every mutation installs a new `Arc`, so
-        // a changed registry has a different address and the cache misses on its
-        // own - there is nothing here to invalidate by hand, and a stale schema
-        // (sending the model a tool list that no longer matches what it can call)
-        // is not a state this can reach.
-        let address = Arc::as_ptr(&self.tools) as usize;
+        // The memoisation, and why the entry pins the map it was built from: see
+        // the doc comments on `schema_cache` and `SchemaCacheEntry`. Every mutation
+        // installs a new `Arc`, so a changed registry has a different identity and
+        // the cache misses on its own - there is nothing here to invalidate by
+        // hand, and a stale schema (sending the model a tool list that no longer
+        // matches what it can call) is not a state this can reach.
         if let Ok(guard) = self.schema_cache.lock() {
-            if let Some((
-                cached_address,
-                cached_subagents,
-                cached_knowledge,
-                ref cached,
-                cached_tokens,
-            )) = *guard
-            {
-                if cached_address == address
-                    && cached_subagents == allow_subagents
-                    && cached_knowledge == knowledge_only
+            if let Some(entry) = guard.as_ref() {
+                if Arc::ptr_eq(&entry.tools, &self.tools)
+                    && entry.allow_subagents == allow_subagents
+                    && entry.knowledge_only == knowledge_only
                 {
-                    return (Arc::clone(cached), cached_tokens);
+                    return (Arc::clone(&entry.schema), entry.tokens);
                 }
             }
         }
@@ -382,13 +394,13 @@ impl PluginRegistry {
         let tokens = crate::engine::context::estimate_tool_schema_tools(&built);
         let arc_built = Arc::new(built);
         if let Ok(mut guard) = self.schema_cache.lock() {
-            *guard = Some((
-                address,
+            *guard = Some(SchemaCacheEntry {
+                tools: Arc::clone(&self.tools),
                 allow_subagents,
                 knowledge_only,
-                Arc::clone(&arc_built),
+                schema: Arc::clone(&arc_built),
                 tokens,
-            ));
+            });
         }
         (arc_built, tokens)
     }
@@ -696,10 +708,11 @@ fn coerce_value_for_field_type(expected: contract::FieldType, val: &mut Value) {
     }
 }
 
-/// Wave 14, the performance round: the tool schema is memoised on the registry's
-/// `Arc` ADDRESS, which means a changed registry invalidates itself. These are the
-/// two directions of that claim - it must not be stale, and it must not be
-/// needlessly rebuilt.
+/// Wave 14, the performance round: the tool schema is memoised on the IDENTITY of
+/// the registry's tool map, which means a changed registry invalidates itself.
+/// These are the directions of that claim - it must not be stale, it must not be
+/// needlessly rebuilt, and it must keep the map it was built from pinned so the
+/// identity cannot be recycled (ABA).
 #[cfg(test)]
 mod schema_cache_tests {
     use super::*;
@@ -761,6 +774,20 @@ impl ToolPlugin for ProbeTool {
                 assert!(
                     is_builtin_tool_name(&name),
                     "tool '{}' is registered by default but is not in BUILTIN_TOOL_NAMES",
+                    name
+                );
+            }
+            // The other direction: every static builtin name is actually
+            // registered (the shell one only when the shell is enabled), so the
+            // list cannot keep a name for a tool that was removed or renamed.
+            // `mcp_*` names are dynamic and are not in the static list.
+            for name in BUILTIN_TOOL_NAMES {
+                if *name == "bash" && !privileged {
+                    continue;
+                }
+                assert!(
+                    registry.tools.contains_key(*name),
+                    "BUILTIN_TOOL_NAMES lists '{}' but the registry does not register it",
                     name
                 );
             }
@@ -838,6 +865,88 @@ impl ToolPlugin for ProbeTool {
         assert_eq!(
             count_before, count_removed,
             "and it must end up back where it started: {count_before} -> {count_removed}"
+        );
+    }
+
+    /// The cached entry must hold the tool map it was built from, not merely its
+    /// address.
+    ///
+    /// An address key is an ABA hazard: mutate the registry, the old map is
+    /// freed, the allocator hands the same address to a new map, and the cache
+    /// answers with the old schema for a different tool set. Holding the map
+    /// keeps its address occupied for as long as the entry lives, so an
+    /// identity match is a map match. This test fails the day the entry goes
+    /// back to storing a bare address: after the mutation the strong count
+    /// would be 1 (only this test's clone), not 2.
+    #[test]
+    fn the_cache_pins_the_tool_map_it_was_built_from() {
+        let mut r = registry();
+        let _ = r.get_tools_schema_for_mode_cached(true, false);
+        let built_from = r.tools.clone();
+
+        {
+            let guard = r.schema_cache.lock().expect("the cache lock is not poisoned");
+            let entry = guard.as_ref().expect("a read must populate the cache");
+            assert!(
+                Arc::ptr_eq(&entry.tools, &built_from),
+                "the entry must remember the exact map it built the schema from"
+            );
+        }
+
+        r.register(Arc::new(ProbeTool));
+        assert!(
+            !Arc::ptr_eq(&built_from, &r.tools),
+            "a mutation must install a new map"
+        );
+        assert!(
+            Arc::strong_count(&built_from) >= 2,
+            "the cache must keep the old map alive after the registry moved on; \
+             without that pin its address could be reused and the cache could \
+             hand back the old schema for a different tool set"
+        );
+
+        // A read for the new map rebuilds, and only then is the old map released.
+        let (after, after_tokens) = r.get_tools_schema_for_mode_cached(true, false);
+        let advertises_probe = after
+            .as_array()
+            .map(|a| {
+                a.iter().any(|t| {
+                    t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str())
+                        == Some("probe_tool")
+                })
+            })
+            .unwrap_or(false);
+        assert!(
+            advertises_probe,
+            "the read after the mutation must reflect the new tool set"
+        );
+        assert!(after_tokens > 0);
+        assert_eq!(
+            Arc::strong_count(&built_from),
+            1,
+            "once a newer schema is cached, the old map is released again"
+        );
+    }
+
+    /// The token estimate and the schema are memoised together, so a repeated
+    /// read must return the IDENTICAL number - not a re-estimate that happens
+    /// to agree today but could drift if the estimator changes.
+    #[test]
+    fn a_repeated_cached_read_returns_the_identical_token_estimate() {
+        let r = registry();
+        let (first_schema, first_tokens) = r.get_tools_schema_for_mode_cached(true, false);
+        let (second_schema, second_tokens) = r.get_tools_schema_for_mode_cached(true, false);
+        assert!(
+            Arc::ptr_eq(&first_schema, &second_schema),
+            "a repeat must be served from the cache, not rebuilt"
+        );
+        assert_eq!(
+            first_tokens, second_tokens,
+            "the estimate must ride with the cached schema, not be recomputed"
+        );
+        assert!(
+            first_tokens > 0,
+            "a default registry advertises tools, so it costs tokens"
         );
     }
 
