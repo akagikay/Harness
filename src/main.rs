@@ -37,27 +37,99 @@ fn is_valid_repo_slug(slug: &str) -> bool {
     owner_ok && repo_ok
 }
 
+/// The repo the updater should use for a raw `HARNESS_UPDATE_REPO` value.
+///
+/// Unset and blank mean "the built-in default": an empty environment variable
+/// is not a repository. A valid slug is trimmed - [`is_valid_repo_slug`]
+/// tolerates surrounding whitespace, but the value is persisted and
+/// interpolated into a GitHub URL, where a space is a 404. Anything else is
+/// returned as the error payload so the caller can name it.
+fn update_repo_from_env(raw: Option<&str>, fallback: &str) -> Result<String, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(fallback.to_string()),
+        Some(slug) if is_valid_repo_slug(slug) => Ok(slug.to_string()),
+        Some(slug) => Err(slug.to_string()),
+    }
+}
+
+/// The `SocketAddr` to bind from `--host`/`--port` (or their env twins).
+///
+/// `SocketAddr`'s parser needs an IPv6 literal in brackets and knows nothing
+/// about names, while the rest of the harness accepts `localhost` and a bare
+/// `::1` as loopback binds (`web::security::is_loopback_bind`). Resolve the
+/// name here, once, instead of refusing an address the security check trusts.
+async fn resolve_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let host = host.trim();
+    let literal = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    if let Ok(addr) = literal.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("cannot resolve the bind address '{host}:{port}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("the bind address '{host}:{port}' resolved to nothing"))
+}
+
+/// The address the banner and the tray are pointed at: the port the OS
+/// actually bound when `--port 0` asked for an ephemeral one.
+fn advertised_addr(requested: SocketAddr, bound: Option<SocketAddr>) -> SocketAddr {
+    bound.filter(|b| b.port() != 0).unwrap_or(requested)
+}
+
 /// The directory crash dumps are written to.
 ///
-/// `--db <path>` wins, then the config's own `db_path`, then the sandbox root -
-/// in that order, because a dump describes a database and belongs beside it. An
-/// operator running `--db D:\harness\harness.db` should find
-/// `D:\harness\debug_*.txt`, not a file in the sandbox they may never look in.
+/// The database the process will actually open decides it - `HARNESS_DB_PATH`,
+/// then `--db <path>`, then the config's own `db_path`, then the sandbox root -
+/// because a dump describes a database and belongs beside it. An operator
+/// running `--db D:\harness\harness.db` should find `D:\harness\debug_*.txt`,
+/// not a file in the sandbox they may never look in.
 ///
 /// The parent directory is created if it does not exist: the crash hook runs
 /// before anything else has a reason to make it.
 fn crash_dump_dir(args: &[String], config: &HarnessConfig) -> PathBuf {
-    let explicit = args
+    let env_db = std::env::var("HARNESS_DB_PATH").ok();
+    let dir = resolve_crash_dump_dir(args, config, env_db.as_deref());
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// The pure half of [`crash_dump_dir`], so the precedence is testable without
+/// mutating the process environment.
+///
+/// The order mirrors how `main` really picks the database: `HARNESS_DB_PATH` is
+/// applied after the flags, so it wins over `--db`; then `--db` over the
+/// config's own path; then the sandbox root. A `--db` whose next token is
+/// another flag has no value and is not a path.
+fn resolve_crash_dump_dir(
+    args: &[String],
+    config: &HarnessConfig,
+    env_db: Option<&str>,
+) -> PathBuf {
+    let flag_db = args
         .iter()
         .position(|a| a == "--db")
         .and_then(|i| args.get(i + 1))
+        .filter(|v| !v.starts_with('-'))
         .map(PathBuf::from);
-    let dir = explicit
+    let env_db = env_db
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let dir = env_db
+        .or(flag_db)
         .or_else(|| config.db_path.clone())
         .unwrap_or_else(|| config.sandbox_root.clone());
-    let dir = dir.parent().map(std::path::Path::to_path_buf).unwrap_or(dir);
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        // A bare file name means the current directory, not an empty path.
+        Some(_) => PathBuf::from("."),
+        None => dir,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -108,7 +180,7 @@ mod oneshot {
     use futures_util::StreamExt;
     use std::io::{Read, Write};
     use std::net::SocketAddr;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::sync::Mutex;
@@ -311,6 +383,41 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
         }
     }
 
+    /// The one project a one-shot runs in: the directory named by `--project`.
+    fn oneshot_project(path: &Path) -> Project {
+        Project {
+            id: "project".to_string(),
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Project".to_string()),
+            path: path.to_path_buf(),
+            icon: "\u{1F4C1}".to_string(),
+            created_at: chrono::Local::now().to_rfc3339(),
+            is_active: true,
+            defaults: ProjectDefaults::default(),
+            extra_paths: Vec::new(),
+        }
+    }
+
+    /// Re-assert every choice a one-shot makes for itself, after `with_db` has
+    /// possibly replaced the config with a stored one from a reused `--db`.
+    ///
+    /// `with_db` restores host/port/db_path and the operator-override fields,
+    /// but the project list and the automation/update switches are not among
+    /// them: without this a saved `active_project_id` would send the run to a
+    /// directory the operator did not name, and a saved `auto_continue` would
+    /// start a second turn the deadline does not cover.
+    fn pin_oneshot_config(conf: &mut HarnessConfig, project: &Project, mode: PermissionMode) {
+        apply_permission_mode(conf, mode);
+        conf.auto_continue.enabled = false;
+        conf.auto_update_check = false;
+        conf.auto_update_apply = false;
+        conf.sandbox_root = project.path.clone();
+        conf.projects = vec![project.clone()];
+        conf.active_project_id = project.id.clone();
+    }
+
     async fn execute(opts: &RunOptions, prompt: &str) -> RunReport {
         let started = Instant::now();
         let mut report = RunReport::default();
@@ -322,21 +429,9 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
         // One project, the directory the operator named. The default config
         // seeds `Project/` beside the executable; replacing it is what keeps
         // the run out of the build tree AND out of the task repo's parent.
-        config.projects = vec![Project {
-            id: "project".to_string(),
-            name: opts
-                .project
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Project".to_string()),
-            path: opts.project.clone(),
-            icon: "\u{1F4C1}".to_string(),
-            created_at: chrono::Local::now().to_rfc3339(),
-            is_active: true,
-            defaults: ProjectDefaults::default(),
-            extra_paths: Vec::new(),
-        }];
-        config.active_project_id = "project".to_string();
+        let project = oneshot_project(&opts.project);
+        config.projects = vec![project.clone()];
+        config.active_project_id = project.id.clone();
         config.db_path = Some(opts.db.clone());
         apply_permission_mode(&mut config, opts.permissions);
         // A one-shot runs one turn: retrying a failed turn is the adapter's
@@ -369,13 +464,13 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
             }
         };
         let state = AppState::with_db(config, db);
-        // `with_db` may have loaded a stored config from a reused --db. The mode
-        // the operator typed is explicit and is not negotiable - a persisted
-        // `yolo` must never widen a run that asked for `safe`.
+        // `with_db` may have loaded a stored config from a reused --db. The
+        // flags the operator typed are explicit and not negotiable: a persisted
+        // `yolo` must never widen a run that asked for `safe`, and a saved
+        // project list must never move the run out of the directory it named.
         {
             let mut conf = state.config.write().await;
-            apply_permission_mode(&mut conf, opts.permissions);
-            conf.auto_continue.enabled = false;
+            pin_oneshot_config(&mut conf, &project, opts.permissions);
         }
 
         let router = web::build_router(state.clone());
@@ -494,27 +589,39 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
         let mut status = "running".to_string();
         let mut timed_out = false;
         loop {
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 timed_out = true;
                 break;
             }
-            if let Ok(list) = client.list_sessions().await {
-                let found = list
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(session_id)));
-                if let Some(session) = found {
-                    status = session["status"].as_str().unwrap_or("running").to_string();
-                    // The same definition of "active" the server uses for
-                    // eviction: running and waiting are alive, everything
-                    // else is terminal. One helper, so the eval driver and
-                    // this one can never disagree again.
-                    if !deepseek_harness_rs::state::is_session_status_active(&status) {
-                        break;
+            // The client's own request timeout is 120s, which can be longer
+            // than the whole deadline: bound the poll by what is left of the
+            // task, or a hung request outlives the cap the report promises.
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, client.list_sessions()).await {
+                Ok(Ok(list)) => {
+                    let found = list
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(session_id)));
+                    if let Some(session) = found {
+                        status = session["status"].as_str().unwrap_or("running").to_string();
+                        // The same definition of "active" the server uses for
+                        // eviction: running and waiting are alive, everything
+                        // else is terminal. One helper, so the eval driver and
+                        // this one can never disagree again.
+                        if !deepseek_harness_rs::state::is_session_status_active(&status) {
+                            break;
+                        }
                     }
                 }
+                // The server lives in this process, so a transport error above
+                // is transient by construction; the deadline is what stops it.
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
             }
-            // The server lives in this process, so a transport error above is
-            // transient by construction; the deadline is what stops it.
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
         }
@@ -634,19 +741,35 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
     }
 
     /// The byte length of the first complete SSE frame in `buffer`, if any.
-    /// Frames end with a blank line; both line endings are accepted because a
-    /// proxy may rewrite what the server wrote.
+    ///
+    /// A frame ends at a blank line, and SSE accepts `\n`, `\r\n` and `\r` as
+    /// line endings (a proxy may rewrite what the server wrote). Scanning for a
+    /// terminator followed by another finds the EARLIEST boundary; matching
+    /// `\n\n` first would swallow a whole CRLF frame past a later mixed
+    /// boundary and lose both events.
     fn sse_frame_end(buffer: &[u8]) -> Option<usize> {
-        buffer
-            .windows(2)
-            .position(|w| w == b"\n\n")
-            .map(|i| i + 2)
-            .or_else(|| {
-                buffer
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .map(|i| i + 4)
-            })
+        fn terminator_len(bytes: &[u8]) -> usize {
+            if bytes.starts_with(b"\r\n") {
+                2
+            } else if matches!(bytes, [b'\n', ..] | [b'\r', ..]) {
+                1
+            } else {
+                0
+            }
+        }
+        let mut i = 0;
+        while i < buffer.len() {
+            let first = terminator_len(&buffer[i..]);
+            if first > 0 {
+                let after = i + first;
+                let second = terminator_len(&buffer[after..]);
+                if second > 0 {
+                    return Some(after + second);
+                }
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Fold one raw SSE frame into the tail. Only `data:` lines matter; a
@@ -1103,7 +1226,250 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
             assert_eq!(ro.permissions.mode, PermissionMode::ReadOnly);
             assert!(ro.permissions.rules.is_empty());
         }
+
+        #[test]
+        fn a_reused_database_cannot_replace_the_oneshot_project() {
+            let project = oneshot_project(Path::new("C:/task"));
+            let mut saved = HarnessConfig::default();
+            saved.projects = vec![Project {
+                id: "stale".to_string(),
+                name: "Stale".to_string(),
+                path: PathBuf::from("C:/somewhere-else"),
+                icon: String::new(),
+                created_at: String::new(),
+                is_active: true,
+                defaults: ProjectDefaults::default(),
+                extra_paths: Vec::new(),
+            }];
+            saved.active_project_id = "stale".to_string();
+            saved.auto_continue.enabled = true;
+            saved.auto_update_check = true;
+            saved.auto_update_apply = true;
+
+            pin_oneshot_config(&mut saved, &project, PermissionMode::Safe);
+
+            assert_eq!(saved.projects.len(), 1);
+            assert_eq!(saved.projects[0].path, PathBuf::from("C:/task"));
+            assert_eq!(saved.active_project_id, "project");
+            assert_eq!(saved.sandbox_root, PathBuf::from("C:/task"));
+            assert!(!saved.auto_continue.enabled);
+            assert!(!saved.auto_update_check);
+            assert!(!saved.auto_update_apply);
+            assert_eq!(saved.permissions.mode, PermissionMode::Safe);
+        }
+
+        #[test]
+        fn an_sse_frame_ends_at_the_first_blank_line_of_any_line_ending() {
+            assert_eq!(sse_frame_end(b"data: {\"a\":1}\n\nrest"), Some(15));
+            // CRLF, as a proxy may rewrite it.
+            assert_eq!(sse_frame_end(b"data: x\r\n\r\nrest"), Some(11));
+            // Mixed endings: the earliest boundary wins, never the later one.
+            assert_eq!(sse_frame_end(b"data: 1\r\n\r\ndata: 2\n\n"), Some(11));
+            // A lone CR is a line ending too.
+            assert_eq!(sse_frame_end(b"data: x\r\rrest"), Some(9));
+            assert_eq!(sse_frame_end(b"data: x\n"), None, "a frame needs its blank line");
+
+            // A CRLF frame still parses into the tail.
+            let mut tail = StreamTail::default();
+            apply_sse_frame(
+                b"data: {\"type\":\"Error\",\"data\":{\"message\":\"crlf\"}}\r\n\r\n",
+                &mut tail,
+            );
+            assert_eq!(tail.last_error.as_deref(), Some("crlf"));
+        }
+
+        #[test]
+        fn the_deadline_is_whole_seconds_and_clamped() {
+            let opts = parse_args(&[
+                "--prompt-file".into(),
+                "p".into(),
+                "--deadline-secs".into(),
+                "7".into(),
+            ])
+            .unwrap();
+            assert_eq!(opts.deadline, Duration::from_secs(7));
+            let huge = parse_args(&[
+                "--prompt-file".into(),
+                "p".into(),
+                "--deadline-secs".into(),
+                "999999999".into(),
+            ])
+            .unwrap();
+            assert_eq!(huge.deadline, Duration::from_secs(365 * 24 * 3600));
+            assert!(parse_args(&[
+                "--prompt-file".into(),
+                "p".into(),
+                "--deadline-secs".into(),
+                "-1".into(),
+            ])
+            .is_err());
+        }
+
+        /// A harness whose `/api/sessions` never answers: the poll must be
+        /// bounded by the deadline, not by the client's 120s request timeout.
+        async fn spawn_hung_poll_harness() -> String {
+            let app = axum::Router::new()
+                .route(
+                    "/api/sessions",
+                    axum::routing::get(|| async {
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                        axum::Json(serde_json::json!([]))
+                    }),
+                )
+                .route(
+                    "/api/sessions/:id/events",
+                    axum::routing::get(|| async {
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(""))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/api/sessions/:id/history",
+                    axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+                )
+                .route(
+                    "/api/sessions/:id/cost",
+                    axum::routing::get(|| async { axum::Json(serde_json::json!({})) }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+
+        #[tokio::test]
+        async fn a_hung_poll_cannot_outlive_the_deadline() {
+            let client = HarnessClient::new(spawn_hung_poll_harness().await).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                drive_turn(&client, MOCK_SESSION, deadline),
+            )
+            .await
+            .expect("the poll must be bounded by the deadline, not the client timeout");
+            assert!(outcome.timed_out);
+        }
     }
+}
+
+/// What the flags asked the process to do and return from.
+///
+/// The two one-shot actions are recorded rather than executed while parsing,
+/// so a `--update-pin` written after `--update` still applies to it.
+#[derive(Default)]
+struct CliActions {
+    check_update: bool,
+    update: bool,
+}
+
+/// Parse the server-mode arguments into `config` and the launch options.
+///
+/// No process exits and no network here: `main` turns an `Err` into the exit-2
+/// message. That is what makes a typo'd flag or a flag with no value an error
+/// instead of a silently ignored token - `harness --poort 9000` used to start
+/// the server on 8080 with nothing said.
+fn parse_cli_args(
+    args: &[String],
+    config: &mut HarnessConfig,
+    mode: &mut String,
+    tray: &mut bool,
+    ui_harness: &mut Option<PathBuf>,
+    wgpu_harness: &mut Option<PathBuf>,
+    actions: &mut CliActions,
+) -> Result<(), String> {
+    /// The value after a flag, advancing past it.
+    fn value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+        match args.get(*i + 1) {
+            Some(v) => {
+                *i += 1;
+                Ok(v.clone())
+            }
+            None => Err(format!(
+                "Invalid {flag}: expected a value after it. Run `harness --help` for usage."
+            )),
+        }
+    }
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => *mode = value(args, &mut i, "--mode")?,
+            "--host" => config.host = value(args, &mut i, "--host")?,
+            "--port" => {
+                let raw = value(args, &mut i, "--port")?;
+                // 0 is accepted on purpose: it asks the OS for a free port, and
+                // the banner/tray are pointed at the one actually bound.
+                config.port = raw.parse::<u16>().map_err(|_| {
+                    format!("Invalid --port '{raw}': expected a number in 0..=65535.")
+                })?;
+            }
+            "--sandbox" => config.sandbox_root = PathBuf::from(value(args, &mut i, "--sandbox")?),
+            "--server-id" => config.server_identity = value(args, &mut i, "--server-id")?,
+            // Repeatable: each occurrence adds one root the server will grant a
+            // client-dispatched run.
+            "--remote-allow" => {
+                let path = PathBuf::from(value(args, &mut i, "--remote-allow")?);
+                if !config.remote_root_allowlist.iter().any(|p| p == &path) {
+                    config.remote_root_allowlist.push(path);
+                }
+            }
+            "--db" => config.db_path = Some(PathBuf::from(value(args, &mut i, "--db")?)),
+            // Explicit, and no longer necessary: the default is ON. Kept because
+            // dropping a documented flag breaks scripts.
+            "--tray" => *tray = true,
+            "--no-tray" => *tray = false,
+            // Read later by `wgpu_workspace::workspace_requested`; accepted here
+            // so the strict parser does not reject a documented flag.
+            "--wgpu" | "--workspace" => {}
+            "--ui-harness" => {
+                *ui_harness = Some(PathBuf::from(value(args, &mut i, "--ui-harness")?))
+            }
+            "--wgpu-harness" => {
+                *wgpu_harness = Some(PathBuf::from(value(args, &mut i, "--wgpu-harness")?))
+            }
+            "--update-pin" => {
+                // `--update-pin --update` used to swallow the next flag and then
+                // have the loop skip it. Validate at parse time so the mistake is
+                // reported where it was made.
+                let pin = value(args, &mut i, "--update-pin")?;
+                if pin.starts_with('-') {
+                    return Err(format!(
+                        "Invalid --update-pin '{pin}': expected a version such as 1.2.3, not another flag."
+                    ));
+                }
+                if !pin.is_empty() && !deepseek_harness_rs::updater::is_valid_version_pin(&pin) {
+                    return Err(format!(
+                        "Invalid --update-pin '{pin}': expected a dotted version such as 1.2.3 (optionally v-prefixed)."
+                    ));
+                }
+                config.update_pin_version = pin;
+            }
+            "--check-update" => actions.check_update = true,
+            "--update" => actions.update = true,
+            "run" => {
+                return Err(
+                    "the `run` subcommand must come first: `harness run --prompt-file <PATH|->`"
+                        .to_string(),
+                )
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "Unknown option '{other}'. Run `harness --help` for the options this binary accepts."
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "Unexpected argument '{other}': this binary takes options only. Run `harness --help`."
+                ))
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -1154,17 +1520,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // field has to be reset too, or the bad value is what the updater uses.
     let mut ui_harness: Option<PathBuf> = None;
     let mut wgpu_harness: Option<PathBuf> = None;
-    let bad_repo = std::env::var("HARNESS_UPDATE_REPO")
-        .ok()
-        .filter(|v| !v.trim().is_empty() && !is_valid_repo_slug(v));
-    if let Some(bad) = bad_repo {
-        eprintln!(
-            "Invalid HARNESS_UPDATE_REPO '{}': expected owner/repo such as akagikay/Harness. \
-             Falling back to akagikay/Harness.",
-            bad
-        );
-        std::env::remove_var("HARNESS_UPDATE_REPO");
-        config.update_repo = deepseek_harness_rs::updater::DEFAULT_REPO.to_string();
+    match update_repo_from_env(
+        std::env::var("HARNESS_UPDATE_REPO").ok().as_deref(),
+        deepseek_harness_rs::updater::DEFAULT_REPO,
+    ) {
+        Ok(repo) => config.update_repo = repo,
+        Err(bad) => {
+            eprintln!(
+                "Invalid HARNESS_UPDATE_REPO '{}': expected owner/repo such as akagikay/Harness. \
+                 Falling back to akagikay/Harness.",
+                bad
+            );
+            std::env::remove_var("HARNESS_UPDATE_REPO");
+            config.update_repo = deepseek_harness_rs::updater::DEFAULT_REPO.to_string();
+        }
     }
     // Version/help must exit before any server startup.
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -1212,161 +1581,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mode" if i + 1 < args.len() => {
-                mode = args[i + 1].clone();
-                i += 1;
+    let mut actions = CliActions::default();
+    if let Err(e) = parse_cli_args(
+        &args,
+        &mut config,
+        &mut mode,
+        &mut tray,
+        &mut ui_harness,
+        &mut wgpu_harness,
+        &mut actions,
+    ) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    // The one-shot actions run after the whole command line is parsed, so a
+    // `--update-pin` written after `--update` still applies to it.
+    if actions.check_update {
+        let repo = config.update_repo.clone();
+        let pin = config.update_pin_version.clone();
+        match deepseek_harness_rs::updater::check_pinned(&repo, env!("CARGO_PKG_VERSION"), &pin).await {
+            Ok(info) if info.available => {
+                println!(
+                    "Update available: {} -> {} ({}){}",
+                    info.current_version,
+                    info.latest_version,
+                    info.html_url,
+                    if info.pinned { " [pinned]" } else { "" }
+                );
             }
-            "--host" if i + 1 < args.len() => {
-                config.host = args[i + 1].clone();
-                i += 1;
+            Ok(info) if info.pinned => {
+                println!("Pinned to v{} (running v{}).", info.latest_version, info.current_version)
             }
-            "--port" if i + 1 < args.len() => {
-                // An unparseable or out-of-range port used to be silently dropped,
-                // so the server bound the 8080 default instead of the port that was
-                // asked for - "Listening on : http://127.0.0.1:8080" after
-                // `--port 99999`. Fail loudly before any listener exists.
-                match args[i + 1].parse::<u16>() {
-                    Ok(p) => config.port = p,
-                    Err(_) => {
-                        eprintln!(
-                            "Invalid --port '{}': expected a number in 1..=65535.",
-                            args[i + 1]
-                        );
-                        std::process::exit(2);
-                    }
-                }
-                i += 1;
-            }
-            "--sandbox" if i + 1 < args.len() => {
-                config.sandbox_root = PathBuf::from(&args[i + 1]);
-                i += 1;
-            }
-            "--server-id" if i + 1 < args.len() => {
-                config.server_identity = args[i + 1].clone();
-                i += 1;
-            }
-            // Repeatable: each occurrence adds one root the server will grant a
-            // client-dispatched run. Without this the field that gates the whole
-            // remote-root contract was only reachable by hand-editing the DB row.
-            "--remote-allow" if i + 1 < args.len() => {
-                let path = PathBuf::from(&args[i + 1]);
-                if !config.remote_root_allowlist.iter().any(|p| p == &path) {
-                    config.remote_root_allowlist.push(path);
-                }
-                i += 1;
-            }
-            "--db" if i + 1 < args.len() => {
-                config.db_path = Some(PathBuf::from(&args[i + 1]));
-                i += 1;
-            }
-            "--tray" => {
-                // Explicit, and no longer necessary: the default is ON. It is
-                // kept because dropping a documented flag breaks scripts.
-                tray = true;
-            }
-            // The off switch for the default. The tray is ON here, so a script
-            // that launches this binary on a machine with no interactive session
-            // needs a way to say "no window".
-            "--no-tray" => {
-                tray = false;
-            }
-            // The UI harness: drive the admin console and capture what it drew,
-            // with no window and no GPU. Headless by design, so the tray is NOT
-            // started for it and no server either - it is a test that runs on
-            // every build, and it exits with its own status.
-            "--ui-harness" if i + 1 < args.len() => {
-                ui_harness = Some(PathBuf::from(&args[i + 1]));
-                i += 1;
-            }
-            "--wgpu-harness" if i + 1 < args.len() => {
-                wgpu_harness = Some(PathBuf::from(&args[i + 1]));
-                i += 1;
-            }
-            "--update-pin" if i + 1 < args.len() => {
-                // `--update-pin --update` used to swallow the next flag and then
-                // have the loop skip it, silently starting a server on 8080 with
-                // the cwd as its sandbox. Validate at parse time instead of at
-                // check time, so the mistake is reported where it was made.
-                let pin = args[i + 1].clone();
-                if pin.starts_with('-') {
-                    eprintln!(
-                        "Invalid --update-pin '{}': expected a version such as 1.2.3, not another flag.",
-                        pin
-                    );
-                    std::process::exit(2);
-                }
-                if !pin.is_empty()
-                    && !deepseek_harness_rs::updater::is_valid_version_pin(&pin)
-                {
-                    eprintln!(
-                        "Invalid --update-pin '{}': expected a dotted version such as 1.2.3 (optionally v-prefixed).",
-                        pin
-                    );
-                    std::process::exit(2);
-                }
-                config.update_pin_version = pin;
-                i += 1;
-            }
-            "--check-update" => {
-                let repo = config.update_repo.clone();
-                let pin = config.update_pin_version.clone();
-                match deepseek_harness_rs::updater::check_pinned(&repo, env!("CARGO_PKG_VERSION"), &pin).await {
-                    Ok(info) if info.available => {
-                        println!(
-                            "Update available: {} -> {} ({}){}",
-                            info.current_version,
-                            info.latest_version,
-                            info.html_url,
-                            if info.pinned { " [pinned]" } else { "" }
-                        );
-                    }
-                    Ok(info) if info.pinned => {
-                        println!("Pinned to v{} (running v{}).", info.latest_version, info.current_version)
-                    }
-                    Ok(info) => println!("Up to date (v{}).", info.current_version),
-                    Err(e) => eprintln!("Update check failed: {e}"),
-                }
+            Ok(info) => println!("Up to date (v{}).", info.current_version),
+            Err(e) => eprintln!("Update check failed: {e}"),
+        }
+        return Ok(());
+    }
+    if actions.update {
+        let repo = config.update_repo.clone();
+        let pin = config.update_pin_version.clone();
+        let dest = std::env::temp_dir().join("harness-update");
+        match deepseek_harness_rs::updater::update_now_pinned(
+            &repo,
+            env!("CARGO_PKG_VERSION"),
+            &pin,
+            &dest,
+        )
+        .await
+        {
+            Ok(info) if info.available => {
+                println!(
+                    "Installed v{} (was v{}). Restarting...",
+                    info.latest_version, info.current_version
+                );
                 return Ok(());
             }
-            "--update" => {
-                let repo = config.update_repo.clone();
-                let pin = config.update_pin_version.clone();
-                let dest = std::env::temp_dir().join("harness-update");
-                match deepseek_harness_rs::updater::update_now_pinned(
-                    &repo,
-                    env!("CARGO_PKG_VERSION"),
-                    &pin,
-                    &dest,
-                )
-                .await
-                {
-                    Ok(info) if info.available => {
-                        println!(
-                            "Installed v{} (was v{}). Restarting...",
-                            info.latest_version, info.current_version
-                        );
-                        return Ok(());
-                    }
-                    Ok(info) if info.pinned => {
-                        println!("Pinned to v{} (already running it).", info.latest_version);
-                        return Ok(());
-                    }
-                    Ok(info) => {
-                        println!("Already up to date (v{}).", info.current_version);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        eprintln!("Update failed: {e}");
-                        return Err(e.into());
-                    }
-                }
+            Ok(info) if info.pinned => {
+                println!("Pinned to v{} (already running it).", info.latest_version);
+                return Ok(());
             }
-            _ => {}
+            Ok(info) => {
+                println!("Already up to date (v{}).", info.current_version);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Update failed: {e}");
+                return Err(e.into());
+            }
         }
-        i += 1;
     }
 
     // The UI harness runs headless and EXITS: it drives the admin console and
@@ -1420,7 +1702,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the build-output tree.
     config.relocate_default_project_into_sandbox();
 
-    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+    let addr = resolve_bind_addr(&config.host, config.port).await?;
     let is_server_only = mode.eq_ignore_ascii_case("server");
 
     // Fail safe: a non-loopback bind exposes a fully privileged API. Require a
@@ -1441,7 +1723,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .db_path
             .clone()
             .unwrap_or_else(|| config.sandbox_root.join("harness.db"));
-        let db = HarnessDb::open(&db_path)?;
+        let db = HarnessDb::open(&db_path)
+            .map_err(|e| format!("cannot open the database '{}': {e}", db_path.display()))?;
         db_for_shutdown = Some(db.clone());
         AppState::with_db(config.clone(), db)
     };
@@ -1495,6 +1778,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| p.memory() as f64 / 1024.0 / 1024.0)
         .unwrap_or(0.0);
 
+    // Bind BEFORE the banner: with `--port 0` the OS picks the port, and the
+    // line printed (and the tray's base URL) must carry the one actually bound.
+    // A relaunched process can start before its predecessor released the port,
+    // so retry briefly instead of crashing (this is the normal update path).
+    let listener =
+        deepseek_harness_rs::updater::bind_with_retry(addr, std::time::Duration::from_secs(30))
+            .await
+            .map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    let bound = advertised_addr(addr, listener.local_addr().ok());
+
     println!("============================================================");
     println!(
         "              🦀 Harness Workspace Runtime v{}           ",
@@ -1502,7 +1795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("============================================================");
     println!("Mode                : {}", mode);
-    println!("Listening on        : http://{}", addr);
+    println!("Listening on        : http://{}", bound);
     println!("Workspace Sandbox   : {}", config.sandbox_root.display());
     if !is_server_only {
         let db_p = config
@@ -1514,12 +1807,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Starting RSS RAM    : {:.2} MB", start_rss);
     println!("============================================================");
 
-    // A relaunched process can start before its predecessor released the port, so
-    // retry briefly instead of crashing (this is the normal update path).
-    let listener =
-        deepseek_harness_rs::updater::bind_with_retry(addr, std::time::Duration::from_secs(30))
-            .await?;
-
     // The tray runs on its own thread: `#[tokio::main]` owns this one for the life
     // of the process, and a windowing event loop wants to own the thread it runs
     // on. It is a detached, non-joined thread - it lives as long as the process.
@@ -1527,7 +1814,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Only the standalone binary reaches this line. `harness-server` and
         // `harness-client` have their own binaries with no such call site, so the
         // headless halves cannot open a tray however they are launched.
-        let base_url = format!("http://127.0.0.1:{}", config.port);
+        let base_url = format!("http://127.0.0.1:{}", bound.port());
         let open_wgpu = deepseek_harness_rs::wgpu_workspace::workspace_requested(&args);
         let tray_db = db_for_shutdown.clone().map(std::sync::Arc::new).unwrap_or_else(|| {
             // Server-only mode has no local database, and a tray that could not
@@ -1565,4 +1852,229 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     println!("\nShutdown signal received, draining active tasks...");
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("harness")
+            .chain(list.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
+
+    struct Parsed {
+        config: HarnessConfig,
+        mode: String,
+        tray: bool,
+        ui_harness: Option<PathBuf>,
+        wgpu_harness: Option<PathBuf>,
+        actions: CliActions,
+    }
+
+    fn parse(list: &[&str]) -> Result<Parsed, String> {
+        let mut config = HarnessConfig::default();
+        let mut mode = "standalone".to_string();
+        let mut tray = true;
+        let mut ui_harness = None;
+        let mut wgpu_harness = None;
+        let mut actions = CliActions::default();
+        parse_cli_args(
+            &args(list),
+            &mut config,
+            &mut mode,
+            &mut tray,
+            &mut ui_harness,
+            &mut wgpu_harness,
+            &mut actions,
+        )?;
+        Ok(Parsed {
+            config,
+            mode,
+            tray,
+            ui_harness,
+            wgpu_harness,
+            actions,
+        })
+    }
+
+    #[test]
+    fn every_flag_lands_in_its_field() {
+        let p = parse(&[
+            "--mode",
+            "server",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9000",
+            "--sandbox",
+            "C:/ws",
+            "--server-id",
+            "srv-9",
+            "--remote-allow",
+            "C:/a",
+            "--remote-allow",
+            "C:/a",
+            "--remote-allow",
+            "C:/b",
+            "--db",
+            "C:/state/h.db",
+            "--no-tray",
+            "--ui-harness",
+            "C:/frames",
+            "--wgpu-harness",
+            "C:/wgpu",
+            "--update-pin",
+            "v1.2.3",
+            "--check-update",
+            "--update",
+        ])
+        .unwrap();
+        assert_eq!(p.mode, "server");
+        assert_eq!(p.config.host, "0.0.0.0");
+        assert_eq!(p.config.port, 9000);
+        assert_eq!(p.config.sandbox_root, PathBuf::from("C:/ws"));
+        assert_eq!(p.config.server_identity, "srv-9");
+        // Repeated roots are deduped, order kept.
+        assert_eq!(
+            p.config.remote_root_allowlist,
+            vec![PathBuf::from("C:/a"), PathBuf::from("C:/b")]
+        );
+        assert_eq!(p.config.db_path, Some(PathBuf::from("C:/state/h.db")));
+        assert!(!p.tray);
+        assert_eq!(p.ui_harness, Some(PathBuf::from("C:/frames")));
+        assert_eq!(p.wgpu_harness, Some(PathBuf::from("C:/wgpu")));
+        assert_eq!(p.config.update_pin_version, "v1.2.3");
+        // Recorded, not executed mid-parse: the pin above applies to both.
+        assert!(p.actions.check_update);
+        assert!(p.actions.update);
+    }
+
+    #[test]
+    fn the_last_tray_flag_wins() {
+        assert!(parse(&["--no-tray", "--tray"]).unwrap().tray);
+        assert!(!parse(&["--tray", "--no-tray"]).unwrap().tray);
+    }
+
+    #[test]
+    fn a_bad_flag_is_refused_instead_of_ignored() {
+        let err = |list: &[&str]| match parse(list) {
+            Ok(_) => panic!("expected {list:?} to be refused"),
+            Err(e) => e,
+        };
+        // A flag with no value used to be silently dropped.
+        assert!(err(&["--port"]).contains("--port"));
+        assert!(err(&["--db"]).contains("--db"));
+        assert!(err(&["--update-pin"]).contains("--update-pin"));
+        // A typo used to start the server on the defaults.
+        assert!(err(&["--poort", "9000"]).contains("--poort"));
+        // A bare word used to be ignored too.
+        assert!(err(&["stray"]).contains("stray"));
+        // The subcommand is only a subcommand in front.
+        assert!(err(&["run"]).contains("run"));
+        // A pin that names another flag is refused where it was written.
+        assert!(err(&["--update-pin", "--update"]).contains("--update-pin"));
+        assert!(err(&["--port", "99999"]).contains("99999"));
+        assert!(err(&["--port", "http"]).contains("http"));
+    }
+
+    #[test]
+    fn repo_slugs_are_owner_slash_repo() {
+        assert!(is_valid_repo_slug("akagikay/Harness"));
+        assert!(is_valid_repo_slug("some-owner/some.repo_name"));
+        assert!(!is_valid_repo_slug("akagikay"));
+        assert!(!is_valid_repo_slug("/Harness"));
+        assert!(!is_valid_repo_slug("akagikay/"));
+        assert!(!is_valid_repo_slug("a//b"));
+        assert!(!is_valid_repo_slug("akagikay/.evil"));
+        assert!(!is_valid_repo_slug("-owner/repo"));
+    }
+
+    #[test]
+    fn the_update_repo_is_trimmed_and_never_blank() {
+        assert_eq!(
+            update_repo_from_env(None, "akagikay/Harness").unwrap(),
+            "akagikay/Harness"
+        );
+        // An empty env var is not a repository: the default applies.
+        assert_eq!(
+            update_repo_from_env(Some("   "), "akagikay/Harness").unwrap(),
+            "akagikay/Harness"
+        );
+        // Whitespace passes the slug check only after trimming; the untrimmed
+        // value would become a 404 in the GitHub URL.
+        assert_eq!(
+            update_repo_from_env(Some(" owner/repo "), "d").unwrap(),
+            "owner/repo"
+        );
+        assert_eq!(update_repo_from_env(Some("owner"), "d").unwrap_err(), "owner");
+        assert_eq!(
+            update_repo_from_env(Some("own er/repo"), "d").unwrap_err(),
+            "own er/repo"
+        );
+    }
+
+    #[test]
+    fn the_crash_dump_follows_the_database_actually_opened() {
+        let mut config = HarnessConfig::default();
+        config.db_path = Some(PathBuf::from("C:/sandbox/harness.db"));
+        let argv = args(&["--db", "C:/cli/h.db"]);
+        assert_eq!(
+            resolve_crash_dump_dir(&argv, &config, None),
+            PathBuf::from("C:/cli")
+        );
+        // HARNESS_DB_PATH is applied after the flags by main, so it wins there too.
+        assert_eq!(
+            resolve_crash_dump_dir(&argv, &config, Some("C:/env/e.db")),
+            PathBuf::from("C:/env")
+        );
+        assert_eq!(
+            resolve_crash_dump_dir(&argv, &config, Some("   ")),
+            PathBuf::from("C:/cli"),
+            "a blank env var is ignored, exactly as main ignores it"
+        );
+        // `--db` with no value is not a path.
+        assert_eq!(
+            resolve_crash_dump_dir(&args(&["--db"]), &config, None),
+            PathBuf::from("C:/sandbox")
+        );
+        // A bare file name means the current directory, not an empty path.
+        let mut bare = HarnessConfig::default();
+        bare.db_path = Some(PathBuf::from("harness.db"));
+        assert_eq!(resolve_crash_dump_dir(&[], &bare, None), PathBuf::from("."));
+    }
+
+    #[tokio::test]
+    async fn the_bind_address_accepts_the_names_the_security_check_trusts() {
+        assert_eq!(
+            resolve_bind_addr("127.0.0.1", 8080).await.unwrap().to_string(),
+            "127.0.0.1:8080"
+        );
+        // SocketAddr needs brackets; the CLI should not.
+        assert_eq!(
+            resolve_bind_addr("::1", 8080).await.unwrap().to_string(),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            resolve_bind_addr("[::1]", 8080).await.unwrap().to_string(),
+            "[::1]:8080"
+        );
+        // `localhost` is loopback to is_loopback_bind, so it must bind too.
+        let local = resolve_bind_addr("localhost", 0).await.unwrap();
+        assert!(
+            local.ip().is_loopback(),
+            "localhost must resolve to a loopback address, got {local}"
+        );
+    }
+
+    #[test]
+    fn the_advertised_address_uses_the_bound_port() {
+        let requested: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let bound: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(advertised_addr(requested, Some(bound)), bound);
+        assert_eq!(advertised_addr(requested, None), requested);
+        assert_eq!(advertised_addr(requested, Some(requested)), requested);
+    }
 }
