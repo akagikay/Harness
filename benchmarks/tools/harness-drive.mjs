@@ -1,9 +1,9 @@
 // The benchmark runner: one task, two clients, one grader.
 //
-//   node bench.mjs --client harness   --only he-0
-//   node bench.mjs --client opencode  --only he-0
-//   node bench.mjs --client both               # the full A/B
-//   node bench.mjs --client both --no-serialize # (see "--serialize" below)
+//   node benchmarks/tools/harness-drive.mjs --client harness   --only he-0
+//   node benchmarks/tools/harness-drive.mjs --client opencode  --only he-0
+//   node benchmarks/tools/harness-drive.mjs --client both               # the full A/B
+//   node benchmarks/tools/harness-drive.mjs --client both --no-serialize # (see "--serialize" below)
 //
 // --serialize is ON by default: only one runner at a time, across PROCESSES.
 // The endpoint enforces a concurrency limit of 3 on the key - an observed
@@ -165,10 +165,14 @@ async function runHarness(task, runDir) {
   let stderr = "";
   server.stderr.on("data", (d) => { stderr += d.toString(); if (stderr.length > 20000) stderr = stderr.slice(-20000); });
   const flushStderr = () => {
+    if (!stderr) return;
     try { fs.appendFileSync(path.join(runDir, "server-stderr.log"), stderr); } catch { /* the run dir is gone; nothing to report to */ }
+    // The buffer is APPENDED, not consumed: without clearing it every later
+    // flush wrote the same lines again and the log became N copies of the
+    // first stderr burst instead of one account of what the server said.
+    stderr = "";
   };
   server.on("exit", flushStderr);
-  fs.writeFileSync(path.join(runDir, "server-stderr.log"), "");
 
   const base = `http://127.0.0.1:${port}`;
   try {
@@ -509,7 +513,7 @@ for (const task of toRun) {
       "ctx=" + (res.current_context_tokens || "-"),
       ].join("  ")
     );
-    if (!v.pass) console.log("      why: " + v.why.slice(0, 200));
+    if (!v.pass) console.log("      why: " + String(v.why || "no reason recorded").slice(0, 200));
   }
 }
 fs.writeFileSync(path.join(RUNS, "summary.json"), JSON.stringify(summary, null, 2), "utf8");

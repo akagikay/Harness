@@ -45,6 +45,7 @@ const scenarios = JSON.parse(fs.readFileSync(FILE, "utf8"));
 const taken = new Set(scenarios.map((s) => s.prompt.trim().toLowerCase()));
 
 let relocated = 0;
+let unresolved = 0;
 for (const s of scenarios) {
   if (s.scenario_class !== "negative") continue;
   const routes = mod.routeSkills(s.prompt, SKILLS).length > 0;
@@ -58,6 +59,7 @@ for (const s of scenarios) {
     break;
   }
   if (!replacement) {
+    unresolved++;
     console.error(`  CANNOT RELOCATE ${s.id}: no verified replacement in the pool`);
     continue;
   }
@@ -72,6 +74,16 @@ for (const s of scenarios) {
   console.log(`  relocated ${s.id}: ${JSON.stringify(before)} -> ${JSON.stringify(replacement)}`);
 }
 
-fs.writeFileSync(FILE, JSON.stringify(scenarios, null, 1) + "\n", "utf8");
-console.log(`\nrelocated ${relocated} mislabelled negatives; wrote ${FILE}`);
-if (relocated === 0) console.log("nothing needed relocating.");
+// Write only when something changed: an unconditional rewrite reformatted the
+// WHOLE manifest (indent 1) even on a no-op, which turned "check for mislabelled
+// negatives" into a huge unrelated diff against the -300 generator's indent 2.
+if (relocated > 0) {
+  fs.writeFileSync(FILE, JSON.stringify(scenarios, null, 1) + "\n", "utf8");
+  console.log(`\nrelocated ${relocated} mislabelled negatives; wrote ${FILE}`);
+} else {
+  console.log("\nnothing needed relocating; file left untouched");
+}
+if (unresolved > 0) {
+  console.error(`${unresolved} negative(s) still route and could not be relabelled`);
+  process.exitCode = 1;
+}

@@ -70,10 +70,12 @@ const trigger = Math.floor((MAX_CONTEXT_TOKENS * TRIGGER_PCT) / 100);
 const convBudget = trigger - SCHEMA_EXTRA_TOKENS - SYSTEM_TOKENS;
 
 let bad = 0;
+let matched = 0;
 for (const t of TASKS) {
   if (only.length && !only.includes(t.id)) continue;
   const fx = FIX[t.id];
   if (!fx) continue;
+  matched++;
   // Simulate the intended loop: one assistant tool-call message + one tool
   // result per fixture file the prompt tells the agent to read individually.
   const files = Object.entries(fx.files || {}).filter(([, c]) => typeof c === "string" && c.length > 0);
@@ -108,5 +110,11 @@ for (const t of TASKS) {
 if (bad) {
   console.error("\n" + bad + " depth task(s) would NOT trip the compaction trigger - resizes needed");
   process.exit(1);
+}
+// A selector that matches nothing is a typo or a task from the other manifest,
+// not a clean run: exiting 0 with no output would read as "nothing to fix".
+if (only.length && matched === 0) {
+  console.error("no task matched: " + only.join(", "));
+  process.exit(2);
 }
 console.log("\nconv_budget = trigger(" + trigger + ") - schema(" + SCHEMA_EXTRA_TOKENS + ") - system(" + SYSTEM_TOKENS + ") = " + convBudget);

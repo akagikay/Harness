@@ -15,6 +15,10 @@ const SKILLS = mod.allRoutable();
 const KNOWN = new Set([...mod.parseBuiltinSkills().map((s) => s.name), ...mod.parseSlashCommands().kept]);
 
 const files = process.argv.slice(2);
+if (files.length === 0) {
+  console.error("usage: node benchmarks/tools/compare-skill-json.mjs <tasks-skill.json> [other.json]");
+  process.exit(2);
+}
 for (const f of files) {
   const p = path.isAbsolute(f) ? f : path.join(BENCH, f);
   let j;
@@ -22,6 +26,9 @@ for (const f of files) {
     j = JSON.parse(fs.readFileSync(p, "utf8"));
   } catch (e) {
     console.log(`  ${f}: UNREADABLE (${e.code})`);
+    // An unreadable input is not "one file to skip": a comparison that
+    // silently omits it reads as if it had been compared and found equal.
+    process.exitCode = 2;
     continue;
   }
   const routes = (msg) => mod.routeSkills(msg, SKILLS).length > 0;

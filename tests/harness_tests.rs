@@ -2741,8 +2741,14 @@ async fn test_slash_command_system_directive_and_no_bogus_user_message() {
 // ---------------------------------------------------------------------------
 
 /// Poll `/api/sessions` until the session leaves the running state.
+///
+/// The budget is 60 s, not the 8 s it was: the whole suite runs in one process
+/// with one thread per test, and a mock turn that takes milliseconds on an idle
+/// machine can wait many seconds behind 190 other tests on a loaded one. An 8 s
+/// cap turned that contention into a "stayed running" failure that looked like
+/// a product bug.
 async fn wait_for_session_idle(client: &reqwest::Client, base: &str, session_id: &str) {
-    for _ in 0..400 {
+    for _ in 0..3000 {
         let sessions: Vec<Value> = client
             .get(format!("{}/api/sessions", base))
             .send()
@@ -2759,7 +2765,7 @@ async fn wait_for_session_idle(client: &reqwest::Client, base: &str, session_id:
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("session {session_id} stayed running for 8s");
+    panic!("session {session_id} stayed running for 60s");
 }
 
 async fn session_history(client: &reqwest::Client, base: &str, session_id: &str) -> Vec<Value> {
@@ -3111,8 +3117,17 @@ async fn test_goal_slash_verbs_set_read_pause_resume_complete_clear() {
     let mut cfg = HarnessConfig::default();
     cfg.sandbox_root = temp_dir.clone();
     cfg.mock_mode = true;
+    // Pin the fields `default()` reads from the PROCESS environment. The whole
+    // suite shares one process, so a neighbouring test that exports a token (or
+    // a developer's shell) must not decide this test's starting config.
+    cfg.auth_token = String::new();
+    cfg.api_key = String::new();
     point_default_project_at(&mut cfg, &temp_dir);
     let state = AppState::new(cfg);
+    // Isolation precondition: the goal is per-install config, not shared, and
+    // the verbs below assume they start from nothing.
+    assert!(state.config.read().await.goal.is_empty());
+    assert!(state.config.read().await.goal_status.is_empty());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3281,6 +3296,17 @@ async fn test_retired_slash_name_reaches_a_workspace_skill_of_the_same_name() {
     let mut cfg = HarnessConfig::default();
     cfg.sandbox_root = temp_dir.clone();
     cfg.mock_mode = true;
+    // Pin the fields `default()` reads from the PROCESS environment; the suite
+    // shares one process and one environment.
+    cfg.auth_token = String::new();
+    cfg.api_key = String::new();
+    // This test is about the EXPLICIT slash path reaching the workspace skill.
+    // With the auto-router on, a failure to resolve `/search` explicitly was
+    // answered by the router injecting some other skill, so the test failed as
+    // "wrong command" (observed: codebase-analysis) and its outcome depended on
+    // the whole builtin skill corpus. Off, a failure is the honest "search is
+    // not reachable" panic below.
+    cfg.auto_skill_router = false;
     point_default_project_at(&mut cfg, &temp_dir);
     let state = AppState::new(cfg);
 
@@ -3312,6 +3338,11 @@ async fn test_retired_slash_name_reaches_a_workspace_skill_of_the_same_name() {
         .unwrap_or_else(|| panic!("a workspace skill named search must be reachable: {turn:?}"));
     assert_eq!(sys["data"]["command"], "search");
     assert_eq!(sys["data"]["args"], "the codebase");
+    assert_eq!(
+        turn.iter().filter(|e| e["type"] == "SystemCommand").count(),
+        1,
+        "exactly one mechanism must answer a typed /search: {turn:?}"
+    );
     let directive = last_slash_directive(&state, &ses_id).await;
     assert!(
         directive.starts_with("[SYSTEM COMMAND DIRECTIVE /search] Activate workspace skill 'search'"),
@@ -13803,7 +13834,9 @@ async fn test_an_empty_session_is_persisted_as_idle() {
         .await
         .unwrap();
     let sid = created["session_id"].as_str().unwrap().to_string();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    // No sleep: create_session answers only after it has written "idle" for a
+    // conversation with no work (handlers.rs, the `else` of `has_work`). The
+    // old fixed 400 ms wait was both pointless and a flake under load.
 
     let sessions: Value = client
         .get(format!("{}/api/sessions", base))
@@ -14167,10 +14200,34 @@ async fn test_round11_mcp_child_gets_a_clean_environment() {
     tokio::fs::create_dir_all(&temp).await.unwrap();
     let out = temp.join("env.txt");
 
-    // The operator's secret, as if launched with it set.
+    // The operator's secret, as if launched with it set. A Drop guard, not a
+    // trailing remove_var pair: a panic in between used to leave MODEL_API_KEY
+    // set for the rest of the binary, and every later test that builds a
+    // default config then saw a usable provider it never asked for (and a
+    // developer's own value, if any, was destroyed). The guard restores the
+    // previous value instead of unconditionally removing it.
+    struct EnvVar {
+        key: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+    impl EnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v.as_os_str()),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
     let probe = "HARNESS_R11_PROBE_TOKEN";
-    std::env::set_var(probe, "op-token-XYZ");
-    std::env::set_var("MODEL_API_KEY", "sk-stub-SECRET");
+    let _probe_guard = EnvVar::set(probe, "op-token-XYZ");
+    let _model_key_guard = EnvVar::set("MODEL_API_KEY", "sk-stub-SECRET");
 
     let mut env = std::collections::HashMap::new();
     env.insert("CHILD_ONLY_VAR".to_string(), "child-value".to_string());
@@ -14196,8 +14253,6 @@ async fn test_round11_mcp_child_gets_a_clean_environment() {
         enabled: true,
     };
     let _ = deepseek_harness_rs::plugins::mcp::test_mcp_server(&cfg).await;
-    std::env::remove_var(probe);
-    std::env::remove_var("MODEL_API_KEY");
 
     let keys = tokio::fs::read_to_string(&out).await.unwrap_or_default();
     assert!(
@@ -18434,13 +18489,6 @@ async fn test_swarm_guard_wait_emits_progress_events() {
     swarm
         .register_subagent("sub_slow_1", "researcher", "long task", None)
         .await;
-    let finisher = swarm.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        finisher
-            .update_subagent_status("sub_slow_1", "completed", Some("done".into()))
-            .await;
-    });
 
     let registry = state.get_registry_snapshot().await;
     let runner = AgentLoopRunner::new(
@@ -18454,8 +18502,23 @@ async fn test_swarm_guard_wait_emits_progress_events() {
     let (tx, mut rx) = mpsc::channel(256);
     let handle = tokio::spawn(async move { runner.run(tx).await });
     let mut events = Vec::new();
+    // Finish the worker only once the guard has ANNOUNCED that it is waiting.
+    // A fixed sleep (1 s) raced the runner's startup: on a loaded machine the
+    // worker was already "completed" before the first guard check, so the guard
+    // never waited and emitted no SwarmWaiting at all - the assertion below then
+    // measured scheduling, not the guard. Reacting to the event makes the test
+    // deterministic: the guard always announces before it blocks, and this
+    // completes the worker while it is blocked.
+    let mut worker_finished = false;
     while let Some(evt) = rx.recv().await {
+        let waiting = matches!(evt, HarnessEvent::SwarmWaiting { .. });
         events.push(evt);
+        if waiting && !worker_finished {
+            worker_finished = true;
+            swarm
+                .update_subagent_status("sub_slow_1", "completed", Some("done".into()))
+                .await;
+        }
     }
     tokio::time::timeout(Duration::from_secs(15), handle)
         .await

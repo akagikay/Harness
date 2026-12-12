@@ -51,6 +51,7 @@ let rejected = 0;
 let rejectedNewManifest = 0;
 let deepTasks = 0;
 let deepUnder50 = 0;
+let considered = 0;
 
 for (const m of MANIFESTS) {
   const isNewManifest = path.basename(m.tasks) === "tasks-longhorizon.json";
@@ -61,6 +62,7 @@ for (const m of MANIFESTS) {
     if (only.length && !only.includes(t.id)) continue;
     const fx = FIX[t.id];
     if (!fx) continue;
+    considered++;
     const files = Object.entries(fx.files || {}).filter(([, c]) => typeof c === "string" && c.length > 0);
     if (!files.length) continue;
 
@@ -142,6 +144,13 @@ for (const m of MANIFESTS) {
 }
 
 const W = (s, n) => String(s).padStart(n);
+// A selector that matches nothing is a typo or a task from another manifest,
+// not a clean run: exiting 0 with an empty table would read as "all good".
+// `considered`, not `rows`: a matched-but-skipped task already said why.
+if (only.length && considered === 0) {
+  console.error("no task matched: " + only.join(", "));
+  process.exit(2);
+}
 for (const r of rows) {
   console.log(
     r.id.padEnd(26) +

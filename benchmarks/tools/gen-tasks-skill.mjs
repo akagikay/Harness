@@ -90,8 +90,13 @@ check("sr_5: stems are computed, not literal",
 // mis-testing is exactly the one a benchmark must not weaken.
 const PRIVILEGED = BUILTINS.filter((s) => s.privileged).map((s) => s.name);
 const NON_PRIVILEGED = ROUTABLE_SKILLS.filter((s) => !s.privileged);
-check(`the ${PRIVILEGED.length} privileged skills are named`,
-  PRIVILEGED.length === 4 && PRIVILEGED.includes("modify-harness"),
+// The count is a parser sanity floor, not a copy of the runtime's list: every
+// privileged skill is parsed from src/builtin_skills.rs, so pinning an exact
+// number here only made this check fail every time the runtime gained one
+// (it did: 4 -> 5). What must hold is that the dangerous one is seen and that
+// the parse is not silently returning nothing.
+check(`the ${PRIVILEGED.length} privileged skills are parsed`,
+  PRIVILEGED.length >= 4 && PRIVILEGED.includes("modify-harness"),
   JSON.stringify(PRIVILEGED));
 check("safety: modify-harness is never auto-routed on its own trigger words",
   routeSkills("change the provider settings and add a custom tool, api key and api base", NON_PRIVILEGED)
@@ -390,7 +395,12 @@ for (const s of scenarios) {
 // 3. Labels must match expectations - a positive routes, the others do not.
 let mislabelled = 0;
 for (const s of scenarios) {
-  if (s.scenario_class === "command") continue; // may route AND be a command
+  // A command or alias is a KNOWN invocation: the runtime canonicalises it and
+  // suppresses the auto-router, so whether the bare text would also route is
+  // irrelevant to what it measures (a bare /review is both a command and a
+  // message that routes to `reviewer`). Exempting only "command" made this
+  // refuse to write the moment an alias happened to match a skill too.
+  if (s.scenario_class === "command" || s.scenario_class === "alias") continue;
   const shouldRoute = s.scenario_class === "positive";
   const doesRoute = s.grade.expect_none !== true;
   if (shouldRoute !== doesRoute) {
@@ -422,6 +432,27 @@ if (short.length) {
 if (CHECK_ONLY) {
   console.log("check only: not writing " + OUT);
 } else {
+  // Two generators write this one path: this script and gen-tasks-skill-300.mjs,
+  // and the docs say to run -300 last. Re-running this one afterwards used to
+  // silently replace the -300 manifest with a different id scheme, indentation
+  // and scenario set. Refuse instead, with an explicit way to mean it.
+  if (!process.argv.includes("--force") && fs.existsSync(OUT)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(OUT, "utf8"));
+      if (
+        Array.isArray(existing) &&
+        existing.some((s) => /^sk-(pos|near|neg)-\d/.test(String(s.id)))
+      ) {
+        console.error(
+          `refusing to overwrite ${OUT}: it holds the gen-tasks-skill-300.mjs manifest ` +
+            `(pass --force to replace it)`
+        );
+        process.exit(1);
+      }
+    } catch {
+      // Unreadable/foreign content is not someone else's manifest; overwrite.
+    }
+  }
   fs.writeFileSync(OUT, JSON.stringify(scenarios, null, 1) + "\n", "utf8");
   console.log(`\nwrote ${OUT}`);
 }
