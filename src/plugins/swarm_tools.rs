@@ -2309,6 +2309,23 @@ impl ToolPlugin for CreateArtifactPlugin {
         "Write a structured artifact (implementation plan, walkthrough, report, spec, or markdown) into `.harness_artifacts/` and surface it in the UI Artifact Inspector."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["title", "content"],
+            "properties": {
+                "title": { "type": "string", "description": "Artifact title." },
+                "kind": {
+                    "type": "string",
+                    "enum": ["plan", "walkthrough", "report", "spec", "markdown", "code", "json"],
+                    "description": "Category (default 'markdown')."
+                },
+                "content": { "type": "string", "description": "Full content." },
+                "filename": { "type": "string", "description": "File name in .harness_artifacts/." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),

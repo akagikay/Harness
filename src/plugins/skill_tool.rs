@@ -9,7 +9,7 @@
 //! workflow it just performed into reusable instructions and persists it.
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 use super::contract::{OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission};
@@ -48,6 +48,19 @@ impl ToolPlugin for CreateSkillPlugin {
         "Create a reusable workspace skill as a Markdown file in .harness/skills/. \
          The skill is discovered on the next turn and can be invoked with /<name>. \
          Use this to condense a workflow from the current session into a repeatable skill."
+    }
+
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["name", "description", "content"],
+            "properties": {
+                "name": { "type": "string", "description": "Skill slug; becomes /<name>." },
+                "description": { "type": "string", "description": "One line for the skill index." },
+                "content": { "type": "string", "description": "Full Markdown instructions." },
+                "triggers": { "type": "array", "items": { "type": "string" }, "description": "Keywords for auto-routing." }
+            }
+        }))
     }
 
     fn contract(&self) -> ToolContract {

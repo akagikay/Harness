@@ -383,6 +383,22 @@ impl ToolPlugin for UndoReadPlugin {
         "Reclaim context tokens immediately by evicting stale, superseded, or unwanted earlier read outputs (read_file, grep_search, list_dir, web_fetch) while preserving conversation pairing."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["stale", "paths", "call_ids", "all_reads"],
+                    "description": "Eviction scope (default 'stale')."
+                },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Paths to evict (mode 'paths')." },
+                "call_ids": { "type": "array", "items": { "type": "string" }, "description": "Call ids to evict (mode 'call_ids')." },
+                "note": { "type": "string", "description": "Note kept in the tombstone." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: "undo_read".to_string(),
@@ -517,6 +533,21 @@ impl ToolPlugin for GoalControlPlugin {
 
     fn description(&self) -> &str {
         "Inspect, pause (when blocked waiting for user input/action), resume, complete (marks finished and clears active goal), or clear the standing /goal."
+    }
+
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "pause", "resume", "complete", "clear"],
+                    "description": "Lifecycle action."
+                },
+                "reason": { "type": "string", "description": "Required for 'pause'; verification note for 'complete'." }
+            }
+        }))
     }
 
     fn contract(&self) -> ToolContract {

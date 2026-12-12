@@ -231,6 +231,17 @@ impl ToolPlugin for BashPlugin {
          sandbox."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": { "type": "string", "description": "Command to run (full privileges, NOT sandboxed)." },
+                "timeout_secs": { "type": "integer", "description": "Max seconds (default 30)." }
+            }
+        }))
+    }
+
     async fn execute(&self, args: Value, sandbox: &Path) -> Result<String, String> {
         let command_str = args
             .get("command")

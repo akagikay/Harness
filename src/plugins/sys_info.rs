@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use sysinfo::{Pid, System};
 
@@ -16,6 +16,10 @@ impl ToolPlugin for SysInfoPlugin {
 
     fn description(&self) -> &'static str {
         "Get host hardware, operating system, and harness memory/CPU resource usage."
+    }
+
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({ "type": "object", "properties": {} }))
     }
 
     fn contract(&self) -> ToolContract {

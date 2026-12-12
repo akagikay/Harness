@@ -83,6 +83,20 @@ impl ToolPlugin for GrepSearchPlugin {
         "Search for a text pattern recursively in files, returning matching file paths and line numbers. Supports case-insensitive search and include glob filters (e.g. '*.rs,*.ts')."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["pattern"],
+            "properties": {
+                "pattern": { "type": "string", "description": "Text to find." },
+                "path": { "type": "string", "description": "Directory or file (default '.')." },
+                "include": { "type": "string", "description": "Comma-separated globs, e.g. '*.rs'." },
+                "case_insensitive": { "type": "boolean", "description": "Ignore case (default false)." },
+                "max_results": { "type": "integer", "description": "Max matching lines (default 50)." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),

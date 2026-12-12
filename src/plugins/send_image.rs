@@ -146,6 +146,19 @@ impl ToolPlugin for SendImagePlugin {
          downloading or rendering a picture, instead of leaving the user a file path."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "Image path in the workspace (PNG/JPEG/GIF/WebP/BMP)." },
+                "caption": { "type": "string", "description": "One line shown with the image." },
+                "title": { "type": "string", "description": "Inspector title." },
+                "filename": { "type": "string", "description": "Publish name." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),

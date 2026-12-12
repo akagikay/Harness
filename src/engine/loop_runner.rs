@@ -2438,9 +2438,10 @@ mod prefix_stability_tests {
     ///
     /// The number is the payload that rides EVERY request and that nothing in the
     /// conversation can compact away: the base system prompt, the skills
-    /// catalogue, the standing goal, and the tool schema. Round 2 estimated the
-    /// tools array at ~8,450 tokens and the skills catalogue at ~709, and listed
-    /// both as open items; this pins what they actually are.
+    /// catalogue, the standing goal, and the tool schema. The tools array is
+    /// ~5,187 tokens and the skills catalogue ~784 (both printed by this test);
+    /// the budget below is pinned just above the measured total so a change that
+    /// grows the fixed part is caught here rather than in production.
     ///
     /// Run `cargo test --lib the_fixed_per_request_cost_is_measured -- --nocapture`.
     #[tokio::test]
@@ -2501,10 +2502,10 @@ mod prefix_stability_tests {
             "the fixed cost must be measurable at all"
         );
         // A budget, so a future change that grows the fixed part is caught here
-        // rather than in production. It is generous because the tool schema is
-        // legitimately large; the point is the canary.
+        // rather than in production. It is pinned just above the measured total
+        // (7,548 tokens: system 2,361 + tools 5,187); the point is the canary.
         assert!(
-            system_toks + tool_toks <= 12_000,
+            system_toks + tool_toks <= 7_900,
             "the fixed per-request cost is ~{} tokens; that is a cost on EVERY turn, \
              so it must not grow silently",
             system_toks + tool_toks

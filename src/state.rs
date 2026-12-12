@@ -938,6 +938,17 @@ pub fn build_auto_skill_directives(
         .collect()
 }
 
+/// True for a system directive the skill router injected - not an explicit
+/// `/skill` command. `build_auto_skill_directives` writes the `Auto-routed`
+/// marker into the first line, and that marker is what lets a later turn retire
+/// exactly these messages and leave an explicit directive alone.
+fn is_auto_routed_skill_directive(m: &ChatMessage) -> bool {
+    m.role == "system"
+        && m.content.as_deref().is_some_and(|c| {
+            c.starts_with("[SYSTEM COMMAND DIRECTIVE /") && c.contains("] Auto-routed skill")
+        })
+}
+
 #[derive(Clone)]
 pub struct ServerRunHandle {
     pub run_id: String,
@@ -2826,6 +2837,17 @@ if !saved_conf.onboarded {
                 Some(m) => m.content = Some(banner),
                 None => session.llm_messages.push(ChatMessage::system(banner)),
             }
+        } else {
+            // ...and gone entirely when no goal is active. Keeping only the
+            // latest banner means the latest state, including "none": a
+            // cleared or paused goal must not leave its last banner behind
+            // still telling the model to work toward it.
+            session.llm_messages.retain(|m| {
+                !(m.role == "system"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("[STANDING GOAL]")))
+            });
         }
         if let Some((command, args, icon, label, directive)) = resolved_cmd {
             let sys_evt = HarnessEvent::SystemCommand {
@@ -2842,8 +2864,15 @@ if !saved_conf.onboarded {
         }
         // Auto-routed skills (no explicit slash command) are injected here, one
         // labelled directive per matched skill, at most `skill_router_max_skills`.
-        // Skip skills already active in live `llm_messages` so multi-turn
-        // conversations do not pay duplicate directive tokens on every message.
+        //
+        // A routed directive is context for the turn that routed it, not a
+        // permanent part of the conversation: retire the ones earlier turns
+        // injected before adding this turn's, or every routed skill body is
+        // re-billed on every later request for the rest of the session. This
+        // runs before the injection below, so the current turn's directives are
+        // never touched, and an explicit `/skill` directive has a different
+        // header so it stays.
+        session.llm_messages.retain(|m| !is_auto_routed_skill_directive(m));
         for (command, label, directive) in preamble.auto_skill_directives.clone() {
             let header = format!("[SYSTEM COMMAND DIRECTIVE /{}]", command);
             let already_present = session.llm_messages.iter().any(|m| {
@@ -5380,6 +5409,78 @@ mod auto_skill_router_tests {
         );
     }
 
+    /// A routed skill body lives for the turn that routed it.
+    ///
+    /// The injection was deduped but never retired, so one routed skill was
+    /// re-billed on every later request for the rest of the session (F3 in the
+    /// token audit). A later turn retires the earlier copy and injects its own -
+    /// exactly one body, never a stack - while an explicit `/skill` directive is
+    /// not auto-routed and must survive.
+    #[tokio::test]
+    async fn a_routed_skill_is_retired_by_the_next_turn() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_auto_router_retire".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "Auto router".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+
+        for _ in 0..2 {
+            state
+                .begin_turn(&session_id, "Refactor the router and run the tests to verify it")
+                .await
+                .expect("turn starts");
+        }
+
+        let contents: Vec<String> = {
+            let lock = state.sessions.read().await;
+            lock.get(&session_id)
+                .unwrap()
+                .llm_messages
+                .iter()
+                .filter_map(|m| m.content.clone())
+                .collect()
+        };
+        let auto: Vec<&String> = contents.iter().filter(|c| c.contains("Auto-routed skill")).collect();
+        assert_eq!(
+            auto.len(),
+            1,
+            "the second turn must replace the first directive, not stack it: {auto:?}"
+        );
+
+        // An explicit command is not auto-routed, so the retirement leaves it.
+        state
+            .begin_turn_with_command(&session_id, "", Some("review"), Some("src/state.rs"))
+            .await
+            .expect("explicit turn starts");
+        let contents: Vec<String> = {
+            let lock = state.sessions.read().await;
+            lock.get(&session_id)
+                .unwrap()
+                .llm_messages
+                .iter()
+                .filter_map(|m| m.content.clone())
+                .collect()
+        };
+        assert!(
+            !contents.iter().any(|c| c.contains("Auto-routed skill")),
+            "the routed body is retired once its turn is over"
+        );
+        assert!(
+            contents.iter().any(|c| c.contains("SYSTEM COMMAND DIRECTIVE /review")),
+            "an explicit directive is not the router's to retire"
+        );
+    }
+
     /// Wave 9: the standing goal reaches the MODEL on an ordinary turn.
     ///
     /// This is the test that was missing, and a live check is what proved it was
@@ -5594,6 +5695,51 @@ mod auto_skill_router_tests {
                 .map(|c| c.contains("a goal set mid-session"))
                 .unwrap_or(false)),
             "the next turn must see a goal set after the session began: {messages:?}"
+        );
+    }
+
+    /// "Keep only the latest" includes the state where there is none.
+    ///
+    /// The banner is updated in place while a goal exists; once it is cleared
+    /// (or paused) the old copy must go too, or it keeps instructing the model
+    /// to work toward an objective that is no longer active.
+    #[tokio::test]
+    async fn clearing_the_goal_retires_its_banner() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        cfg.goal = "an objective that will be cleared".to_string();
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_goal_cleared".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "Cleared".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        state
+            .begin_turn_with_command(&session_id, "first", None, None)
+            .await
+            .expect("first turn");
+        {
+            let mut live = state.config.write().await;
+            live.goal.clear();
+        }
+        let (_turn, messages, _steer) = state
+            .begin_turn_with_command(&session_id, "second", None, None)
+            .await
+            .expect("second turn");
+        assert!(
+            !messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .map(|c| c.contains("[STANDING GOAL]"))
+                .unwrap_or(false)),
+            "a cleared goal must not keep its banner: {messages:?}"
         );
     }
 

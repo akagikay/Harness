@@ -62,6 +62,17 @@ impl ToolPlugin for WebSearchPlugin {
         "Search the live web for technical documentation, code snippets, error fixes, or live information using configured search providers (TinyFish, DuckDuckGo, Tavily, Brave, SearXNG)."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": { "type": "string", "description": "Search query." },
+                "max_results": { "type": "integer", "description": "Results (default 5, max 50)." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),

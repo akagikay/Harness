@@ -907,7 +907,11 @@ pub fn compact_messages_with_extra(
     }
 }
 
-/// Estimate token usage for a single message (role + content + reasoning + serialized tool_calls + overhead).
+/// Estimate token usage for a single message (role + content + serialized tool_calls + overhead).
+///
+/// `reasoning_content` is deliberately not counted: it stays on the stored
+/// message for the transcript, but `build_openai_api_messages` never sends it,
+/// so billing it here would over-state every request and compact early.
 pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
     let mut units = weighted_text_units(&msg.role);
     if let Some(ref c) = msg.content {
@@ -925,9 +929,6 @@ pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
                 _ => 64,
             };
         }
-    }
-    if let Some(ref r) = msg.reasoning_content {
-        units += weighted_text_units(r);
     }
     if let Some(ref id) = msg.tool_call_id {
         units += weighted_text_units(id);
@@ -1793,6 +1794,27 @@ mod tests {
 
         let cjk = ChatMessage::user("你好世界测试文本");
         assert!(estimate_message_tokens(&cjk) >= MESSAGE_TOKEN_OVERHEAD + 4);
+    }
+
+    /// Reasoning is transcript-only: it is kept on the message and never sent,
+    /// so it must not be billed against the context budget either.
+    #[test]
+    fn reasoning_is_kept_on_the_message_but_not_billed() {
+        let plain = ChatMessage::assistant(Some("same".into()), None, None);
+        let with_reasoning = ChatMessage::assistant(
+            Some("same".into()),
+            Some("a very long private chain of thought ".repeat(50)),
+            None,
+        );
+        assert_eq!(
+            estimate_message_tokens(&plain),
+            estimate_message_tokens(&with_reasoning),
+            "reasoning is not sent, so it must not be counted"
+        );
+        assert!(
+            with_reasoning.reasoning_content.is_some(),
+            "and it stays on the stored message for the transcript"
+        );
     }
 
     #[test]

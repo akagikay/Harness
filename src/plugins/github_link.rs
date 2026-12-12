@@ -155,6 +155,25 @@ impl ToolPlugin for GithubLinkPlugin {
          'where is that on GitHub?' without assembling the URL by hand."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["repo", "file", "branch", "pull_request"],
+                    "description": "What to link."
+                },
+                "path": { "type": "string", "description": "For 'file': path inside the repo." },
+                "line": { "type": "integer", "description": "For 'file': first line." },
+                "end_line": { "type": "integer", "description": "For 'file': last line." },
+                "number": { "type": "integer", "description": "For 'pull_request': PR number." },
+                "branch": { "type": "string", "description": "For 'branch': branch name." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),

@@ -227,6 +227,19 @@ impl ToolPlugin for ReadFilePlugin {
         "Read contents of a file within the workspace, optionally restricted by line numbers."
     }
 
+    /// Only what a call needs; the contract keeps the prose and errors.
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "File to read." },
+                "start_line": { "type": "integer", "description": "First line (1-based)." },
+                "end_line": { "type": "integer", "description": "Last line (1-based)." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),
@@ -334,6 +347,17 @@ impl ToolPlugin for WriteFilePlugin {
         "Write full contents to a file. Overwrites existing files or creates parent directories."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["path", "content"],
+            "properties": {
+                "path": { "type": "string", "description": "Target file." },
+                "content": { "type": "string", "description": "Full content." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),
@@ -421,6 +445,23 @@ impl ToolPlugin for EditFilePlugin {
 
     fn description(&self) -> &'static str {
         "Replace exact substring occurrences in an existing file (single target/replacement or atomic multi-hunk `edits` array)."
+    }
+
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "File to edit." },
+                "target": { "type": "string", "description": "Exact text to replace." },
+                "replacement": { "type": "string", "description": "Replacement text." },
+                "edits": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "Array of {target, replacement} applied atomically."
+                }
+            }
+        }))
     }
 
     fn contract(&self) -> ToolContract {
@@ -601,6 +642,15 @@ impl ToolPlugin for ListDirPlugin {
 
     fn description(&self) -> &'static str {
         "List files and directories in a directory with file sizes."
+    }
+
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Directory (default '.')." }
+            }
+        }))
     }
 
     fn contract(&self) -> ToolContract {

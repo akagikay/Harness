@@ -46,6 +46,11 @@ tokio::task_local! {
 
 /// Serialize internal `ChatMessage` items to OpenAI Chat Completions JSON,
 /// emitting multimodal `content` arrays when images/video/audio are attached on supported models.
+///
+/// `reasoning_content` is deliberately NOT serialized. It stays on the stored
+/// message so the transcript can show it, but every past reasoning trace
+/// re-sent is billed again on every later request - unbounded and compounding -
+/// and some OpenAI-compatible providers reject the unknown field outright.
 pub fn build_openai_api_messages(model_id: &str, messages: &[ChatMessage]) -> Vec<Value> {
     let modalities = infer_model_modalities(model_id, None);
     let mut out = Vec::with_capacity(messages.len());
@@ -56,9 +61,6 @@ pub fn build_openai_api_messages(model_id: &str, messages: &[ChatMessage]) -> Ve
             obj.insert("role".into(), json!(msg.role));
             if let Some(ref c) = msg.content {
                 obj.insert("content".into(), json!(c));
-            }
-            if let Some(ref r) = msg.reasoning_content {
-                obj.insert("reasoning_content".into(), json!(r));
             }
             if let Some(ref tc) = msg.tool_calls {
                 obj.insert("tool_calls".into(), json!(tc));
@@ -147,9 +149,6 @@ pub fn build_openai_api_messages(model_id: &str, messages: &[ChatMessage]) -> Ve
         let mut msg_obj = serde_json::Map::new();
         msg_obj.insert("role".into(), json!(msg.role));
         msg_obj.insert("content".into(), content_val);
-        if let Some(ref r) = msg.reasoning_content {
-            msg_obj.insert("reasoning_content".into(), json!(r));
-        }
         if let Some(ref tc) = msg.tool_calls {
             msg_obj.insert("tool_calls".into(), json!(tc));
         }
@@ -1303,5 +1302,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("deadline exceeded"), "unexpected err: {}", err);
+    }
+
+    /// Reasoning traces are transcript material, not request material.
+    ///
+    /// They are stored on the message so the UI can show them, and dropped from
+    /// every serialized request: re-sending every past trace bills the whole
+    /// chain again on every later turn, and some providers reject the field.
+    #[test]
+    fn reasoning_content_is_kept_for_the_transcript_but_not_sent() {
+        let msg = ChatMessage::assistant(
+            Some("the answer".into()),
+            Some("a private chain of thought".into()),
+            None,
+        );
+        let payload = build_openai_api_messages("test-model", std::slice::from_ref(&msg));
+        assert_eq!(payload.len(), 1);
+        assert!(
+            payload[0].get("reasoning_content").is_none(),
+            "reasoning must not be re-sent to the model: {}",
+            payload[0]
+        );
+        assert_eq!(payload[0]["content"], "the answer");
+        // The stored message still carries it for the transcript, which is what
+        // the UI serializes.
+        assert_eq!(
+            msg.reasoning_content.as_deref(),
+            Some("a private chain of thought")
+        );
+        let transcript = serde_json::to_value(&msg).unwrap();
+        assert_eq!(transcript["reasoning_content"], "a private chain of thought");
+
+        // The attachment branch drops it too.
+        let mut with_att = ChatMessage::user_with_attachments(
+            "look",
+            vec![crate::engine::context::ChatAttachment {
+                name: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                kind: "text".into(),
+                size_bytes: 4,
+                data_url: None,
+                text_content: Some("body".into()),
+            }],
+        );
+        with_att.reasoning_content = Some("hidden".into());
+        let payload = build_openai_api_messages("test-model", &[with_att]);
+        assert!(
+            payload[0].get("reasoning_content").is_none(),
+            "the attachment branch must drop reasoning too: {}",
+            payload[0]
+        );
     }
 }

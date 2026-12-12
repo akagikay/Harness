@@ -127,8 +127,8 @@ pub trait ToolPlugin: Send + Sync {
     /// A COMPACT schema to advertise instead of the full one.
     ///
     /// The advertised array is a fixed cost on every single request - measured at
-    /// ~6,400 tokens for the default registry, of which `browser_ui` alone is
-    /// ~1,900. Two-phase discovery keeps the tool fully available while only
+    /// ~5,187 tokens for the default registry, of which `browser_ui` alone is
+    /// ~1,056. Two-phase discovery keeps the tool fully available while only
     /// shrinking what the model is shown: whatever this returns is what is sent,
     /// and `manage_tools` with `action: "inspect"` still answers with the FULL
     /// contract, field by field.
@@ -141,8 +141,8 @@ pub trait ToolPlugin: Send + Sync {
     /// thing a compact form costs is discoverability, and the description is
     /// required to say where the detail lives.
     ///
-    /// Returning `None` (the default) advertises the full schema, which is what
-    /// every existing tool does.
+    /// Returning `None` (the default) advertises the full schema; every
+    /// built-in tool overrides this with a compact form.
     fn advertised_schema(&self) -> Option<Value> {
         None
     }
@@ -831,10 +831,10 @@ impl ToolPlugin for ProbeTool {
     /// The advertised tool surface is a fixed cost on EVERY request, and it is the
     /// single largest line in the prompt.
     ///
-    /// Measured against opencode CLI 1.19.6 on the same model, over a 16-task A/B:
-    /// the harness ships 20 tool schemas totalling ~8,450 tokens, where opencode
-    /// ships 10 and ~3,700. That gap is ~60% of every prompt the harness sends, so
-    /// it is the one thing worth measuring continuously rather than once.
+    /// Measured at this wave: 21 advertised schemas totalling ~5,187 tokens
+    /// (18,152 bytes) for the default registry, where `browser_ui` alone is
+    /// ~1,056. That is the largest single line in every prompt the harness sends,
+    /// so it is the one thing worth measuring continuously rather than once.
     ///
     /// Run with `cargo test --lib advertised_tool_surface -- --nocapture` for the
     /// per-tool breakdown.
@@ -876,8 +876,131 @@ impl ToolPlugin for ProbeTool {
             tools.len()
         );
         assert!(
-            tokens <= 11_000,
+            tokens <= 5_600,
             "the advertised schema costs ~{tokens} tokens on every request; it is the largest line in the prompt, so it must not grow without a wave that says so"
         );
+    }
+
+    /// Every advertised schema is a SUBSET of the contract it stands in for.
+    ///
+    /// Two-phase discovery is only safe because validation reads the full
+    /// contract, so the advertised form may say LESS than the contract but never
+    /// something the contract would reject: every advertised property must be a
+    /// real contract field, with the same JSON type, the same top-level required
+    /// set, and - where both declare one - enum values drawn from the contract's.
+    /// A compact schema that invented a field or widened a type would hand the
+    /// model a call the validator refuses, which is the one failure this pattern
+    /// must not have.
+    #[test]
+    fn every_advertised_schema_is_a_subset_of_its_contract() {
+        let mut cfg = crate::config::HarnessConfig::default();
+        // Both sides of the privileged-shell switch, so `bash` is covered too.
+        for privileged in [false, true] {
+            cfg.allow_privileged_shell = privileged;
+            let registry = PluginRegistry::new(&cfg);
+            for tool in registry.tools.values() {
+                let advertised = tool.schema_for_advertising();
+                let contract = tool.contract();
+                let full = contract.to_json_schema();
+                assert_eq!(
+                    advertised.get("type").and_then(|t| t.as_str()),
+                    Some("object"),
+                    "{}: advertised parameters must be an object schema",
+                    tool.name()
+                );
+                let empty = serde_json::Map::new();
+                let advertised_props = advertised
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .unwrap_or(&empty);
+                let contract_props = full
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .unwrap_or(&empty);
+
+                let required_set = |schema: &Value| -> Vec<String> {
+                    let mut v: Vec<String> = schema
+                        .get("required")
+                        .and_then(|r| r.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    v.sort();
+                    v
+                };
+                assert_eq!(
+                    required_set(&advertised),
+                    required_set(&full),
+                    "{}: the advertised required fields must match the contract's - a required field the model cannot see is a broken call",
+                    tool.name()
+                );
+                for req in required_set(&advertised) {
+                    assert!(
+                        advertised_props.contains_key(&req),
+                        "{}: required field '{}' is not advertised",
+                        tool.name(),
+                        req
+                    );
+                }
+
+                for (name, prop) in advertised_props {
+                    let field = contract
+                        .fields
+                        .iter()
+                        .find(|f| &f.name == name)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{}: advertises '{}', which the contract does not declare",
+                                tool.name(),
+                                name
+                            )
+                        });
+                    let advertised_type = prop
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or_else(|| {
+                            panic!("{}: '{}' is advertised without a type", tool.name(), name)
+                        });
+                    assert_eq!(
+                        advertised_type,
+                        field.field_type.as_json_type(),
+                        "{}: '{}' is advertised as {} but the contract validates {}",
+                        tool.name(),
+                        name,
+                        advertised_type,
+                        field.field_type
+                    );
+                    if let Some(advertised_enum) = prop.get("enum").and_then(|e| e.as_array()) {
+                        let contract_enum = field.enum_values.as_ref().unwrap_or_else(|| {
+                            panic!(
+                                "{}: '{}' is advertised with an enum the contract does not declare",
+                                tool.name(),
+                                name
+                            )
+                        });
+                        for value in advertised_enum {
+                            let value = value.as_str().unwrap_or_default();
+                            assert!(
+                                contract_enum.iter().any(|c| c == value),
+                                "{}: '{}' advertises enum value {:?}, which the contract rejects (allowed: {:?})",
+                                tool.name(),
+                                name,
+                                value,
+                                contract_enum
+                            );
+                        }
+                    }
+                }
+                // A contract that requires a field it does not declare is a
+                // contract bug, and the model would never see it.
+                for req in required_set(&full) {
+                    assert!(
+                        contract_props.contains_key(&req),
+                        "{}: contract requires '{}' but does not declare it",
+                        tool.name(),
+                        req
+                    );
+                }
+            }
+        }
     }
 }

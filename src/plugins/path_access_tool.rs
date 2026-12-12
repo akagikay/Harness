@@ -46,6 +46,17 @@ impl ToolPlugin for RequestPathAccessPlugin {
          workspace. On approval the folder is added to the allowed roots for future tool calls."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "Absolute folder path." },
+                "reason": { "type": "string", "description": "Why it is needed (shown to the user)." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: "request_path_access".to_string(),

@@ -161,6 +161,17 @@ impl ToolPlugin for WebFetchPlugin {
         "Fetch and convert a web page into clean LLM-ready markdown using TinyFish Fetch (or native HTTP fallback)."
     }
 
+    fn advertised_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": { "type": "string", "description": "http(s) URL." },
+                "purpose": { "type": "string", "description": "What to extract." }
+            }
+        }))
+    }
+
     fn contract(&self) -> ToolContract {
         ToolContract {
             name: self.name().to_string(),
