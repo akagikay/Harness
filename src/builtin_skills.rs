@@ -34,7 +34,7 @@ pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
             "edit", "patch", "function", "tests", "cargo", "rust",
         ],
         content: r#"# Code
-Execute well-scoped implementation/fixes. If scope or ownership is unclear, run `/codebase-analysis` first; for multi-unit parallel work see `/orchestrator`; for read-only cross-checks see `/swarm-review`.
+Execute well-scoped implementation/fixes. If scope or ownership is unclear, run `/codebase-analysis` first; for multi-unit parallel work see `/swarm-orchestrator`; for read-only cross-checks see `/reviewer`.
 
 ## Procedure
 1. **Read before writing.** Use `grep_search{pattern, path}` + targeted `read_file{path, start_line, end_line}` and `list_dir{path}` for affected symbols and callers. Batch independent reads in parallel.
@@ -75,7 +75,7 @@ Read-only exploration ending in an actionable plan (hand implementation to `/cod
             "findings", "bug hunt", "audit code", "code quality", "regression",
         ],
         content: r#"# Reviewer
-Read-only audit of code, diffs, or PRs; report ranked findings without editing files. For multi-agent parallel verification use `/swarm-review`.
+Read-only audit of code, diffs, or PRs; report ranked findings without editing files. For multi-agent parallel verification use `/swarm-orchestrator`.
 
 ## Checklist
 - **Correctness:** Off-by-one, `Option`/`Result` mishandling, race/cancel bugs, resource leaks, tautological tests.
@@ -129,43 +129,41 @@ Verify rendered UI behavior against a live server using Chromium `browser_ui` (n
         privileged: false,
     },
     BuiltinSkill {
-        name: "swarm-review",
-        description: "Run independent read-only subagent reviewers in parallel and reconcile verified findings.",
+        name: "swarm-orchestrator",
+        description: "Delegate multi-part work to background specialists, keep file ownership disjoint, and integrate verified results as the sole orchestrator.",
         triggers: &[
-            "swarm", "parallel review", "multi-agent", "second opinion", "cross-check",
-            "consensus", "verify independently", "multiple perspectives", "reviewers",
+            "swarm", "multi-agent", "parallel", "delegate", "subagent", "specialists",
+            "orchestrate", "decompose", "parallelize", "split", "coordinate", "assign",
+            "big task", "second opinion", "cross-check", "consensus", "verify independently",
+            "multiple perspectives",
         ],
-        content: r#"# Swarm Review
-Independent read-only multi-lens verification for high-risk edits, security audits, or competing hypotheses. Delegating *work* belongs to `/orchestrator`; this skill coordinates read-only scrutiny.
+        content: r#"# Swarm Orchestrator
+Run multi-part work as a swarm of background workers while you stay the SOLE ORCHESTRATOR: plan, decompose, assign and integrate - do not implement while the swarm runs. Read-only audit of a result is `/reviewer`; the read-only `verifier` specialist is the acceptance check on a finished slice, not a peer worker.
 
-## Procedure
-1. **Frame swarm.** `swarm_board{action:"set_title", title:"..."}` -> `swarm_board{action:"create_job", job_tag:"...", title:"..."}` + `swarm_board{action:"create_specialist", specialist:"...", specialty:"...", read_only:true}` so workers have clear roles.
-2. **Fan out batch.** `invoke_subagent` with `tasks:[{role, prompt, read_only:true, job_tag, specialist}]` (max 8; lenses: correctness, security, contracts, perf, tests). Pass exact files/scope and output schema; leave `wait:false`.
-3. **Zero-CPU sync & peer notes.** Workers can inspect `swarm_board{action:"list_agents"}` and coordinate via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`. Wait cleanly via `swarm_board{action:"wait", since:<seq>, wait_all:true, timeout_secs}` (never spin-poll `status`).
-4. **Cross-verify.** Confirm every reported `file:line` issue directly via `read_file` / `grep_search` before reporting; mark `swarm_board{action:"complete_job", job_tag}` and present ranked findings + unresolved dissent.
+## When to use / when not
+Swarm pays off when the task splits into >=2 disjoint slices that can run in parallel AND each slice is independently verifiable (its own files, its own tests). Do NOT swarm a single-file edit, a one-step fix, or a question - do those directly; spawn/board/wait overhead costs more than the work.
+
+## Ownership rule
+Every worker prompt names the files it owns. No two workers own one path: record each claim on the board (`swarm_board{action:"create_job", job_tag:"...", title:"..."}` per slice) and arbitrate overlaps before spawning. A worker that needs an unowned path messages the coordinator BEFORE touching it: `swarm_board{action:"send_message", target:"coordinator", content:"need <path>: <reason>"}`.
+
+## Delegation loop
+1. Frame the board: `swarm_board{action:"set_title", title:"..."}`, then one job per slice.
+2. Spawn a batch: `invoke_subagent{tasks:[{role, prompt, files, job_tag, specialist, read_only}], wait:false}` - at most 8 per batch, `read_only:true` for scouts.
+3. Wait zero-CPU: `swarm_board{action:"wait", since:<seq>, wait_all:true}`. Never busy-poll the board with repeated status reads.
+4. Triage every finished worker: completed / failed / blocked. Retry once with a tighter prompt (the failing test and the exact file), reassign the slice, or finish it yourself after the batch settles. Do not respawn an ambiguous prompt blindly.
+5. `swarm_board{action:"complete_job", job_tag:"..."}` only when the slice is accepted.
+
+## Worker contract
+End every worker prompt with the result schema: `status`, `files_changed`, `tests_run` (exact commands), `blockers`, `acceptance_notes`. A blocked worker messages the coordinator immediately instead of waiting silently.
+
+## Integration + acceptance
+Read the real diffs (`read_file`, `bash{command:"git diff"}`), run the suite yourself (`bash{command:"cargo test"}`), then route the acceptance check to the read-only `verifier` specialist (`specialist:"verifier"`). Trust a worker summary only after that evidence exists.
+
+## Restart caveat
+Workers do not survive a restart. Keep waves short and checkpoint the plan (jobs, owners, acceptance criteria) as an artifact: `create_artifact{title:"...", content:"..."}`.
 
 ## Tools
-`invoke_subagent`, `swarm_board`, `read_file`, `grep_search`, `list_dir`."#,
-        privileged: false,
-    },
-    BuiltinSkill {
-        name: "orchestrator",
-        description: "Decompose complex work across parallel subagents, coordinate via swarm board, and verify integration.",
-        triggers: &[
-            "orchestrate", "decompose", "delegate", "parallelize", "split", "coordinate", "subagent",
-            "assign", "specialists", "big task",
-        ],
-        content: r#"# Orchestrator
-Coordinate multi-part tasks via specialized background subagents. Independent *verification* is `/swarm-review`; recursive project improvement loops are `/rsi`.
-
-## Procedure
-1. **Partition ownership.** Split work into disjoint slices (no two writers editing the same file) with explicit acceptance checks and `job_tag` IDs.
-2. **Spawn focused workers.** Call `invoke_subagent` (single or `tasks` batch <=8) with self-contained prompts, exact file paths, `job_tag`, `specialist`, and `read_only:true` for investigators. Prefer background (`wait:false`).
-3. **Board coordination.** Register context via `swarm_board{action:"set_title"|"create_job"|"create_specialist"}`. Workers and peers communicate directly via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`. Sleep zero-CPU using `swarm_board{action:"wait", since:<seq>, wait_all:true}`.
-4. **Integrate & prove.** Inspect actual file changes (`read_file`), run `cargo test` / builds via `bash`, complete jobs via `swarm_board{action:"complete_job", job_tag}`, and trim heavy stale reads with `undo_read`. Never trust unverified worker summaries.
-
-## Tools
-`invoke_subagent`, `swarm_board`, `create_artifact`, `read_file`, `undo_read`, `bash`."#,
+`invoke_subagent`, `swarm_board`, `create_artifact`, `read_file`, `grep_search`, `undo_read`, `bash`, `edit_file`."#,
         privileged: false,
     },
     BuiltinSkill {
@@ -363,7 +361,7 @@ Improve database latency, scans, or write amplification with measured evidence. 
             "memory usage", "cpu usage",
         ],
         content: r#"# Benchmark Loop
-Measured round-by-round optimization with strict regression gating (`/orchestrator` for broad profiling; `/rsi` for full swarm waves).
+Measured round-by-round optimization with strict regression gating (`/swarm-orchestrator` for broad profiling; `/rsi` for full swarm waves).
 
 ## Discipline
 1. **Baseline first.** Capture exact numbers before edits (wall ms, RSS MB, allocations, I/O counts) on fixed inputs via `bash`.
@@ -563,8 +561,7 @@ mod tests {
             "reviewer",
             "web-research",
             "browser-ui-audit",
-            "swarm-review",
-            "orchestrator",
+            "swarm-orchestrator",
             "rsi",
             "workspace-audit",
             "automation-authoring",
@@ -688,9 +685,53 @@ mod tests {
         }
     }
 
+    /// The swarm is one orchestrator skill, not a work/review pair.
+    ///
+    /// The main agent delegates, arbitrates ownership, integrates and accepts;
+    /// a separate reviewer-style swarm skill split that authority and let the
+    /// word "swarm" route to the least powerful half.
+    #[test]
+    fn swarm_is_one_orchestrator_skill_with_the_delegation_contract() {
+        let names: Vec<&str> = super::BUILTIN_SKILLS.iter().map(|s| s.name).collect();
+        assert!(names.contains(&"swarm-orchestrator"), "the main agent's delegation skill ships");
+        assert!(!names.contains(&"swarm-review"), "verification is the orchestrator's acceptance gate");
+        assert!(!names.contains(&"orchestrator"), "one swarm skill, not two names for one job");
+        let skill = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "swarm-orchestrator")
+            .expect("skill present");
+        for trigger in ["swarm", "multi-agent", "parallel", "delegate", "subagent", "specialists"] {
+            assert!(
+                skill.triggers.contains(&trigger),
+                "swarm-orchestrator must own {trigger:?} or the word routes elsewhere"
+            );
+        }
+        for required in [
+            "SOLE ORCHESTRATOR",
+            "do not implement while the swarm runs",
+            "No two workers own one path",
+            "messages the coordinator BEFORE touching it",
+            "since:<seq>, wait_all:true",
+            "Never busy-poll",
+            "Retry once",
+            "files_changed",
+            "tests_run",
+            "blockers",
+            "acceptance_notes",
+            "specialist:\"verifier\"",
+            "Workers do not survive a restart",
+            "checkpoint the plan",
+        ] {
+            assert!(
+                skill.content.contains(required),
+                "the swarm-orchestrator body must keep {required:?}"
+            );
+        }
+    }
+
     #[test]
     fn no_builtin_duplicates_another_skill_scope() {
-        // Scopes must stay distinct: delegating work vs verifying it vs planning.
+        // Scopes must stay distinct: delegating work vs auditing it vs planning.
         let by_name = |n: &str| {
             super::BUILTIN_SKILLS
                 .iter()
@@ -698,8 +739,7 @@ mod tests {
                 .expect("skill present")
         };
         // Each skill points at the neighbour that owns the adjacent scope.
-        assert!(by_name("orchestrator").content.contains("Independent *verification*"));
-        assert!(by_name("swarm-review").content.contains("Delegating *work*"));
+        assert!(by_name("swarm-orchestrator").content.contains("/reviewer"));
         assert!(by_name("codebase-analysis").content.contains("Read-only"));
         assert!(by_name("reviewer").content.contains("Read-only"));
         assert!(by_name("skill-authoring").content.contains("/condense"));
@@ -721,6 +761,7 @@ mod tests {
         assert!(by_name("benchmark-loop").content.contains("Keep or revert"));
         assert!(by_name("permissions-audit").content.contains("default"));
         assert!(by_name("web-ui-perf").content.contains("gate on quality") || by_name("web-ui-perf").content.contains("regression"));
+        assert!(by_name("swarm-orchestrator").content.contains("specialist:\"verifier\""));
     }
 
     /// Words that must never appear as an expanded trigger, because they are

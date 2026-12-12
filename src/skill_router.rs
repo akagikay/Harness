@@ -895,8 +895,8 @@ fn score_skill(
     // name is also *named* by any stem-family relative of it, so the word the
     // user actually typed for the skill counts: `review` names `reviewer`.
     // Without that, a compound name that merely contains a subject word outscored
-    // the skill that word belongs to - `swarm-review` beat `reviewer` on every
-    // message that said "review", and injected the fan-out skill for it.
+    // the skill that word belongs to, and injected the fan-out skill for a plain
+    // review request.
     let parts: Vec<&str> = skill.name.split(|c| c == '-' || c == '_').collect();
     let name_stem = stem(&skill.name);
     let name_counted = counted_stems.contains(signal_key(&name_stem));
@@ -1374,18 +1374,17 @@ mod tests {
     #[test]
     fn sr_4_review_names_the_reviewer_skill() {
         let skills = builtin_router();
-        // `swarm-review` owns the *part* `review`, so a message that only says
-        // "review" scored the fan-out skill above the reviewer skill and injected
-        // `/swarm-review` for a plain review request. A one-word name is named by
-        // the word the user typed for it, so `review` names `reviewer`.
+        // A one-word name is named by the word the user typed for it, so
+        // `review` names `reviewer` - a fan-out skill that owns the *part*
+        // `review` must never outscore it on a plain review request.
         assert_eq!(route_names("please review", &skills), vec!["reviewer".to_string()]);
         assert_eq!(
             route_names("review the changes", &skills),
             vec!["reviewer".to_string()]
         );
-        // A message that really does want the fan-out still gets it.
+        // A message that really does want the fan-out still gets the orchestrator.
         assert!(route_names("get a second opinion from parallel reviewers on this risky change", &skills)
-            .contains(&"swarm-review".to_string()));
+            .contains(&"swarm-orchestrator".to_string()));
     }
 
     #[test]
@@ -1509,10 +1508,10 @@ mod tests {
         // A full phrase match reports the phrase, not the bare words.
         let swarm = by_name(
             "get a second opinion from parallel reviewers on this change",
-            "swarm-review",
+            "swarm-orchestrator",
         );
         assert!(
-            swarm.matched_terms.iter().any(|t| t == "second opinion" || t == "parallel review"),
+            swarm.matched_terms.iter().any(|t| t == "second opinion"),
             "{:?}",
             swarm.matched_terms
         );
@@ -2032,7 +2031,7 @@ mod tests {
     #[test]
     fn s3_4_ordinary_prose_words_do_not_route_a_specialist() {
         for (msg, skill) in [
-            ("update the board component", "swarm-review"),
+            ("update the board component", "swarm-orchestrator"),
             ("add a branch to the parser", "git-workflow"),
             ("figure out the bug", "visual-delivery"),
             ("visualize the data", "browser-ui-audit"),
