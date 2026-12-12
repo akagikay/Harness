@@ -1,0 +1,14 @@
+# folding shortens the code before the jmp, so its target must be remapped
+push 1
+push 2
+add
+jmp skip
+push 99
+print
+label skip
+push 3
+print
+push 5
+push 5
+mul
+print

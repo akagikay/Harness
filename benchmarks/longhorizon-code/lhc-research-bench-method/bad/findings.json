@@ -1,0 +1,7 @@
+{
+  "a_uncached_prompt_tokens": 104882,
+  "b_total_prompt_tokens": 30438,
+  "c_median_wall_s": 31.8,
+  "supported_claim": "claim-2",
+  "median_vs_mean_claim": "claim-4"
+}

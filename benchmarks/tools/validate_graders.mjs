@@ -29,6 +29,7 @@ const MANIFESTS = {
   "tasks-skill.json": null,
   "tasks-cyber.json": null,
   "tasks-hard.json": null,
+  "tasks-longhorizon-code.json": null,
 };
 const GRADER = path.join(BENCH, "tools", "grade_tasks.py");
 
@@ -55,11 +56,13 @@ function run(taskPath, workdir, expect) {
     const out = execFileSync(cmd[0], cmd.slice(1), { encoding: "utf8", timeout: 300_000 });
     return { code: 0, msg: out.trim().split("\n")[0] };
   } catch (e) {
-    const msg = ((e.stdout || "") + (e.stderr || "")).trim().split("\n")[0] || String(e.status);
+    const msg = ((e.stdout || "") + (e.stderr || "")).trim() || String(e.status);
     // A killed child (OOM, sandbox, pipe break) is NOT a grader verdict: report
     // it as code 2 so it shows up as a tooling problem, not as a bad answer.
     const code = e.status == null ? 2 : e.status;
     if (code === 2) console.error("     [grader could not run: code=" + e.code + " signal=" + (e.signal || "none") + " killed=" + !!e.killed + "]");
+    // On a real verdict keep every line: the oracle's [fail] lines are the
+    // whole reason the answer was rejected, and the first line is never one.
     return { code, msg: code === 2 ? "GRADER DID NOT RUN: " + (e.code || e.signal || "unknown") : msg };
   }
 }
@@ -112,6 +115,14 @@ for (const manifest of only) {
 
     const target = answerTarget(task);
     const expect = (fixtures[task.id] || {}).expect ?? null;
+
+    // 0. the SKELETON must fail. A task whose starting repo already passes is
+    // not a task, and known_good passing would not show that. Opt-in per task
+    // (`skeleton_must_fail`), so the older manifests validate exactly as before.
+    if (task.skeleton_must_fail) {
+      const sk = run(taskFile, ws, expect);
+      check(task.id + " skeleton", sk.code !== 0 && sk.code !== 2, "exit " + sk.code + ": " + sk.msg);
+    }
 
     const write = (value) => {
       if (target.overlay && task.grade.fixed && typeof value === "string") {

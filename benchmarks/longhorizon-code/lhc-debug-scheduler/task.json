@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: five-module task scheduler debugged against an authoritative spec with hidden tests",
+  "budget_secs": 1800,
+  "language": "python",
+  "difficulty": "hard",
+  "estimated_steps": 12,
+  "tags": ["debugging", "hidden-tests", "algorithms", "multi-module"],
+  "timeout_secs": 120
+}

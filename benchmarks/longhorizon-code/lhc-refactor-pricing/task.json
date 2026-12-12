@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: cross-module refactor of a pricing engine with hidden conformance tests",
+  "budget_secs": 1800,
+  "language": "python",
+  "difficulty": "hard",
+  "estimated_steps": 14,
+  "tags": ["refactor", "hidden-tests", "money-rounding", "dependency-graph"],
+  "timeout_secs": 120
+}

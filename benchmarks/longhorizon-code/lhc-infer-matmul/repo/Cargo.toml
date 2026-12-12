@@ -1,0 +1,16 @@
+[package]
+name = "matmul"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "matmul"
+path = "src/lib.rs"
+
+[[bin]]
+name = "baseline"
+path = "src/bin/baseline.rs"
+
+[[bin]]
+name = "candidate"
+path = "src/bin/candidate.rs"

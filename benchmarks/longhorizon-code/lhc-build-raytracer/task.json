@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: fix a multi-file software ray tracer against golden images with tolerance",
+  "budget_secs": 1500,
+  "language": "python",
+  "difficulty": "medium",
+  "estimated_steps": 10,
+  "tags": ["render-pipeline", "graphics", "golden-image", "debugging"],
+  "timeout_secs": 120
+}

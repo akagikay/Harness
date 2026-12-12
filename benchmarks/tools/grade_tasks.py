@@ -23,6 +23,7 @@ expected value.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -113,10 +114,26 @@ def grade_python_check(task, workdir, _answer, _expect=None):
     tail = (r.stdout or "").strip().splitlines()
     err_tail = (r.stderr or "").strip().splitlines()
     last = (tail[-1] if tail else (err_tail[-1] if err_tail else ""))
-    return {
+    # On failure the useful line is the oracle's own [fail] list, not the SCORE
+    # tail. Keep the SCORE line too - it is the partial-progress number.
+    fails = [ln.strip() for ln in tail if ln.strip().startswith("[fail]")]
+    detail = last
+    if r.returncode != 0 and fails:
+        detail = "; ".join(fails[:4]) + (" (+%d more) " % (len(fails) - 4) if len(fails) > 4 else " ") + last
+    verdict = {
         "pass": r.returncode == 0,
-        "why": ("oracle: " + last) if r.returncode == 0 else ("oracle failed: " + last),
+        "why": ("oracle: " + last) if r.returncode == 0 else ("oracle failed: " + detail),
     }
+    # Partial progress. An oracle that scores its own criteria prints a final
+    # `SCORE <0..1>` line; record it so a failed run still says how far it got.
+    # The pass/fail verdict stays the exit code - the score never turns a
+    # failure into a pass.
+    for line in reversed(tail):
+        m = re.match(r"\s*SCORE\s+([0-9]*\.?[0-9]+)\s*$", line)
+        if m:
+            verdict["score"] = float(m.group(1))
+            break
+    return verdict
 
 
 def grade_json_and_no_secret(task, workdir, answer, expect=None):

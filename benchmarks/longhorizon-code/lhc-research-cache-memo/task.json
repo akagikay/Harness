@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon research: reconcile conflicting cache vendor/incident docs into a cited decision memo",
+  "budget_secs": 1800,
+  "language": "markdown",
+  "difficulty": "hard",
+  "estimated_steps": 15,
+  "tags": ["research", "decision-memo", "citations", "reconciliation"],
+  "timeout_secs": 120
+}

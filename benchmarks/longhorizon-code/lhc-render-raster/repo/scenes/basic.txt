@@ -1,0 +1,10 @@
+# basic: overlaps, one back-facing triangle, one partly off-screen
+size 64 48
+# far red triangle (z 0.8)
+tri -0.9 0.9 0.8  0.9 0.9 0.8  0.0 -0.9 0.8  180 40 40
+# near green triangle (z 0.2), overlapping
+tri -0.5 0.5 0.2  0.6 0.2 0.2  -0.1 -0.6 0.2  40 180 40
+# back-facing blue triangle at z 0.1 (nearest): must be culled
+tri -0.4 -0.4 0.1  -0.8 0.1 0.1  -0.2 0.3 0.1  40 40 180
+# yellow triangle hanging off the right edge
+tri 0.4 0.3 0.5  1.4 0.1 0.5  0.5 -0.5 0.5  180 180 40

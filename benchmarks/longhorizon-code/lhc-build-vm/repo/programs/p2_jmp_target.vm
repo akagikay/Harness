@@ -1,0 +1,8 @@
+# the only path to `done` is a jmp; dead-code elimination must follow it
+push 1
+jmp done
+push 99
+print
+label done
+push 7
+print

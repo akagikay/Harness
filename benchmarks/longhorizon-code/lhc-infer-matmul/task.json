@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: optimize a matmul kernel with a correctness checksum and a speedup budget measured against a pinned baseline",
+  "budget_secs": 1500,
+  "language": "rust",
+  "difficulty": "hard",
+  "estimated_steps": 10,
+  "tags": ["inference-engine", "performance", "rust", "matmul", "cache-blocking"],
+  "timeout_secs": 240
+}

@@ -1,0 +1,1 @@
+{"width": 48, "height": 36, "background": [10, 10, 20], "light": {"pos": [1.2, 1.8, 0.8], "intensity": 0.9}, "spheres": [{"center": [0, 0, -3], "radius": 1.0, "albedo": [0.8, 0.8, 0.8]}, {"center": [-1.5, 0.2, -2.5], "radius": 0.5, "albedo": [0.7, 0.7, 0.7]}, {"center": [2.4, 3.6, 3.6], "radius": 0.6, "albedo": [0.1, 0.1, 0.1]}]}

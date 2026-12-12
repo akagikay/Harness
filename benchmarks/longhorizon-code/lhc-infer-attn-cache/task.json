@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: optimize an attention session (KV cache + stable softmax) against a pinned baseline with a measured speedup budget",
+  "budget_secs": 1500,
+  "language": "python",
+  "difficulty": "medium",
+  "estimated_steps": 9,
+  "tags": ["inference-engine", "performance", "attention", "numerical-stability"],
+  "timeout_secs": 180
+}

@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: fix a software rasterizer (culling, depth, coverage) against golden images with tolerance",
+  "budget_secs": 1800,
+  "language": "rust",
+  "difficulty": "hard",
+  "estimated_steps": 11,
+  "tags": ["render-pipeline", "rust", "graphics", "golden-image", "debugging"],
+  "timeout_secs": 240
+}

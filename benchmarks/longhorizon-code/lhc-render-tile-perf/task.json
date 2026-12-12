@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: make a software rasterizer fast (culling, bbox, tile binning) with a bit-exact framebuffer and a measured speedup budget",
+  "budget_secs": 1500,
+  "language": "rust",
+  "difficulty": "hard",
+  "estimated_steps": 10,
+  "tags": ["render-pipeline", "performance", "rust", "tile-binning", "culling"],
+  "timeout_secs": 240
+}

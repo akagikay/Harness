@@ -1,0 +1,8 @@
+# division by zero is a runtime DIV0, not a compile-time crash
+push 10
+push 0
+div
+push 3
+push 4
+add
+print

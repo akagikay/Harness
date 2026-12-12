@@ -1,0 +1,12 @@
+[package]
+name = "tile"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "tile"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tile"
+path = "src/main.rs"

@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon research: normalise three benchmark reports onto one measurement basis and decide which claim survives",
+  "budget_secs": 1500,
+  "language": "markdown",
+  "difficulty": "medium",
+  "estimated_steps": 10,
+  "tags": ["research", "measurement", "reconciliation", "structured-output"],
+  "timeout_secs": 120
+}

@@ -1,0 +1,12 @@
+# a loop with a backward jump: nothing inside it is dead
+push 3
+label top
+dup
+print
+push 1
+sub
+dup
+jz end
+jmp top
+label end
+pop

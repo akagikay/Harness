@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: debug a peephole optimizer in a small stack VM against a differential oracle",
+  "budget_secs": 1800,
+  "language": "python",
+  "difficulty": "hard",
+  "estimated_steps": 13,
+  "tags": ["debugging", "compiler", "optimizer", "hidden-tests", "differential-testing"],
+  "timeout_secs": 120
+}

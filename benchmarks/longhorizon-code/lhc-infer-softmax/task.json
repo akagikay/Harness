@@ -1,0 +1,10 @@
+{
+  "family": "longhorizon_code",
+  "source": "long-horizon code: fix numerical stability, masking and logsumexp in an attention library against hidden integration tests",
+  "budget_secs": 1500,
+  "language": "rust",
+  "difficulty": "hard",
+  "estimated_steps": 9,
+  "tags": ["inference-engine", "rust", "numerical-stability", "hidden-tests"],
+  "timeout_secs": 240
+}
