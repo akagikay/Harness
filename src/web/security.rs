@@ -399,6 +399,68 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// The server a request path names, when it names one.
+///
+/// `/api/servers/:id`, `/api/servers/:id/active` and `/api/servers/:id/health`
+/// are the routes whose PATH is a server selection. The segment is decoded the
+/// way axum decodes `Path`, so the id compared here is the id the handler would
+/// have been given.
+pub fn server_id_in_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/servers/")?;
+    let raw = rest.split('/').next().unwrap_or("");
+    if raw.is_empty() {
+        return None;
+    }
+    Some(percent_decode(raw))
+}
+
+/// The server scope a principal carries, when it has one.
+///
+/// Only accounts and API keys carry a scope. The credentials that predate
+/// server scoping (`LocalTrusted`, `StaticToken`) and `Anonymous` return `None`,
+/// and their reach is already answered by [`Principal::may_use_server`].
+fn principal_server_scope(principal: &Principal) -> Option<&[String]> {
+    match principal {
+        Principal::Account { server_scope, .. } | Principal::ApiKey { server_scope, .. } => {
+            Some(server_scope.as_slice())
+        }
+        _ => None,
+    }
+}
+
+/// Why `server_id` is out of reach for `principal`, or `None` when it is not.
+///
+/// This is the ONE server-scope decision in the web layer: the middleware calls
+/// it for the routes whose path names a server, and the handlers that take a
+/// server id in a body call it through `require_server_scope`. One predicate
+/// (`Principal::may_use_server`, shared with invitation minting) and one message,
+/// so two doors cannot disagree about the same account.
+///
+/// An EMPTY scope is every server - the documented pre-column behaviour - so it
+/// never denies, and neither does a principal that carries no scope at all.
+pub fn server_scope_denial(principal: &Principal, server_id: &str) -> Option<String> {
+    if principal.may_use_server(server_id) {
+        return None;
+    }
+    let server = server_id.trim();
+    let scope = principal_server_scope(principal).unwrap_or(&[]);
+    let allowed = if scope.is_empty() {
+        "every server".to_string()
+    } else {
+        scope
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Some(format!(
+        "Server '{}' is outside this account's server scope ({}). \
+         Ask an administrator to widen the scope, or use one of those servers.",
+        server, allowed
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Accounts, roles and the route capability table (wave 16)
 // ---------------------------------------------------------------------------
@@ -1030,6 +1092,21 @@ pub async fn security_middleware(
                     ),
                 ))
                 .into_response();
+            }
+        }
+        // 2c) Server scope, for the routes whose PATH selects a server.
+        //
+        // A capability says what kind of act a caller may perform; it says
+        // nothing about WHICH server the act lands on. The scope is recorded on
+        // the account and was carried onto the principal, but nothing read it on
+        // a request, so an invitation scoped to s1 produced an account that
+        // could drive s2. This is that read, in the one place every
+        // path-selecting route passes through; the body-selecting handlers call
+        // the same decision through `require_server_scope`.
+        if let Some(server_id) = server_id_in_path(&path) {
+            if let Some(denial) = server_scope_denial(&principal, &server_id) {
+                return crate::web::handlers::ApiError::from((StatusCode::FORBIDDEN, denial))
+                    .into_response();
             }
         }
         // Attached unconditionally: handlers use it to explain who is acting

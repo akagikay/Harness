@@ -1750,6 +1750,23 @@ pub async fn create_session(
             "running",
         )
         .await;
+    // The server actually chosen - the payload's, or the project default, or
+    // the active one - is what the scope must allow. Checking only the payload
+    // field would leave the default path open to a server the account cannot
+    // use, so this reads the resolved session instead.
+    let resolved_server = {
+        let lock = state.sessions.read().await;
+        lock.get(&session_id)
+            .map(|s| s.server_id.clone())
+            .unwrap_or_default()
+    };
+    if let Err(e) = require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &resolved_server,
+    ) {
+        state.delete_session(&session_id).await;
+        return Err(json_api_error(e.status, e.message));
+    }
     if payload
         .provider_id
         .as_deref()
@@ -3330,6 +3347,8 @@ mod handlers_config_merge_tests {
                 update_session_meta_handler(
                     State(state),
                     Path(id),
+                    axum::http::HeaderMap::new(),
+                    None,
                     Json(UpdateSessionMetaRequest {
                         discord_webhook_url: value,
                         ..Default::default()
@@ -5128,6 +5147,7 @@ pub async fn list_subagents(State(state): State<AppState>) -> Json<serde_json::V
 pub async fn save_subagent(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<SaveSubagentRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = payload.id.trim().to_string();
@@ -5151,6 +5171,31 @@ pub async fn save_subagent(
             )));
         }
     };
+
+    // Where a subagent spawned from this definition would run. The payload wins,
+    // then the orchestrator's standing default, then the built-in local server -
+    // the same order `resolve_target_server` uses. A definition is a standing
+    // route, so the account that writes it must be scoped to the server it names;
+    // `auto`/`round_robin` name no single server and are refused to a scoped
+    // account, because "any server" is exactly what a scope forbids.
+    let effective_server = {
+        let requested = payload.server_id.trim().to_string();
+        if !requested.is_empty() {
+            requested
+        } else {
+            let conf = state.config.read().await;
+            let default = conf.orchestrator.subagent_server_id.trim().to_string();
+            if default.is_empty() {
+                "local".to_string()
+            } else {
+                default
+            }
+        }
+    };
+    require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &effective_server,
+    )?;
 
     let stored = {
         let mut conf = state.config.write().await;
@@ -7170,6 +7215,8 @@ pub struct CreateIdleConversationRequest {
 
 pub async fn create_idle_conversation(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<CreateIdleConversationRequest>,
 ) -> Result<Json<SessionSummary>, ApiError> {
     // Unique per allocation: concurrent creators must not share a millisecond id.
@@ -7207,6 +7254,23 @@ pub async fn create_idle_conversation(
             "idle",
         )
         .await;
+    // The resolved server, not the payload field: an omitted id falls back to
+    // the project default and then the active server (see
+    // `create_session_with_options`), and every one of those is a server the
+    // account must be scoped to use.
+    let resolved_server = {
+        let lock = state.sessions.read().await;
+        lock.get(&session_id)
+            .map(|s| s.server_id.clone())
+            .unwrap_or_default()
+    };
+    if let Err(e) = require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &resolved_server,
+    ) {
+        state.delete_session(&session_id).await;
+        return Err(e);
+    }
     if payload
         .provider_id
         .as_deref()
@@ -7276,10 +7340,20 @@ pub struct UpdateSessionMetaRequest {
 pub async fn update_session_meta_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<UpdateSessionMetaRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !state.ensure_session_loaded(&id).await {
         return Err(ApiError::from((StatusCode::NOT_FOUND, format!("Session '{}' not found", id))));
+    }
+    // Re-pointing a conversation at another server is the same selection as
+    // creating it there, so it passes the same scope gate.
+    if let Some(server_id) = payload.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        require_server_scope(
+            &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+            server_id,
+        )?;
     }
     if let Some(ref t) = payload.title {
         if t.trim().is_empty() {
@@ -7622,8 +7696,17 @@ pub fn resolve_remote_run_roots(
 
 pub async fn start_server_run(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<crate::remote::RemoteRunRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Dispatching a run IS using this server, so the caller's scope must name
+    // it. Without this an account scoped to s1 could drive s2 by sending the
+    // run to s2's execution endpoint.
+    require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &this_server_id(&state).await,
+    )?;
     let run_id = payload.run_id.clone();
     let session_id = payload.session_id.clone();
     // Release runs that finished more than 10 minutes ago (late SSE reconnects
@@ -7856,7 +7939,15 @@ pub async fn start_server_run(
 pub async fn stream_server_run_events(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // Watching a run on this server is using this server; the same scope gate
+    // as dispatching one applies.
+    require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &this_server_id(&state).await,
+    )?;
     let (rx, snapshot, initial_done) = {
         let runs = state.server_runs.read().await;
         let h = runs
@@ -8013,7 +8104,13 @@ fn terminal_finished(
 pub async fn stop_server_run(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &this_server_id(&state).await,
+    )?;
     let session_id = {
         let mut runs = state.server_runs.write().await;
         let h = runs
@@ -8040,8 +8137,14 @@ pub struct SteerServerRunRequest {
 pub async fn steer_server_run(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    attached: Option<axum::Extension<crate::accounts::Principal>>,
     Json(payload): Json<SteerServerRunRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_server_scope(
+        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
+        &this_server_id(&state).await,
+    )?;
     let inbox = {
         let runs = state.server_runs.read().await;
         let h = runs
@@ -10062,7 +10165,7 @@ pub async fn check_update(
     };
     let info = crate::updater::check_pinned(&repo, env!("CARGO_PKG_VERSION"), &pin)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     state
         .set_update_status(|s| {
             s.current_version = info.current_version.clone();
@@ -10114,7 +10217,7 @@ pub async fn apply_update(
     };
     let info = crate::updater::check_pinned(&repo, env!("CARGO_PKG_VERSION"), &pin)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     if !info.available {
         return Ok(Json(serde_json::json!({
             "status": "up-to-date",
@@ -12086,9 +12189,23 @@ pub async fn auth_setup(
     // The first account is an admin. That is not a convenience choice: there is
     // nobody else who could grant it, so a first account that was merely an
     // operator could never promote itself or anyone else.
-    let account = db
-        .create_account(&username, &hash, crate::accounts::AccountRole::Admin)
-        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
+    //
+    // The count checked at the top of this function and this insert are one
+    // decision, and two requests can both pass that check before either
+    // inserts. Re-checking under the admin lock is what makes the second one
+    // lose: the hash above is deliberately computed OUTSIDE it (Argon2 is the
+    // expensive part and holds no shared state), while the decision and the
+    // insert are serialized.
+    let account = {
+        let _guard = lock_admin_mutations();
+        if db.count_accounts().unwrap_or(0) > 0 {
+            return Err(ApiError::from((StatusCode::CONFLICT,
+                "This installation is already set up. Sign in as an administrator to add accounts."
+                    .to_string())));
+        }
+        db.create_account(&username, &hash, crate::accounts::AccountRole::Admin)
+            .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?
+    };
 
     // Sign them in immediately. Requiring a second form right after the first
     // is pure friction, and it invites the reasonable conclusion that the setup
@@ -12563,6 +12680,13 @@ pub async fn update_account(
     // Would this change remove the target from the set of usable administrators?
     // A demotion does (role changes), a disable does (a disabled admin cannot sign
     // in), and the DELETE route already refuses the last admin outright.
+    //
+    // The read and the write are ONE critical section. Two concurrent demotions
+    // used to each list two admins, each conclude it may remove one, and leave
+    // zero - the same unrecoverable state the last-admin rule exists to prevent,
+    // reached by doing the check correctly twice. `delete_account` takes the
+    // same lock for the same reason.
+    let _guard = lock_admin_mutations();
     let removes_an_admin = role.is_some_and(|r| r != crate::accounts::AccountRole::Admin)
         || payload.disabled == Some(true);
     if removes_an_admin {
@@ -12613,6 +12737,10 @@ pub async fn delete_account(
     let Some(db) = state.db.as_ref() else {
         return Err(ApiError::from((StatusCode::SERVICE_UNAVAILABLE, "No account database.".to_string())));
     };
+    // Same read-then-write as `update_account`: the count that permits the
+    // delete and the delete itself are one critical section, so two concurrent
+    // removals cannot each be told the other admin is still there.
+    let _guard = lock_admin_mutations();
     let accounts = db.list_accounts().map_err(|e| ApiError::from((StatusCode::INTERNAL_SERVER_ERROR, e)))?;
     let target = accounts.iter().find(|a| a.id == id);
     let Some(target) = target else {
@@ -12722,6 +12850,31 @@ pub struct ChangePasswordRequest {
 
 fn account_count(state: &AppState) -> usize {
     state.db.as_ref().map(|d| d.count_accounts().unwrap_or(0)).unwrap_or(0)
+}
+
+/// The ONE process-wide lock around administrator-account mutations.
+///
+/// Three handlers decide from a COUNT and then write: `update_account` and
+/// `delete_account` may leave the install with zero admins when two demotions
+/// each see the other admin still present, and `auth_setup` may create two
+/// "first" admins when two bootstraps each see an empty table. The database
+/// calls are synchronous, so this is a std mutex held across no await - the
+/// whole decision and its write happen under it, one at a time.
+///
+/// Process-wide is the guarantee this file can make: every HTTP request in an
+/// install goes through this process. A second process opening the same
+/// database would need the decision in SQL (a conditional insert, a guarded
+/// update), which is the DB layer's to provide; the handler lock is what makes
+/// the API itself unable to reach the bad state.
+fn admin_mutations() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn lock_admin_mutations() -> std::sync::MutexGuard<'static, ()> {
+    // A panic elsewhere must not wedge account administration forever; the
+    // guarded section only reads and writes rows, so the state is still sound.
+    admin_mutations().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Who is acting, for the audit trail.
@@ -12891,6 +13044,33 @@ fn current_principal(
             server_scope: acct.server_scope,
         },
         _ => crate::accounts::Principal::Anonymous,
+    }
+}
+
+/// Refuse a request that selects a server the caller's account cannot use.
+///
+/// The decision is `crate::web::security::server_scope_denial`, the same one the
+/// middleware applies to the routes whose path names a server - so a body-borne
+/// `server_id` and a path-borne one answer identically. An empty scope is every
+/// server, which is the pre-column behaviour and stays allowed.
+fn require_server_scope(
+    principal: &crate::accounts::Principal,
+    server_id: &str,
+) -> Result<(), ApiError> {
+    match crate::web::security::server_scope_denial(principal, server_id) {
+        Some(denial) => Err(ApiError::from((StatusCode::FORBIDDEN, denial))),
+        None => Ok(()),
+    }
+}
+
+/// The id this execution server answers to: its configured identity, or the
+/// built-in `local` when it has none. The same answer `server_info` gives.
+async fn this_server_id(state: &AppState) -> String {
+    let conf = state.config.read().await;
+    if conf.server_identity.trim().is_empty() {
+        "local".to_string()
+    } else {
+        conf.server_identity.trim().to_string()
     }
 }
 
@@ -13514,6 +13694,8 @@ mod round_web_rescan_tests {
         let res = steer_server_run(
             axum::extract::State(state),
             axum::extract::Path("run-done".to_string()),
+            axum::http::HeaderMap::new(),
+            None,
             Json(SteerServerRunRequest {
                 content: "keep going".to_string(),
             }),
@@ -13824,5 +14006,187 @@ mod worker_conversation_tests {
         .expect("own worker")
         .0;
         assert!(!body.messages.iter().any(|m| m.content.contains("second session secret")));
+    }
+}
+
+#[cfg(test)]
+mod server_scope_and_admin_race_tests {
+    use super::*;
+    use crate::accounts::{AccountRole, Principal};
+
+    /// A signed-in account restricted to `scope`.
+    fn scoped(scope: &[&str]) -> Principal {
+        Principal::Account {
+            account_id: "acct-scoped".to_string(),
+            username: "scoped".to_string(),
+            role: AccountRole::Operator,
+            server_scope: scope.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_scoped_principal_is_refused_on_another_server_and_allowed_on_its_own() {
+        let p = scoped(&["s1"]);
+        assert!(require_server_scope(&p, "s1").is_ok(), "its own server is allowed");
+        let err = require_server_scope(&p, "s2").expect_err("s2 is outside the scope");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert!(err.message.contains("s2"), "the refusal names the server: {}", err.message);
+        assert!(err.message.contains("s1"), "the refusal names the scope: {}", err.message);
+        // Empty scope is every server - the documented pre-column behaviour.
+        assert!(require_server_scope(&scoped(&[]), "s2").is_ok());
+        // The credentials that predate server scoping keep their reach.
+        assert!(require_server_scope(&Principal::LocalTrusted, "s2").is_ok());
+        // The middleware's path half agrees with the body half.
+        assert_eq!(crate::web::security::server_id_in_path("/api/servers/s2/health").as_deref(), Some("s2"));
+        assert_eq!(crate::web::security::server_id_in_path("/api/servers/s2").as_deref(), Some("s2"));
+        assert_eq!(crate::web::security::server_id_in_path("/api/servers"), None);
+        assert!(crate::web::security::server_scope_denial(&p, "s2").is_some());
+        assert!(crate::web::security::server_scope_denial(&p, "s1").is_none());
+    }
+
+    /// The body-borne half of the gate, through a real handler: opening a
+    /// conversation on s2 as an account scoped to s1 is a 403, and it must not
+    /// leave a session (or a pending turn) behind.
+    #[tokio::test]
+    async fn an_idle_conversation_cannot_be_opened_on_a_foreign_server() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let p = scoped(&["s1"]);
+        let ok = create_idle_conversation(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Some(axum::Extension(p.clone())),
+            Json(CreateIdleConversationRequest {
+                server_id: Some("s1".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("s1 is in scope");
+        assert_eq!(ok.0.server_id, "s1");
+
+        let before = state.sessions.read().await.len();
+        let err = create_idle_conversation(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Some(axum::Extension(p)),
+            Json(CreateIdleConversationRequest {
+                server_id: Some("s2".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .err()
+        .expect("s2 is outside the scope");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert!(err.message.contains("s2") && err.message.contains("s1"));
+        assert_eq!(
+            state.sessions.read().await.len(),
+            before,
+            "a refused selection must not leave a session behind"
+        );
+    }
+
+    /// Two demotions that each see the other admin still present used to be
+    /// able to remove both. The admin lock makes the second one see one admin
+    /// and refuse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_concurrent_admin_demotions_cannot_leave_zero_admins() {
+        let db = crate::db::HarnessDb::open_in_memory().expect("in-memory db");
+        let a = db.create_account("admin-a", "hash-a", AccountRole::Admin).expect("admin a");
+        let b = db.create_account("admin-b", "hash-b", AccountRole::Admin).expect("admin b");
+        let mut state = AppState::new(crate::config::HarnessConfig::default());
+        state.db = Some(db);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for id in [a.id, b.id] {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                update_account(
+                    State(state),
+                    Path(id),
+                    axum::http::HeaderMap::new(),
+                    Json(UpdateAccountRequest {
+                        role: Some("viewer".to_string()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.status)
+            }));
+        }
+        let mut applied = 0;
+        let mut refused = 0;
+        for task in tasks {
+            match task.await.expect("the handler task must not panic") {
+                Ok(()) => applied += 1,
+                Err(status) => {
+                    assert_eq!(status, StatusCode::CONFLICT, "only the last-admin rule may refuse");
+                    refused += 1;
+                }
+            }
+        }
+        let admins = state
+            .db
+            .as_ref()
+            .expect("db")
+            .list_accounts()
+            .expect("accounts")
+            .iter()
+            .filter(|a| matches!(a.role, AccountRole::Admin) && !a.disabled)
+            .count();
+        assert!(admins >= 1, "the install must never be left without an administrator");
+        assert_eq!((applied, refused), (1, 1), "exactly one demotion may win");
+    }
+
+    /// Two bootstraps that both see an empty account table used to create two
+    /// "first" admins. The count is re-read under the admin lock, so the second
+    /// one answers 409 and only one account exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_concurrent_first_admin_setups_create_one() {
+        let db = crate::db::HarnessDb::open_in_memory().expect("in-memory db");
+        let mut state = AppState::new(crate::config::HarnessConfig::default());
+        state.db = Some(db);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for name in ["first-admin", "second-admin"] {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                auth_setup(
+                    State(state),
+                    Json(SetupRequest {
+                        username: name.to_string(),
+                        password: "a-long-enough-password".to_string(),
+                        confirm: "a-long-enough-password".to_string(),
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.status)
+            }));
+        }
+        let mut created = 0;
+        let mut refused = 0;
+        for task in tasks {
+            match task.await.expect("the handler task must not panic") {
+                Ok(()) => created += 1,
+                Err(status) => {
+                    assert_eq!(status, StatusCode::CONFLICT, "the second bootstrap is already set up");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!((created, refused), (1, 1), "exactly one bootstrap may win");
+        assert_eq!(
+            state.db.as_ref().expect("db").count_accounts().expect("count"),
+            1,
+            "two concurrent setups must not create two first admins"
+        );
     }
 }
