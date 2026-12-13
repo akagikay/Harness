@@ -10006,6 +10006,9 @@ const progressState = {
     kind: '',
     tool: '',
     args: null,
+    // The call the running rung describes. A folded row and its tool card are
+    // one step, and this is what lets the summary count them once.
+    callId: '',
     attempt: 0,
     maxAttempts: 0,
     startedAt: 0,
@@ -10050,8 +10053,15 @@ function renderProgressRow() {
         row = document.createElement('div');
         row.className = 'msg-progress';
         row.id = 'turn-progress';
-        streamContainer.appendChild(row);
     }
+    // A running tool's own line belongs INSIDE its activity group: the group
+    // owns the steps, and a second row above it made the same call look like
+    // two activities. Every other rung (approval, swarm wait, retry) is not a
+    // tool row and stays between the group and the composer.
+    const owner = progressState.kind === 'running' ? currentActivityGroup() : null;
+    const home = (owner && owner.querySelector('.ag-activity-steps')) || streamContainer;
+    if (row.parentNode !== home) home.appendChild(row);
+    row.dataset.callId = progressState.callId || '';
     const isSwarm = progressState.kind === 'orchestrating' || progressState.kind === 'waiting-swarm';
     const counts = swarmWorkerCounts();
     const workerMeta = isSwarm && counts.workers > 0
@@ -10075,6 +10085,7 @@ function setProgressState(kind, extra = {}) {
     progressState.kind = kind;
     if ('tool' in extra) progressState.tool = extra.tool || '';
     if ('args' in extra) progressState.args = extra.args || null;
+    if ('callId' in extra) progressState.callId = extra.callId || '';
     if ('attempt' in extra) progressState.attempt = Number(extra.attempt) || 0;
     if ('maxAttempts' in extra) progressState.maxAttempts = Number(extra.maxAttempts) || 0;
     if (!progressState.startedAt) progressState.startedAt = Date.now();
@@ -10097,6 +10108,7 @@ function clearProgressIndicator() {
     progressState.kind = '';
     progressState.tool = '';
     progressState.args = null;
+    progressState.callId = '';
     progressState.attempt = 0;
     progressState.maxAttempts = 0;
     progressState.startedAt = 0;
@@ -10185,7 +10197,7 @@ function restoreProgressFromReplay() {
     }
     if (refreshSwarmProgress(true)) return;
     if (lastRunning) {
-        setProgressState('running', { tool: lastRunning.tool, args: lastRunning.args });
+        setProgressState('running', { tool: lastRunning.tool, args: lastRunning.args, callId: lastRunning.callId });
     } else if (progressState.kind) {
         // Nothing is in flight in the replay: the streaming answer (or the
         // finished turn) is the state, so a restored row must not outlive it.
@@ -10795,8 +10807,10 @@ function handleHarnessEvent(event, isReplay = false) {
             activeReasoningBlockIndex = 0;
             activeReasoningDrawer = null;
             activeMessageBox = null;
-            renderSystemCommandBanner(data);
-            sealActivityGroup(isReplay);
+            // A routed skill folds into the activity group as thinking and
+            // leaves it running; an explicit directive is an announcement and
+            // closes the group it follows.
+            if (renderSystemCommandEvent(data, isReplay)) sealActivityGroup(isReplay);
             if (!isReplay && String(data.command || '').replace(/^\/+/, '').toLowerCase() === 'goal') {
                 refreshStandingGoalFromServer();
             }
@@ -10928,7 +10942,7 @@ function handleHarnessEvent(event, isReplay = false) {
             }
             if (!isReplay) {
                 if (!refreshSwarmProgress(true)) {
-                    setProgressState('running', { tool: data.tool, args: data.args || {} });
+                    setProgressState('running', { tool: data.tool, args: data.args || {}, callId: data.call_id });
                 }
             }
             break;
@@ -11139,6 +11153,55 @@ function renderSystemCommandBanner(data) {
     return banner;
 }
 
+/// A router-applied skill directive: icon "skill" plus the router's own
+/// `auto · N%` args. An explicit /slash command never carries that marker.
+function isAutoRoutedSkill(data) {
+    if (!data) return false;
+    const icon = String(data.icon || '').trim().toLowerCase();
+    const args = String(data.args || '').trim().toLowerCase();
+    return icon === 'skill' && args.startsWith('auto');
+}
+
+/// Fold a routed skill into the activity group as ONE compact thinking line.
+///
+/// The router's pick is context for the turn, not an announcement: a standalone
+/// banner made it look like something the user had typed. The line lives in the
+/// group's steps, so it collapses with the group, and a second routed skill
+/// updates the SAME line instead of growing a row per skill.
+function renderRoutedSkillLine(data, isReplay = false) {
+    if (!streamContainer || !data) return null;
+    const label = String(data.label || data.command || 'skill').trim();
+    const pct = (String(data.args || '').match(/(\d+(?:\.\d+)?)\s*%/) || [])[1] || '';
+    const text = `thinking · routed skill: ${label}${pct ? ` (${pct}%)` : ''}`;
+    const group = ensureActivityGroup(isReplay);
+    const steps = group.querySelector('.ag-activity-steps');
+    if (!steps) return null;
+    let line = steps.querySelector('.ag-skill-line');
+    if (!line) {
+        line = document.createElement('div');
+        line.className = 'ag-skill-line';
+        // Thinking comes before the actions it explains.
+        steps.prepend(line);
+    }
+    line.dataset.skill = label;
+    line.textContent = text;
+    refreshActivityGroupSummary(group);
+    return line;
+}
+
+/// Draw a SystemCommand where it belongs: an auto-routed skill is thinking and
+/// folds into the activity group, every explicit /slash command keeps its
+/// banner. Returns whether a banner was painted, so the caller seals the group
+/// only when the directive really ends it.
+function renderSystemCommandEvent(data, isReplay = false) {
+    if (isAutoRoutedSkill(data)) {
+        renderRoutedSkillLine(data, isReplay);
+        return false;
+    }
+    renderSystemCommandBanner(data);
+    return true;
+}
+
 // Reasoning Stream (Accordion)
 //
 // THE REPLAY GUARD HERE IS THE FIX FOR A REAL, USER-REPORTED BUG. `MessageDelta`
@@ -11232,12 +11295,36 @@ function ensureActivityGroup(isReplay = false) {
     return group;
 }
 
+/// The activity group this turn is drawing into: the live one, or the last
+/// group for the turn after a replay sealed it. A running tool's live line is
+/// folded into it rather than painted as a sibling row.
+function currentActivityGroup() {
+    if (activeActivityGroup && activeActivityGroup.isConnected) return activeActivityGroup;
+    if (!streamContainer) return null;
+    const turnKey = String(activeTurnId ?? '');
+    const groups = streamContainer.querySelectorAll('.ag-activity-group');
+    for (let i = groups.length - 1; i >= 0; i--) {
+        if (groups[i].dataset.turnId === turnKey) return groups[i];
+    }
+    return null;
+}
+
 function refreshActivityGroupSummary(group) {
     if (!group || !group.isConnected) return;
     const stepsEl = group.querySelector('.ag-activity-steps');
     if (!stepsEl) return;
     const reasonings = stepsEl.querySelectorAll('.reasoning-accordion').length;
     const cards = Array.from(stepsEl.querySelectorAll('.tool-card'));
+    // A folded live row is the SAME step as the running card it describes -
+    // counting both would say "2 steps" for one call. It counts as its own
+    // step only when no card owns it yet.
+    const liveRows = Array.from(stepsEl.querySelectorAll('.msg-progress'));
+    const unownedLive = liveRows.filter(row => {
+        const card = row.dataset.callId ? document.getElementById(`tool-${row.dataset.callId}`) : null;
+        return !card || !stepsEl.contains(card);
+    }).length;
+    const stepCount = cards.length + unownedLive;
+    const skillLine = stepsEl.querySelector('.ag-skill-line');
     let readCount = 0;
     let searchCount = 0;
     let editCount = 0;
@@ -11272,9 +11359,10 @@ function refreshActivityGroupSummary(group) {
     const labelEl = group.querySelector('.ag-activity-label');
     if (labelEl) {
         if (isRunning) {
-            // The turn-progress row above owns the live verb; this summary is
-            // counts and state only, so the same tool never names itself twice.
-            const running = runningCount > 0 ? ` · ${runningCount} running` : '';
+            // The running tool's live line is folded into this group's steps
+            // (renderProgressRow), so the summary counts the steps and states
+            // how many are moving; the line itself carries the verb.
+            const running = (runningCount + unownedLive) > 0 ? ` · ${runningCount + unownedLive} running` : '';
             const swarm = swarmIsActive() ? swarmWorkerCounts() : null;
             if (swarm) {
                 // A swarm is a state, not a tool: while it runs the group says
@@ -11283,9 +11371,11 @@ function refreshActivityGroupSummary(group) {
                     ? `Orchestrating swarm · ${swarm.workers} worker${swarm.workers === 1 ? '' : 's'}`
                     : 'Orchestrating swarm';
             } else {
-                labelEl.textContent = cards.length > 0
-                    ? `${cards.length} step${cards.length === 1 ? '' : 's'}${running}`
-                    : 'Thinking…';
+                labelEl.textContent = stepCount > 0
+                    ? `${stepCount} step${stepCount === 1 ? '' : 's'}${running}`
+                    : (skillLine && reasonings === 0
+                        ? `Thinking · ${skillLine.dataset.skill || 'routed skill'}`
+                        : 'Thinking…');
             }
         } else if (group.open && cards.length > 0) {
             const firstTool = cards[0].querySelector('.tool-kind-badge')?.textContent || 'action';
@@ -12368,6 +12458,31 @@ function handleArtifactCreated(data, isReplay) {
 // own output and the buttons that unblock the run had to be hunted for. The
 // card is still one per prompt id and still an alert - only its home moved.
 // The transcript keeps a plain record line of every outcome instead.
+
+/// The one-line human action a permission ask names: the tool and the first
+/// argument that says what it will touch. `browser_ui` reads action + target
+/// ("browser_ui navigate testgun.html") because either alone is ambiguous.
+/// The card is a decision, not a JSON viewer - everything else is a bounded
+/// hint.
+function permissionActionText(tool, args) {
+    const safe = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const pick = (...keys) => {
+        for (const key of keys) {
+            const val = safe[key];
+            if (typeof val === 'string' && val.trim()) return val.trim();
+        }
+        return '';
+    };
+    const name = String(tool || 'tool');
+    if (name === 'browser_ui') {
+        const action = pick('action') || 'inspect';
+        const target = pick('url', 'selector', 'text', 'name');
+        return compactPreviewText(`${name} ${action}${target ? ` ${target}` : ''}`, 88);
+    }
+    const detail = pick('command', 'path', 'file_path', 'query', 'pattern', 'url', 'title', 'name', 'role', 'action');
+    return compactPreviewText(detail ? `${name} ${detail}` : name, 88);
+}
+
 function renderPermissionPrompt(permId, tool, description, args, isReplay = false) {
     // One card per prompt id, ALWAYS. The replay path used to fall through and
     // build a second element with the same DOM id, so the decision handler's
@@ -12399,20 +12514,19 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
     // cards that still carry it, and it is removed the moment it is answered.
     card.setAttribute('data-pending', '1');
     markPendingPermission(permId, tool);
-    const argsJson = JSON.stringify(args && typeof args === 'object' ? args : {}, null, 2);
-    const hasArgs = argsJson && argsJson !== '{}';
+    // The ask is a decision, not a payload dump: one line naming the call, a
+    // bounded hint for the rest of the arguments, and the three answers. The
+    // full monospace arguments box (and its byte count) is gone - if the
+    // details matter the hint and the tool's own card carry them.
+    const action = permissionActionText(tool, args);
+    const argsJson = JSON.stringify(args && typeof args === 'object' ? args : {});
+    const hint = argsJson && argsJson !== '{}' ? compactPreviewText(argsJson, 96) : '';
     card.innerHTML = `
         <div class="permission-card-head">
             <span class="perm-shield-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-            <span class="permission-card-tool">${escapeHtml(tool || 'tool')}</span>
-            <span class="permission-card-pause">the agent is paused</span>
+            <span class="permission-card-action">Request permission for <span class="permission-card-tool">${escapeHtml(action)}</span></span>
         </div>
-        <div class="permission-card-desc">${escapeHtml(description)}</div>
-        ${hasArgs ? `
-        <details class="permission-args">
-            <summary class="permission-args-summary">Arguments <span class="permission-args-size">${escapeHtml(formatBytes(argsJson.length))}</span></summary>
-            <pre class="permission-args-pre">${escapeHtml(argsJson)}</pre>
-        </details>` : ''}
+        ${hint ? `<span class="permission-card-hint" title="${escapeHtml(compactPreviewText(argsJson, 240))}">${escapeHtml(hint)}</span>` : ''}
         <div class="permission-card-actions">
             <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0" title="Deny this call">Deny</button>
             <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1" title="Approve this one call">Approve</button>
@@ -19681,16 +19795,7 @@ window.addEventListener('blur', closeBrowserContextMenu);
 // ==========================================================================
 // Escape can never dismiss an unanswered approval: the agent is blocked until
 // someone decides, so the only way out of the dock is a decision (or the server
-// retiring the prompt). It may collapse an expanded args block, nothing more.
-document.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape') return;
-    const dock = ev.target.closest?.('#permission-dock');
-    if (!dock) return;
-    const open = dock.querySelectorAll('.permission-args[open]');
-    if (open.length === 0) return;
-    open.forEach(d => d.removeAttribute('open'));
-    ev.preventDefault();
-});
+// retiring the prompt). The card has no disclosure left to collapse.
 document.addEventListener('click', (ev) => {
     const permBtn = ev.target.closest?.('[data-perm-id]');
     if (permBtn) {

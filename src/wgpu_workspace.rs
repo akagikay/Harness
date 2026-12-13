@@ -385,6 +385,9 @@ pub enum TranscriptItem {
         turn_id: Option<usize>,
         reasoning: String,
         tools: Vec<ActivityTool>,
+        /// The router's latest skill pick, folded in as one thinking line.
+        /// `None` when this turn was not routed (or after a group is rebuilt).
+        routed_skill: Option<String>,
         running: bool,
         expanded: bool,
         user_toggled: bool,
@@ -397,6 +400,12 @@ pub enum TranscriptItem {
         perm_id: String,
         tool: String,
         description: String,
+        /// The one-line human action the ask names: the tool and the first
+        /// argument that says what it will touch. The card is a decision, not
+        /// a JSON viewer, so the raw payload never reaches it.
+        action: String,
+        /// The rest of the payload, bounded to one line behind the action.
+        hint: String,
         decided: Option<bool>,
         /// "approve & always allow" is a different promise than a one-shot
         /// approval, and a replay must keep the difference (engine/events.rs:31).
@@ -735,6 +744,72 @@ fn permission_verdict(decided: Option<bool>, always_allow: bool, reason: Option<
             _ => "Denied",
         },
     }
+}
+
+/// The one-line human action a permission ask names: the tool and the first
+/// argument that says what it will touch. `browser_ui` reads action + target
+/// ("browser_ui navigate testgun.html") because either alone is ambiguous.
+/// The card is a decision, not a JSON viewer - everything else is a bounded
+/// hint.
+fn permission_action(tool: &str, args: &serde_json::Value) -> String {
+    let pick = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let name = if tool.trim().is_empty() { "tool" } else { tool.trim() };
+    if name == "browser_ui" {
+        let action = pick(&["action"]);
+        let action = if action.is_empty() { "inspect".to_string() } else { action };
+        let target = pick(&["url", "selector", "text", "name"]);
+        let line = if target.is_empty() {
+            format!("{name} {action}")
+        } else {
+            format!("{name} {action} {target}")
+        };
+        return compact_line(&line, 88);
+    }
+    let detail = pick(&[
+        "command", "path", "file_path", "query", "pattern", "url", "title", "name", "role", "action",
+    ]);
+    if detail.is_empty() {
+        name.to_string()
+    } else {
+        compact_line(&format!("{name} {detail}"), 88)
+    }
+}
+
+/// The bounded one-line hint behind a permission action: the compact payload,
+/// never the full box.
+fn permission_hint(args: &serde_json::Value) -> String {
+    let text = serde_json::to_string(args).unwrap_or_default();
+    if text.is_empty() || text == "{}" || text == "null" {
+        return String::new();
+    }
+    compact_line(&text, 96)
+}
+
+/// A router-applied skill directive: icon "skill" plus the router's own
+/// `auto · N%` args. Returns the thinking line it folds into the activity
+/// group as, or None when this is an explicit /slash command (which keeps its
+/// banner).
+fn routed_skill_line(icon: &str, args: &str, label: &str) -> Option<String> {
+    if !icon.eq_ignore_ascii_case("skill") || !args.trim().to_ascii_lowercase().starts_with("auto") {
+        return None;
+    }
+    let pct = args
+        .split_once('%')
+        .map(|(head, _)| head.trim_end())
+        .and_then(|head| head.rsplit(|c: char| !c.is_ascii_digit() && c != '.').next())
+        .filter(|n| !n.is_empty());
+    let label = if label.trim().is_empty() { "skill" } else { label.trim() };
+    Some(match pct {
+        Some(n) => format!("thinking · routed skill: {label} ({n}%)"),
+        None => format!("thinking · routed skill: {label}"),
+    })
 }
 
 /// Render a transcript as Markdown.
@@ -3973,6 +4048,7 @@ impl WorkspaceApp {
             turn_id: self.active_turn_id,
             reasoning: String::new(),
             tools: Vec::new(),
+            routed_skill: None,
             running: !is_replay,
             expanded: default_expanded,
             user_toggled: false,
@@ -4064,18 +4140,29 @@ impl WorkspaceApp {
                 command,
                 args,
                 label,
+                icon,
                 ..
             } => {
-                self.seal_activity_group();
                 self.active_turn_id = Some(turn_id);
-                self.items.push(TranscriptItem::SystemBanner {
-                    label: if label.is_empty() {
-                        format!("/{command}")
-                    } else {
-                        label
-                    },
-                    args,
-                });
+                if let Some(line) = routed_skill_line(&icon, &args, &label) {
+                    // A routed skill is thinking, not an announcement: one
+                    // line inside the activity group (the latest pick wins),
+                    // and the group stays running for the work that follows.
+                    let idx = self.ensure_activity_group(is_replay);
+                    if let TranscriptItem::ActivityGroup { routed_skill, .. } = &mut self.items[idx] {
+                        *routed_skill = Some(line);
+                    }
+                } else {
+                    self.seal_activity_group();
+                    self.items.push(TranscriptItem::SystemBanner {
+                        label: if label.is_empty() {
+                            format!("/{command}")
+                        } else {
+                            label
+                        },
+                        args,
+                    });
+                }
                 if !is_replay && command.eq_ignore_ascii_case("goal") {
                     self.send_cmd(WorkspaceCmd::RefreshSessions);
                 }
@@ -4175,11 +4262,14 @@ impl WorkspaceApp {
                 perm_id,
                 tool,
                 description,
+                args,
                 ..
             } => {
                 if !self.seen_replay_perm_ids.contains(&perm_id) {
                     self.seen_replay_perm_ids.insert(perm_id.clone());
                     self.items.push(TranscriptItem::Permission {
+                        action: permission_action(&tool, &args),
+                        hint: permission_hint(&args),
                         perm_id,
                         tool,
                         description,
@@ -8372,6 +8462,7 @@ WsHit::RenameSave => {
                 TranscriptItem::ActivityGroup {
                     reasoning,
                     tools,
+                    routed_skill,
                     expanded,
                     ..
                 } => {
@@ -8380,6 +8471,9 @@ WsHit::RenameSave => {
                         if !reasoning.trim().is_empty() {
                             let clip_r = compact_line(reasoning.trim(), 280);
                             gh += painter.measure_wrapped_height_pub(&clip_r, col_w - 32.0, FontKind::Sans, 12.0, false, true) + 6.0;
+                        }
+                        if let Some(skill) = routed_skill {
+                            gh += painter.measure_wrapped_height_pub(skill, col_w - 32.0, FontKind::Sans, 12.0, false, true) + 6.0;
                         }
                         for t in tools {
                             gh += 24.0;
@@ -8415,9 +8509,10 @@ WsHit::RenameSave => {
                     }
                     (ah, blocks)
                 }
-                TranscriptItem::Permission { description, .. } => {
-                    let th = painter.measure_wrapped_height_pub(description, col_w - 32.0, FontKind::Sans, 12.5, false, false);
-                    (th + 66.0, Vec::new())
+                TranscriptItem::Permission { action, hint, .. } => {
+                    let ah = painter.measure_wrapped_height_pub(action, col_w - 40.0, FontKind::Sans, 13.0, true, false);
+                    let hint_h = if hint.is_empty() { 0.0 } else { 14.0 };
+                    (ah + hint_h + 66.0, Vec::new())
                 }
                 TranscriptItem::Notice { text, .. } => {
                     let th = painter.measure_wrapped_height_pub(text, col_w - 28.0, FontKind::Sans, 12.5, false, false);
@@ -8567,6 +8662,7 @@ WsHit::RenameSave => {
                 TranscriptItem::ActivityGroup {
                     reasoning,
                     tools,
+                    routed_skill,
                     running,
                     expanded,
                     ..
@@ -8574,7 +8670,8 @@ WsHit::RenameSave => {
                     // Images 3 & 4 style: zero thick nested boxes — borderless disclosure row + thin left hairline rail
                     let hit = WsHit::ActivityGroup(card.idx);
                     let hov = is_hovered(&hit);
-                    let summary = format_activity_summary(*running, reasoning, tools, *expanded);
+                    let summary =
+                        format_activity_summary(*running, reasoning, routed_skill.as_deref(), tools, *expanded);
                     let total_ms: u64 = tools.iter().map(|t| t.duration_ms).sum();
                     let time_str = if *running {
                         "live".to_string()
@@ -8661,6 +8758,24 @@ WsHit::RenameSave => {
                                 clip: Some(area),
                             });
                             iy += rh + 6.0;
+                        }
+                        if let Some(skill) = routed_skill {
+                            let sh = painter.measure_wrapped_height_pub(skill, col_w - 32.0, FontKind::Sans, 12.0, false, true);
+                            texts.push(StyledTextDraw {
+                                rect: Rect { x: card_r.x + 20.0, y: iy, w: col_w - 32.0, h: sh + 2.0 },
+                                text: skill.clone(),
+                                rgb: self.theme.text_muted,
+                                centred: false,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 12.0,
+                                bold: false,
+                                italic: true,
+                                wrap: true,
+                                clip: Some(area),
+                            });
+                            iy += sh + 6.0;
                         }
                         for (tidx, t) in tools.iter().enumerate() {
                             let tr = Rect { x: card_r.x + 20.0, y: iy, w: card_r.w - 22.0, h: 22.0 };
@@ -8867,8 +8982,8 @@ WsHit::RenameSave => {
                 }
                 TranscriptItem::Permission {
                     perm_id,
-                    tool,
-                    description,
+                    action,
+                    hint,
                     decided,
                     always_allow,
                     reason,
@@ -8876,10 +8991,26 @@ WsHit::RenameSave => {
                 } => {
                     painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 24), Some(area));
                     painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 160), Some(area));
+                    // Shield glyph, same two primitives as the dock's.
+                    let sx = card_r.x + 14.0;
+                    let sy = card_r.y + 9.0;
+                    painter.fill_round_rect_rgba_pub(
+                        Rect { x: sx, y: sy, w: 10.0, h: 8.0 },
+                        3.0,
+                        ThemeTokens::rgba(self.theme.accent_amber, 255),
+                        Some(area),
+                    );
+                    painter.fill_triangle_aa_pub(
+                        (sx, sy + 5.0),
+                        (sx + 10.0, sy + 5.0),
+                        (sx + 5.0, sy + 12.0),
+                        self.theme.accent_amber,
+                    );
+                    let ah = painter.measure_wrapped_height_pub(action, card_r.w - 42.0, FontKind::Sans, 13.0, true, false);
                     texts.push(StyledTextDraw {
-                        rect: Rect { x: card_r.x + 14.0, y: card_r.y + 8.0, w: card_r.w - 28.0, h: 20.0 },
-                        text: format!("Approval required: {tool}"),
-                        rgb: self.theme.accent_amber,
+                        rect: Rect { x: card_r.x + 30.0, y: card_r.y + 8.0, w: card_r.w - 44.0, h: ah + 2.0 },
+                        text: format!("Request permission for {action}"),
+                        rgb: self.theme.text_primary,
                         centred: false,
                         left_pad: 0.0,
                         caret_chars: None,
@@ -8887,24 +9018,25 @@ WsHit::RenameSave => {
                         size_px: 13.0,
                         bold: true,
                         italic: false,
-                        wrap: false,
-                        clip: Some(area),
-                    });
-                    let dh = painter.measure_wrapped_height_pub(description, col_w - 32.0, FontKind::Sans, 12.5, false, false);
-                    texts.push(StyledTextDraw {
-                        rect: Rect { x: card_r.x + 14.0, y: card_r.y + 30.0, w: card_r.w - 28.0, h: dh + 2.0 },
-                        text: description.clone(),
-                        rgb: self.theme.text_secondary,
-                        centred: false,
-                        left_pad: 0.0,
-                        caret_chars: None,
-                        font: FontKind::Sans,
-                        size_px: 12.5,
-                        bold: false,
-                        italic: false,
                         wrap: true,
                         clip: Some(area),
                     });
+                    if !hint.is_empty() {
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: card_r.x + 30.0, y: card_r.y + 10.0 + ah, w: card_r.w - 44.0, h: 14.0 },
+                            text: hint.clone(),
+                            rgb: self.theme.text_dim,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Mono,
+                            size_px: 10.5,
+                            bold: false,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(area),
+                        });
+                    }
                     let by = card_r.y + card.h - 32.0;
                     if let Some(ans) = decided {
                         texts.push(StyledTextDraw {
@@ -8922,13 +9054,13 @@ WsHit::RenameSave => {
                             clip: Some(area),
                         });
                     } else {
-                        let a_r = Rect { x: card_r.x + 14.0, y: by, w: 84.0, h: 24.0 };
+                        let d_r = Rect { x: card_r.x + 14.0, y: by, w: 72.0, h: 24.0 };
+                        let a_r = Rect { x: d_r.x + 80.0, y: by, w: 84.0, h: 24.0 };
                         let aa_r = Rect { x: a_r.x + 92.0, y: by, w: 108.0, h: 24.0 };
-                        let d_r = Rect { x: aa_r.x + 116.0, y: by, w: 72.0, h: 24.0 };
                         for (r, lbl, c, hit) in [
-                            (a_r, "Approve", self.theme.accent_green, WsHit::PermApprove { perm_id: perm_id.clone(), always: false }),
-                            (aa_r, "Always Allow", self.theme.accent_blue, WsHit::PermApprove { perm_id: perm_id.clone(), always: true }),
                             (d_r, "Deny", self.theme.accent_red, WsHit::PermDeny(perm_id.clone())),
+                            (a_r, "Approve", self.theme.accent_green, WsHit::PermApprove { perm_id: perm_id.clone(), always: false }),
+                            (aa_r, "Always allow", self.theme.accent_blue, WsHit::PermApprove { perm_id: perm_id.clone(), always: true }),
                         ] {
                             painter.fill_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 38), Some(area));
                             painter.stroke_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 150), Some(area));
@@ -9075,11 +9207,11 @@ WsHit::RenameSave => {
             .filter_map(|item| match item {
                 TranscriptItem::Permission {
                     perm_id,
-                    tool,
-                    description,
+                    action,
+                    hint,
                     decided: None,
                     ..
-                } => Some((perm_id.clone(), tool.clone(), description.clone())),
+                } => Some((perm_id.clone(), action.clone(), hint.clone())),
                 _ => None,
             })
             .take(max)
@@ -9150,7 +9282,7 @@ WsHit::RenameSave => {
         });
 
         let mut y = dock_y + header_h;
-        for (perm_id, tool, description) in pending.iter().cloned() {
+        for (perm_id, action, hint) in pending.iter().cloned() {
             let card = Rect { x: dock_x + 6.0, y, w: dock_w - 12.0, h: card_h };
             painter.fill_round_rect_rgba_pub(
                 card,
@@ -9164,10 +9296,27 @@ WsHit::RenameSave => {
                 ThemeTokens::rgba(self.theme.accent_amber, 110),
                 None,
             );
+            // The shield glyph: a rounded cap over a tapering point. The
+            // Painter has no icon blit, so it is two primitives in the
+            // theme's own amber.
+            let sx = card.x + 8.0;
+            let sy = card.y + 5.0;
+            painter.fill_round_rect_rgba_pub(
+                Rect { x: sx, y: sy, w: 10.0, h: 8.0 },
+                3.0,
+                ThemeTokens::rgba(self.theme.accent_amber, 255),
+                None,
+            );
+            painter.fill_triangle_aa_pub(
+                (sx, sy + 5.0),
+                (sx + 10.0, sy + 5.0),
+                (sx + 5.0, sy + 12.0),
+                self.theme.accent_amber,
+            );
             texts.push(StyledTextDraw {
-                rect: Rect { x: card.x + 8.0, y: card.y + 4.0, w: card.w - 16.0, h: 16.0 },
-                text: format!("Approval required: {tool}"),
-                rgb: self.theme.accent_amber,
+                rect: Rect { x: card.x + 23.0, y: card.y + 3.0, w: card.w - 31.0, h: 16.0 },
+                text: format!("Request permission for {action}"),
+                rgb: self.theme.text_primary,
                 centred: false,
                 left_pad: 0.0,
                 caret_chars: None,
@@ -9178,25 +9327,28 @@ WsHit::RenameSave => {
                 wrap: false,
                 clip: None,
             });
-            texts.push(StyledTextDraw {
-                rect: Rect { x: card.x + 8.0, y: card.y + 21.0, w: card.w - 16.0, h: 14.0 },
-                text: compact_line(&description, 140),
-                rgb: self.theme.text_secondary,
-                centred: false,
-                left_pad: 0.0,
-                caret_chars: None,
-                font: FontKind::Sans,
-                size_px: 11.0,
-                bold: false,
-                italic: false,
-                wrap: false,
-                clip: None,
-            });
+            if !hint.is_empty() {
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: card.x + 23.0, y: card.y + 19.0, w: card.w - 31.0, h: 12.0 },
+                    text: hint,
+                    rgb: self.theme.text_dim,
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Mono,
+                    size_px: 10.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+            }
             let by = card.y + card_h - 27.0;
-            let a_r = Rect { x: card.x + 8.0, y: by, w: 76.0, h: 21.0 };
+            let d_r = Rect { x: card.x + 8.0, y: by, w: 64.0, h: 21.0 };
+            let a_r = Rect { x: d_r.x + 72.0, y: by, w: 76.0, h: 21.0 };
             let aa_r = Rect { x: a_r.x + 84.0, y: by, w: 100.0, h: 21.0 };
-            let d_r = Rect { x: aa_r.x + 108.0, y: by, w: 64.0, h: 21.0 };
             for (r, lbl, c, hit) in [
+                (d_r, "Deny", self.theme.accent_red, WsHit::PermDeny(perm_id.clone())),
                 (
                     a_r,
                     "Approve",
@@ -9205,11 +9357,10 @@ WsHit::RenameSave => {
                 ),
                 (
                     aa_r,
-                    "Always Allow",
+                    "Always allow",
                     self.theme.accent_blue,
                     WsHit::PermApprove { perm_id: perm_id.clone(), always: true },
                 ),
-                (d_r, "Deny", self.theme.accent_red, WsHit::PermDeny(perm_id.clone())),
             ] {
                 let hovered = is_hovered(&hit);
                 painter.fill_round_rect_rgba_pub(
@@ -11612,10 +11763,23 @@ OverlayKind::ConfirmDeleteSession => {
     }
 }
 
-fn format_activity_summary(running: bool, reasoning: &str, tools: &[ActivityTool], expanded: bool) -> String {
+fn format_activity_summary(
+    running: bool,
+    reasoning: &str,
+    routed_skill: Option<&str>,
+    tools: &[ActivityTool],
+    expanded: bool,
+) -> String {
     if running {
         if let Some(active) = tools.iter().rev().find(|t| t.success.is_none()) {
             return format_focus_verb(&active.tool, &active.arg_summary);
+        }
+        // A routed skill is the latest thought until something else speaks:
+        // the ladder names it briefly, then hands over to the reasoning.
+        if reasoning.trim().is_empty() {
+            if let Some(skill) = routed_skill {
+                return skill.to_string();
+            }
         }
         if !reasoning.trim().is_empty() {
             return compact_line(reasoning.trim(), 78);
@@ -12102,6 +12266,105 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A routed skill is thinking, not an announcement: it folds into the
+    /// activity group as ONE line (the latest pick updates it), and an
+    /// explicit /slash directive keeps its banner.
+    #[test]
+    fn a_routed_skill_folds_into_the_activity_group() {
+        let mut app = WorkspaceApp::new();
+        for label in ["commit skill", "review skill"] {
+            app.apply_event(
+                HarnessEvent::SystemCommand {
+                    turn_id: 1,
+                    command: label.split(' ').next().unwrap_or("skill").into(),
+                    args: "auto · 85%".into(),
+                    icon: "skill".into(),
+                    label: label.into(),
+                    timestamp: "t".into(),
+                },
+                false,
+            );
+        }
+        assert_eq!(
+            app.items
+                .iter()
+                .filter(|i| matches!(i, TranscriptItem::SystemBanner { .. }))
+                .count(),
+            0,
+            "a routed skill painted a banner row"
+        );
+        let lines: Vec<&String> = app
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                TranscriptItem::ActivityGroup { routed_skill, .. } => routed_skill.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "a routed skill minted a second activity row");
+        assert_eq!(
+            lines[0].as_str(),
+            "thinking · routed skill: review skill (85%)",
+            "the latest routed skill is not the one line"
+        );
+        // The ladder names the routed skill while it is the latest thought...
+        assert_eq!(
+            format_activity_summary(true, "", Some(lines[0].as_str()), &[], false),
+            "thinking · routed skill: review skill (85%)"
+        );
+        // ...and hands over to the reasoning once the model thinks again.
+        assert_eq!(
+            format_activity_summary(true, "checking the parser", Some(lines[0].as_str()), &[], false),
+            "checking the parser"
+        );
+
+        app.apply_event(
+            HarnessEvent::SystemCommand {
+                turn_id: 1,
+                command: "goal".into(),
+                args: String::new(),
+                icon: "goal".into(),
+                label: "Goal".into(),
+                timestamp: "t".into(),
+            },
+            false,
+        );
+        assert_eq!(
+            app.items
+                .iter()
+                .filter(|i| matches!(i, TranscriptItem::SystemBanner { .. }))
+                .count(),
+            1,
+            "an explicit /slash directive lost its banner"
+        );
+    }
+
+    /// The ask names the call in one line: tool + the argument that matters,
+    /// with browser_ui reading action + target. The payload is a bounded hint,
+    /// never a box.
+    #[test]
+    fn permission_action_names_the_call_and_bounds_the_payload() {
+        let args = serde_json::json!({
+            "url": "https://example.com/a/very/long/path/testgun.html",
+            "action": "navigate",
+            "timeout": 30,
+        });
+        let action = permission_action("browser_ui", &args);
+        assert!(
+            action.starts_with("browser_ui navigate https://"),
+            "the action does not name the tool and target: {action}"
+        );
+        assert!(action.chars().count() <= 88, "the action line is unbounded: {action}");
+        let hint = permission_hint(&args);
+        assert!(hint.contains("timeout"), "the hint drops the rest of the payload");
+        assert!(hint.chars().count() <= 96, "the hint is unbounded: {hint}");
+        assert_eq!(permission_hint(&serde_json::json!({})), "", "an empty payload gets a hint anyway");
+        assert_eq!(
+            permission_action("bash", &serde_json::json!({ "command": "cargo test --lib" })),
+            "bash cargo test --lib"
+        );
     }
 
     #[test]
@@ -12682,6 +12945,8 @@ mod tests {
                     perm_id: id.into(),
                     tool: tool.into(),
                     description: "run cargo test".into(),
+                    action: format!("{tool} run cargo test"),
+                    hint: String::new(),
                     decided: None,
                     always_allow: false,
                     reason: None,
@@ -12745,6 +13010,8 @@ mod tests {
                 perm_id: id.into(),
                 tool: "bash".into(),
                 description: "run cargo test".into(),
+                action: "bash run cargo test".into(),
+                hint: String::new(),
                 decided: None,
                 always_allow: false,
                 reason: None,
@@ -14142,6 +14409,7 @@ mod tests {
                     duration_ms: 24,
                     expanded: false,
                 }],
+                routed_skill: None,
                 running: false,
                 expanded: false,
                 user_toggled: false,
@@ -14150,6 +14418,8 @@ mod tests {
                 perm_id: "p1".into(),
                 tool: "bash".into(),
                 description: "run cargo test".into(),
+                action: "bash run cargo test".into(),
+                hint: String::new(),
                 decided: Some(true),
                 always_allow: false,
                 reason: None,
@@ -14184,6 +14454,8 @@ mod tests {
             perm_id: "p2".into(),
             tool: "bash".into(),
             description: "rm -rf".into(),
+            action: "bash rm -rf".into(),
+            hint: String::new(),
             decided: None,
             always_allow: false,
             reason: None,

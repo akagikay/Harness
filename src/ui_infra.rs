@@ -3552,7 +3552,7 @@ mod tests {
             ("0.79rem", 4),
             ("0.7rem", 23),
             ("0.80rem", 1),
-            ("0.81rem", 4),
+            ("0.81rem", 3),
             ("0.82rem", 15),
             ("0.83rem", 4),
             ("0.84rem", 12),
@@ -4021,6 +4021,33 @@ mod tests {
         assert!(rule.contains("color: var(--ink-on-accent)"), "danger does not take the fill ink");
     }
 
+    /// A running tool's own line is INSIDE its activity group, not a second
+    /// row above it: the group owns the steps, the live row is one of them,
+    /// and the summary counts it once (a live row and its card are the same
+    /// step).
+    #[test]
+    fn the_running_tool_line_folds_into_its_group() {
+        let js = include_str!("web/static/app.js");
+        let owner = js_function(js, "currentActivityGroup");
+        assert!(owner.contains(".ag-activity-group"), "the owner never looks for an activity group");
+        assert!(owner.contains("activeActivityGroup"), "the owner ignores the live group");
+
+        let row = js_function(js, "renderProgressRow");
+        assert!(row.contains("currentActivityGroup()"), "the running row never looks for its group");
+        assert!(
+            row.contains(".ag-activity-steps"),
+            "the running row is not placed inside the group's steps"
+        );
+        let owner_at = row.find("currentActivityGroup()").expect("no group owner");
+        let place = row.find("home.appendChild(row)").expect("the row is never placed");
+        assert!(owner_at < place, "the row is placed before its owner is chosen");
+
+        let summary = js_function(js, "refreshActivityGroupSummary");
+        assert!(summary.contains(".msg-progress"), "the summary does not see the folded live row");
+        assert!(summary.contains("unownedLive"), "the live row is counted blindly");
+        assert!(summary.contains("stepCount"), "the summary still counts cards only");
+    }
+
     /// The approval ask is DOCKED above the composer, not buried in the
     /// transcript, and every contract the old in-stream card carried still
     /// holds: one card per prompt id, an alert role, the pending badge, the
@@ -4099,31 +4126,78 @@ mod tests {
             "the timeout label must name the engine's wait, not a hardcoded number"
         );
 
-        // Escape collapses an open args block at most - it can never remove
-        // the ask, because the agent is blocked until someone decides.
-        let at = js
-            .find("const dock = ev.target.closest?.('#permission-dock');")
-            .expect("the dock has no Escape guard");
-        let guard = &js[at..(at + 420).min(js.len())];
+        // The card is one compact ask: the action line names the call, the
+        // arguments are a bounded one-line hint, and there is no second
+        // payload surface left to dismiss.
         assert!(
-            guard.contains("permission-args[open]"),
-            "Escape no longer collapses the args block"
+            render.contains("Request permission for"),
+            "the ask does not say what it is asking for"
         );
         assert!(
-            !guard.contains("permission-card"),
-            "Escape must never dismiss an unanswered request"
+            render.contains("permissionActionText(tool, args)"),
+            "the action is not derived from the tool and its argument"
+        );
+        assert!(
+            !render.contains("the agent is paused"),
+            "the pause clause is back on the card"
+        );
+        assert!(!render.contains("permission-args"), "the arguments box is back");
+        assert!(!render.contains("formatBytes("), "the arguments byte count is back");
+        assert!(!js.contains("permission-args"), "a stale args disclosure is still wired");
+        let hint = rule_block(css, ".permission-card-hint {");
+        assert!(
+            hint.contains("text-overflow: ellipsis") && hint.contains("white-space: nowrap"),
+            "the argument hint is not bounded to one truncated line"
         );
 
-        // The stylesheet bounds the dock and the args so neither can cover
-        // the composer it sits on.
+        // The stylesheet still bounds the dock so it cannot cover the
+        // composer it sits on.
         let dock_rule = rule_block(css, ".permission-dock {");
         assert!(dock_rule.contains("max-height"), "the dock is unbounded");
         assert!(
             dock_rule.contains("overflow-y: auto"),
             "the dock cannot scroll itself, so it would grow over the composer"
         );
-        let args = rule_block(css, ".permission-args-pre {");
-        assert!(args.contains("max-height"), "the args block is unbounded");
+    }
+
+    /// A routed skill is thinking, not an announcement: the SystemCommand path
+    /// folds it into the activity group as ONE line (updated in place) and
+    /// never paints a banner row. An explicit /slash command keeps its banner.
+    #[test]
+    fn a_routed_skill_folds_into_the_activity_group() {
+        let js = include_str!("web/static/app.js");
+
+        let auto = js_function(js, "isAutoRoutedSkill");
+        assert!(auto.contains("'skill'"), "the router marker is not the skill icon");
+        assert!(auto.contains("startsWith('auto')"), "the router marker is not the auto args");
+
+        let line = js_function(js, "renderRoutedSkillLine");
+        assert!(line.contains("ensureActivityGroup("), "the routed line has no activity group");
+        assert!(line.contains(".ag-activity-steps"), "the routed line is not inside the group's steps");
+        let lookup = line
+            .find("querySelector('.ag-skill-line')")
+            .expect("the routed line is never looked up");
+        let create = line.find("createElement('div')").expect("the routed line is never created");
+        assert!(
+            lookup < create,
+            "a second row is minted per skill instead of updating the one line"
+        );
+        assert!(
+            line.contains("refreshActivityGroupSummary("),
+            "the group summary never counts the routed line"
+        );
+
+        let route = js_function(js, "renderSystemCommandEvent");
+        let routed = route.find("renderRoutedSkillLine(").expect("the routed branch is gone");
+        let banner = route.find("renderSystemCommandBanner(").expect("the explicit branch is gone");
+        assert!(routed < banner, "a routed skill still falls through to a banner");
+
+        // The handler is the only caller and seals the group only when a
+        // banner was really painted.
+        assert!(
+            js.contains("if (renderSystemCommandEvent(data, isReplay)) sealActivityGroup(isReplay);"),
+            "the SystemCommand path seals the group a routed skill just folded into"
+        );
     }
 
     /// A worker is openable from every place it appears, and the panel it
