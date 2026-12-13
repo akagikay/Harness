@@ -30,6 +30,22 @@ const MAX_WS_MESSAGE_BYTES: usize = MAX_WS_FRAME_BYTES * 4;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_CHARS: usize = 3000;
 const MAX_CONSOLE_ERRORS: usize = 50;
+/// How many handled JS dialogs one result keeps.
+const MAX_DIALOGS: usize = 20;
+
+/// Default budget for `wait_for_selector` when the step does not give one.
+const DEFAULT_WAIT_FOR_SELECTOR_MS: u64 = 5_000;
+/// Default budget for `wait_for_network_idle` when the step does not give one.
+const DEFAULT_NETWORK_IDLE_BUDGET_MS: u64 = 10_000;
+/// How long the network must stay quiet (nothing in flight, no new events)
+/// before `wait_for_network_idle` calls the page idle.
+const NETWORK_IDLE_QUIET_MS: u64 = 500;
+/// Default per-step timeout. A single hung step is cut off with its own error
+/// naming the interaction and target, long before the action's `timeout_secs`
+/// would kill the browser.
+const DEFAULT_STEP_TIMEOUT_MS: u64 = 15_000;
+/// Upper bound a step's `step_timeout_ms` is clamped to.
+const MAX_STEP_TIMEOUT_MS: u64 = 120_000;
 
 /// How long a parked browser session may sit idle before the next access, or
 /// the background sweep, closes it. The ONE constant every expiry uses.
@@ -196,11 +212,11 @@ impl BrowserUiPlugin {
                 },
                 "interaction": {
                     "type": "string",
-                    "description": "Single interaction to run on the target (for 'interact' when 'steps' is omitted): click, fill, type, hover, press_key, scroll_to, wait_for_selector, wait_for_text, assert_text, assert_selector, assert_count, assert_value, eval, screenshot.",
-                    "enum": ["click", "dblclick", "fill", "type", "press_key", "select_option", "select",
-                             "hover", "wait_for_selector", "wait_for_text", "scroll_by", "scroll_to",
-                             "eval", "screenshot", "assert_text", "assert_selector", "assert_count",
-                             "assert_value"]
+                    "description": "Single interaction to run on the target (for 'interact' when 'steps' is omitted): click, fill, type, type_text, hover, press_key, upload, scroll_to, wait_for_selector, wait_for_text, wait_for_network_idle, assert_text, assert_selector, assert_count, assert_value, eval, screenshot.",
+                    "enum": ["click", "dblclick", "fill", "type", "type_text", "press_key", "select_option",
+                             "select", "upload", "hover", "wait_for_selector", "wait_for_text",
+                             "wait_for_network_idle", "scroll_by", "scroll_to", "eval", "screenshot",
+                             "assert_text", "assert_selector", "assert_count", "assert_value"]
                 },
                 "value": {
                     "type": "string",
@@ -208,7 +224,7 @@ impl BrowserUiPlugin {
                 },
                 "steps": {
                     "type": "array",
-                    "description": "Workflow steps [{interaction, selector, ref_id, text, value, wait_ms, x, y, expression}] run sequentially in ONE browser launch (accepted by 'navigate' and 'interact')."
+                    "description": "Workflow steps [{interaction, selector, ref_id, text, value, files, frame, modifiers, dialog_action, dialog_text, wait_ms, step_timeout_ms, x, y, expression}] run sequentially in ONE browser launch (accepted by 'navigate' and 'interact')."
                 },
                 "storage_op": {
                     "type": "string",
@@ -328,7 +344,7 @@ impl ToolPlugin for BrowserUiPlugin {
                     .with_error_hint("Provide an integer viewport height between 100 and 4320."),
                 ToolFieldSpec::optional_int(
                     "wait_ms",
-                    "Extra milliseconds to wait after page load or interaction for JS/UI rendering (default: 800 for navigate/eval/snapshot/debug_audit, 300 for interact). For the 'wait_for_text' interaction this is the WAIT BUDGET, polled at 150 ms inside it.",
+                    "Extra milliseconds to wait after page load or interaction for JS/UI rendering (default: 800 for navigate/eval/snapshot/debug_audit, 300 for interact). For 'wait_for_text', 'wait_for_selector' and 'wait_for_network_idle' this is the WAIT BUDGET, polled inside the interaction.",
                 )
                 .with_min(0.0)
                 .with_error_hint("Provide a non-negative integer >= 0 for wait_ms."),
@@ -385,6 +401,39 @@ impl ToolPlugin for BrowserUiPlugin {
                 )
                 .with_error_hint("Provide visible element text such as 'Sign In' or 'Submit'."),
                 ToolFieldSpec::optional_string(
+                    "frame",
+                    "CSS selector of an iframe whose document scopes this step's click, fill, type, select, upload, assert, wait and key interactions. The iframe must be same-origin (its contentDocument accessible). Viewport coordinates are shifted by the iframe's offset so clicks land on the real page.",
+                )
+                .with_error_hint("Provide a CSS selector such as '#checkout-frame' or 'iframe[name=editor]'."),
+                ToolFieldSpec::optional_array(
+                    "files",
+                    "Workspace-relative file paths to set on a file input for the 'upload' interaction (e.g. ['fixtures/avatar.png']). Each path is canonicalized inside the workspace; absolute paths, '..' traversal and files outside it are refused.",
+                )
+                .with_error_hint("Provide a non-empty array of workspace-relative file paths."),
+                ToolFieldSpec::optional_string(
+                    "modifiers",
+                    "Keyboard modifiers for 'press_key': 'ctrl', 'shift', 'alt', 'meta' or a combination like 'ctrl+shift' (a step may also pass an array of names, or ctrl/shift/alt/meta booleans).",
+                )
+                .with_error_hint("Use ctrl, shift, alt and/or meta, joined with '+' (e.g. 'ctrl+shift')."),
+                ToolFieldSpec::optional_string(
+                    "dialog_action",
+                    "How the next JS dialog (alert/confirm/prompt) is answered: 'accept' (default) or 'dismiss'. Dialogs are always answered so a page can never hang on one, and the dialog type, text and action are reported in the step result.",
+                )
+                .with_enum(["accept", "dismiss"])
+                .with_default(json!("accept"))
+                .with_error_hint("Choose 'accept' or 'dismiss'."),
+                ToolFieldSpec::optional_string(
+                    "dialog_text",
+                    "Text to type into a JS prompt() before accepting it (ignored for alert/confirm and when dialog_action is 'dismiss').",
+                ),
+                ToolFieldSpec::optional_int(
+                    "step_timeout_ms",
+                    "Per-step timeout in milliseconds for one workflow step (default: 15000, max: 120000). A step that exceeds it fails naming the interaction, target and timeout instead of hanging until the whole action times out.",
+                )
+                .with_range(Some(1.0), Some(MAX_STEP_TIMEOUT_MS as f64))
+                .with_default(json!(DEFAULT_STEP_TIMEOUT_MS))
+                .with_error_hint("Provide an integer between 1 and 120000 milliseconds."),
+                ToolFieldSpec::optional_string(
                     "interaction",
                     "Single interaction operation to run on target (for 'interact' when 'steps' is omitted).",
                 )
@@ -393,9 +442,11 @@ impl ToolPlugin for BrowserUiPlugin {
                     "dblclick",
                     "fill",
                     "type",
+                    "type_text",
                     "press_key",
                     "select_option",
                     "select",
+                    "upload",
                     "hover",
                     "wait_for_selector",
                     "wait_ms",
@@ -408,16 +459,17 @@ impl ToolPlugin for BrowserUiPlugin {
                     "assert_count",
                     "assert_value",
                     "wait_for_text",
+                    "wait_for_network_idle",
                 ])
-                .with_error_hint("Choose one of: click, dblclick, fill, type, press_key, select_option, select, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector, assert_count, assert_value, wait_for_text."),
+                .with_error_hint("Choose one of: click, dblclick, fill, type, type_text, press_key, select_option, select, upload, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector, assert_count, assert_value, wait_for_text, wait_for_network_idle."),
                 ToolFieldSpec::optional_string(
                     "value",
-                    "Value to fill/type/select, key name for press_key, JS expression for eval, expected text for assert_text, an EXACT/COMPARATIVE count for assert_count ('3', '>3', '>=3', '<3', '<=3'), or the exact expected value for assert_value.",
+                    "Value to fill/type/select, the text for type_text, key name for press_key, JS expression for eval, a workspace-relative path for upload (when 'files' is omitted), the quiet-period milliseconds for wait_for_network_idle, expected text for assert_text, an EXACT/COMPARATIVE count for assert_count ('3', '>3', '>=3', '<3', '<=3'), or the exact expected value for assert_value.",
                 )
-                .with_error_hint("Provide a string value for fill/type/select_option/press_key, the expected substring for assert_text, a count like '3' or '>=2' for assert_count, or the exact expected value for assert_value."),
+                .with_error_hint("Provide a string value for fill/type/type_text/select_option/press_key/upload, the expected substring for assert_text, a count like '3' or '>=2' for assert_count, or the exact expected value for assert_value."),
                 ToolFieldSpec::optional_array(
                     "steps",
-                    "Optional sequence of workflow steps [{interaction/action, selector, ref_id, text, value, wait_ms, x, y, expression, screenshot_name, full_page, element_selector}] executed sequentially in one CDP browser launch (accepted by 'interact' and 'navigate').",
+                    "Optional sequence of workflow steps [{interaction/action, selector, ref_id, text, value, files, frame, modifiers, dialog_action, dialog_text, wait_ms, step_timeout_ms, x, y, expression, screenshot_name, full_page, element_selector}] executed sequentially in one CDP browser launch (accepted by 'interact' and 'navigate').",
                 )
                 .with_error_hint("Provide a non-empty array of step objects with 'interaction' (or 'action') and step parameters."),
                 ToolFieldSpec::optional_array(
@@ -487,15 +539,21 @@ impl ToolPlugin for BrowserUiPlugin {
                 ),
                 ToolFailureMode::new(
                     "invalid_step_or_storage_args",
-                    "Missing or invalid workflow step parameters or storage_key/value arguments",
-                    "steps[i] is missing 'interaction'/'action' or storage_op requires 'storage_key'",
-                    "Provide valid step objects and required target/value fields per the tool contract.",
+                    "Missing or invalid workflow step parameters, upload paths, dialog/modifier fields, or storage_key/value arguments",
+                    "steps[i] is missing 'interaction'/'action', upload has no workspace file, dialog_action is not accept/dismiss, modifier is unknown, or storage_op requires 'storage_key'",
+                    "Provide valid step objects and required target/value/files fields per the tool contract.",
+                ),
+                ToolFailureMode::new(
+                    "upload_path_outside_workspace",
+                    "A file passed to the 'upload' interaction is missing, is a directory, or resolves outside the workspace root",
+                    "Upload file '<path>' not found in workspace / Sandbox violation: upload file '<path>' resolves outside workspace root",
+                    "Use workspace-relative paths to regular files (e.g. 'fixtures/avatar.png'), never absolute paths or '..'.",
                 ),
                 ToolFailureMode::new(
                     "timeout",
-                    "Navigation, script evaluation, wait_for_selector, or interaction workflow exceeded timeout_secs",
-                    "Browser action timed out after <N>s",
-                    "Ensure the target URL is responsive and increase timeout_secs (up to 90).",
+                    "Navigation, script evaluation, wait_for_selector, wait_for_network_idle, a workflow step's step_timeout_ms, or the whole interaction workflow exceeded its budget",
+                    "Browser action timed out after <N>s / Step <i> (...) timed out after <N>ms",
+                    "Ensure the target URL is responsive and increase timeout_secs (up to 90) or the step's step_timeout_ms (up to 120000).",
                 ),
             ],
             timeout_secs: 25,
@@ -515,9 +573,11 @@ impl ToolPlugin for BrowserUiPlugin {
                         "dblclick",
                         "fill",
                         "type",
+                        "type_text",
                         "press_key",
                         "select_option",
                         "select",
+                        "upload",
                         "hover",
                         "wait_for_selector",
                         "wait_ms",
@@ -529,7 +589,8 @@ impl ToolPlugin for BrowserUiPlugin {
                         "assert_selector",
                         "assert_count",
                         "assert_value",
-                        "wait_for_text"
+                        "wait_for_text",
+                        "wait_for_network_idle"
                     ]
                 },
                 "action": { "type": "string" },
@@ -539,6 +600,31 @@ impl ToolPlugin for BrowserUiPlugin {
                 "value": { "type": "string" },
                 "expression": { "type": "string" },
                 "wait_ms": { "type": "integer", "minimum": 0 },
+                "frame": {
+                    "type": "string",
+                    "description": "CSS selector of an iframe whose document scopes this step."
+                },
+                "files": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Workspace-relative paths for the 'upload' interaction."
+                },
+                "modifiers": {
+                    "type": "string",
+                    "description": "press_key modifiers: ctrl, shift, alt, meta joined with '+' (an array of names or ctrl/shift/alt/meta booleans is also accepted)."
+                },
+                "dialog_action": { "type": "string", "enum": ["accept", "dismiss"] },
+                "dialog_text": { "type": "string" },
+                "step_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 120000,
+                    "default": 15000
+                },
+                "visible": {
+                    "type": "boolean",
+                    "description": "For assert_count: compare visible nodes. For wait_for_selector: require visibility (default true); false waits for presence only."
+                },
                 "x": {
                     "type": "number",
                     "description": "X coordinate in CSS px: viewport X when no selector/ref_id/text is given, or element-relative X offset from element top-left when combined with selector/ref_id/text."
@@ -1506,6 +1592,79 @@ async fn resolve_screenshot_path(
     let rel_path = format!(".harness_artifacts/screenshots/{}", filename);
     let url_path = format!("/api/artifacts/screenshots/{}", filename);
     Ok((full_path, rel_path, url_path))
+}
+
+/// Resolves the files an `upload` step will set on a file input.
+///
+/// Each entry is a workspace-relative path (a workspace `file://` URL is also
+/// accepted); it is canonicalized and must stay inside the canonical sandbox
+/// and name a regular file. An absolute path, `..`, or a symlink out of the
+/// workspace is refused with the path that was tried.
+async fn resolve_upload_paths(sandbox: &Path, raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    if raw_paths.is_empty() {
+        return Err("Upload requires at least one file path".to_string());
+    }
+    let canon_sandbox = tokio::fs::canonicalize(sandbox)
+        .await
+        .map_err(|e| format!("Failed to canonicalize sandbox '{}': {}", sandbox.display(), e))?;
+
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("Upload file path must not be empty".to_string());
+        }
+        let rel = if raw.to_ascii_lowercase().starts_with("file://") {
+            parse_file_url_path(raw)?
+        } else {
+            parse_workspace_relative_path(raw, raw)?
+        };
+        let candidate = if rel.is_absolute() {
+            rel
+        } else {
+            canon_sandbox.join(&rel)
+        };
+        let canon = tokio::fs::canonicalize(&candidate).await.map_err(|e| {
+            format!(
+                "Upload file '{}' not found in workspace '{}': {}",
+                raw,
+                canon_sandbox.display(),
+                e
+            )
+        })?;
+        if !canon.starts_with(&canon_sandbox) {
+            return Err(format!(
+                "Sandbox violation: upload file '{}' resolves outside workspace root '{}'",
+                raw,
+                canon_sandbox.display()
+            ));
+        }
+        let meta = tokio::fs::metadata(&canon)
+            .await
+            .map_err(|e| format!("Failed to inspect upload file '{}': {}", raw, e))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Upload path '{}' is not a regular file (found a directory or special file)",
+                raw
+            ));
+        }
+        resolved.push(canon);
+    }
+    Ok(resolved)
+}
+
+/// A canonical path as the browser expects it: Windows verbatim paths
+/// (`\\?\C:\...`) are stripped, since the file input receives a plain native
+/// path.
+fn cdp_file_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    raw.into_owned()
 }
 
 /// Lazily locate Edge/Chrome/Chromium on Windows, macOS, or Linux.
@@ -2807,7 +2966,7 @@ async fn execute_cdp_steps(
                 assertion_note(&extra),
                 overflow_x,
                 session.console_errors.len(),
-                session.failed_requests.len()
+                failed_requests_note(&session.failed_requests)
             );
 
             extra.insert("final_url".into(), Value::String(final_url));
@@ -2882,7 +3041,7 @@ async fn execute_cdp_steps(
                 session.console_errors.len(),
                 session.console_warnings.len(),
                 session.uncaught_exceptions.len(),
-                session.failed_requests.len(),
+                failed_requests_note(&session.failed_requests),
                 broken_images.as_array().map(|a| a.len()).unwrap_or(0),
                 overflow_x,
                 zero_size.as_array().map(|a| a.len()).unwrap_or(0),
@@ -2993,6 +3152,12 @@ async fn execute_cdp_steps(
     if !step_screenshots.is_empty() {
         extra.insert("screenshots".into(), Value::Array(step_screenshots));
     }
+    // Dialogs answered outside a workflow step (during navigation, or an eval
+    // action) are reported here; step-scoped ones were drained into their step.
+    let leftover_dialogs = std::mem::take(&mut session.handled_dialogs);
+    if !leftover_dialogs.is_empty() {
+        extra.insert("dialogs".into(), Value::Array(leftover_dialogs));
+    }
 
     let final_url = extra
         .remove("final_url")
@@ -3046,6 +3211,19 @@ struct InteractionStep {
     screenshot_name: Option<String>,
     full_page: Option<bool>,
     element_selector: Option<String>,
+    /// CSS selector of an iframe whose document scopes this step.
+    frame: Option<String>,
+    /// Workspace-relative paths for `upload`.
+    files: Vec<String>,
+    /// Normalized keyboard modifiers (`ctrl`, `shift`, `alt`, `meta`).
+    modifiers: Vec<String>,
+    /// How the next JS dialog is answered: `accept` (default) or `dismiss`.
+    dialog_action: Option<String>,
+    /// Text typed into a `prompt()` before accepting it.
+    dialog_text: Option<String>,
+    /// Per-step timeout; a hung step fails on its own instead of taking the
+    /// whole action down with it.
+    step_timeout_ms: u64,
     /// For `assert_count`: compare against the nodes a user can actually SEE
     /// rather than every node the selector matches in the DOM.
     ///
@@ -3060,8 +3238,182 @@ struct InteractionStep {
 fn canonical_step_name(raw: &str) -> &str {
     match raw {
         "select" => "select_option",
+        // Parser aliases: the same step under the name a model is likely to
+        // reach for first. Only the canonical name is advertised.
+        "insert_text" => "type_text",
+        "send_text" => "type_text",
+        "set_files" | "upload_file" => "upload",
+        "network_idle" => "wait_for_network_idle",
+        "wait_for_idle" => "wait_for_network_idle",
         other => other,
     }
+}
+
+/// One modifier name, normalized, or `None` when it is not a key modifier.
+fn normalize_modifier(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some("ctrl"),
+        "shift" => Some("shift"),
+        "alt" | "option" => Some("alt"),
+        "meta" | "cmd" | "command" | "win" | "super" => Some("meta"),
+        _ => None,
+    }
+}
+
+/// Parses `modifiers` from a string ("ctrl+shift", "ctrl, shift") or an array
+/// of names, normalizing aliases and de-duplicating. An unknown name is an
+/// error that says what was tried and what is allowed.
+fn parse_modifiers(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let mut raw_tokens: Vec<String> = Vec::new();
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => raw_tokens.extend(
+            s.split(|c: char| c == '+' || c == ',' || c.is_whitespace())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        ),
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(s) => raw_tokens.extend(
+                        s.split(|c: char| c == '+' || c == ',' || c.is_whitespace())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string),
+                    ),
+                    other => {
+                        return Err(format!(
+                            "Keyboard modifier must be a string, got {}",
+                            json_kind(other)
+                        ))
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "Keyboard modifiers must be a string or an array of strings, got {}",
+                json_kind(other)
+            ))
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for token in raw_tokens {
+        let normalized = normalize_modifier(&token).ok_or_else(|| {
+            format!(
+                "Unknown keyboard modifier '{}'. Expected one of: ctrl, shift, alt, meta",
+                token
+            )
+        })?;
+        if !out.iter().any(|m| m == normalized) {
+            out.push(normalized.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// `modifiers` plus the ctrl/shift/alt/meta boolean aliases a step may carry.
+fn parse_step_modifiers(item: &Value) -> Result<Vec<String>, String> {
+    let mut mods = parse_modifiers(item.get("modifiers"))?;
+    for (field, modifier) in [
+        ("ctrl", "ctrl"),
+        ("control", "ctrl"),
+        ("shift", "shift"),
+        ("alt", "alt"),
+        ("option", "alt"),
+        ("meta", "meta"),
+        ("cmd", "meta"),
+        ("command", "meta"),
+    ] {
+        if item.get(field).and_then(|v| v.as_bool()).unwrap_or(false)
+            && !mods.iter().any(|m| m == modifier)
+        {
+            mods.push(modifier.to_string());
+        }
+    }
+    Ok(mods)
+}
+
+/// The CDP `Input.dispatchKeyEvent` modifier bitmask: Alt=1, Ctrl=2, Meta=4,
+/// Shift=8. Pure so the chord mapping is pinned by a test.
+fn modifier_bitmask(modifiers: &[String]) -> u32 {
+    let mut bits = 0;
+    for m in modifiers {
+        bits |= match m.as_str() {
+            "alt" => 1,
+            "ctrl" => 2,
+            "meta" => 4,
+            "shift" => 8,
+            _ => 0,
+        };
+    }
+    bits
+}
+
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// File paths from `files` (or its singular alias): an array of strings, one
+/// string, or a JSON-encoded array in a string. Empty entries are dropped and
+/// a wrong type is refused rather than silently becoming "no files".
+fn parse_files_value(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let t = s.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+    };
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(s) => push(s),
+                    other => {
+                        return Err(format!(
+                            "Upload file path must be a string, got {}",
+                            json_kind(other)
+                        ))
+                    }
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.starts_with('[') {
+                match serde_json::from_str::<Vec<Value>>(t) {
+                    Ok(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                push(s);
+                            }
+                        }
+                    }
+                    Err(_) => push(t),
+                }
+            } else {
+                push(t);
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "'files' must be an array of strings or a single string, got {}",
+                json_kind(other)
+            ))
+        }
+    }
+    Ok(out)
 }
 
 fn parse_ref_id_value(v: Option<&Value>) -> Option<u64> {
@@ -3073,6 +3425,39 @@ fn parse_ref_id_value(v: Option<&Value>) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// Normalizes a `dialog_action` value, or says what was found instead.
+fn parse_dialog_action(v: Option<&Value>) -> Result<Option<String>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let action = s.trim().to_ascii_lowercase();
+            if action.is_empty() {
+                return Ok(None);
+            }
+            if action != "accept" && action != "dismiss" {
+                return Err(format!(
+                    "Invalid dialog_action '{}'. Expected 'accept' or 'dismiss'",
+                    s
+                ));
+            }
+            Ok(Some(action))
+        }
+        Some(other) => Err(format!(
+            "dialog_action must be a string, got {}",
+            json_kind(other)
+        )),
+    }
+}
+
+/// A step's per-step timeout, defaulted and bounded.
+fn parse_step_timeout(item: &Value) -> u64 {
+    item.get("step_timeout_ms")
+        .or_else(|| item.get("timeout_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_STEP_TIMEOUT_MS)
+        .clamp(1, MAX_STEP_TIMEOUT_MS)
 }
 
 fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<InteractionStep>, String> {
@@ -3122,12 +3507,12 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                 .or_else(|| item.get("script"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            // A step's own default budget. `wait_ms` and `wait_for_text` read their budget
-            // from their `value` when given one, and otherwise fall back to a
-            // default chosen for that step - NOT to the caller's generic settle
-            // time. Round-18 P2-2: `wait_for_text` fell back to the 300 ms
-            // `interact` default, so the one interaction whose whole job is
-            // waiting had a third of a second to wait in, while
+            // A step's own default budget. `wait_ms` and the wait interactions
+            // read their budget from their `value` when given one, and otherwise
+            // fall back to a default chosen for that step - NOT to the caller's
+            // generic settle time. Round-18 P2-2: `wait_for_text` fell back to
+            // the 300 ms `interact` default, so the one interaction whose whole
+            // job is waiting had a third of a second to wait in, while
             // `wait_for_selector` beside it got 5 000 ms.
             let step_default_wait = if interaction == "wait_ms" {
                 value
@@ -3139,6 +3524,10 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                     .as_deref()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(5000)
+            } else if interaction == "wait_for_selector" {
+                DEFAULT_WAIT_FOR_SELECTOR_MS
+            } else if interaction == "wait_for_network_idle" {
+                DEFAULT_NETWORK_IDLE_BUDGET_MS
             } else {
                 default_wait_ms
             };
@@ -3164,6 +3553,24 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                 .get("visible")
                 .or_else(|| item.get("visible_only"))
                 .and_then(|v| v.as_bool());
+            let frame = item
+                .get("frame")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let files = parse_files_value(item.get("files").or_else(|| item.get("file")))
+                .map_err(|e| format!("steps[{}]: {}", i, e))?;
+            let modifiers = parse_step_modifiers(item)
+                .map_err(|e| format!("steps[{}]: {}", i, e))?;
+            let dialog_action = parse_dialog_action(item.get("dialog_action").or_else(|| item.get("dialog")))
+                .map_err(|e| format!("steps[{}]: {}", i, e))?;
+            let dialog_text = item
+                .get("dialog_text")
+                .or_else(|| item.get("prompt_text"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let step_timeout_ms = parse_step_timeout(item);
 
             let step = InteractionStep {
                 interaction,
@@ -3178,6 +3585,12 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
                 screenshot_name,
                 full_page,
                 element_selector,
+                frame,
+                files,
+                modifiers,
+                dialog_action,
+                dialog_text,
+                step_timeout_ms,
                 visible_only,
             };
             validate_step(&step)?;
@@ -3214,6 +3627,24 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
         .or_else(|| args.get("script"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let step_default_wait = match interaction.as_str() {
+        "wait_ms" => value
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500),
+        "wait_for_text" => value
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(5000),
+        "wait_for_selector" => DEFAULT_WAIT_FOR_SELECTOR_MS,
+        "wait_for_network_idle" => DEFAULT_NETWORK_IDLE_BUDGET_MS,
+        _ => default_wait_ms,
+    };
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(step_default_wait)
+        .clamp(0, 15000);
 
     let step = InteractionStep {
         interaction,
@@ -3222,7 +3653,7 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
         text,
         value,
         expression,
-        wait_ms: default_wait_ms,
+        wait_ms,
         x: args.get("x").and_then(|v| v.as_f64()),
         y: args.get("y").and_then(|v| v.as_f64()),
         screenshot_name: args
@@ -3236,6 +3667,21 @@ fn parse_interaction_steps(args: &Value, default_wait_ms: u64) -> Result<Vec<Int
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        frame: args
+            .get("frame")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        files: parse_files_value(args.get("files").or_else(|| args.get("file")))?,
+        modifiers: parse_step_modifiers(args)?,
+        dialog_action: parse_dialog_action(args.get("dialog_action").or_else(|| args.get("dialog")))?,
+        dialog_text: args
+            .get("dialog_text")
+            .or_else(|| args.get("prompt_text"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        step_timeout_ms: parse_step_timeout(args),
         visible_only: args
             .get("visible")
             .or_else(|| args.get("visible_only"))
@@ -3268,6 +3714,26 @@ fn scopes_by_selector_only(step: &InteractionStep) -> bool {
 }
 
 fn validate_step(step: &InteractionStep) -> Result<(), String> {
+    // Fields that apply to any interaction are checked once, before the
+    // interaction-specific requirements: an unknown modifier or dialog action
+    // would otherwise be silently ignored by the key/dialog plumbing.
+    for m in &step.modifiers {
+        if !matches!(m.as_str(), "ctrl" | "shift" | "alt" | "meta") {
+            return Err(format!(
+                "Interaction '{}' has unknown keyboard modifier '{}'. Expected one of: ctrl, shift, alt, meta",
+                step.interaction, m
+            ));
+        }
+    }
+    if let Some(action) = step.dialog_action.as_deref() {
+        if !matches!(action, "accept" | "dismiss") {
+            return Err(format!(
+                "Interaction '{}' has invalid dialog_action '{}'. Expected 'accept' or 'dismiss'",
+                step.interaction, action
+            ));
+        }
+    }
+
     match step.interaction.as_str() {
         "click" | "dblclick" | "hover" => {
             if !has_target(step) && !has_coords(step) {
@@ -3285,6 +3751,7 @@ fn validate_step(step: &InteractionStep) -> Result<(), String> {
                 ));
             }
         }
+        "wait_for_network_idle" => {}
         "fill" | "type" | "select_option" => {
             if !has_target(step) {
                 return Err(format!(
@@ -3294,6 +3761,35 @@ fn validate_step(step: &InteractionStep) -> Result<(), String> {
             }
             if step.value.is_none() {
                 return Err(format!("Interaction '{}' requires 'value'", step.interaction));
+            }
+        }
+        "type_text" => {
+            if step.value.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(
+                    "Interaction 'type_text' requires 'value' (the text to type into the focused element)"
+                        .to_string(),
+                );
+            }
+        }
+        "upload" => {
+            if !has_target(step) {
+                return Err(
+                    "Interaction 'upload' requires 'selector', 'ref_id', or 'text' naming a file input"
+                        .to_string(),
+                );
+            }
+            let has_files = !step.files.is_empty();
+            let has_value_path = step
+                .value
+                .as_deref()
+                .map(str::trim)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            if !has_files && !has_value_path {
+                return Err(
+                    "Interaction 'upload' requires 'files' (or 'value') with one or more workspace-relative paths"
+                        .to_string(),
+                );
             }
         }
         "press_key" => {
@@ -3363,7 +3859,7 @@ fn validate_step(step: &InteractionStep) -> Result<(), String> {
         "wait_ms" | "scroll_by" | "scroll_to" | "screenshot" => {}
         other => {
             return Err(format!(
-                "Unknown interaction '{}'. Expected one of: click, dblclick, fill, type, press_key, select_option, select, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector, assert_count, assert_value, wait_for_text",
+                "Unknown interaction '{}'. Expected one of: click, dblclick, fill, type, type_text, press_key, select_option, select, upload, hover, wait_for_selector, wait_ms, scroll_by, scroll_to, eval, screenshot, assert_text, assert_selector, assert_count, assert_value, wait_for_text, wait_for_network_idle",
                 other
             ));
         }
@@ -3374,6 +3870,138 @@ fn validate_step(step: &InteractionStep) -> Result<(), String> {
 // ============================================================================
 // Pure-Rust CDP Browser Session + WebSocket Client
 // ============================================================================
+
+/// Runs `script` (one of this module's self-contained IIFE expressions) with
+/// `document`/`window` bound to the document of the iframe matched by
+/// `frame_selector`.
+///
+/// The script's own helpers all read the global `document`, so shadowing it as
+/// a function parameter is enough to scope selector resolution, assertions and
+/// text reads to the frame without rewriting every snippet. Viewport
+/// coordinates a script reports (left/top/cx/cy) are shifted by the iframe's
+/// offset, because CDP mouse events are relative to the top-level viewport
+/// while `getBoundingClientRect` inside the frame is not.
+fn frame_scoped_script(script: &str, frame_selector: &str) -> String {
+    let sel = serde_json::to_string(frame_selector).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(() => {{
+  const frameSel = {sel};
+  const frameEl = document.querySelector(frameSel);
+  if (!frameEl) return {{ ok: false, error: 'frame selector "' + frameSel + '" matched no element' }};
+  const frameDoc = frameEl.contentDocument;
+  if (!frameDoc) return {{ ok: false, error: 'frame selector "' + frameSel + '" matched <' + frameEl.tagName.toLowerCase() + '> without an accessible contentDocument (cross-origin iframe?)' }};
+  const frameWin = frameDoc.defaultView || window;
+  const inner = ((document, window) => {{ return {script}; }})(frameDoc, frameWin);
+  // The rect is read AFTER the script: resolving/scrolling a target inside the
+  // frame can scroll the outer page too, which would make an earlier offset stale.
+  const frameRect = frameEl.getBoundingClientRect();
+  const offX = frameRect.left + (frameEl.clientLeft || 0);
+  const offY = frameRect.top + (frameEl.clientTop || 0);
+  if (inner && typeof inner === 'object' && typeof inner.then !== 'function') {{
+    for (const k of ['left', 'top', 'cx', 'cy']) {{
+      if (typeof inner[k] === 'number') inner[k] += (k === 'left' || k === 'cx') ? offX : offY;
+    }}
+  }}
+  return inner;
+}})()"#,
+        sel = sel,
+        script = script
+    )
+}
+
+/// The script a step actually evaluates: unchanged, or frame-scoped when the
+/// step names a `frame`.
+fn step_script(step: &InteractionStep, script: &str) -> String {
+    match step.frame.as_deref() {
+        Some(frame) => frame_scoped_script(script, frame),
+        None => script.to_string(),
+    }
+}
+
+/// One line naming what a step was trying to do, for its timeout error.
+fn describe_step_attempt(step: &InteractionStep) -> String {
+    let target = if let Some(sel) = step.selector.as_deref() {
+        format!("selector {:?}", sel)
+    } else if let Some(id) = step.ref_id {
+        format!("ref_id [{}]", id)
+    } else if let Some(text) = step.text.as_deref() {
+        format!("text {:?}", text)
+    } else {
+        "no target".to_string()
+    };
+    let frame = step
+        .frame
+        .as_deref()
+        .map(|f| format!(" in frame {:?}", f))
+        .unwrap_or_default();
+    format!("interaction '{}' on {}{}", step.interaction, target, frame)
+}
+
+/// What to answer a JS dialog with: whether to accept, and the prompt text to
+/// enter when accepting a `prompt()`.
+///
+/// Accepting is the default so a page can never hang on an unhandled dialog;
+/// `dismiss` is the explicit opt-out. For a prompt, the step's text wins over
+/// the page's default value. Pure, so the policy is pinned by a test.
+fn dialog_response(
+    kind: &str,
+    action: &str,
+    prompt_text: Option<&str>,
+    default_prompt: &str,
+) -> (bool, Option<String>) {
+    let accept = action != "dismiss";
+    let prompt = if accept && kind == "prompt" {
+        Some(prompt_text.unwrap_or(default_prompt).to_string())
+    } else {
+        None
+    };
+    (accept, prompt)
+}
+
+/// The human text of a `Runtime.evaluate` exception, whichever field carries it.
+fn runtime_exception_text(exc: &Value) -> String {
+    exc.get("exception")
+        .and_then(|e| e.get("description"))
+        .and_then(|d| d.as_str())
+        .or_else(|| exc.get("text").and_then(|t| t.as_str()))
+        .unwrap_or("JS evaluation threw an exception")
+        .to_string()
+}
+
+/// `N [GET url -> 404; ...]` for a summary line: the count AND which requests
+/// failed. Just `0` when nothing did.
+fn failed_requests_note(failed: &[Value]) -> String {
+    let detail = describe_failed_requests(failed, 5);
+    if detail.is_empty() {
+        "0".to_string()
+    } else {
+        format!("{} [{}]", failed.len(), detail)
+    }
+}
+
+/// One clause per failed request: method, URL and what came back (status, or
+/// the network error when there was no response). The summary used to carry
+/// only a count, which says nothing about WHICH request failed.
+fn describe_failed_requests(failed: &[Value], max_items: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for f in failed.iter().take(max_items) {
+        let method = f.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+        let url = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let outcome = match f.get("status") {
+            Some(Value::Number(n)) => n.as_u64().map(|s| s.to_string()),
+            _ => f
+                .get("error_text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        }
+        .unwrap_or_else(|| "failed".to_string());
+        parts.push(format!("{} {} -> {}", method, url, outcome));
+    }
+    if failed.len() > max_items {
+        parts.push(format!("(+{} more)", failed.len() - max_items));
+    }
+    parts.join("; ")
+}
 
 const INTERACTIVE_QUERY_SELECTOR: &str = "a[href], button, input:not([type=\"hidden\"]), select, textarea, summary, [role=\"button\"], [role=\"link\"], [role=\"checkbox\"], [role=\"radio\"], [role=\"switch\"], [role=\"tab\"], [role=\"menuitem\"], [role=\"option\"], [role=\"combobox\"], [role=\"textbox\"], [role=\"searchbox\"], [role=\"slider\"], [contenteditable=\"true\"], [contenteditable=\"\"], [tabindex]:not([tabindex=\"-1\"])";
 
@@ -3577,6 +4205,15 @@ struct PendingRequestInfo {
     resource_type: String,
 }
 
+/// A JS dialog the page is blocked on, waiting to be answered.
+#[derive(Debug, Clone)]
+struct BrowserDialog {
+    kind: String,
+    message: String,
+    default_prompt: String,
+    url: String,
+}
+
 pub(crate) struct CdpBrowserSession {
     child: Child,
     _user_data_dir: TempUserDataDir,
@@ -3587,6 +4224,19 @@ pub(crate) struct CdpBrowserSession {
     uncaught_exceptions: Vec<Value>,
     failed_requests: Vec<Value>,
     pending_requests: std::collections::HashMap<String, PendingRequestInfo>,
+    /// The dialog currently blocking the page, if one opened and has not been
+    /// answered yet. Answered on the next CDP exchange, so the page never hangs.
+    open_dialog: Option<BrowserDialog>,
+    /// How the next dialog is answered; a step overrides it and it is reset to
+    /// "accept" afterwards.
+    dialog_action: String,
+    dialog_prompt: Option<String>,
+    /// Dialogs already answered but not yet reported in a step result.
+    handled_dialogs: Vec<Value>,
+    /// When a network event was last seen, for `wait_for_network_idle`.
+    last_network_activity: Instant,
+    /// Set once `DOM.enable` has been called for an upload.
+    dom_enabled: bool,
     page_loaded: bool,
     closed: bool,
 }
@@ -3768,6 +4418,12 @@ impl CdpBrowserSession {
             uncaught_exceptions: Vec::new(),
             failed_requests: Vec::new(),
             pending_requests: std::collections::HashMap::new(),
+            open_dialog: None,
+            dialog_action: "accept".to_string(),
+            dialog_prompt: None,
+            handled_dialogs: Vec::new(),
+            last_network_activity: Instant::now(),
+            dom_enabled: false,
             page_loaded: false,
             closed: false,
         })
@@ -3785,6 +4441,12 @@ impl CdpBrowserSession {
     }
 
     pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        // A dialog left open by an earlier exchange blocks the renderer, so
+        // every new command answers it first rather than waiting on a page
+        // that can never respond.
+        if self.open_dialog.is_some() {
+            self.answer_open_dialog().await?;
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -3811,8 +4473,53 @@ impl CdpBrowserSession {
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             } else {
                 self.handle_event(&val);
+                self.answer_open_dialog().await?;
             }
         }
+    }
+
+    /// Answers the dialog the page is blocked on, if any.
+    ///
+    /// Sends `Page.handleJavaScriptDialog` directly instead of going through
+    /// `call`: this runs while `call` is already waiting for another response,
+    /// and a nested `call` would consume - and drop - that outer response. The
+    /// answer's own response is simply ignored later.
+    async fn answer_open_dialog(&mut self) -> Result<(), String> {
+        let Some(dialog) = self.open_dialog.take() else {
+            return Ok(());
+        };
+        let (accept, prompt_text) = dialog_response(
+            &dialog.kind,
+            &self.dialog_action,
+            self.dialog_prompt.as_deref(),
+            &dialog.default_prompt,
+        );
+        let mut params = json!({ "accept": accept });
+        if let Some(text) = prompt_text.as_deref() {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("promptText".into(), Value::String(text.to_string()));
+            }
+        }
+
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({
+            "id": id,
+            "method": "Page.handleJavaScriptDialog",
+            "params": params
+        });
+        self.ws.send_text(&req.to_string()).await?;
+
+        if self.handled_dialogs.len() < MAX_DIALOGS {
+            self.handled_dialogs.push(json!({
+                "type": dialog.kind,
+                "message": truncate_chars(&dialog.message, 400),
+                "action": if accept { "accept" } else { "dismiss" },
+                "prompt_text": prompt_text,
+                "url": truncate_chars(&dialog.url, 300),
+            }));
+        }
+        Ok(())
     }
 
     fn handle_event(&mut self, msg: &Value) {
@@ -3824,6 +4531,30 @@ impl CdpBrowserSession {
         match method {
             "Page.loadEventFired" => {
                 self.page_loaded = true;
+            }
+            "Page.javascriptDialogOpening" => {
+                self.open_dialog = Some(BrowserDialog {
+                    kind: params
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("alert")
+                        .to_string(),
+                    message: params
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    default_prompt: params
+                        .get("defaultPrompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    url: params
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
             }
             "Runtime.consoleAPICalled" => {
                 let kind = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -3890,6 +4621,7 @@ impl CdpBrowserSession {
                 }
             }
             "Network.requestWillBeSent" => {
+                self.last_network_activity = Instant::now();
                 if let Some(req_id) = params.get("requestId").and_then(|v| v.as_str()) {
                     if self.pending_requests.len() < 2000 {
                         let req = params.get("request").unwrap_or(&Value::Null);
@@ -3917,6 +4649,7 @@ impl CdpBrowserSession {
                 }
             }
             "Network.responseReceived" => {
+                self.last_network_activity = Instant::now();
                 let req_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
                 let resp = params.get("response").unwrap_or(&Value::Null);
                 let status = resp.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -3939,6 +4672,7 @@ impl CdpBrowserSession {
                 }
             }
             "Network.loadingFailed" => {
+                self.last_network_activity = Instant::now();
                 let req_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
                 let req_info = self.pending_requests.remove(req_id);
                 let canceled = params.get("canceled").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -3951,6 +4685,15 @@ impl CdpBrowserSession {
                         "error_text": params.get("errorText").and_then(|v| v.as_str()).unwrap_or("Loading failed"),
                         "blocked_reason": params.get("blockedReason").and_then(|v| v.as_str())
                     }));
+                }
+            }
+            "Network.loadingFinished" => {
+                // The response usually removed the entry already; this keeps
+                // wait_for_network_idle honest when it did not (cached or
+                // data: loads that never get a responseReceived).
+                self.last_network_activity = Instant::now();
+                if let Some(req_id) = params.get("requestId").and_then(|v| v.as_str()) {
+                    self.pending_requests.remove(req_id);
                 }
             }
             _ => {}
@@ -3990,6 +4733,9 @@ impl CdpBrowserSession {
                 Ok(Ok(Some(text))) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&text) {
                         self.handle_event(&val);
+                        // A dialog blocks the page: answer it here so an
+                        // alert() during a settle pump cannot hang the run.
+                        let _ = self.answer_open_dialog().await;
                     }
                 }
                 _ => break,
@@ -4031,7 +4777,10 @@ impl CdpBrowserSession {
 
     pub(crate) async fn navigate(&mut self, url: &str, wait_ms: u64) -> Result<(), String> {
         self.page_loaded = false;
-        let nav = self.call("Page.navigate", json!({ "url": url })).await?;
+        let nav = self
+            .call("Page.navigate", json!({ "url": url }))
+            .await
+            .map_err(|e| format!("Navigation to '{}' failed: {}", url, e))?;
         if let Some(err_text) = nav.get("errorText").and_then(|v| v.as_str()) {
             if !err_text.is_empty() {
                 return Err(format!("Navigation to '{}' failed: {}", url, err_text));
@@ -4071,13 +4820,7 @@ impl CdpBrowserSession {
             .await?;
 
         if let Some(exc) = res.get("exceptionDetails") {
-            let desc = exc
-                .get("exception")
-                .and_then(|e| e.get("description"))
-                .and_then(|d| d.as_str())
-                .or_else(|| exc.get("text").and_then(|t| t.as_str()))
-                .unwrap_or("JS evaluation threw an exception");
-            return Err(format!("JS exception: {}", desc));
+            return Err(format!("JS exception: {}", runtime_exception_text(exc)));
         }
 
         let result_obj = res.get("result").unwrap_or(&Value::Null);
@@ -4088,6 +4831,72 @@ impl CdpBrowserSession {
             return Ok(desc.clone());
         }
         Ok(result_obj.clone())
+    }
+
+    /// Evaluates an expression that must yield an element and returns its CDP
+    /// `objectId`, which `DOM.setFileInputFiles` can address directly.
+    async fn eval_object_id(&mut self, expression: &str) -> Result<String, String> {
+        let res = self
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": false,
+                    "awaitPromise": true
+                }),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            return Err(format!("JS exception: {}", runtime_exception_text(exc)));
+        }
+        res.get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                "the target expression returned no element object (nothing matched)".to_string()
+            })
+    }
+
+    /// Evaluates one of this module's interaction scripts, scoped to the
+    /// step's `frame` when it names one.
+    async fn eval_step_js(&mut self, step: &InteractionStep, script: &str) -> Result<Value, String> {
+        let scoped = step_script(step, script);
+        self.eval_js(&scoped).await
+    }
+
+    /// Waits until the network has been quiet for `quiet` (or `budget` runs
+    /// out), pumping events the whole time so requests can finish.
+    async fn wait_for_network_idle(
+        &mut self,
+        budget: Duration,
+        quiet: Duration,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let deadline = started + budget;
+        loop {
+            self.pump_events(50).await;
+            let now = Instant::now();
+            let in_flight = self.pending_requests.len();
+            let quiet_for = now.saturating_duration_since(self.last_network_activity);
+            if in_flight == 0 && quiet_for >= quiet {
+                return Ok(json!({
+                    "ok": true,
+                    "waited_ms": now.saturating_duration_since(started).as_millis() as u64,
+                    "in_flight": 0,
+                    "quiet_ms": quiet_for.as_millis() as u64
+                }));
+            }
+            if now >= deadline {
+                return Err(format!(
+                    "Timed out after {}ms waiting for network idle (quiet period {}ms): {} request(s) still in flight, last network activity {}ms ago",
+                    budget.as_millis(),
+                    quiet.as_millis(),
+                    in_flight,
+                    quiet_for.as_millis()
+                ));
+            }
+        }
     }
 
     async fn collect_basic_meta(&mut self) -> Result<Value, String> {
@@ -4663,9 +5472,38 @@ impl CdpBrowserSession {
         let mut step_screenshots = Vec::new();
 
         for (idx, step) in steps.iter().enumerate() {
-            let res = self
-                .perform_interaction(step, sandbox, default_full_page, default_element_selector)
-                .await?;
+            // The dialog policy belongs to this step only: a `dismiss` must not
+            // leak into the next step, and the default is to accept so a page
+            // can never hang on an unanswered dialog.
+            self.dialog_action = step
+                .dialog_action
+                .clone()
+                .unwrap_or_else(|| "accept".to_string());
+            self.dialog_prompt = step.dialog_text.clone();
+
+            let res = match timeout(
+                Duration::from_millis(step.step_timeout_ms),
+                self.perform_interaction(
+                    step,
+                    sandbox,
+                    default_full_page,
+                    default_element_selector,
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(format!(
+                    "Step {} ({}) timed out after {}ms",
+                    idx + 1,
+                    describe_step_attempt(step),
+                    step.step_timeout_ms
+                )),
+            };
+            self.dialog_action = "accept".to_string();
+            self.dialog_prompt = None;
+            let mut res = res?;
+
             if res.get("assertion_passed").and_then(|v| v.as_bool()) == Some(false) {
                 all_assertions_passed = false;
             }
@@ -4681,17 +5519,29 @@ impl CdpBrowserSession {
                     }));
                 }
             }
-            // Every step gets a settle pump EXCEPT `wait_for_text`, which has already
-            // spent its whole budget inside the page. Round-18 P2-2: the step
-            // waited `wait_ms` in JS and then waited `wait_ms` again here, so a
-            // 15 s assertion took ~30 s against a 25 s default timeout and the
-            // browser was killed after the assertion had already been decided.
-            // The assertion already reports its own `waited_ms`, so a second
-            // pump adds nothing but the risk of being killed for time already
-            // served.
-            let is_self_timed = matches!(step.interaction.as_str(), "wait_for_text");
+            // Every step gets a settle pump EXCEPT the wait interactions, which
+            // have already spent their whole budget inside the page. Round-18
+            // P2-2: the step waited `wait_ms` in JS and then waited `wait_ms`
+            // again here, so a 15 s assertion took ~30 s against a 25 s default
+            // timeout and the browser was killed after the assertion had already
+            // been decided. The assertion already reports its own `waited_ms`,
+            // so a second pump adds nothing but the risk of being killed for
+            // time already served.
+            let is_self_timed = matches!(
+                step.interaction.as_str(),
+                "wait_for_text" | "wait_for_network_idle"
+            );
             if step.interaction != "wait_ms" && step.wait_ms > 0 && !is_self_timed {
                 self.pump_events(step.wait_ms).await;
+            }
+            // Whatever dialogs this step (or its settle pump) answered are
+            // reported with it, so the caller sees the text the page tried to
+            // show instead of just a step that 'worked'.
+            let dialogs = std::mem::take(&mut self.handled_dialogs);
+            if !dialogs.is_empty() {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("dialogs".into(), Value::Array(dialogs));
+                }
             }
             step_results.push(json!({
                 "step": idx + 1,
@@ -4745,8 +5595,12 @@ impl CdpBrowserSession {
         Ok(())
     }
 
-    async fn dispatch_key_press(&mut self, key_name: &str) -> Result<(), String> {
-        let (key, code, vk, text_opt): (&str, String, u32, Option<String>) = match key_name {
+    async fn dispatch_key_press(
+        &mut self,
+        key_name: &str,
+        modifiers: &[String],
+    ) -> Result<(), String> {
+        let (key, code, vk, mut text_opt): (&str, String, u32, Option<String>) = match key_name {
             "Enter" | "Return" => ("Enter", "Enter".into(), 13, Some("\r".into())),
             "Tab" => ("Tab", "Tab".into(), 9, None),
             "Escape" | "Esc" => ("Escape", "Escape".into(), 27, None),
@@ -4780,18 +5634,33 @@ impl CdpBrowserSession {
             }
         };
 
+        // A Ctrl/Alt/Meta chord is a command, not text: sending "text" would
+        // insert the character instead of, say, selecting all.
+        if modifiers.iter().any(|m| m != "shift") {
+            text_opt = None;
+        }
+        let modifier_bits = modifier_bitmask(modifiers);
+
         let mut down_params = json!({
             "type": if text_opt.is_some() { "keyDown" } else { "rawKeyDown" },
             "key": key,
             "code": code,
             "windowsVirtualKeyCode": vk,
-            "nativeVirtualKeyCode": vk
+            "nativeVirtualKeyCode": vk,
+            "modifiers": modifier_bits
         });
         if let (Some(t), Some(obj)) = (text_opt, down_params.as_object_mut()) {
             obj.insert("text".into(), Value::String(t.clone()));
             obj.insert("unmodifiedText".into(), Value::String(t));
         }
-        self.call("Input.dispatchKeyEvent", down_params).await?;
+        self.call("Input.dispatchKeyEvent", down_params)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed to dispatch key '{}' down (modifiers {:?}): {}",
+                    key, modifiers, e
+                )
+            })?;
         self.call(
             "Input.dispatchKeyEvent",
             json!({
@@ -4799,10 +5668,17 @@ impl CdpBrowserSession {
                 "key": key,
                 "code": code,
                 "windowsVirtualKeyCode": vk,
-                "nativeVirtualKeyCode": vk
+                "nativeVirtualKeyCode": vk,
+                "modifiers": modifier_bits
             }),
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            format!(
+                "Failed to dispatch key '{}' up (modifiers {:?}): {}",
+                key, modifiers, e
+            )
+        })?;
         Ok(())
     }
 
@@ -4877,31 +5753,259 @@ impl CdpBrowserSession {
                         sel = sel_json,
                         txt = text_json
                     );
-                    let focus_res = self.eval_js(&focus_script).await?;
+                    let focus_res = self.eval_step_js(step, &focus_script).await?;
                     if focus_res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                         return Err(format!(
-                            "Interaction 'press_key' failed to focus target: {}",
+                            "Interaction 'press_key' failed to focus target (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {}",
+                            step.selector,
+                            step.ref_id,
+                            step.text,
+                            step.frame,
                             focus_res.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
                         ));
                     }
                 }
                 let key = step.value.as_deref().unwrap_or("");
-                self.dispatch_key_press(key).await?;
-                return Ok(json!({ "ok": true, "key": key }));
+                self.dispatch_key_press(key, &step.modifiers).await?;
+                return Ok(json!({
+                    "ok": true,
+                    "key": key,
+                    "modifiers": step.modifiers
+                }));
             }
-            "wait_for_selector" => {
-                let wait_budget = if step.wait_ms > 0 { step.wait_ms } else { 5000 };
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_budget);
+            "type_text" => {
+                let text = step.value.as_deref().unwrap_or("");
+                if text.is_empty() {
+                    return Err(
+                        "Interaction 'type_text' requires 'value' (the text to type into the focused element)"
+                            .to_string(),
+                    );
+                }
+                if has_target(step) {
+                    let focus_script = format!(
+                        r#"(() => {{
+{helpers}
+  const res = resolveTarget({ref_id}, {sel}, {txt});
+  if (!res.el) return {{ ok: false, error: res.error }};
+  res.el.scrollIntoView({{ block: 'center', inline: 'center' }});
+  if (typeof res.el.focus === 'function') res.el.focus();
+  return {{ ok: true }};
+}})()"#,
+                        helpers = helpers,
+                        ref_id = ref_json,
+                        sel = sel_json,
+                        txt = text_json
+                    );
+                    let focus_res = self.eval_step_js(step, &focus_script).await?;
+                    if focus_res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        return Err(format!(
+                            "Interaction 'type_text' failed to focus target (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {}",
+                            step.selector,
+                            step.ref_id,
+                            step.text,
+                            step.frame,
+                            focus_res.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+                        ));
+                    }
+                }
+                self.call("Input.insertText", json!({ "text": text }))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Interaction 'type_text' failed to insert {} character(s) into the focused element: {}",
+                            text.chars().count(),
+                            e
+                        )
+                    })?;
+                return Ok(json!({
+                    "ok": true,
+                    "typed": truncate_chars(text, 200),
+                    "length": text.chars().count()
+                }));
+            }
+            "upload" => {
+                if !has_target(step) {
+                    return Err(
+                        "Interaction 'upload' requires 'selector', 'ref_id', or 'text' naming a file input"
+                            .to_string(),
+                    );
+                }
+                let raw_files: Vec<String> = if !step.files.is_empty() {
+                    step.files.clone()
+                } else {
+                    step.value
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| vec![s.to_string()])
+                        .unwrap_or_default()
+                };
+                if raw_files.is_empty() {
+                    return Err(
+                        "Interaction 'upload' requires 'files' (or 'value') with one or more workspace-relative paths"
+                            .to_string(),
+                    );
+                }
+                let resolved = resolve_upload_paths(sandbox, &raw_files).await?;
+                let cdp_files: Vec<String> = resolved.iter().map(|p| cdp_file_path(p)).collect();
+
+                // Resolve the target first, by value, so a wrong selector or a
+                // non-file input is named precisely instead of surfacing as a
+                // driver error from DOM.setFileInputFiles.
                 let check_script = format!(
                     r#"(() => {{
 {helpers}
   const res = resolveTarget({ref_id}, {sel}, {txt});
-  if (!res.el) return {{ found: false }};
+  if (!res.el) return {{ ok: false, found: 0, error: res.error }};
+  const el = res.el;
+  const tag = el.tagName.toLowerCase();
+  const inputType = (el.getAttribute('type') || '').toLowerCase();
+  if (tag !== 'input' || inputType !== 'file') {{
+    return {{ ok: false, found: 1, tag, input_type: inputType,
+      error: 'target is <' + tag + ' type="' + inputType + '">, not <input type="file">' }};
+  }}
+  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+  return {{ ok: true, found: 1, tag, input_type: inputType }};
+}})()"#,
+                    helpers = helpers,
+                    ref_id = ref_json,
+                    sel = sel_json,
+                    txt = text_json
+                );
+                let check = self
+                    .eval_step_js(step, &check_script)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Interaction 'upload' failed while inspecting selector={:?} ref_id={:?} text={:?} frame={:?}: {}",
+                            step.selector, step.ref_id, step.text, step.frame, e
+                        )
+                    })?;
+                if check.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!(
+                        "Interaction 'upload' could not target a file input (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {}",
+                        step.selector,
+                        step.ref_id,
+                        step.text,
+                        step.frame,
+                        check
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("no matching element")
+                    ));
+                }
+
+                let locate_script = format!(
+                    r#"(() => {{
+{helpers}
+  const res = resolveTarget({ref_id}, {sel}, {txt});
+  return res.el || null;
+}})()"#,
+                    helpers = helpers,
+                    ref_id = ref_json,
+                    sel = sel_json,
+                    txt = text_json
+                );
+                let scoped_locate = step_script(step, &locate_script);
+                let object_id = self.eval_object_id(&scoped_locate).await.map_err(|e| {
+                    format!(
+                        "Interaction 'upload' could not resolve the file input (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {}",
+                        step.selector, step.ref_id, step.text, step.frame, e
+                    )
+                })?;
+
+                if !self.dom_enabled {
+                    self.call("DOM.enable", json!({}))
+                        .await
+                        .map_err(|e| {
+                            format!("Interaction 'upload' could not enable the DOM domain: {}", e)
+                        })?;
+                    self.dom_enabled = true;
+                }
+                self.call(
+                    "DOM.setFileInputFiles",
+                    json!({ "files": cdp_files, "objectId": object_id }),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Interaction 'upload' failed to set {} file(s) [{}] on selector={:?} ref_id={:?} text={:?}: {}",
+                        cdp_files.len(),
+                        cdp_files.join(", "),
+                        step.selector,
+                        step.ref_id,
+                        step.text,
+                        e
+                    )
+                })?;
+
+                let verify_script = format!(
+                    r#"(() => {{
+{helpers}
+  const res = resolveTarget({ref_id}, {sel}, {txt});
+  if (!res.el) return {{ ok: false, error: res.error }};
+  const el = res.el;
+  const files = el.files ? Array.from(el.files) : [];
   return {{
-    found: true,
-    visible: isElementVisible(res.el),
-    tag: res.el.tagName.toLowerCase(),
-    selector: buildCssSelector(res.el)
+    ok: true,
+    tag: el.tagName.toLowerCase(),
+    file_count: files.length,
+    file_names: files.map(f => f.name),
+    selector: buildCssSelector(el)
+  }};
+}})()"#,
+                    helpers = helpers,
+                    ref_id = ref_json,
+                    sel = sel_json,
+                    txt = text_json
+                );
+                let verify = self
+                    .eval_step_js(step, &verify_script)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Interaction 'upload' set the files but could not verify selector={:?} ref_id={:?} text={:?} frame={:?}: {}",
+                            step.selector, step.ref_id, step.text, step.frame, e
+                        )
+                    })?;
+                let file_names = verify
+                    .get("file_names")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                return Ok(json!({
+                    "ok": true,
+                    "selector": verify.get("selector").cloned().unwrap_or(Value::Null),
+                    "files": cdp_files,
+                    "file_count": verify.get("file_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                    "file_names": file_names
+                }));
+            }
+            "wait_for_selector" => {
+                let wait_budget = if step.wait_ms > 0 {
+                    step.wait_ms
+                } else {
+                    DEFAULT_WAIT_FOR_SELECTOR_MS
+                };
+                // Waiting for visibility is the useful default (a hidden toast
+                // is not a toast); `visible: false` waits for presence only.
+                let want_visible = step.visible_only.unwrap_or(true);
+                let started = tokio::time::Instant::now();
+                let deadline = started + Duration::from_millis(wait_budget);
+                let check_script = format!(
+                    r#"(() => {{
+{helpers}
+  const res = resolveTarget({ref_id}, {sel}, {txt});
+  let count = 0;
+  if ({sel} && !{sel}.startsWith('text=') && !/^\[(\d+)\]$/.test({sel})) {{
+    try {{ count = document.querySelectorAll({sel}).length; }} catch (_) {{ count = 0; }}
+  }}
+  if (res.el) count = Math.max(count, 1);
+  return {{
+    found: !!res.el,
+    visible: res.el ? isElementVisible(res.el) : false,
+    count,
+    tag: res.el ? res.el.tagName.toLowerCase() : null,
+    selector: res.el ? buildCssSelector(res.el) : null
   }};
 }})()"#,
                     helpers = helpers,
@@ -4910,24 +6014,66 @@ impl CdpBrowserSession {
                     txt = text_json
                 );
                 loop {
-                    let check = self.eval_js(&check_script).await?;
-                    if check.get("found").and_then(|v| v.as_bool()) == Some(true) {
+                    let check = self
+                        .eval_step_js(step, &check_script)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "wait_for_selector failed while polling selector={:?} ref_id={:?} text={:?} frame={:?}: {}",
+                                step.selector, step.ref_id, step.text, step.frame, e
+                            )
+                        })?;
+                    let found = check.get("found").and_then(|v| v.as_bool()) == Some(true);
+                    let visible = check.get("visible").and_then(|v| v.as_bool()) == Some(true);
+                    let count = check.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if found && (visible || !want_visible) {
                         return Ok(json!({
                             "ok": true,
                             "found": true,
-                            "visible": check.get("visible").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "visible": visible,
+                            "count": count,
+                            "waited_ms": started.elapsed().as_millis() as u64,
                             "tag": check.get("tag"),
                             "selector": check.get("selector")
                         }));
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(format!(
-                            "Timed out after {}ms waiting for target (selector={:?}, ref_id={:?}, text={:?})",
-                            wait_budget, step.selector, step.ref_id, step.text
+                            "Timed out after {}ms waiting for {} (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {} matching element(s), visible={}",
+                            wait_budget,
+                            if want_visible { "a visible element" } else { "an element" },
+                            step.selector,
+                            step.ref_id,
+                            step.text,
+                            step.frame,
+                            count,
+                            visible
                         ));
                     }
                     self.pump_events(100).await;
                 }
+            }
+            "wait_for_network_idle" => {
+                let budget = if step.wait_ms > 0 {
+                    step.wait_ms
+                } else {
+                    DEFAULT_NETWORK_IDLE_BUDGET_MS
+                };
+                let quiet = step
+                    .value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(NETWORK_IDLE_QUIET_MS)
+                    .clamp(50, 10_000);
+                let res = self
+                    .wait_for_network_idle(
+                        Duration::from_millis(budget),
+                        Duration::from_millis(quiet),
+                    )
+                    .await?;
+                return Ok(res);
             }
             "scroll_by" => {
                 let (dx, dy) = parse_scroll_offsets(step.x, step.y, step.value.as_deref(), 0.0, 500.0);
@@ -4951,10 +6097,13 @@ impl CdpBrowserSession {
                     dx = dx,
                     dy = dy
                 );
-                let res = self.eval_js(&script).await?;
+                let res = self.eval_step_js(step, &script).await?;
                 if res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                     return Err(format!(
-                        "Interaction 'scroll_by' failed: {}",
+                        "Interaction 'scroll_by' failed (selector={:?}, ref_id={:?}, frame={:?}): {}",
+                        step.selector,
+                        step.ref_id,
+                        step.frame,
                         res.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
                     ));
                 }
@@ -4975,10 +6124,13 @@ impl CdpBrowserSession {
                         sel = sel_json,
                         txt = text_json
                     );
-                    let res = self.eval_js(&script).await?;
+                    let res = self.eval_step_js(step, &script).await?;
                     if res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                         return Err(format!(
-                            "Interaction 'scroll_to' failed: {}",
+                            "Interaction 'scroll_to' failed (selector={:?}, ref_id={:?}, frame={:?}): {}",
+                            step.selector,
+                            step.ref_id,
+                            step.frame,
                             res.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
                         ));
                     }
@@ -4999,7 +6151,7 @@ impl CdpBrowserSession {
                         ty = ty
                     )
                 };
-                return self.eval_js(&script).await;
+                return self.eval_step_js(step, &script).await;
             }
             "click" | "dblclick" | "hover" => {
                 if !has_target(step) {
@@ -5065,14 +6217,15 @@ impl CdpBrowserSession {
                     txt = text_json,
                     do_focus = op != "hover"
                 );
-                let mut loc = self.eval_js(&locate_script).await?;
+                let mut loc = self.eval_step_js(step, &locate_script).await?;
                 if loc.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                     return Err(format!(
-                        "Interaction '{}' failed (selector={:?}, ref_id={:?}, text={:?}): {}",
+                        "Interaction '{}' failed (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {}",
                         op,
                         step.selector,
                         step.ref_id,
                         step.text,
+                        step.frame,
                         loc.get("error").and_then(|v| v.as_str()).unwrap_or("Element not found")
                     ));
                 }
@@ -5127,7 +6280,7 @@ impl CdpBrowserSession {
                         txt = text_json,
                         dom_ev = dom_ev
                     );
-                    let _ = self.eval_js(&fb_script).await?;
+                    let _ = self.eval_step_js(step, &fb_script).await?;
                 }
                 return Ok(loc);
             }
@@ -5410,15 +6563,15 @@ impl CdpBrowserSession {
             _ => return Err(format!("Unsupported interaction '{}'", op)),
         };
 
-        let result = self.eval_js(&script).await?;
+        let result = self.eval_step_js(step, &script).await?;
         if result.get("ok").and_then(|v| v.as_bool()) == Some(false) {
             let err = result
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Interaction failed");
             return Err(format!(
-                "Interaction '{}' failed (selector={:?}, ref_id={:?}, text={:?}): {}",
-                op, step.selector, step.ref_id, step.text, err
+                "Interaction '{}' failed (selector={:?}, ref_id={:?}, text={:?}, frame={:?}): {}",
+                op, step.selector, step.ref_id, step.text, step.frame, err
             ));
         }
         Ok(result)
@@ -6219,6 +7372,12 @@ fn format_tool_output(action: &str, summary: &Value) -> String {
     }
     if failed_req_count > 0 {
         out.push_str(&format!("Failed Requests: {}\n", failed_req_count));
+        if let Some(failed) = summary.get("failed_requests").and_then(|v| v.as_array()) {
+            let detail = describe_failed_requests(failed, 5);
+            if !detail.is_empty() {
+                out.push_str(&format!("  {}\n", detail));
+            }
+        }
     }
 
     let pretty_json = serde_json::to_string_pretty(summary).unwrap_or_else(|_| summary.to_string());
@@ -6497,11 +7656,40 @@ mod tests {
             "storage_type",
             "storage_key",
             "session_id",
+            "frame",
+            "files",
+            "modifiers",
+            "dialog_action",
+            "dialog_text",
+            "step_timeout_ms",
         ] {
             assert!(
                 schema["properties"].get(field).is_some(),
                 "Missing property '{}' in parameter_schema",
                 field
+            );
+        }
+
+        // The extended interaction surface is declared by the contract AND by
+        // the compact advertised schema.
+        let interactions = schema["properties"]["interaction"]["enum"]
+            .as_array()
+            .expect("interaction enum");
+        let advertised_interactions = BrowserUiPlugin::advertised_schema_json()["properties"]
+            ["interaction"]["enum"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for expected in ["type_text", "upload", "wait_for_network_idle"] {
+            assert!(
+                interactions.iter().any(|v| v == expected),
+                "Missing interaction '{}'",
+                expected
+            );
+            assert!(
+                advertised_interactions.iter().any(|v| v == expected),
+                "Interaction '{}' is missing from the advertised schema",
+                expected
             );
         }
 
@@ -6719,6 +7907,384 @@ mod tests {
     }
 
     #[test]
+    fn new_step_fields_parse_for_upload_waits_keyboard_dialogs_and_frames() {
+        let steps = parse_interaction_steps(
+            &json!({
+                "steps": [
+                    { "interaction": "upload", "selector": "input#avatar",
+                      "files": ["fixtures/a.png", "./b.txt"] },
+                    { "interaction": "set_files", "ref_id": 2, "value": "fixtures/c.png" },
+                    { "interaction": "wait_for_network_idle" },
+                    { "interaction": "network_idle", "wait_ms": 2000, "value": "250" },
+                    { "interaction": "wait_for_selector", "selector": ".toast" },
+                    { "interaction": "press_key", "value": "a", "modifiers": "ctrl+shift" },
+                    { "interaction": "press_key", "value": "Enter", "ctrl": true },
+                    { "interaction": "type_text", "selector": "#editor", "value": "hello" },
+                    { "interaction": "insert_text", "value": "alias" },
+                    { "interaction": "click", "selector": "button.pay", "frame": "iframe#checkout",
+                      "dialog_action": "dismiss" },
+                    { "interaction": "fill", "selector": "#card", "value": "4242",
+                      "frame": "iframe#checkout", "step_timeout_ms": 2500 }
+                ]
+            }),
+            300,
+        )
+        .unwrap();
+
+        assert_eq!(steps.len(), 11);
+        assert_eq!(steps[0].files, vec!["fixtures/a.png", "./b.txt"]);
+        assert_eq!(steps[1].interaction, "upload", "set_files is an upload alias");
+        assert!(steps[1].files.is_empty());
+        assert_eq!(steps[1].value.as_deref(), Some("fixtures/c.png"));
+        assert_eq!(steps[2].wait_ms, DEFAULT_NETWORK_IDLE_BUDGET_MS);
+        assert_eq!(steps[3].interaction, "wait_for_network_idle");
+        assert_eq!(steps[3].wait_ms, 2000);
+        assert_eq!(steps[4].wait_ms, DEFAULT_WAIT_FOR_SELECTOR_MS);
+        assert_eq!(steps[5].modifiers, vec!["ctrl", "shift"]);
+        assert_eq!(steps[6].modifiers, vec!["ctrl"]);
+        assert_eq!(steps[7].interaction, "type_text");
+        assert_eq!(steps[8].interaction, "type_text", "insert_text is a type_text alias");
+        assert_eq!(steps[9].frame.as_deref(), Some("iframe#checkout"));
+        assert_eq!(steps[9].dialog_action.as_deref(), Some("dismiss"));
+        assert_eq!(steps[10].step_timeout_ms, 2500);
+        assert_eq!(
+            steps[0].step_timeout_ms, DEFAULT_STEP_TIMEOUT_MS,
+            "a step without a timeout gets the named default"
+        );
+
+        // The single-step form carries the same fields.
+        let single = parse_interaction_steps(
+            &json!({
+                "interaction": "press_key", "value": "a", "modifiers": ["ctrl", "shift"],
+                "frame": "#frame", "step_timeout_ms": 1234
+            }),
+            300,
+        )
+        .unwrap();
+        assert_eq!(single[0].modifiers, vec!["ctrl", "shift"]);
+        assert_eq!(single[0].frame.as_deref(), Some("#frame"));
+        assert_eq!(single[0].step_timeout_ms, 1234);
+
+        // A JSON-encoded array in a string is accepted for `files`.
+        let encoded = parse_interaction_steps(
+            &json!({ "steps": [{ "interaction": "upload", "selector": "#f",
+                                 "files": "[\"a.txt\",\"b.txt\"]" }] }),
+            300,
+        )
+        .unwrap();
+        assert_eq!(encoded[0].files, vec!["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn new_step_fields_are_validated_with_named_errors() {
+        for (step, needle) in [
+            (
+                json!({ "interaction": "upload", "files": ["a.txt"] }),
+                "requires 'selector'",
+            ),
+            (
+                json!({ "interaction": "upload", "selector": "#f" }),
+                "requires 'files'",
+            ),
+            (
+                json!({ "interaction": "type_text" }),
+                "requires 'value'",
+            ),
+            (
+                json!({ "interaction": "press_key", "value": "a", "modifiers": "hyper" }),
+                "Unknown keyboard modifier 'hyper'",
+            ),
+            (
+                json!({ "interaction": "click", "selector": "#a", "dialog_action": "maybe" }),
+                "Invalid dialog_action 'maybe'",
+            ),
+        ] {
+            let err = parse_interaction_steps(&json!({ "steps": [step] }), 300).unwrap_err();
+            assert!(err.contains(needle), "expected {needle:?} in: {err}");
+        }
+
+        // Aliases resolve to canonical names, and an unknown interaction still
+        // lists everything that is accepted.
+        assert_eq!(canonical_step_name("upload_file"), "upload");
+        assert_eq!(canonical_step_name("network_idle"), "wait_for_network_idle");
+        let err = parse_interaction_steps(
+            &json!({ "steps": [{ "interaction": "teleport" }] }),
+            300,
+        )
+        .unwrap_err();
+        assert!(err.contains("wait_for_network_idle") && err.contains("type_text"));
+    }
+
+    #[test]
+    fn dialog_policy_accepts_by_default_and_can_dismiss() {
+        assert_eq!(dialog_response("alert", "accept", None, ""), (true, None));
+        assert_eq!(dialog_response("confirm", "accept", None, ""), (true, None));
+        assert_eq!(
+            dialog_response("prompt", "accept", None, "default value"),
+            (true, Some("default value".to_string()))
+        );
+        assert_eq!(
+            dialog_response("prompt", "accept", Some("typed"), "default value"),
+            (true, Some("typed".to_string()))
+        );
+        assert_eq!(
+            dialog_response("prompt", "dismiss", Some("typed"), "default value"),
+            (false, None),
+            "dismissing a prompt never types into it"
+        );
+    }
+
+    #[test]
+    fn keyboard_modifiers_map_to_cdp_bitmask() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(modifier_bitmask(&names(&[])), 0);
+        assert_eq!(modifier_bitmask(&names(&["alt"])), 1);
+        assert_eq!(modifier_bitmask(&names(&["ctrl"])), 2);
+        assert_eq!(modifier_bitmask(&names(&["meta"])), 4);
+        assert_eq!(modifier_bitmask(&names(&["shift"])), 8);
+        assert_eq!(modifier_bitmask(&names(&["ctrl", "shift"])), 10);
+        assert_eq!(modifier_bitmask(&names(&["ctrl", "alt", "meta", "shift"])), 15);
+    }
+
+    #[test]
+    fn failed_requests_are_summarized_with_method_url_and_status() {
+        let failed = vec![
+            json!({ "method": "GET", "url": "http://x/app.js", "status": 404 }),
+            json!({ "method": "POST", "url": "http://x/api", "status": 500 }),
+            json!({ "method": "GET", "url": "http://x/missing",
+                    "status": Value::Null, "error_text": "net::ERR_NAME_NOT_RESOLVED" }),
+        ];
+        let detail = describe_failed_requests(&failed, 5);
+        assert!(detail.contains("GET http://x/app.js -> 404"), "{detail}");
+        assert!(detail.contains("POST http://x/api -> 500"), "{detail}");
+        assert!(
+            detail.contains("GET http://x/missing -> net::ERR_NAME_NOT_RESOLVED"),
+            "{detail}"
+        );
+
+        let note = failed_requests_note(&failed);
+        assert!(note.starts_with("3 ["), "the count stays, with the detail: {note}");
+        assert_eq!(failed_requests_note(&[]), "0");
+
+        let many: Vec<Value> = (0..8)
+            .map(|i| json!({ "method": "GET", "url": format!("http://x/{}", i), "status": 404 }))
+            .collect();
+        assert!(describe_failed_requests(&many, 5).contains("(+3 more)"));
+    }
+
+    #[test]
+    fn frame_scoped_script_targets_the_iframe_document() {
+        let plain = &parse_interaction_steps(
+            &json!({ "steps": [{ "interaction": "click", "selector": "#go" }] }),
+            300,
+        )
+        .unwrap()[0];
+        let framed = &parse_interaction_steps(
+            &json!({ "steps": [{ "interaction": "click", "selector": "#go",
+                                 "frame": "iframe#outer" }] }),
+            300,
+        )
+        .unwrap()[0];
+
+        let script = "(() => { return document.title; })()";
+        assert_eq!(step_script(plain, script), script, "no frame means no wrapper");
+
+        let wrapped = step_script(framed, script);
+        assert!(wrapped.contains("iframe#outer"), "{wrapped}");
+        assert!(wrapped.contains("contentDocument"), "{wrapped}");
+        assert!(
+            wrapped.contains(script),
+            "the step's script must run inside the frame"
+        );
+        for key in ["left", "top", "cx", "cy"] {
+            assert!(
+                wrapped.contains(key),
+                "frame coordinates must be shifted: {key}"
+            );
+        }
+        assert!(
+            wrapped.contains("cross-origin"),
+            "an inaccessible frame must say why, not return a bare driver error"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_paths_are_validated_inside_the_workspace() {
+        let nonce = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "harness_browser_ui_upload_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let sandbox = root.join("workspace");
+        let outside = root.join("outside");
+        tokio::fs::create_dir_all(sandbox.join("fixtures"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(sandbox.join("fixtures").join("dir"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::write(
+            sandbox.join("fixtures").join("avatar.png"),
+            b"\x89PNG\r\n\x1a\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(outside.join("secret.txt"), b"secret")
+            .await
+            .unwrap();
+
+        let resolved = resolve_upload_paths(
+            &sandbox,
+            &[
+                "fixtures/avatar.png".to_string(),
+                "./fixtures/avatar.png".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+        let canon_sandbox = tokio::fs::canonicalize(&sandbox).await.unwrap();
+        assert!(resolved.iter().all(|p| p.starts_with(&canon_sandbox)));
+
+        let escape = resolve_upload_paths(&sandbox, &["../outside/secret.txt".to_string()])
+            .await
+            .unwrap_err();
+        assert!(escape.contains("Sandbox violation"), "{escape}");
+
+        let absolute = sandbox
+            .join("fixtures")
+            .join("avatar.png")
+            .to_string_lossy()
+            .to_string();
+        let abs_err = resolve_upload_paths(&sandbox, &[absolute]).await.unwrap_err();
+        assert!(
+            abs_err.to_ascii_lowercase().contains("not allowed"),
+            "{abs_err}"
+        );
+
+        let missing = resolve_upload_paths(&sandbox, &["fixtures/nope.png".to_string()])
+            .await
+            .unwrap_err();
+        assert!(missing.contains("not found in workspace"), "{missing}");
+
+        let dir = resolve_upload_paths(&sandbox, &["fixtures/dir".to_string()])
+            .await
+            .unwrap_err();
+        assert!(dir.contains("not a regular file"), "{dir}");
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// End-to-end smoke test for the extended interactions against a real
+    /// browser: dialogs are answered and reported, an upload sets a file, a
+    /// modifier chord and type_text act on the focused field, and a step scoped
+    /// to an iframe clicks and asserts inside it. Skipped without a browser.
+    #[tokio::test]
+    async fn live_browser_handles_dialogs_upload_frames_and_keyboard() {
+        if discover_browser().is_none() {
+            return;
+        }
+        let nonce = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sandbox = std::env::temp_dir().join(format!(
+            "harness_browser_ui_caps_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        tokio::fs::create_dir_all(sandbox.join("fixtures"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            sandbox.join("fixtures").join("avatar.png"),
+            b"\x89PNG\r\n\x1a\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            sandbox.join("index.html"),
+            r#"<!doctype html><html><body>
+<h1 id="title">start</h1>
+<button id="alert" onclick="alert('hello alert')">alert</button>
+<button id="confirm" onclick="document.getElementById('out').textContent = confirm('sure?') ? 'yes' : 'no'">confirm</button>
+<button id="prompt" onclick="document.getElementById('out').textContent = prompt('name?', 'default')">prompt</button>
+<input id="file" type="file">
+<input id="text">
+<input id="mods" onkeydown="document.getElementById('modout').textContent = [event.ctrlKey?'ctrl':'', event.shiftKey?'shift':'', event.altKey?'alt':'', event.metaKey?'meta':''].filter(Boolean).join('+')">
+<p id="modout">-</p>
+<iframe id="child" src="frame.html"></iframe>
+<p id="out">-</p>
+</body></html>"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            sandbox.join("frame.html"),
+            r#"<!doctype html><html><body>
+<button id="inner" onclick="this.textContent = 'inner-clicked'">inner</button>
+</body></html>"#,
+        )
+        .await
+        .unwrap();
+
+        let plugin = BrowserUiPlugin::new();
+        let run = async {
+            let out = plugin
+                .execute(
+                    json!({
+                        "action": "navigate",
+                        "url": "index.html",
+                        "steps": [
+                            { "interaction": "click", "selector": "#alert" },
+                            { "interaction": "click", "selector": "#confirm", "dialog_action": "dismiss" },
+                            { "interaction": "assert_text", "selector": "#out", "value": "no" },
+                            { "interaction": "click", "selector": "#prompt", "dialog_text": "typed" },
+                            { "interaction": "assert_text", "selector": "#out", "value": "typed" },
+                            { "interaction": "upload", "selector": "#file", "files": ["fixtures/avatar.png"] },
+                            { "interaction": "fill", "selector": "#text", "value": "abc" },
+                            { "interaction": "click", "selector": "#text" },
+                            { "interaction": "type_text", "value": "Z" },
+                            { "interaction": "assert_value", "selector": "#text", "value": "abcZ" },
+                            { "interaction": "press_key", "selector": "#mods", "value": "a", "modifiers": "ctrl+shift" },
+                            { "interaction": "assert_text", "selector": "#modout", "value": "ctrl+shift" },
+                            { "interaction": "click", "selector": "#inner", "frame": "iframe#child" },
+                            { "interaction": "assert_text", "selector": "#inner", "value": "inner-clicked", "frame": "iframe#child" },
+                            { "interaction": "wait_for_selector", "selector": "#title" },
+                            { "interaction": "wait_for_network_idle", "wait_ms": 3000 }
+                        ]
+                    }),
+                    &sandbox,
+                )
+                .await
+                .expect("navigate with capability steps");
+
+            assert!(
+                out.contains("hello alert"),
+                "the alert text must be reported: {out}"
+            );
+            assert!(
+                out.contains("\"action\": \"dismiss\""),
+                "the confirm must have been dismissed: {out}"
+            );
+            assert!(
+                out.contains("\"prompt_text\": \"typed\""),
+                "the prompt must carry the typed text: {out}"
+            );
+            assert!(
+                out.contains("\"file_count\": 1"),
+                "the upload must set one file: {out}"
+            );
+            assert!(
+                out.contains("\"assertions_passed\": true"),
+                "every assertion must pass: {out}"
+            );
+        };
+        let result = tokio::time::timeout(Duration::from_secs(120), run).await;
+        let _ = tokio::fs::remove_dir_all(&sandbox).await;
+        result.expect("the live capability test timed out");
+    }
+
+    #[test]
     fn test_wait_for_text_scopes_by_selector_only() {
         // Regression: `wait_for_text` used to pass `text` to resolveTarget as an
         // element target. The live browser run caught it - "No visible element
@@ -6786,7 +8352,14 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
 
-        for expected in ["assert_count", "assert_value", "wait_for_text"] {
+        for expected in [
+            "assert_count",
+            "assert_value",
+            "wait_for_text",
+            "type_text",
+            "upload",
+            "wait_for_network_idle",
+        ] {
             assert!(
                 advertised.contains(&expected),
                 "step interaction '{expected}' is accepted but not advertised: {advertised:?}"
@@ -6809,6 +8382,12 @@ mod tests {
                 screenshot_name: None,
                 full_page: None,
                 element_selector: None,
+                frame: None,
+                files: vec!["index.html".to_string()],
+                modifiers: vec!["ctrl".to_string()],
+                dialog_action: Some("accept".to_string()),
+                dialog_text: None,
+                step_timeout_ms: DEFAULT_STEP_TIMEOUT_MS,
                 visible_only: None,
             };
             assert!(
