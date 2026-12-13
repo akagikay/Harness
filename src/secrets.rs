@@ -48,18 +48,6 @@ pub struct SecretsBlob {
     pub project_discord_webhooks: BTreeMap<String, String>,
 }
 
-/// Does this MCP env name hold a credential?
-///
-/// [`looks_secret_key`] is the shared heuristic, but a webhook URL is a
-/// credential whose whole value is the token and whose name need not contain
-/// any of the shared needles (`DISCORD_WEBHOOK_URL` has none). So webhook names
-/// count here too. Kept as an add-on rather than folded into the shared
-/// predicate, which also drives API redaction: that predicate should grow the
-/// same needle so a GET cannot echo the value back in clear text.
-fn looks_secret_env_key(name: &str) -> bool {
-    looks_secret_key(name) || name.to_ascii_uppercase().contains("WEBHOOK")
-}
-
 impl SecretsBlob {
     pub fn is_empty(&self) -> bool {
         self.api_key.is_empty()
@@ -113,7 +101,7 @@ impl HarnessConfig {
             let secret_keys: Vec<String> = m
                 .env
                 .keys()
-                .filter(|k| looks_secret_env_key(k))
+                .filter(|k| looks_secret_key(k))
                 .cloned()
                 .collect();
             for k in secret_keys {
@@ -195,7 +183,7 @@ impl HarnessConfig {
             || self
                 .mcp_servers
                 .iter()
-                .any(|m| m.env.iter().any(|(k, v)| looks_secret_env_key(k) && !v.is_empty()))
+                .any(|m| m.env.iter().any(|(k, v)| looks_secret_key(k) && !v.is_empty()))
             || self
                 .projects
                 .iter()

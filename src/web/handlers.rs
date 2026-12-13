@@ -1383,6 +1383,21 @@ pub fn spawn_session_turn(
                         break;
                     }
 
+                    // Report the turn that just ended BEFORE the queue is
+                    // drained: a queued prompt starts the next turn, and the
+                    // `continue` below would otherwise skip this arm, losing the
+                    // RSI summary for the wave that just finished. The next
+                    // iteration re-snapshots turn_command, so the queued turn is
+                    // attributed to itself, not to this one.
+                    //
+                    // A turn that ran to completion also ends any retry chain:
+                    // the next failure starts its backoff from the beginning,
+                    // not from where this one ended.
+                    state.reset_auto_continue_attempts(&session_id).await;
+                    state
+                        .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "completed")
+                        .await;
+
                     if let Some((queued, remaining)) = state.pop_queued_prompt(&session_id).await {
                         if let Some((
                             next_task,
@@ -1407,12 +1422,8 @@ pub fn spawn_session_turn(
                         break;
                     }
 
-                    // A turn that ran to completion ends any retry chain: the next failure starts
-                    // its backoff from the beginning, not from where this one ended.
-                    state.reset_auto_continue_attempts(&session_id).await;
-                    state
-                        .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "completed")
-                        .await;
+                    // Only reached when nothing continues this session: a
+                    // drained queued prompt must not be marked completed.
                     state.update_session_status(&session_id, "completed").await;
 
                     // First turn done: name the conversation from what the user

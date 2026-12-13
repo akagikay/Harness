@@ -24,10 +24,16 @@ use crate::config::{
 pub const SECRET_REDACTED: &str = "__harness_redacted__";
 
 /// Heuristic: does this environment-variable name hold a credential?
+///
+/// `WEBHOOK` is here because a webhook URL's whole value is the token and its
+/// name need contain none of the other needles (`DISCORD_WEBHOOK_URL` has
+/// none). The same predicate drives at-rest extraction and read redaction, so
+/// a name it recognises is both sealed in the blob and masked on the way out -
+/// one needle, not two drifting copies.
 pub fn looks_secret_key(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    const NEEDLES: [&str; 8] = [
-        "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "PRIVATE",
+    const NEEDLES: [&str; 9] = [
+        "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "PRIVATE", "WEBHOOK",
     ];
     NEEDLES.iter().any(|n| upper.contains(n))
 }
@@ -398,6 +404,30 @@ mod tests {
         m.redact_secrets();
         assert_eq!(m.env["GOOGLE_AI_MODEL"], "gemini-2.5-flash");
         assert_eq!(m.env["MY_TOKEN"], SECRET_REDACTED);
+    }
+
+    /// A webhook URL's whole value is the token and its name contains none of
+    /// the other needles. At-rest extraction and read redaction share one
+    /// predicate, so the GET surfaces cannot echo in clear what the blob seals.
+    #[test]
+    fn a_webhook_named_mcp_env_is_redacted() {
+        let mut m = McpServerConfig {
+            id: "s".into(),
+            name: "s".into(),
+            transport: "stdio".into(),
+            command: "x".into(),
+            args: vec![],
+            env: [(
+                "DISCORD_WEBHOOK_URL".to_string(),
+                "https://discord.com/api/webhooks/x/y".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            url: String::new(),
+            enabled: true,
+        };
+        m.redact_secrets();
+        assert_eq!(m.env["DISCORD_WEBHOOK_URL"], SECRET_REDACTED);
     }
 
     #[test]
