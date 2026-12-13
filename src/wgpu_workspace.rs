@@ -140,9 +140,96 @@ pub enum WsFocus {
     OverlaySearch,
 }
 
+/// One section of the Settings hub, mirroring the web's settings nav rail
+/// (`src/web/static/index.html`, `.settings-nav-item`).
+///
+/// The list is the web's, in its order. A section this window cannot edit is
+/// still a section: it opens and says what it shows, rather than being absent
+/// and making the hub look like it has fewer pages than the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Memory,
+    Providers,
+    Appearance,
+    Orchestrator,
+    Servers,
+    Mcp,
+    Search,
+    Tools,
+    Skills,
+    Security,
+    Accounts,
+}
+
+impl SettingsSection {
+    /// Every section, in the web's rail order.
+    pub const ALL: [SettingsSection; 11] = [
+        SettingsSection::Memory,
+        SettingsSection::Providers,
+        SettingsSection::Appearance,
+        SettingsSection::Orchestrator,
+        SettingsSection::Servers,
+        SettingsSection::Mcp,
+        SettingsSection::Search,
+        SettingsSection::Tools,
+        SettingsSection::Skills,
+        SettingsSection::Security,
+        SettingsSection::Accounts,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Memory => "Memory",
+            Self::Providers => "Providers",
+            Self::Appearance => "Appearance",
+            Self::Orchestrator => "Orchestrator",
+            Self::Servers => "Servers",
+            Self::Mcp => "MCP",
+            Self::Search => "Search",
+            Self::Tools => "Tools",
+            Self::Skills => "Skills",
+            Self::Security => "Security",
+            Self::Accounts => "Accounts",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    /// Step through the rail with wraparound, the web tablist's own order.
+    pub fn step(self, forward: bool) -> Self {
+        let n = Self::ALL.len();
+        let i = self.index();
+        Self::ALL[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsHit {
     SessionRow(usize),
+    /// One project row in the sidebar. Selecting it switches the active
+    /// project through `POST /api/projects/:id/active`, exactly as a click on
+    /// the web's project tree does.
+    ProjectRow(usize),
+    /// The `+` beside PROJECTS: toggles the inline create-project form.
+    NewProject,
+    /// Commit the inline create-project form (`POST /api/projects`).
+    ProjectFormSubmit,
+    /// Choose a section of the Settings hub.
+    SettingsSection(SettingsSection),
+    /// Interface motion level: "full", "reduced" or "disabled".
+    SetMotion(String),
+    /// Prompt send mode: "queue" or "steer".
+    SetSendMode(String),
+    /// `config.orchestrator.enabled`.
+    ToggleOrchestrator,
+    /// `rsi_auto_swarm`: whether a /rsi turn forces swarm mode.
+    ToggleRsiAutoSwarm,
+    /// `stall_monitor_enabled`.
+    ToggleStallMonitor,
+    /// Focus the stall monitor's optional model field.
+    FocusStallModel,
     /// Fork the conversation in this row. Pushed after the row's own hit so the
     /// reverse scan in `handle_click` resolves to the glyph, not the row.
     SessionRowFork(usize),
@@ -332,6 +419,11 @@ pub enum WorkspaceCmd {
         session_id: Option<String>,
     },
     LoadAutomations,
+    /// Create a project and make it active (`POST /api/projects`), the same
+    /// call the web's New Project form makes with `set_active: true`.
+    CreateProject { name: String },
+    /// Switch the active project (`POST /api/projects/:id/active`).
+    SelectProject(String),
     /// Fetch the model catalogue, grouped by provider.
     LoadModelCatalog,
     /// Change the active model. Persisted through `SaveConfigField`, which is why
@@ -877,9 +969,25 @@ pub struct AttachmentChip {
     pub size_bytes: usize,
 }
 
+/// One project in the sidebar rail, from `GET /api/projects`.
+///
+/// The display fields only: the defaults block carries credentials the rail
+/// never draws, and the path is kept because a row's tooltip is the only place
+/// the folder is named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+    /// The server's own answer for which project is active, not a local guess.
+    pub is_active: bool,
+    pub session_count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkspaceUpdate {
     Sessions(Vec<SessionInfo>),
+    /// The project rail, re-read after any project action.
+    Projects(Vec<ProjectInfo>),
     ConfigSnapshot {
         goal: String,
         goal_status: String,
@@ -889,6 +997,15 @@ pub enum WorkspaceUpdate {
         verbosity: String,
         permission_mode: String,
     send_mode: String,
+        /// Interface motion level, for the Appearance section.
+        ui_motion: String,
+        /// `config.orchestrator.enabled`.
+        orchestrator_enabled: bool,
+        /// `rsi_auto_swarm`.
+        rsi_auto_swarm: bool,
+        /// `stall_monitor_enabled` and its optional model.
+        stall_monitor_enabled: bool,
+        stall_monitor_model: String,
         /// The theme NAME, for the settings surface to show.
         theme: String,
         /// The theme RESOLVED, builtin or custom, with its gradients. The name
@@ -1053,6 +1170,7 @@ async fn run_worker(
             WorkspaceCmd::LoadInitial => {
                 fetch_config_and_goal(&client, &base, &emit).await;
                 fetch_slash_options(&client, &base, &emit).await;
+                fetch_projects(&client, &base, &emit).await;
                 if let Some(first_id) = fetch_sessions_list(&client, &base, &emit).await {
                     attach_session(
                         &client,
@@ -1068,6 +1186,9 @@ async fn run_worker(
             WorkspaceCmd::RefreshSessions => {
                 fetch_sessions_list(&client, &base, &emit).await;
                 fetch_goal_only(&client, &base, &emit).await;
+                // A project can be switched or deleted from another surface,
+                // and the rail must not outlive that.
+                fetch_projects(&client, &base, &emit).await;
             }
             WorkspaceCmd::RefreshInspector { tab, session_id } => match tab {
                 InspectorTab::Swarm => {
@@ -1226,6 +1347,92 @@ async fn run_worker(
                             ))),
                         }
                     }
+                }
+            }
+            WorkspaceCmd::CreateProject { name } => {
+                // The web's inline creator sends a name, a workspace path and
+                // `set_active: true`. The path default is the same one it
+                // builds: `projects\<slug>`, which the server resolves against
+                // its own working directory and confines to the operator floor.
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    emit(WorkspaceUpdate::ErrorNote(
+                        "A project needs a name - type one first.".to_string(),
+                    ));
+                } else {
+                    let slug: String = name
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                        .collect::<String>()
+                        .split('-')
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    let folder = if slug.is_empty() { "workspace".to_string() } else { slug };
+                    let url = format!("{base}/api/projects");
+                    let body = serde_json::json!({
+                        "name": name,
+                        "path": format!("projects/{folder}"),
+                        "set_active": true,
+                    });
+                    match client.post(&url).json(&body).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            emit(WorkspaceUpdate::StatusNote(format!("Created project {name}")));
+                            fetch_projects(&client, &base, &emit).await;
+                            if let Some(first_id) = fetch_sessions_list(&client, &base, &emit).await {
+                                attach_session(
+                                    &client,
+                                    &base,
+                                    &first_id,
+                                    &mut sse_abort,
+                                    upd_tx.clone(),
+                                    wake.clone(),
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            emit(WorkspaceUpdate::ErrorNote(format!(
+                                "Could not create the project: {txt}"
+                            )));
+                        }
+                        Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Create project failed: {e}"
+                        ))),
+                    }
+                }
+            }
+            WorkspaceCmd::SelectProject(id) => {
+                let url = format!("{base}/api/projects/{id}/active");
+                match client.post(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        fetch_projects(&client, &base, &emit).await;
+                        // The conversation list is project-scoped server-side,
+                        // so the switch is only complete once it is re-read and
+                        // the first conversation of the new project is opened.
+                        if let Some(first_id) = fetch_sessions_list(&client, &base, &emit).await {
+                            attach_session(
+                                &client,
+                                &base,
+                                &first_id,
+                                &mut sse_abort,
+                                upd_tx.clone(),
+                                wake.clone(),
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Could not switch project: {txt}"
+                        )));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                        "Switch project failed: {e}"
+                    ))),
                 }
             }
             WorkspaceCmd::LoadAutomations => {
@@ -1750,7 +1957,19 @@ WorkspaceCmd::DeleteSession(session_id) => {
                     let cfg_url = format!("{base}/api/config");
                     if let Ok(resp) = client.get(&cfg_url).send().await {
                         if let Ok(mut cfg) = resp.json::<serde_json::Value>().await {
-                            cfg[key] = value;
+                            if key == "orchestrator_enabled" {
+                                // Nested field: `config.orchestrator.enabled`,
+                                // the shape the web's orchestrator page saves.
+                                // A flat `cfg[key]` would write a key the server
+                                // never reads - a toggle that looks saved and
+                                // changes nothing.
+                                if !cfg.get("orchestrator").is_some_and(|o| o.is_object()) {
+                                    cfg["orchestrator"] = serde_json::json!({});
+                                }
+                                cfg["orchestrator"]["enabled"] = value;
+                            } else {
+                                cfg[key] = value;
+                            }
                             // The POST result is read, not discarded: a 409 means
                             // another surface changed the config first, and a
                             // discarded response turned that into a silent no-op
@@ -2034,6 +2253,30 @@ async fn fetch_config_and_goal(
             let send_mode = crate::config::normalize_send_mode(
                 cfg.get("send_mode").and_then(|v| v.as_str()).unwrap_or("queue"),
             );
+            let ui_motion = crate::config::normalize_ui_motion(
+                cfg.get("ui_motion").and_then(|v| v.as_str()).unwrap_or("full"),
+            );
+            // A missing key is an install that predates the setting, and the
+            // defaults are the server's own: RSI forces swarm mode and the
+            // stall monitor runs unless the operator turned them off.
+            let orchestrator_enabled = cfg
+                .get("orchestrator")
+                .and_then(|o| o.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rsi_auto_swarm = cfg
+                .get("rsi_auto_swarm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let stall_monitor_enabled = cfg
+                .get("stall_monitor_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let stall_monitor_model = cfg
+                .get("stall_monitor_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             // The normaliser lives on the Rust side rather than being matched
             // here: an unknown theme name must resolve to dark, the same answer
             // `ThemeTokens::by_name` gives, so both surfaces agree on what a
@@ -2090,6 +2333,11 @@ async fn fetch_config_and_goal(
                 verbosity,
                 permission_mode,
             send_mode,
+                ui_motion,
+                orchestrator_enabled,
+                rsi_auto_swarm,
+                stall_monitor_enabled,
+                stall_monitor_model,
                 theme,
                 theme_palette,
                 sandbox_root,
@@ -2139,6 +2387,51 @@ async fn fetch_sessions_list(
         }
     }
     None
+}
+
+/// Re-read the project rail.
+///
+/// The same `GET /api/projects` the web project tree is built from, and the
+/// same fields the rail draws. A failed read stays quiet beyond the notice:
+/// the rail keeps the last list it had, because an empty rail after one failed
+/// refresh would look like every project was deleted.
+async fn fetch_projects(
+    client: &reqwest::Client,
+    base: &str,
+    emit: &impl Fn(WorkspaceUpdate),
+) {
+    match client.get(format!("{base}/api/projects")).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                let list = arr
+                    .iter()
+                    .filter_map(|p| {
+                        Some(ProjectInfo {
+                            id: p.get("id")?.as_str()?.to_string(),
+                            name: p
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Project")
+                                .to_string(),
+                            is_active: p.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false),
+                            session_count: p
+                                .get("session_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize,
+                        })
+                    })
+                    .collect();
+                emit(WorkspaceUpdate::Projects(list));
+            }
+        }
+        Ok(resp) => emit(WorkspaceUpdate::ErrorNote(format!(
+            "GET /api/projects failed: HTTP {}",
+            resp.status()
+        ))),
+        Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+            "Could not read the project list: {e}"
+        ))),
+    }
 }
 
 /// Read the advertised slash commands out of the manifest.
@@ -2290,6 +2583,148 @@ async fn attach_session(
     *sse_abort = Some(handle.abort_handle());
 }
 
+/// The tallest Settings hub card, before the window clamps it.
+const SETTINGS_CARD_CAP: f32 = 560.0;
+
+/// The modal card at this window size: one formula for every overlay, so a
+/// layout test measures the card the paint actually draws.
+fn overlay_card_rect(w: f32, h: f32, cap: f32) -> Rect {
+    let mw = (w - 48.0).min(540.0).max(280.0);
+    let mh = (h - 60.0).min(cap).max(200.0);
+    Rect {
+        x: (w - mw) * 0.5,
+        y: (h - mh) * 0.4,
+        w: mw,
+        h: mh,
+    }
+}
+
+/// The Settings hub's section rail: the web's `.settings-nav-rail`.
+fn settings_rail_rect(card: Rect) -> Rect {
+    let rail_w = (card.w * 0.30).clamp(96.0, 150.0);
+    Rect {
+        x: card.x + 12.0,
+        y: card.y + 46.0,
+        w: rail_w,
+        h: (card.h - 58.0).max(40.0),
+    }
+}
+
+/// The Settings hub's page pane: the web's `.settings-pages-pane`.
+fn settings_content_rect(card: Rect) -> Rect {
+    let rail = settings_rail_rect(card);
+    let x = rail.x + rail.w + 10.0;
+    Rect {
+        x,
+        y: rail.y,
+        w: ((card.x + card.w - 12.0) - x).max(80.0),
+        h: rail.h,
+    }
+}
+
+/// One row of the Settings hub's content pane.
+///
+/// Rows are measured, not positioned: the painter walks them in order and each
+/// one starts where the last ended, so no row can be painted on top of another.
+#[derive(Debug, Clone)]
+enum SettingsItem {
+    Heading(String),
+    Note(String),
+    KeyValue(String),
+    Segment {
+        label: String,
+        /// (label, the hit its option pushes, whether it is the live value).
+        options: Vec<(String, WsHit, bool)>,
+    },
+    Toggle {
+        label: String,
+        on: bool,
+        hit: WsHit,
+    },
+    Field {
+        label: String,
+        value: String,
+        focused: bool,
+        hit: WsHit,
+    },
+    Action {
+        label: String,
+        hit: WsHit,
+    },
+    ThemeRow {
+        index: usize,
+        label: String,
+        active: bool,
+    },
+}
+
+/// How tall one Settings row is, gap included.
+fn settings_item_height(item: &SettingsItem) -> f32 {
+    match item {
+        SettingsItem::Heading(_) => 26.0,
+        SettingsItem::Note(_) => 30.0,
+        SettingsItem::KeyValue(_) => 20.0,
+        SettingsItem::Segment { .. } => 48.0,
+        SettingsItem::Toggle { .. } => 30.0,
+        SettingsItem::Field { .. } => 46.0,
+        SettingsItem::Action { .. } => 34.0,
+        SettingsItem::ThemeRow { .. } => 26.0,
+    }
+}
+
+/// Lay rows out from the top of `viewport`, skipping `scroll` rows.
+///
+/// Only rows that fit WHOLLY are returned: a hit rect for a half-clipped row
+/// would extend outside the pane and steal clicks from the header above it -
+/// the exact lie the tray/console discipline forbids.
+fn layout_settings(items: &[SettingsItem], viewport: Rect, scroll: usize) -> Vec<(usize, Rect)> {
+    let mut out = Vec::new();
+    let mut y = viewport.y;
+    let bottom = viewport.y + viewport.h;
+    for (idx, item) in items.iter().enumerate().skip(scroll) {
+        let hgt = settings_item_height(item);
+        if y + hgt > bottom + 0.01 {
+            break;
+        }
+        out.push((
+            idx,
+            Rect {
+                x: viewport.x,
+                y,
+                w: viewport.w,
+                h: hgt,
+            },
+        ));
+        y += hgt;
+    }
+    out
+}
+
+/// The option cells of a segmented control, from the row rect that holds it.
+/// The painter and the keyboard both walk this, so the cell Enter lands on is
+/// the cell that was drawn.
+fn segment_option_rects(row: Rect, n: usize) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let pill = Rect {
+        x: row.x,
+        y: row.y + 16.0,
+        w: row.w,
+        h: 24.0,
+    };
+    let inner_w = (pill.w - 6.0).max(0.0);
+    let opt_w = inner_w / n as f32;
+    (0..n)
+        .map(|i| Rect {
+            x: pill.x + 3.0 + i as f32 * opt_w,
+            y: pill.y + 3.0,
+            w: opt_w,
+            h: 18.0,
+        })
+        .collect()
+}
+
 /// Pure stateful Web-parity UI model for the native wgpu Harness Workspace window.
 impl WorkspaceApp {
     /// Open the model picker and make sure a catalogue is on its way.
@@ -2379,6 +2814,25 @@ impl WorkspaceApp {
 pub struct WorkspaceApp {
     pub sessions: Vec<SessionInfo>,
     pub active_session_id: Option<String>,
+    /// The project rail, from `/api/projects`. Empty until the worker answers.
+    pub projects: Vec<ProjectInfo>,
+    /// The inline New Project form: open state and its draft name.
+    pub project_form_open: bool,
+    pub project_name: String,
+    /// Settings hub state: which section, which row has the keyboard, and how
+    /// many rows are scrolled off the top of the content pane.
+    pub settings_section: SettingsSection,
+    pub settings_idx: usize,
+    pub settings_scroll: usize,
+    /// Whether the stall monitor's model field owns typing.
+    pub settings_editing_stall_model: bool,
+    /// Mirrors of the config fields the Settings hub edits. The server is the
+    /// source of truth; these are the last snapshot it sent.
+    pub ui_motion: String,
+    pub orchestrator_enabled: bool,
+    pub rsi_auto_swarm: bool,
+    pub stall_monitor_enabled: bool,
+    pub stall_monitor_model: String,
     pub items: Vec<TranscriptItem>,
     pub verbosity: VerbosityMode,
     pub goal: String,
@@ -2570,6 +3024,18 @@ impl WorkspaceApp {
         Self {
             sessions: Vec::new(),
             active_session_id: None,
+            projects: Vec::new(),
+            project_form_open: false,
+            project_name: String::new(),
+            settings_section: SettingsSection::Memory,
+            settings_idx: 0,
+            settings_scroll: 0,
+            settings_editing_stall_model: false,
+            ui_motion: "full".to_string(),
+            orchestrator_enabled: false,
+            rsi_auto_swarm: true,
+            stall_monitor_enabled: true,
+            stall_monitor_model: String::new(),
             items: Vec::new(),
             verbosity: VerbosityMode::Compact,
             goal: String::new(),
@@ -2713,6 +3179,13 @@ impl WorkspaceApp {
                     }
                     self.status_note = format!("Local Server · {} chats", self.sessions.len());
                 }
+                WorkspaceUpdate::Projects(list) => {
+                    // The server's list carries `is_active`, so the rail's
+                    // marker follows a switch made anywhere - this window, the
+                    // web console, or a project created from another tab.
+                    self.projects = list;
+                    self.dirty = true;
+                }
                 WorkspaceUpdate::SlashOptions(opts) => {
                     self.slash_options = opts;
                     self.dirty = true;
@@ -2733,6 +3206,11 @@ impl WorkspaceApp {
                     verbosity,
                     permission_mode,
             send_mode,
+                    ui_motion,
+                    orchestrator_enabled,
+                    rsi_auto_swarm,
+                    stall_monitor_enabled,
+                    stall_monitor_model,
                     theme,
                     theme_palette,
                     sandbox_root,
@@ -2754,6 +3232,11 @@ impl WorkspaceApp {
                         if !send_mode.is_empty() {
                             self.send_mode = send_mode;
                         }
+                        self.ui_motion = ui_motion;
+                        self.orchestrator_enabled = orchestrator_enabled;
+                        self.rsi_auto_swarm = rsi_auto_swarm;
+                        self.stall_monitor_enabled = stall_monitor_enabled;
+                        self.stall_monitor_model = stall_monitor_model;
                         if !theme.is_empty() {
                             // The palette arrives resolved, gradients included,
                             // so the window shows a pasted theme rather than
@@ -3397,6 +3880,43 @@ impl WorkspaceApp {
             key: "permissions_mode",
             value: serde_json::json!(self.permission_mode),
         });
+    }
+
+    /// Commit the sidebar's New Project form: a named project, created active.
+    /// An empty name is refused here rather than sent, and the form stays open
+    /// so the operator can see what is missing.
+    fn submit_project_form(&mut self) {
+        let name = self.project_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.send_cmd(WorkspaceCmd::CreateProject { name });
+        self.project_form_open = false;
+        self.project_name.clear();
+        self.dirty = true;
+    }
+
+    /// Set the interface motion level and persist it, the web's Motion segmented
+    /// control. The native window has no animations of its own yet, but the
+    /// value is shared config: a choice made here is honoured by the web and by
+    /// any future native motion.
+    fn set_motion(&mut self, level: &str) {
+        self.ui_motion = crate::config::normalize_ui_motion(level);
+        self.send_cmd(WorkspaceCmd::SaveConfigField {
+            key: "ui_motion",
+            value: serde_json::json!(self.ui_motion),
+        });
+        self.dirty = true;
+    }
+
+    /// Set the prompt send mode and persist it.
+    fn set_send_mode(&mut self, mode: &str) {
+        self.send_mode = crate::config::normalize_send_mode(mode);
+        self.send_cmd(WorkspaceCmd::SaveConfigField {
+            key: "send_mode",
+            value: serde_json::json!(self.send_mode),
+        });
+        self.dirty = true;
     }
 
     pub fn set_verbosity(&mut self, mode: VerbosityMode, persist: bool) {
@@ -4338,8 +4858,69 @@ impl WorkspaceApp {
             }
         }
 
+        // The sidebar's New Project form owns typing while it is open. It is
+        // not a modal, but a text field without a caret is a field you cannot
+        // use - so it takes the keys, and gives them back when it closes.
+        if self.project_form_open && self.overlay == OverlayKind::None {
+            match key {
+                Some(NamedKey::Escape) => {
+                    self.project_form_open = false;
+                    self.project_name.clear();
+                }
+                Some(NamedKey::Enter) => self.submit_project_form(),
+                Some(NamedKey::Backspace) => {
+                    self.project_name.pop();
+                }
+                Some(NamedKey::Space) => self.project_name.push(' '),
+                _ => {
+                    if let Some(t) = text {
+                        for ch in t.chars() {
+                            if !ch.is_control() {
+                                self.project_name.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         if self.overlay != OverlayKind::None {
             match key {
+                // The stall monitor's model field owns typing while focused.
+                // Escape backs out of the FIELD first, so one Escape never
+                // throws away the whole hub from inside a text box.
+                Some(NamedKey::Escape)
+                    if self.overlay == OverlayKind::Settings
+                        && self.settings_editing_stall_model =>
+                {
+                    self.settings_editing_stall_model = false;
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Enter)
+                    if self.overlay == OverlayKind::Settings
+                        && self.settings_editing_stall_model =>
+                {
+                    let model = self.stall_monitor_model.trim().to_string();
+                    self.stall_monitor_model = model.clone();
+                    self.send_cmd(WorkspaceCmd::SaveConfigField {
+                        key: "stall_monitor_model",
+                        value: serde_json::json!(model),
+                    });
+                    self.settings_editing_stall_model = false;
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::Backspace)
+                    if self.overlay == OverlayKind::Settings
+                        && self.settings_editing_stall_model =>
+                {
+                    self.stall_monitor_model.pop();
+                    self.dirty = true;
+                    return;
+                }
                 // Every overlay closes on Escape, so this is the one place the
                 // MOMENTARY state must be cleared too: a draft that survives its
                 // own dialog is a draft the operator sees reappear later.
@@ -4353,6 +4934,30 @@ impl WorkspaceApp {
                     self.pending_delete_session = None;
                     self.focus = WsFocus::Composer;
                     self.dirty = true;
+                    return;
+                }
+                // The Settings hub's own keys: Tab walks the section rail, the
+                // arrows move the selection, Enter runs it through the click
+                // arms. All inside the overlay block, ahead of its catch-all,
+                // so none of them leak to the composer behind the modal.
+                Some(NamedKey::Tab) if self.overlay == OverlayKind::Settings => {
+                    self.settings_section = self.settings_section.step(!shift);
+                    self.settings_idx = 0;
+                    self.settings_scroll = 0;
+                    self.settings_editing_stall_model = false;
+                    self.dirty = true;
+                    return;
+                }
+                Some(NamedKey::ArrowUp) if self.overlay == OverlayKind::Settings => {
+                    self.settings_move(-1);
+                    return;
+                }
+                Some(NamedKey::ArrowDown) if self.overlay == OverlayKind::Settings => {
+                    self.settings_move(1);
+                    return;
+                }
+                Some(NamedKey::Enter) if self.overlay == OverlayKind::Settings => {
+                    self.settings_activate();
                     return;
                 }
                 Some(NamedKey::Backspace) if self.overlay == OverlayKind::Providers => {
@@ -4614,6 +5219,25 @@ impl WorkspaceApp {
                         return;
                     }
 
+                    if self.overlay == OverlayKind::Settings
+                        && self.settings_editing_stall_model
+                        && !ctrl
+                    {
+                        if let Some(t) = text {
+                            for ch in t.chars() {
+                                if !ch.is_control() {
+                                    self.stall_monitor_model.push(ch);
+                                }
+                            }
+                        } else if key == Some(NamedKey::Space) {
+                            // Space arrives as a named key on most platforms,
+                            // not as text.
+                            self.stall_monitor_model.push(' ');
+                        }
+                        self.dirty = true;
+                        return;
+                    }
+
                     // An overlay is open and no arm above consumed this key. It is
                     // a MODAL: nothing reaches the composer from behind it.
                     // Settings, Automations, ModelPicker and Skills own no text
@@ -4827,6 +5451,46 @@ impl WorkspaceApp {
             MouseScrollDelta::LineDelta(_, y) => -(y * 48.0).round() as i32,
             MouseScrollDelta::PixelDelta(pos) => -(pos.y).round() as i32,
         };
+        // The Settings hub's page pane scrolls under the wheel when the pointer
+        // is over it. Checked first: the hub covers the surfaces below, so a
+        // wheel over it must not scroll the stream or the rail behind it.
+        if self.overlay == OverlayKind::Settings {
+            let content = settings_content_rect(overlay_card_rect(
+                self.size.0,
+                self.size.1,
+                SETTINGS_CARD_CAP,
+            ));
+            if self
+                .pointer
+                .is_some_and(|(x, y)| rect_contains(content, x, y))
+            {
+                let max_scroll = self.settings_items().len().saturating_sub(1);
+                if px_step < 0 {
+                    self.settings_scroll = self
+                        .settings_scroll
+                        .saturating_sub(((-px_step) as usize / 24).max(1));
+                } else {
+                    self.settings_scroll = (self.settings_scroll
+                        + (px_step as usize / 24).max(1))
+                    .min(max_scroll);
+                }
+                // Keep the keyboard selection inside the window that moved.
+                let visible = layout_settings(
+                    &self.settings_items(),
+                    content,
+                    self.settings_scroll,
+                )
+                .len()
+                .max(1);
+                if self.settings_idx < self.settings_scroll {
+                    self.settings_idx = self.settings_scroll;
+                } else if self.settings_idx >= self.settings_scroll + visible {
+                    self.settings_idx = self.settings_scroll + visible - 1;
+                }
+                self.dirty = true;
+                return;
+            }
+        }
         let in_sidebar = !self.sidebar_collapsed
             && self.pointer.is_some_and(|(x, _)| x < L.sidebar_w);
         // The Stats ledger scrolls, and ONLY the Stats ledger. The guard is the
@@ -4908,6 +5572,22 @@ impl WorkspaceApp {
                     initial_prompt: None,
                 });
             }
+            WsHit::ProjectRow(idx) => {
+                // The row's whole job: make that project active. The server
+                // answers by re-scoping the conversation list, so the marker
+                // moves when its answer arrives, not on the click.
+                if let Some(p) = self.projects.get(idx) {
+                    let id = p.id.clone();
+                    self.send_cmd(WorkspaceCmd::SelectProject(id));
+                }
+            }
+            WsHit::NewProject => {
+                self.project_form_open = !self.project_form_open;
+                if !self.project_form_open {
+                    self.project_name.clear();
+                }
+            }
+            WsHit::ProjectFormSubmit => self.submit_project_form(),
             WsHit::ToggleSidebar => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
             }
@@ -5049,6 +5729,38 @@ impl WorkspaceApp {
             }
             WsHit::SetVerbosity(mode) => self.set_verbosity(mode, true),
             WsHit::PickTheme(idx) => self.apply_theme_at(idx),
+            WsHit::SettingsSection(sec) => {
+                self.settings_section = sec;
+                self.settings_idx = 0;
+                self.settings_scroll = 0;
+                self.settings_editing_stall_model = false;
+            }
+            WsHit::SetMotion(level) => self.set_motion(&level),
+            WsHit::SetSendMode(mode) => self.set_send_mode(&mode),
+            WsHit::ToggleOrchestrator => {
+                self.orchestrator_enabled = !self.orchestrator_enabled;
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "orchestrator_enabled",
+                    value: serde_json::json!(self.orchestrator_enabled),
+                });
+            }
+            WsHit::ToggleRsiAutoSwarm => {
+                self.rsi_auto_swarm = !self.rsi_auto_swarm;
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "rsi_auto_swarm",
+                    value: serde_json::json!(self.rsi_auto_swarm),
+                });
+            }
+            WsHit::ToggleStallMonitor => {
+                self.stall_monitor_enabled = !self.stall_monitor_enabled;
+                self.send_cmd(WorkspaceCmd::SaveConfigField {
+                    key: "stall_monitor_enabled",
+                    value: serde_json::json!(self.stall_monitor_enabled),
+                });
+            }
+            WsHit::FocusStallModel => {
+                self.settings_editing_stall_model = true;
+            }
             WsHit::AttachRemove(idx) => self.remove_staged_attachment(idx),
             WsHit::OpenModelPicker => {
                 self.open_model_picker();
@@ -5541,6 +6253,808 @@ WsHit::RenameSave => {
         });
     }
 
+    /// The rows of one Settings section, built fresh from live state.
+    ///
+    /// A Vec rather than painting inline because the layout is MEASURED: the
+    /// painter, the keyboard and the layout test all walk the same rows, so a
+    /// row cannot exist in one of them and not the others.
+    fn settings_items(&self) -> Vec<SettingsItem> {
+        use SettingsItem as I;
+        let mut rows: Vec<SettingsItem> = Vec::new();
+        match self.settings_section {
+            SettingsSection::Memory => {
+                rows.push(I::Heading("Memory".into()));
+                rows.push(I::KeyValue(format!(
+                    "Context {} / {} tokens · {} messages",
+                    Self::format_token_count(self.ctx_tokens),
+                    Self::format_token_count(self.max_ctx_tokens),
+                    self.ctx_message_count
+                )));
+                rows.push(I::KeyValue(format!(
+                    "Prompt cache {:.1}% · cost ${:.4} · {} model calls",
+                    self.cache_hit_pct, self.cost_usd, self.stats_totals.model_calls
+                )));
+                rows.push(I::KeyValue(format!(
+                    "Native surface {:.2} MB · glyph cache {} shapes",
+                    self.last_painter_bytes as f64 / (1024.0 * 1024.0),
+                    self.last_shape_cache_len
+                )));
+                rows.push(I::Segment {
+                    label: "Display Verbosity".into(),
+                    options: [
+                        VerbosityMode::Compact,
+                        VerbosityMode::Balanced,
+                        VerbosityMode::Verbose,
+                    ]
+                    .into_iter()
+                    .map(|m| (m.label().to_string(), WsHit::SetVerbosity(m), self.verbosity == m))
+                    .collect(),
+                });
+                rows.push(I::Action {
+                    label: "Compact Context".into(),
+                    hit: WsHit::CompactContext,
+                });
+                rows.push(I::Segment {
+                    label: "Interface Motion".into(),
+                    options: ["full", "reduced", "disabled"]
+                        .into_iter()
+                        .map(|m| {
+                            (
+                                match m {
+                                    "full" => "Full",
+                                    "reduced" => "Reduced",
+                                    _ => "Disabled",
+                                }
+                                .to_string(),
+                                WsHit::SetMotion(m.to_string()),
+                                self.ui_motion == m,
+                            )
+                        })
+                        .collect(),
+                });
+                rows.push(I::Segment {
+                    label: "Prompt Send Mode".into(),
+                    options: ["queue", "steer"]
+                        .into_iter()
+                        .map(|m| {
+                            (
+                                if m == "queue" { "Queue" } else { "Steer" }.to_string(),
+                                WsHit::SetSendMode(m.to_string()),
+                                self.send_mode == m,
+                            )
+                        })
+                        .collect(),
+                });
+            }
+            SettingsSection::Providers => {
+                rows.push(I::Heading("Providers".into()));
+                rows.push(I::Note(format!(
+                    "{} connected. Credentials and models are edited on the web console.",
+                    self.connected_providers.len()
+                )));
+                for p in self.connected_providers.iter().take(10) {
+                    rows.push(I::KeyValue(format!(
+                        "• {} · {}",
+                        p.name,
+                        if p.default_model.is_empty() {
+                            "no default model"
+                        } else {
+                            &p.default_model
+                        }
+                    )));
+                }
+                rows.push(I::Action {
+                    label: "Manage Providers".into(),
+                    hit: WsHit::OpenOverlay(OverlayKind::Providers),
+                });
+            }
+            SettingsSection::Appearance => {
+                rows.push(I::Heading("Appearance".into()));
+                rows.push(I::Note(
+                    "Click a theme to apply it. The choice persists.".into(),
+                ));
+                for (idx, (slug, label, _)) in
+                    crate::ui_infra::BUILTIN_THEMES.iter().enumerate()
+                {
+                    rows.push(I::ThemeRow {
+                        index: idx,
+                        label: (*label).to_string(),
+                        active: self.theme_name == *slug,
+                    });
+                }
+                rows.push(I::Action {
+                    label: "Open Theme Picker".into(),
+                    hit: WsHit::OpenOverlay(OverlayKind::ThemePicker),
+                });
+            }
+            SettingsSection::Orchestrator => {
+                rows.push(I::Heading("Orchestrator".into()));
+                rows.push(I::Toggle {
+                    label: "Enable Orchestrator Mode".into(),
+                    on: self.orchestrator_enabled,
+                    hit: WsHit::ToggleOrchestrator,
+                });
+                rows.push(I::Toggle {
+                    label: "RSI forces swarm mode".into(),
+                    on: self.rsi_auto_swarm,
+                    hit: WsHit::ToggleRsiAutoSwarm,
+                });
+                rows.push(I::Toggle {
+                    label: "Watch the swarm for stalls".into(),
+                    on: self.stall_monitor_enabled,
+                    hit: WsHit::ToggleStallMonitor,
+                });
+                rows.push(I::Field {
+                    label: "Stall Monitor Model (optional)".into(),
+                    value: self.stall_monitor_model.clone(),
+                    focused: self.settings_editing_stall_model,
+                    hit: WsHit::FocusStallModel,
+                });
+                rows.push(I::KeyValue(format!(
+                    "Active model: {} · reasoning {}",
+                    self.model, self.reasoning_effort
+                )));
+            }
+            SettingsSection::Servers => {
+                rows.push(I::Heading("Servers".into()));
+                rows.push(I::Note(
+                    "Execution servers are configured on the web console. This window talks to the local server."
+                        .into(),
+                ));
+                rows.push(I::KeyValue(format!(
+                    "Active server: local · workspace {}",
+                    self.sandbox_label
+                )));
+            }
+            SettingsSection::Mcp => {
+                rows.push(I::Heading("MCP".into()));
+                rows.push(I::Note(
+                    "MCP servers are managed from the web console's Settings hub.".into(),
+                ));
+            }
+            SettingsSection::Search => {
+                rows.push(I::Heading("Search".into()));
+                rows.push(I::Note(
+                    "Search providers are configured on the web console.".into(),
+                ));
+            }
+            SettingsSection::Tools => {
+                rows.push(I::Heading("Tools".into()));
+                rows.push(I::KeyValue(format!(
+                    "{} rows in the Tools inspector",
+                    self.inspector_tools.len()
+                )));
+                rows.push(I::Action {
+                    label: "Open Tools Inspector".into(),
+                    hit: WsHit::SwitchInspectorTab(InspectorTab::Tools),
+                });
+            }
+            SettingsSection::Skills => {
+                rows.push(I::Heading("Skills".into()));
+                rows.push(I::Note(
+                    "Skills are edited in the web console for now.".into(),
+                ));
+                rows.push(I::Action {
+                    label: "Open Skills".into(),
+                    hit: WsHit::OpenOverlay(OverlayKind::Skills),
+                });
+            }
+            SettingsSection::Security => {
+                rows.push(I::Heading("Security".into()));
+                rows.push(I::KeyValue(format!(
+                    "Permission mode: {}",
+                    self.permission_mode
+                )));
+                rows.push(I::Action {
+                    label: format!("Cycle permission mode ({})", self.permission_mode),
+                    hit: WsHit::TogglePermMode,
+                });
+                rows.push(I::Note(
+                    "Safe → autonomous → read-only, the pill's own order.".into(),
+                ));
+                rows.push(I::KeyValue(format!("Sandbox: {}", self.sandbox_label)));
+            }
+            SettingsSection::Accounts => {
+                rows.push(I::Heading("Accounts".into()));
+                rows.push(I::Note(
+                    "Accounts and API tokens are managed on the web console.".into(),
+                ));
+                rows.push(I::KeyValue(format!(
+                    "{} connected provider(s) · server identity local",
+                    self.connected_providers.len()
+                )));
+            }
+        }
+        rows
+    }
+
+    /// Move the Settings selection by `delta`, keeping the row in the painted
+    /// window.
+    fn settings_move(&mut self, delta: isize) {
+        let items = self.settings_items();
+        if items.is_empty() {
+            return;
+        }
+        let last = items.len() - 1;
+        let cur = self.settings_idx.min(last);
+        self.settings_idx = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            (cur + delta as usize).min(last)
+        };
+        let viewport = settings_content_rect(overlay_card_rect(
+            self.size.0,
+            self.size.1,
+            SETTINGS_CARD_CAP,
+        ));
+        let visible = layout_settings(&items, viewport, self.settings_scroll)
+            .len()
+            .max(1);
+        if self.settings_idx < self.settings_scroll {
+            self.settings_scroll = self.settings_idx;
+        } else if self.settings_idx >= self.settings_scroll + visible {
+            self.settings_scroll = self.settings_idx + 1 - visible;
+        }
+        self.dirty = true;
+    }
+
+    /// Run the selected Settings row through the same arms a click takes.
+    ///
+    /// The row's hit rect was pushed by the last paint, so clicking its centre
+    /// is exactly the click - no second dispatch table to drift from the first.
+    fn settings_activate(&mut self) {
+        let items = self.settings_items();
+        let viewport = settings_content_rect(overlay_card_rect(
+            self.size.0,
+            self.size.1,
+            SETTINGS_CARD_CAP,
+        ));
+        let Some((idx, rect)) = layout_settings(&items, viewport, self.settings_scroll)
+            .into_iter()
+            .find(|(i, _)| *i == self.settings_idx)
+        else {
+            return;
+        };
+        match items[idx].clone() {
+            SettingsItem::Segment { options, .. } => {
+                let active = options.iter().position(|(_, _, on)| *on).unwrap_or(0);
+                let next = (active + 1) % options.len().max(1);
+                if let Some(opt) = segment_option_rects(rect, options.len()).get(next) {
+                    self.handle_click(opt.x + opt.w * 0.5, opt.y + opt.h * 0.5);
+                }
+            }
+            // Informational rows have nothing to run.
+            SettingsItem::Heading(_) | SettingsItem::Note(_) | SettingsItem::KeyValue(_) => {}
+            // Everything else is a control whose own hit covers its row.
+            _ => {
+                self.handle_click(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Paint one Settings row into `r`, clipped to the pane.
+    fn paint_settings_item(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        item: &SettingsItem,
+        r: Rect,
+        selected: bool,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+        clip: Rect,
+    ) {
+        if selected {
+            painter.fill_round_rect_rgba_pub(
+                Rect {
+                    x: r.x,
+                    y: r.y + 1.0,
+                    w: r.w,
+                    h: r.h - 5.0,
+                },
+                6.0,
+                ThemeTokens::rgba(self.theme.bg_card_hover, 120),
+                Some(clip),
+            );
+        }
+        let text = |texts: &mut Vec<StyledTextDraw>, rect: Rect, s: String, rgb, size, bold, font| {
+            texts.push(StyledTextDraw {
+                rect,
+                text: s,
+                rgb,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font,
+                size_px: size,
+                bold,
+                italic: false,
+                wrap: false,
+                clip: Some(clip),
+            });
+        };
+        match item {
+            SettingsItem::Heading(t) => text(
+                texts,
+                Rect { x: r.x + 4.0, y: r.y + 3.0, w: r.w - 8.0, h: 20.0 },
+                t.clone(),
+                self.theme.text_primary,
+                13.0,
+                true,
+                FontKind::Sans,
+            ),
+            SettingsItem::Note(t) => text(
+                texts,
+                Rect { x: r.x + 4.0, y: r.y + 2.0, w: r.w - 8.0, h: 24.0 },
+                compact_line(t, ((r.w - 12.0) / 5.4) as usize),
+                self.theme.text_dim,
+                10.5,
+                false,
+                FontKind::Sans,
+            ),
+            SettingsItem::KeyValue(t) => text(
+                texts,
+                Rect { x: r.x + 4.0, y: r.y + 2.0, w: r.w - 8.0, h: 16.0 },
+                compact_line(t, ((r.w - 12.0) / 6.0) as usize),
+                self.theme.text_secondary,
+                10.5,
+                false,
+                FontKind::Mono,
+            ),
+            SettingsItem::Segment { label, options } => {
+                text(
+                    texts,
+                    Rect { x: r.x + 4.0, y: r.y, w: r.w - 8.0, h: 14.0 },
+                    label.clone(),
+                    self.theme.text_primary,
+                    11.0,
+                    true,
+                    FontKind::Sans,
+                );
+                let pill = Rect {
+                    x: r.x,
+                    y: r.y + 16.0,
+                    w: r.w,
+                    h: 24.0,
+                };
+                painter.fill_round_rect_rgba_pub(
+                    pill,
+                    8.0,
+                    ThemeTokens::rgba(self.theme.bg_input, 255),
+                    Some(clip),
+                );
+                painter.stroke_round_rect_rgba_pub(pill, 8.0, self.theme.border_subtle, Some(clip));
+                for ((opt_label, hit, active), opt_rect) in
+                    options.iter().zip(segment_option_rects(r, options.len()))
+                {
+                    if *active || is_hovered(hit) {
+                        painter.fill_round_rect_rgba_pub(
+                            opt_rect,
+                            6.0,
+                            ThemeTokens::rgba(
+                                if *active {
+                                    self.theme.bg_elevated
+                                } else {
+                                    self.theme.bg_card_hover
+                                },
+                                255,
+                            ),
+                            Some(clip),
+                        );
+                    }
+                    texts.push(StyledTextDraw {
+                        rect: opt_rect,
+                        text: opt_label.clone(),
+                        rgb: if *active {
+                            self.theme.text_primary
+                        } else {
+                            self.theme.text_muted
+                        },
+                        centred: true,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 10.5,
+                        bold: *active,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(clip),
+                    });
+                    self.hits.push((opt_rect, hit.clone()));
+                }
+            }
+            SettingsItem::Toggle { label, on, hit } => {
+                let hot = is_hovered(hit) || selected;
+                if hot {
+                    painter.fill_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(self.theme.bg_card_hover, 160), Some(clip));
+                }
+                text(
+                    texts,
+                    Rect { x: r.x + 4.0, y: r.y + 5.0, w: r.w - 60.0, h: 18.0 },
+                    label.clone(),
+                    self.theme.text_primary,
+                    11.5,
+                    false,
+                    FontKind::Sans,
+                );
+                let pill = Rect {
+                    x: r.x + r.w - 46.0,
+                    y: r.y + 5.0,
+                    w: 42.0,
+                    h: 18.0,
+                };
+                painter.fill_round_rect_rgba_pub(
+                    pill,
+                    9.0,
+                    ThemeTokens::rgba(
+                        if *on {
+                            self.theme.accent_blue
+                        } else {
+                            self.theme.bg_input
+                        },
+                        220,
+                    ),
+                    Some(clip),
+                );
+                texts.push(StyledTextDraw {
+                    rect: pill,
+                    text: if *on { "ON" } else { "OFF" }.into(),
+                    rgb: if *on {
+                        self.theme.text_primary
+                    } else {
+                        self.theme.text_muted
+                    },
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Mono,
+                    size_px: 9.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(clip),
+                });
+                self.hits.push((r, hit.clone()));
+            }
+            SettingsItem::Field { label, value, focused, hit } => {
+                text(
+                    texts,
+                    Rect { x: r.x + 4.0, y: r.y, w: r.w - 8.0, h: 14.0 },
+                    label.clone(),
+                    self.theme.text_primary,
+                    11.0,
+                    false,
+                    FontKind::Sans,
+                );
+                let input = Rect {
+                    x: r.x,
+                    y: r.y + 16.0,
+                    w: r.w,
+                    h: 24.0,
+                };
+                painter.fill_round_rect_rgba_pub(
+                    input,
+                    6.0,
+                    ThemeTokens::rgba(self.theme.bg_input, 255),
+                    Some(clip),
+                );
+                painter.stroke_round_rect_rgba_pub(
+                    input,
+                    6.0,
+                    if *focused {
+                        self.theme.border_focus
+                    } else {
+                        self.theme.border_subtle
+                    },
+                    Some(clip),
+                );
+                texts.push(StyledTextDraw {
+                    rect: Rect {
+                        x: input.x + 8.0,
+                        y: input.y + 4.0,
+                        w: input.w - 16.0,
+                        h: 18.0,
+                    },
+                    text: if value.is_empty() {
+                        "Empty: the deterministic check only".to_string()
+                    } else {
+                        compact_line(value, ((input.w - 20.0) / 6.4) as usize)
+                    },
+                    rgb: if value.is_empty() {
+                        self.theme.text_dim
+                    } else {
+                        self.theme.text_primary
+                    },
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: if *focused && !value.is_empty() {
+                        Some(value.chars().count())
+                    } else {
+                        None
+                    },
+                    font: FontKind::Mono,
+                    size_px: 11.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(clip),
+                });
+                self.hits.push((r, hit.clone()));
+            }
+            SettingsItem::Action { label, hit } => {
+                let btn = Rect {
+                    x: r.x,
+                    y: r.y + 1.0,
+                    w: r.w,
+                    h: r.h - 7.0,
+                };
+                painter.fill_round_rect_rgba_pub(
+                    btn,
+                    8.0,
+                    ThemeTokens::rgba(
+                        if is_hovered(hit) || selected {
+                            self.theme.bg_card_hover
+                        } else {
+                            self.theme.bg_elevated
+                        },
+                        255,
+                    ),
+                    Some(clip),
+                );
+                painter.stroke_round_rect_rgba_pub(btn, 8.0, self.theme.border_card, Some(clip));
+                texts.push(StyledTextDraw {
+                    rect: btn,
+                    text: label.clone(),
+                    rgb: self.theme.text_primary,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(clip),
+                });
+                self.hits.push((btn, hit.clone()));
+            }
+            SettingsItem::ThemeRow { index, label, active } => {
+                let hit = WsHit::PickTheme(*index);
+                let hot = is_hovered(&hit) || selected;
+                if *active || hot {
+                    painter.fill_round_rect_rgba_pub(
+                        r,
+                        6.0,
+                        ThemeTokens::rgba(
+                            if *active {
+                                self.theme.bg_elevated
+                            } else {
+                                self.theme.bg_card_hover
+                            },
+                            255,
+                        ),
+                        Some(clip),
+                    );
+                }
+                let Some((_, _, tokens)) = crate::ui_infra::BUILTIN_THEMES.get(*index) else {
+                    return;
+                };
+                for (i, chip) in [tokens.bg_base, tokens.bg_card, tokens.accent_blue]
+                    .into_iter()
+                    .enumerate()
+                {
+                    painter.fill_rect_pub(
+                        Rect {
+                            x: r.x + 6.0 + i as f32 * 14.0,
+                            y: r.y + 7.0,
+                            w: 11.0,
+                            h: 11.0,
+                        },
+                        chip,
+                    );
+                }
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: r.x + 52.0, y: r.y + 4.0, w: r.w - 110.0, h: 18.0 },
+                    text: label.clone(),
+                    rgb: if *active {
+                        self.theme.text_primary
+                    } else {
+                        self.theme.text_secondary
+                    },
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: *active,
+                    italic: false,
+                    wrap: false,
+                    clip: Some(clip),
+                });
+                if *active {
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: r.x + r.w - 52.0, y: r.y + 4.0, w: 46.0, h: 18.0 },
+                        text: "ACTIVE".into(),
+                        rgb: self.theme.accent_green,
+                        centred: true,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 9.0,
+                        bold: true,
+                        italic: false,
+                        wrap: false,
+                        clip: Some(clip),
+                    });
+                }
+                self.hits.push((r, hit));
+            }
+        }
+    }
+
+    /// The Settings hub: a section rail on the left, one measured page on the
+    /// right, scrollable when the page is taller than the card.
+    fn paint_settings_hub(
+        &mut self,
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        card: Rect,
+        is_hovered: &impl Fn(&WsHit) -> bool,
+    ) {
+        texts.push(StyledTextDraw {
+            rect: Rect { x: card.x + 16.0, y: card.y + 12.0, w: card.w - 60.0, h: 22.0 },
+            text: "Settings".into(),
+            rgb: self.theme.text_primary,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 14.5,
+            bold: true,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+
+        let rail = settings_rail_rect(card);
+        let content = settings_content_rect(card);
+
+        // The rail is a window that follows the selection: with eleven pages and
+        // room for fewer, the chosen one must always be among the drawn rows or
+        // the rail would show a section that is not the one on screen.
+        let row_h = 24.0;
+        let gap = 2.0;
+        let visible = (((rail.h + gap) / (row_h + gap)).floor() as usize)
+            .max(1)
+            .min(SettingsSection::ALL.len());
+        let sel = self.settings_section.index();
+        let first = (sel + 1)
+            .saturating_sub(visible)
+            .min(SettingsSection::ALL.len() - visible);
+        for i in first..first + visible {
+            let sec = SettingsSection::ALL[i];
+            let r = Rect {
+                x: rail.x,
+                y: rail.y + (i - first) as f32 * (row_h + gap),
+                w: rail.w,
+                h: row_h,
+            };
+            let hit = WsHit::SettingsSection(sec);
+            let active = sec == self.settings_section;
+            if active || is_hovered(&hit) {
+                painter.fill_round_rect_rgba_pub(
+                    r,
+                    6.0,
+                    ThemeTokens::rgba(
+                        if active {
+                            self.theme.bg_elevated
+                        } else {
+                            self.theme.bg_card_hover
+                        },
+                        255,
+                    ),
+                    None,
+                );
+            }
+            if active {
+                painter.fill_round_rect_rgba_pub(
+                    Rect { x: r.x + 2.0, y: r.y + 5.0, w: 3.0, h: r.h - 10.0 },
+                    2.0,
+                    ThemeTokens::rgba(self.theme.accent_blue, 255),
+                    None,
+                );
+            }
+            texts.push(StyledTextDraw {
+                rect: Rect { x: r.x + 10.0, y: r.y + 3.0, w: r.w - 14.0, h: 18.0 },
+                text: sec.label().into(),
+                rgb: if active {
+                    self.theme.text_primary
+                } else {
+                    self.theme.text_secondary
+                },
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.0,
+                bold: active,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((r, hit));
+        }
+
+        // Measure the page, clamp the scroll to it, then paint the window.
+        let items = self.settings_items();
+        let first_window = layout_settings(&items, content, 0);
+        // Scrolling stops when the LAST row is at the top: with rows of
+        // different heights, "rows that fit" is not a safe step size, and a
+        // page whose tail could never be reached is a page with hidden rows.
+        let max_scroll = if first_window.len() >= items.len() {
+            0
+        } else {
+            items.len().saturating_sub(1)
+        };
+        self.settings_scroll = self.settings_scroll.min(max_scroll);
+        self.settings_idx = self.settings_idx.min(items.len().saturating_sub(1));
+        let rows = layout_settings(&items, content, self.settings_scroll);
+        for (idx, r) in rows {
+            let selected = idx == self.settings_idx;
+            self.paint_settings_item(
+                painter,
+                texts,
+                &items[idx].clone(),
+                r,
+                selected,
+                is_hovered,
+                content,
+            );
+        }
+        if max_scroll > 0 {
+            // A thin scrollbar on the pane's right edge: the page is longer than
+            // the card and the rail says so without a hidden scroll to discover.
+            let track = Rect {
+                x: content.x + content.w - 3.0,
+                y: content.y,
+                w: 3.0,
+                h: content.h,
+            };
+            painter.fill_round_rect_rgba_pub(
+                track,
+                2.0,
+                ThemeTokens::rgba(self.theme.bg_input, 255),
+                None,
+            );
+            let frac = (first_window.len().max(1) as f32 / items.len() as f32).clamp(0.1, 1.0);
+            painter.fill_round_rect_rgba_pub(
+                Rect {
+                    x: track.x,
+                    y: track.y + (content.h * (self.settings_scroll as f32 / items.len() as f32)).min(content.h - content.h * frac),
+                    w: track.w,
+                    h: (content.h * frac).max(12.0),
+                },
+                2.0,
+                ThemeTokens::rgba(self.theme.accent_blue, 180),
+                None,
+            );
+        }
+        texts.push(StyledTextDraw {
+            rect: Rect { x: card.x + 16.0, y: card.y + card.h - 18.0, w: card.w - 32.0, h: 14.0 },
+            text: "Tab switches section · ↑↓ moves · Enter applies · Esc closes".into(),
+            rgb: self.theme.text_dim,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Sans,
+            size_px: 9.5,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+    }
+
     /// Paint the Web-parity WGPU workspace frame into `painter` cleanly.
     pub fn paint(&mut self, painter: &mut Painter) {
         let w = (painter.width() as f32 / painter.scale()).max(240.0);
@@ -5789,9 +7303,14 @@ WsHit::RenameSave => {
         });
         self.hits.push((auto_rect, WsHit::OpenOverlay(OverlayKind::Automations)));
 
-        // Projects header + active workspace card
+        // Projects header, the `+` that opens the inline creator, then one row
+        // per project. Every row is MEASURED into the column: the conversation
+        // header and list start under the last row instead of at a fixed y that
+        // a long project list would paint on top of.
+        let footer_h = 46.0;
+        let projects_head_y = 92.0;
         texts.push(StyledTextDraw {
-            rect: Rect { x: 14.0, y: 92.0, w: 120.0, h: 18.0 },
+            rect: Rect { x: 14.0, y: projects_head_y, w: 120.0, h: 18.0 },
             text: "PROJECTS".into(),
             rgb: self.theme.text_dim,
             centred: false,
@@ -5804,28 +7323,216 @@ WsHit::RenameSave => {
             wrap: false,
             clip: None,
         });
-        let proj_card = Rect { x: 12.0, y: 114.0, w: L.sidebar_w - 24.0, h: 32.0 };
-        painter.fill_round_rect_rgba_pub(proj_card, 8.0, ThemeTokens::rgba(self.theme.bg_card, 255), None);
-        painter.stroke_round_rect_rgba_pub(proj_card, 8.0, self.theme.border_subtle, None);
-        painter.fill_circle_aa_pub(proj_card.x + 14.0, proj_card.y + 16.0, 3.5, ThemeTokens::rgba(self.theme.accent_blue, 255));
+        let add_proj = Rect { x: L.sidebar_w - 28.0, y: projects_head_y - 3.0, w: 20.0, h: 20.0 };
+        painter.fill_round_rect_rgba_pub(
+            add_proj,
+            5.0,
+            if is_hovered(&WsHit::NewProject) {
+                ThemeTokens::rgba(self.theme.bg_elevated, 255)
+            } else {
+                ThemeTokens::rgba(self.theme.bg_card, 255)
+            },
+            None,
+        );
         texts.push(StyledTextDraw {
-            rect: Rect { x: proj_card.x + 24.0, y: proj_card.y + 6.0, w: proj_card.w - 30.0, h: 20.0 },
-            text: compact_line(&self.sandbox_label, 24),
-            rgb: self.theme.text_primary,
-            centred: false,
+            rect: add_proj,
+            // The same button closes the form it opened, so its glyph says
+            // which way it will go.
+            text: if self.project_form_open { "x".into() } else { "+".into() },
+            rgb: self.theme.text_secondary,
+            centred: true,
             left_pad: 0.0,
             caret_chars: None,
             font: FontKind::Sans,
-            size_px: 12.5,
+            size_px: 12.0,
             bold: true,
             italic: false,
             wrap: false,
             clip: None,
         });
+        self.hits.push((add_proj, WsHit::NewProject));
+
+        let mut y = projects_head_y + 22.0;
+        // One project row plus the conversations header and a session row must
+        // still fit above the footer, so the project list stops early rather
+        // than pushing them off-screen.
+        let projects_room = (h - footer_h - 60.0).max(y);
+        if self.projects.is_empty() {
+            texts.push(StyledTextDraw {
+                rect: Rect { x: 14.0, y: y + 2.0, w: L.sidebar_w - 28.0, h: 16.0 },
+                text: "No projects found".into(),
+                rgb: self.theme.text_dim,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            y += 22.0;
+        } else {
+            for (idx, proj) in self.projects.iter().enumerate() {
+                if y + 28.0 > projects_room {
+                    let hidden = self.projects.len() - idx;
+                    texts.push(StyledTextDraw {
+                        rect: Rect { x: 14.0, y, w: L.sidebar_w - 28.0, h: 14.0 },
+                        text: format!("… {hidden} more"),
+                        rgb: self.theme.text_dim,
+                        centred: false,
+                        left_pad: 0.0,
+                        caret_chars: None,
+                        font: FontKind::Sans,
+                        size_px: 10.0,
+                        bold: false,
+                        italic: false,
+                        wrap: false,
+                        clip: None,
+                    });
+                    y += 18.0;
+                    break;
+                }
+                let row = Rect { x: 10.0, y, w: L.sidebar_w - 20.0, h: 26.0 };
+                let hit = WsHit::ProjectRow(idx);
+                if proj.is_active || is_hovered(&hit) {
+                    painter.fill_round_rect_rgba_pub(
+                        row,
+                        8.0,
+                        ThemeTokens::rgba(
+                            if proj.is_active { self.theme.bg_elevated } else { self.theme.bg_card_hover },
+                            255,
+                        ),
+                        None,
+                    );
+                }
+                if proj.is_active {
+                    painter.fill_round_rect_rgba_pub(
+                        Rect { x: row.x + 2.0, y: row.y + 5.0, w: 3.0, h: row.h - 10.0 },
+                        2.0,
+                        ThemeTokens::rgba(self.theme.accent_blue, 255),
+                        None,
+                    );
+                }
+                painter.fill_circle_aa_pub(
+                    row.x + 14.0,
+                    row.y + row.h * 0.5,
+                    3.0,
+                    ThemeTokens::rgba(
+                        if proj.is_active { self.theme.accent_blue } else { self.theme.text_dim },
+                        255,
+                    ),
+                );
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: row.x + 24.0, y: row.y + 5.0, w: row.w - 54.0, h: 18.0 },
+                    text: compact_line(&proj.name, 22),
+                    rgb: if proj.is_active { self.theme.text_primary } else { self.theme.text_secondary },
+                    centred: false,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 12.0,
+                    bold: proj.is_active,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                texts.push(StyledTextDraw {
+                    rect: Rect { x: row.x + row.w - 30.0, y: row.y + 5.0, w: 24.0, h: 18.0 },
+                    text: if proj.session_count > 0 {
+                        proj.session_count.to_string()
+                    } else {
+                        String::new()
+                    },
+                    rgb: self.theme.text_muted,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Mono,
+                    size_px: 10.0,
+                    bold: false,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((row, hit));
+                y += 28.0;
+            }
+        }
+
+        // Inline New Project form: one measured field, then a hint row. Open
+        // from the `+`, commit with Enter or Create, dismiss with Escape or the
+        // `x` the `+` becomes.
+        if self.project_form_open {
+            let input = Rect { x: 12.0, y: y + 2.0, w: L.sidebar_w - 24.0 - 58.0, h: 24.0 };
+            painter.fill_round_rect_rgba_pub(input, 6.0, ThemeTokens::rgba(self.theme.bg_input, 255), None);
+            painter.stroke_round_rect_rgba_pub(input, 6.0, self.theme.border_focus, None);
+            texts.push(StyledTextDraw {
+                rect: Rect { x: input.x + 6.0, y: input.y + 4.0, w: input.w - 12.0, h: 18.0 },
+                text: if self.project_name.is_empty() {
+                    "Project name".to_string()
+                } else {
+                    self.project_name.clone()
+                },
+                rgb: if self.project_name.is_empty() { self.theme.text_dim } else { self.theme.text_primary },
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: if self.project_name.is_empty() { None } else { Some(self.project_name.chars().count()) },
+                font: FontKind::Sans,
+                size_px: 11.5,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: Some(input),
+            });
+            let create = Rect { x: input.x + input.w + 6.0, y: input.y, w: 52.0, h: 24.0 };
+            painter.fill_round_rect_rgba_pub(
+                create,
+                6.0,
+                ThemeTokens::rgba(
+                    if is_hovered(&WsHit::ProjectFormSubmit) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
+                    255,
+                ),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: create,
+                text: "Create".into(),
+                rgb: self.theme.text_primary,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 11.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            self.hits.push((create, WsHit::ProjectFormSubmit));
+            y += 26.0;
+            texts.push(StyledTextDraw {
+                rect: Rect { x: 14.0, y: y + 1.0, w: L.sidebar_w - 28.0, h: 14.0 },
+                text: "Enter creates · Esc cancels".into(),
+                rgb: self.theme.text_dim,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 10.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            y += 16.0;
+        }
 
         // Conversations header + new conversation `+` button (Knowledge chip removed for Web parity)
+        let conv_head_y = y + 10.0;
         texts.push(StyledTextDraw {
-            rect: Rect { x: 14.0, y: 160.0, w: 150.0, h: 18.0 },
+            rect: Rect { x: 14.0, y: conv_head_y, w: 150.0, h: 18.0 },
             text: "CONVERSATIONS".into(),
             rgb: self.theme.text_dim,
             centred: false,
@@ -5838,7 +7545,7 @@ WsHit::RenameSave => {
             wrap: false,
             clip: None,
         });
-        let add_conv = Rect { x: L.sidebar_w - 28.0, y: 157.0, w: 20.0, h: 20.0 };
+        let add_conv = Rect { x: L.sidebar_w - 28.0, y: conv_head_y - 3.0, w: 20.0, h: 20.0 };
         painter.fill_round_rect_rgba_pub(
             add_conv,
             5.0,
@@ -5866,8 +7573,7 @@ WsHit::RenameSave => {
         self.hits.push((add_conv, WsHit::NewKnowledgeSession));
 
         // Scrollable Sessions list
-        let list_top = 186.0;
-        let footer_h = 46.0;
+        let list_top = conv_head_y + 26.0;
         let list_clip = Rect {
             x: 8.0,
             y: list_top,
@@ -8648,24 +10354,19 @@ WsHit::RenameSave => {
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) {
         painter.fill_rect_alpha_pub(Rect { x: 0.0, y: 0.0, w, h }, [0, 0, 0], 150);
-        let mw = (w - 48.0).min(540.0).max(280.0);
-        // The command palette is taller than the other overlays. It is the only
-        // one that is a LIST of commands rather than a form, and a launcher that
-        // shows four of its nineteen rows and hides the rest behind a scroll the
-        // operator has to discover is a launcher that looks like it only does four
-        // things. Everything else keeps the shorter card.
+        // The palette needs more rows than the short forms do, and the Settings
+        // hub is a rail plus a page - it gets the tallest card. The formula is
+        // shared with the layout helpers so a test measures what paint draws.
         let cap = if self.overlay == OverlayKind::CommandPalette {
             520.0
+        } else if self.overlay == OverlayKind::Settings {
+            SETTINGS_CARD_CAP
         } else {
             380.0
         };
-        let mh = (h - 60.0).min(cap).max(200.0);
-        let mr = Rect {
-            x: (w - mw) * 0.5,
-            y: (h - mh) * 0.4,
-            w: mw,
-            h: mh,
-        };
+        let mr = overlay_card_rect(w, h, cap);
+        let mw = mr.w;
+        let mh = mr.h;
         // The scrim is drawn just above; what was missing is a HIT REGION for it.
         //
         // `handle_click` scans `hits` in reverse and takes the first match, and
@@ -8874,223 +10575,7 @@ WsHit::RenameSave => {
                 }
             }
             OverlayKind::Settings => {
-                texts.push(StyledTextDraw {
-                    rect: Rect { x: mr.x + 16.0, y: mr.y + 14.0, w: mw - 60.0, h: 22.0 },
-                    text: "Settings  &  Telemetry".into(),
-                    rgb: self.theme.text_primary,
-                    centred: false,
-                    left_pad: 0.0,
-                    caret_chars: None,
-                    font: FontKind::Sans,
-                    size_px: 14.5,
-                    bold: true,
-                    italic: false,
-                    wrap: false,
-                    clip: None,
-                });
-
-                // Display Verbosity selector moved into Settings
-                texts.push(StyledTextDraw {
-                    rect: Rect { x: mr.x + 18.0, y: mr.y + 52.0, w: 150.0, h: 20.0 },
-                    text: "Display Verbosity".into(),
-                    rgb: self.theme.text_primary,
-                    centred: false,
-                    left_pad: 0.0,
-                    caret_chars: None,
-                    font: FontKind::Sans,
-                    size_px: 12.5,
-                    bold: true,
-                    italic: false,
-                    wrap: false,
-                    clip: None,
-                });
-                let seg_w = 72.0;
-                let pill_rect = Rect { x: mr.x + mw - 238.0, y: mr.y + 47.0, w: seg_w * 3.0 + 6.0, h: 28.0 };
-                painter.fill_round_rect_rgba_pub(pill_rect, 8.0, ThemeTokens::rgba(self.theme.bg_input, 255), None);
-                painter.stroke_round_rect_rgba_pub(pill_rect, 8.0, self.theme.border_subtle, None);
-                for (i, mode) in [VerbosityMode::Compact, VerbosityMode::Balanced, VerbosityMode::Verbose]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let sr = Rect { x: pill_rect.x + 3.0 + i as f32 * seg_w, y: pill_rect.y + 3.0, w: seg_w, h: 22.0 };
-                    let active = self.verbosity == mode;
-                    if active || is_hovered(&WsHit::SetVerbosity(mode)) {
-                        painter.fill_round_rect_rgba_pub(
-                            sr,
-                            6.0,
-                            ThemeTokens::rgba(if active { self.theme.bg_elevated } else { self.theme.bg_card_hover }, 255),
-                            None,
-                        );
-                    }
-                    texts.push(StyledTextDraw {
-                        rect: sr,
-                        text: mode.label().into(),
-                        rgb: if active { self.theme.text_primary } else { self.theme.text_muted },
-                        centred: true,
-                        left_pad: 0.0,
-                        caret_chars: None,
-                        font: FontKind::Sans,
-                        size_px: 11.5,
-                        bold: active,
-                        italic: false,
-                        wrap: false,
-                        clip: None,
-                    });
-                    self.hits.push((sr, WsHit::SetVerbosity(mode)));
-                }
-
-                // Condensed Settings Actions: Manage Providers + Compact Context side-by-side
-                let half_w = (mw - 46.0) * 0.5;
-                let add_prov_r = Rect { x: mr.x + 18.0, y: mr.y + 90.0, w: half_w, h: 32.0 };
-                painter.fill_round_rect_rgba_pub(
-                    add_prov_r,
-                    8.0,
-                    ThemeTokens::rgba(
-                        if is_hovered(&WsHit::OpenOverlay(OverlayKind::Providers)) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
-                        255,
-                    ),
-                    None,
-                );
-                painter.stroke_round_rect_rgba_pub(add_prov_r, 8.0, self.theme.border_card, None);
-                texts.push(StyledTextDraw {
-                    rect: add_prov_r,
-                    text: "+  AI Providers".into(),
-                    rgb: self.theme.text_primary,
-                    centred: true,
-                    left_pad: 0.0,
-                    caret_chars: None,
-                    font: FontKind::Sans,
-                    size_px: 12.5,
-                    bold: true,
-                    italic: false,
-                    wrap: false,
-                    clip: None,
-                });
-                self.hits.push((add_prov_r, WsHit::OpenOverlay(OverlayKind::Providers)));
-
-                let cmp_r = Rect { x: add_prov_r.x + half_w + 10.0, y: mr.y + 90.0, w: half_w, h: 32.0 };
-                painter.fill_round_rect_rgba_pub(
-                    cmp_r,
-                    8.0,
-                    ThemeTokens::rgba(
-                        if is_hovered(&WsHit::CompactContext) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
-                        255,
-                    ),
-                    None,
-                );
-                painter.stroke_round_rect_rgba_pub(cmp_r, 8.0, self.theme.border_card, None);
-                texts.push(StyledTextDraw {
-                    rect: cmp_r,
-                    text: "Compact Context".into(),
-                    rgb: self.theme.text_primary,
-                    centred: true,
-                    left_pad: 0.0,
-                    caret_chars: None,
-                    font: FontKind::Sans,
-                    size_px: 12.5,
-                    bold: false,
-                    italic: false,
-                    wrap: false,
-                    clip: None,
-                });
-                self.hits.push((cmp_r, WsHit::CompactContext));
-
-                // Appearance: the theme picker. Its own overlay, like Providers,
-                // because a palette list with swatches does not fit the space
-                // left in this card after verbosity and the two action rows.
-                let app_r = Rect { x: mr.x + 18.0, y: mr.y + 130.0, w: mw - 36.0, h: 32.0 };
-                painter.fill_round_rect_rgba_pub(
-                    app_r,
-                    8.0,
-                    ThemeTokens::rgba(
-                        if is_hovered(&WsHit::OpenOverlay(OverlayKind::ThemePicker)) { self.theme.bg_card_hover } else { self.theme.bg_elevated },
-                        255,
-                    ),
-                    None,
-                );
-                painter.stroke_round_rect_rgba_pub(app_r, 8.0, self.theme.border_card, None);
-                // A live swatch of what is chosen right now, so the row is not
-                // just a door: it shows the palette this window is wearing.
-                let sw = 14.0;
-                for (i, chip) in [
-                    self.theme.bg_base,
-                    self.theme.bg_card,
-                    self.theme.accent_amber,
-                    self.theme.accent_blue,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    painter.fill_rect_pub(
-                        Rect { x: app_r.x + 10.0 + i as f32 * (sw + 4.0), y: app_r.y + (app_r.h - sw) * 0.5, w: sw, h: sw },
-                        chip,
-                    );
-                }
-                texts.push(StyledTextDraw {
-                    rect: Rect { x: app_r.x + 74.0, y: app_r.y + 6.0, w: app_r.w - 90.0, h: 20.0 },
-                    text: "Appearance  ·  Theme".into(),
-                    rgb: self.theme.text_primary,
-                    centred: false,
-                    left_pad: 0.0,
-                    caret_chars: None,
-                    font: FontKind::Sans,
-                    size_px: 12.5,
-                    bold: true,
-                    italic: false,
-                    wrap: false,
-                    clip: None,
-                });
-                                let active_label = crate::ui_infra::BUILTIN_THEMES
-                    .iter()
-                    .find(|(slug, _, _)| *slug == self.theme_name)
-                    .map(|(_, label, _)| *label)
-                    .unwrap_or("Custom theme");
-                texts.push(StyledTextDraw {
-                    rect: Rect { x: app_r.x + 74.0, y: app_r.y + 20.0, w: app_r.w - 90.0, h: 12.0 },
-                    text: format!("using {active_label}"),
-                    rgb: self.theme.text_dim,
-                    centred: false,
-                    left_pad: 0.0,
-                    caret_chars: None,
-                    font: FontKind::Sans,
-                    size_px: 10.5,
-                    bold: false,
-                    italic: false,
-                    wrap: false,
-                    clip: None,
-                });
-                self.hits.push((app_r, WsHit::OpenOverlay(OverlayKind::ThemePicker)));
-
-                let total_shapes = self.last_shape_hits + self.last_shape_misses;
-                let shape_pct = if total_shapes > 0 {
-                    (self.last_shape_hits as f64 / total_shapes as f64) * 100.0
-                } else {
-                    100.0
-                };
-                let rows = [
-                    format!("Server: Local Server | Model: {} ({})", self.model, self.reasoning_effort),
-                    format!("Mode: {} | Workspace: {}", self.permission_mode, self.sandbox_label),
-                    format!("Native Surface: {:.2} MB | Glyph Cache: {} ({:.1}%)", self.last_painter_bytes as f64 / (1024.0 * 1024.0), self.last_shape_cache_len, shape_pct),
-                    format!("Prompt Cache: {:.1}% | Cost: ${:.4}", self.cache_hit_pct, self.cost_usd),
-                ];
-                let mut iy = mr.y + 138.0;
-                for r in rows {
-                    texts.push(StyledTextDraw {
-                        rect: Rect { x: mr.x + 18.0, y: iy, w: mw - 36.0, h: 22.0 },
-                        text: r,
-                        rgb: self.theme.text_secondary,
-                        centred: false,
-                        left_pad: 0.0,
-                        caret_chars: None,
-                        font: FontKind::Mono,
-                        size_px: 11.5,
-                        bold: false,
-                        italic: false,
-                        wrap: false,
-                        clip: None,
-                    });
-                    iy += 26.0;
-                }
+                self.paint_settings_hub(painter, texts, mr, is_hovered);
             }
             OverlayKind::ContextBreakdown => {
                 // What the current context is made of, from the server's own
@@ -13678,6 +15163,7 @@ mod tests {
     fn settings_opens_the_theme_picker() {
         let mut app = sample_app();
         app.overlay = OverlayKind::Settings;
+        app.settings_section = SettingsSection::Appearance;
         app.paint(&mut Painter::new(900, 700, 1.0));
         assert!(
             app.hits.iter().any(|(_, h)| matches!(h, WsHit::OpenOverlay(OverlayKind::ThemePicker))),
@@ -13692,6 +15178,7 @@ mod tests {
         let mut app = sample_app();
         app.theme_name = "forest".into();
         app.overlay = OverlayKind::Settings;
+        app.settings_section = SettingsSection::Appearance;
         app.paint(&mut Painter::new(900, 700, 1.0));
         let door = app
             .hits
@@ -14660,5 +16147,349 @@ mod tests {
         // Escape leaves the view and keeps the swarm list.
         app.handle_key(None, Some(NamedKey::Escape));
         assert!(app.worker_view.is_none(), "Escape returns to the swarm list");
+    }
+
+    // ---- projects in the sidebar ----------------------------------------
+
+    /// Every row the sidebar paints must be clickable AS ITSELF.
+    ///
+    /// The rail painted projects and a `+` with no hit regions at all: controls
+    /// that look live and do nothing. The check is the click handler's own
+    /// resolution - the reverse scan of `hits` - so a rect off by the row
+    /// height fails here rather than in the operator's hands. Run at a short
+    /// and a tall height, because the project list is measured into the column
+    /// and the two sizes give it different room.
+    #[test]
+    fn every_painted_sidebar_row_resolves_to_itself() {
+        for h in [320.0_f32, 800.0] {
+            let mut app = sample_app();
+            app.projects = vec![
+                ProjectInfo { id: "p1".into(), name: "Harness".into(), is_active: true, session_count: 3 },
+                ProjectInfo { id: "p2".into(), name: "Scraper".into(), is_active: false, session_count: 0 },
+            ];
+            app.project_form_open = true;
+            let mut painter = Painter::new(L.sidebar_w as u32, h as u32, 1.0);
+            let mut texts = Vec::new();
+            let hovered = app.hover.clone();
+            let is_hovered = |id: &WsHit| hovered.as_ref() == Some(id);
+            app.paint_sidebar(&mut painter, &mut texts, h, &is_hovered);
+
+            let rows: Vec<(Rect, WsHit)> = app
+                .hits
+                .iter()
+                .filter(|(_, hit)| matches!(hit, WsHit::ProjectRow(_) | WsHit::SessionRow(_)))
+                .cloned()
+                .collect();
+            assert!(!rows.is_empty(), "at h={h} the rail must paint at least one row");
+            for (rect, hit) in rows {
+                let cx = rect.x + rect.w * 0.5;
+                let cy = rect.y + rect.h * 0.5;
+                let resolved = app
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| rect_contains(*r, cx, cy))
+                    .map(|(_, h)| h.clone());
+                assert_eq!(
+                    resolved,
+                    Some(hit.clone()),
+                    "at h={h} the centre of {hit:?} resolved to {resolved:?}"
+                );
+            }
+
+            // The conversation `+` is a hit that actually starts a conversation,
+            // not just a painted glyph.
+            let conv_plus = app
+                .hits
+                .iter()
+                .find(|(_, h)| *h == WsHit::NewKnowledgeSession)
+                .map(|(r, _)| *r)
+                .expect("the conversation +");
+            assert!(app.handle_click(
+                conv_plus.x + conv_plus.w * 0.5,
+                conv_plus.y + conv_plus.h * 0.5
+            ));
+            assert!(
+                app.pending_cmds
+                    .iter()
+                    .any(|c| matches!(c, WorkspaceCmd::CreateAndSelect { .. })),
+                "the conversation + must create a conversation"
+            );
+
+            // The affordances are hit regions too, and the Create button exists
+            // exactly while its form does.
+            for want in [WsHit::NewProject, WsHit::NewKnowledgeSession, WsHit::ProjectFormSubmit] {
+                assert!(
+                    app.hits.iter().any(|(_, h)| *h == want),
+                    "at h={h} {want:?} must be painted and clickable"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_row_selects_that_project_and_the_marker_follows_the_server() {
+        let mut app = sample_app();
+        app.projects = vec![
+            ProjectInfo { id: "p1".into(), name: "Harness".into(), is_active: true, session_count: 3 },
+            ProjectInfo { id: "p2".into(), name: "Scraper".into(), is_active: false, session_count: 0 },
+        ];
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let row = app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == WsHit::ProjectRow(1))
+            .map(|(r, _)| *r)
+            .expect("the second project row");
+        assert!(app.handle_click(row.x + row.w * 0.5, row.y + row.h * 0.5));
+        assert!(
+            app.pending_cmds
+                .iter()
+                .any(|c| matches!(c, WorkspaceCmd::SelectProject(id) if id == "p2")),
+            "clicking a project must switch to it"
+        );
+
+        // The marker is the SERVER's answer: a Projects update with p2 active
+        // is what moves it, not the click.
+        let (link, upd_tx) = WorkspaceLink::test_channels();
+        app.link = Some(link);
+        upd_tx
+            .send(WorkspaceUpdate::Projects(vec![
+                ProjectInfo { id: "p1".into(), name: "Harness".into(), is_active: false, session_count: 3 },
+                ProjectInfo { id: "p2".into(), name: "Scraper".into(), is_active: true, session_count: 0 },
+            ]))
+            .expect("queue the project list");
+        app.drain_updates();
+        assert_eq!(
+            app.projects.iter().find(|p| p.is_active).map(|p| p.id.as_str()),
+            Some("p2")
+        );
+    }
+
+    #[test]
+    fn the_project_plus_opens_a_form_that_creates_a_project() {
+        let mut app = sample_app();
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let plus = app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == WsHit::NewProject)
+            .map(|(r, _)| *r)
+            .expect("the project +");
+        assert!(app.handle_click(plus.x + plus.w * 0.5, plus.y + plus.h * 0.5));
+        assert!(app.project_form_open);
+        for ch in "api service".chars() {
+            app.handle_key(Some(&ch.to_string()), None);
+        }
+        assert_eq!(app.project_name, "api service");
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert!(!app.project_form_open);
+        assert!(app.pending_cmds.iter().any(
+            |c| matches!(c, WorkspaceCmd::CreateProject { name } if name == "api service")
+        ));
+
+        // The Create button is the mouse half of the same submit.
+        app.project_form_open = true;
+        app.project_name = "second".into();
+        app.paint(&mut Painter::new(1280, 800, 1.0));
+        let create = app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == WsHit::ProjectFormSubmit)
+            .map(|(r, _)| *r)
+            .expect("the create button");
+        assert!(app.handle_click(create.x + create.w * 0.5, create.y + create.h * 0.5));
+        assert!(app.pending_cmds.iter().any(
+            |c| matches!(c, WorkspaceCmd::CreateProject { name } if name == "second")
+        ));
+    }
+
+    // ---- the settings hub ------------------------------------------------
+
+    /// The hub's rows are MEASURED: no two painted rows may overlap, and every
+    /// row must sit inside the card's page pane. Run for every section at a
+    /// short and a tall window, at the top and the bottom of the scroll - the
+    /// old card put Appearance at a fixed y that the Server/Theme lines were
+    /// painted straight through.
+    #[test]
+    fn settings_rows_never_overlap_and_stay_inside_the_card() {
+        for (w, h) in [(420.0_f32, 320.0_f32), (1280.0, 800.0)] {
+            let card = overlay_card_rect(w, h, SETTINGS_CARD_CAP);
+            let content = settings_content_rect(card);
+            assert!(content.w > 0.0 && content.h > 0.0, "the pane must exist at {w}x{h}");
+            for sec in SettingsSection::ALL {
+                let mut app = sample_app();
+                app.settings_section = sec;
+                let items = app.settings_items();
+                let max_scroll = items.len().saturating_sub(1);
+                for scroll in [0, max_scroll] {
+                    let rows = layout_settings(&items, content, scroll);
+                    assert!(!rows.is_empty(), "{sec:?} painted nothing at {w}x{h}");
+                    if scroll > 0 {
+                        assert!(
+                            rows.iter().any(|(i, _)| *i == items.len() - 1),
+                            "{sec:?} at {w}x{h} cannot scroll to its last row"
+                        );
+                    }
+                    for (idx, r) in &rows {
+                        assert!(
+                            r.x >= content.x - 0.01
+                                && r.x + r.w <= content.x + content.w + 0.01
+                                && r.y >= content.y - 0.01
+                                && r.y + r.h <= content.y + content.h + 0.01,
+                            "{sec:?} row {idx} at scroll {scroll} escapes the card pane: {r:?} vs {content:?}"
+                        );
+                        for (jdx, o) in &rows {
+                            if jdx <= idx {
+                                continue;
+                            }
+                            let overlap = r.x < o.x + o.w
+                                && r.x + r.w > o.x
+                                && r.y < o.y + o.h
+                                && r.y + r.h > o.y;
+                            assert!(
+                                !overlap,
+                                "{sec:?} rows {idx} and {jdx} overlap at {w}x{h}: {r:?} / {o:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_hub_mirrors_the_web_rail_and_takes_the_keyboard() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Settings;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        for sec in SettingsSection::ALL {
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|(_, h)| matches!(h, WsHit::SettingsSection(s) if *s == sec)),
+                "{sec:?} must be in the rail"
+            );
+        }
+        assert_eq!(app.settings_section, SettingsSection::Memory);
+        app.handle_key(None, Some(NamedKey::Tab));
+        assert_eq!(app.settings_section, SettingsSection::Providers);
+        app.handle_key(None, Some(NamedKey::Tab));
+        assert_eq!(app.settings_section, SettingsSection::Appearance);
+        app.handle_key(None, Some(NamedKey::ArrowDown));
+        assert_eq!(app.settings_idx, 1);
+        // A letter with the hub open must not reach the composer.
+        app.handle_key(Some("q"), None);
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn enter_in_appearance_applies_and_persists_the_selected_theme() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Settings;
+        app.settings_section = SettingsSection::Appearance;
+        // Heading, Note, then the theme rows in catalog order.
+        app.settings_idx = 2 + 3;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        app.handle_key(None, Some(NamedKey::Enter));
+        let picked = crate::ui_infra::BUILTIN_THEMES[3].0;
+        assert_eq!(app.theme_name, picked);
+        assert_eq!(app.overlay, OverlayKind::None);
+        assert!(app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::SaveConfigField { key, value }
+                if *key == "theme" && value.as_str() == Some(picked)
+        )));
+    }
+
+    #[test]
+    fn enter_on_a_segment_cycles_it_and_persists() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Settings;
+        app.settings_section = SettingsSection::Memory;
+        app.verbosity = VerbosityMode::Compact;
+        // Heading, three KeyValues, then Display Verbosity.
+        app.settings_idx = 4;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert_eq!(app.verbosity, VerbosityMode::Balanced);
+        assert!(app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::SaveConfigField { key, value }
+                if *key == "display_verbosity" && value.as_str() == Some("balanced")
+        )));
+    }
+
+    #[test]
+    fn the_orchestrator_section_edits_the_toggles_and_the_stall_model() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Settings;
+        app.settings_section = SettingsSection::Orchestrator;
+        app.rsi_auto_swarm = true;
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        let rsi = app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == WsHit::ToggleRsiAutoSwarm)
+            .map(|(r, _)| *r)
+            .expect("the RSI toggle");
+        app.handle_click(rsi.x + rsi.w * 0.5, rsi.y + rsi.h * 0.5);
+        assert!(!app.rsi_auto_swarm);
+        assert!(app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::SaveConfigField { key, value }
+                if *key == "rsi_auto_swarm" && *value == serde_json::json!(false)
+        )));
+
+        // The model field takes typing only while focused, and Enter saves it.
+        let field = app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == WsHit::FocusStallModel)
+            .map(|(r, _)| *r)
+            .expect("the stall model field");
+        app.handle_click(field.x + field.w * 0.5, field.y + field.h * 0.5);
+        assert!(app.settings_editing_stall_model);
+        for ch in "cheap-model".chars() {
+            app.handle_key(Some(&ch.to_string()), None);
+        }
+        app.handle_key(None, Some(NamedKey::Enter));
+        assert!(!app.settings_editing_stall_model);
+        assert!(app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::SaveConfigField { key, value }
+                if *key == "stall_monitor_model" && value.as_str() == Some("cheap-model")
+        )));
+    }
+
+    #[test]
+    fn the_security_section_shows_the_permission_mode_and_cycles_it() {
+        let mut app = sample_app();
+        app.overlay = OverlayKind::Settings;
+        app.settings_section = SettingsSection::Security;
+        app.permission_mode = "safe".into();
+        app.paint(&mut Painter::new(900, 700, 1.0));
+        assert!(
+            app.last_drawn_texts.iter().any(|t| t.contains("Permission mode: safe")),
+            "the section must show the live mode: {:?}",
+            app.last_drawn_texts
+        );
+        let content = settings_content_rect(overlay_card_rect(900.0, 700.0, SETTINGS_CARD_CAP));
+        let cycle = app
+            .hits
+            .iter()
+            .find(|(r, h)| {
+                *h == WsHit::TogglePermMode
+                    && rect_contains(content, r.x + r.w * 0.5, r.y + r.h * 0.5)
+            })
+            .map(|(r, _)| *r)
+            .expect("the cycle control");
+        app.handle_click(cycle.x + cycle.w * 0.5, cycle.y + cycle.h * 0.5);
+        assert_eq!(app.permission_mode, "autonomous");
+        assert!(app.pending_cmds.iter().any(|c| matches!(
+            c,
+            WorkspaceCmd::SaveConfigField { key, value }
+                if *key == "permissions_mode" && value.as_str() == Some("autonomous")
+        )));
     }
 }
