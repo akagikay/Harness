@@ -9343,6 +9343,10 @@ function getCommandSvgIcon(key, size = 14) {
         workspace: '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         clear: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
         skill: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+        attachment_image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+        attachment_video: '<rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/>',
+        attachment_audio: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+        attachment_file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
         default: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>'
     };
 
@@ -9532,6 +9536,28 @@ const MENTION_OPTIONS = [
     { name: '@workspace', desc: 'Current project workspace root', iconKey: 'workspace' }
 ];
 
+/// The @ options for the files staged on the composer.
+///
+/// A staged file is already an attachment, so picking one only inserts its
+/// name into the prompt: the mention is how the model maps the text to the
+/// right part, never a second copy of the file. Duplicate names are shown
+/// once - two files with the same name cannot be told apart by a mention.
+function getStagedAttachmentMentionOptions() {
+    const seen = new Set();
+    return stagedAttachments
+        .filter(att => {
+            if (!att.name || seen.has(att.name)) return false;
+            seen.add(att.name);
+            return true;
+        })
+        .map(att => ({
+            name: `@${att.name}`,
+            desc: `${att.kind} attachment · ${formatAttachmentBytes(att.size_bytes)}`,
+            iconKey: ['image', 'video', 'audio'].includes(att.kind) ? `attachment_${att.kind}` : 'attachment_file',
+            attachmentId: att.id
+        }));
+}
+
 /// The slash commands the SERVER actually accepts, and nothing else.
 ///
 /// The list used to advertise twelve entries and the server accepted six of
@@ -9587,15 +9613,21 @@ function checkPromptAutocomplete() {
     const cursor = taskInput.selectionStart;
     const textBefore = taskInput.value.slice(0, cursor);
 
-    const atMatch = textBefore.match(/@([a-zA-Z0-9_-]*)$/);
+    // A mention token runs from @ to the next whitespace: filenames carry
+    // dots, so the old [a-zA-Z0-9_-] class stopped at the first one and
+    // "@image.png" never opened the list.
+    const atMatch = textBefore.match(/@([^\s@]*)$/);
     if (atMatch) {
         activeAutocompleteType = '@';
         activeAutocompleteQuery = atMatch[1].toLowerCase();
-        filteredAutocompleteItems = MENTION_OPTIONS.filter(opt =>
+        filteredAutocompleteItems = [
+            ...getStagedAttachmentMentionOptions(),
+            ...MENTION_OPTIONS
+        ].filter(opt =>
             opt.name.slice(1).toLowerCase().includes(activeAutocompleteQuery) ||
             opt.desc.toLowerCase().includes(activeAutocompleteQuery)
         );
-        showAutocompleteMenu('Mention Tool or Resource');
+        showAutocompleteMenu('Mention Tool, Resource or Attachment');
         return;
     }
 

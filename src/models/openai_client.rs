@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::HarnessConfig;
-use crate::engine::context::{format_attachments_as_text, ChatMessage, ToolCall, ToolFunctionCall};
+use crate::engine::context::{format_attachments_as_text, ChatAttachment, ChatMessage, ToolCall, ToolFunctionCall};
 use crate::engine::events::HarnessEvent;
 use super::capabilities::{infer_model_modalities, resolve_effective_reasoning, EffectiveReasoningAction};
 use super::{ModelAdapter, ModelTurnResult};
@@ -171,6 +172,87 @@ tokio::task_local! {
     pub static MODEL_CALL_DEADLINE_AT: Instant;
 }
 
+/// Characters that continue an `@mention` token (the filename alphabet).
+fn is_mention_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Whether `text` names `name` as an `@mention` on a token boundary.
+///
+/// Both sides are boundary-checked so `@image` does not match `image.png` and
+/// an address like `foo@image.png` is not a mention. A trailing sentence dot
+/// is deliberately NOT a boundary: a dot can continue a filename, and
+/// labelling the wrong image is worse than a plain label.
+fn mentions_attachment(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let needle = format!("@{name}");
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(&needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_mention_char(c));
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_mention_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Pixel dimensions of an image data URL, when its header is readable.
+///
+/// Only the first few KB are decoded: the header sits at the front, and
+/// decoding an 18 MB payload just to read four bytes of width would be waste.
+fn data_url_image_dimensions(data_url: Option<&str>) -> Option<(u32, u32)> {
+    let b64 = data_url?.split_once(";base64,")?.1;
+    let prefix_len = b64.len().min(8192) & !3;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&b64[..prefix_len])
+        .ok()?;
+    crate::plugins::send_image::image_dimensions(&bytes)
+}
+
+/// The text part that names a media attachment right before its media part.
+///
+/// The model receives images as anonymous parts; with several attached there
+/// was nothing tying the operator's `@image.png` to the right picture. A plain
+/// text part - accepted by every provider, unlike a made-up image field - names
+/// the file, its type and its dimensions. The `@` is kept only when the prompt
+/// mentions the file, so the label reads back exactly what was typed.
+fn media_part_label(att: &ChatAttachment, mentioned: bool) -> String {
+    let kind = if att.kind.is_empty() {
+        "file".to_string()
+    } else {
+        att.kind.to_ascii_lowercase()
+    };
+    let named = if mentioned {
+        format!("@{}", att.name)
+    } else {
+        att.name.clone()
+    };
+    let mut detail = att.mime_type.clone();
+    if let Some((w, h)) = data_url_image_dimensions(att.data_url.as_deref()) {
+        detail.push_str(&format!(", {w}x{h}"));
+    }
+    if att.size_bytes > 0 {
+        detail.push_str(&format!(", {} bytes", att.size_bytes));
+    }
+    if detail.is_empty() {
+        format!("[{kind}: {named}]")
+    } else {
+        format!("[{kind}: {named} ({detail})]")
+    }
+}
+
 /// Serialize internal `ChatMessage` items to OpenAI Chat Completions JSON,
 /// emitting multimodal `content` arrays when images/video/audio are attached on supported models.
 ///
@@ -211,53 +293,55 @@ pub fn build_openai_api_messages(model_id: &str, messages: &[ChatMessage]) -> Ve
         }
 
         let mut media_parts: Vec<Value> = Vec::new();
+        let prompt_text = msg.content.as_deref().unwrap_or("");
         for att in &msg.attachments {
             if att.text_content.is_some() {
                 continue;
             }
             let kind = att.kind.to_ascii_lowercase();
             let has_data = att.data_url.as_deref().is_some_and(|u| !u.is_empty());
-            if kind == "image" && modalities.vision && has_data {
-                if let Some(ref url) = att.data_url {
-                    media_parts.push(json!({
-                        "type": "image_url",
-                        "image_url": { "url": url }
-                    }));
-                }
+            let media_part = if kind == "image" && modalities.vision && has_data {
+                att.data_url.as_ref().map(|url| json!({
+                    "type": "image_url",
+                    "image_url": { "url": url }
+                }))
             } else if kind == "video" && modalities.video && has_data {
-                if let Some(ref url) = att.data_url {
-                    media_parts.push(json!({
-                        "type": "video_url",
-                        "video_url": { "url": url }
-                    }));
-                }
+                att.data_url.as_ref().map(|url| json!({
+                    "type": "video_url",
+                    "video_url": { "url": url }
+                }))
             } else if kind == "audio" && modalities.audio && has_data {
-                if let Some(ref url) = att.data_url {
-                    if let Some((meta, b64)) = url.split_once(";base64,") {
-                        let fmt = meta
-                            .strip_prefix("data:audio/")
-                            .unwrap_or("mp3")
-                            .split(';')
-                            .next()
-                            .unwrap_or("mp3");
-                        media_parts.push(json!({
-                            "type": "input_audio",
-                            "input_audio": { "data": b64, "format": fmt }
-                        }));
-                    }
-                }
+                att.data_url.as_ref().and_then(|url| {
+                    let (meta, b64) = url.split_once(";base64,")?;
+                    let fmt = meta
+                        .strip_prefix("data:audio/")
+                        .unwrap_or("mp3")
+                        .split(';')
+                        .next()
+                        .unwrap_or("mp3");
+                    Some(json!({
+                        "type": "input_audio",
+                        "input_audio": { "data": b64, "format": fmt }
+                    }))
+                })
             } else if att.mime_type == "application/pdf" && modalities.pdf && has_data {
-                if let Some(ref url) = att.data_url {
-                    media_parts.push(json!({
-                        "type": "file",
-                        "file": { "filename": att.name, "file_data": url }
-                    }));
-                }
+                att.data_url.as_ref().map(|url| json!({
+                    "type": "file",
+                    "file": { "filename": att.name, "file_data": url }
+                }))
             } else {
                 text_parts.push(format!(
                     "[Attachment omitted: {} ({}, {} bytes) — active model {} lacks native {} input]",
                     att.name, att.mime_type, att.size_bytes, model_id, kind
                 ));
+                None
+            };
+            if let Some(part) = media_part {
+                // The label goes immediately before its own media part, so two
+                // images with two @mentions still map one-to-one by order.
+                let mentioned = mentions_attachment(prompt_text, &att.name);
+                media_parts.push(json!({ "type": "text", "text": media_part_label(att, mentioned) }));
+                media_parts.push(part);
             }
         }
 
@@ -1925,5 +2009,115 @@ mod tests {
             "the attachment branch must drop reasoning too: {}",
             payload[0]
         );
+    }
+
+    /// A PNG header carrying real IHDR dimensions, as the data URL the
+    /// browser would stage. Enough for the label to report width x height.
+    fn png_data_url(width: u32, height: u32) -> String {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    fn image_attachment(name: &str, data_url: &str) -> crate::engine::context::ChatAttachment {
+        crate::engine::context::ChatAttachment {
+            name: name.into(),
+            mime_type: "image/png".into(),
+            kind: "image".into(),
+            size_bytes: data_url.len(),
+            data_url: Some(data_url.into()),
+            text_content: None,
+        }
+    }
+
+    #[test]
+    fn mentions_match_on_token_boundaries() {
+        assert!(mentions_attachment("look at @a.png please", "a.png"));
+        assert!(mentions_attachment("@a.png", "a.png"));
+        assert!(!mentions_attachment("@a.png.bak", "a.png"));
+        assert!(!mentions_attachment("@nota.png", "a.png"));
+        assert!(!mentions_attachment("mail me at foo@a.png", "a.png"));
+        assert!(!mentions_attachment("", "a.png"));
+        assert!(!mentions_attachment("@a.png", ""));
+    }
+
+    /// The @mention in the prompt is resolved to a text label immediately
+    /// before its image part, and the image itself is passed through untouched.
+    #[test]
+    fn a_matching_mention_labels_its_image_part_and_keeps_the_bytes() {
+        let url = png_data_url(640, 480);
+        let msg = ChatMessage::user_with_attachments(
+            "@shot.png what is wrong here?",
+            vec![image_attachment("shot.png", &url)],
+        );
+        let payload = build_openai_api_messages("gpt-4o", std::slice::from_ref(&msg));
+        let parts = payload[0]["content"]
+            .as_array()
+            .expect("a vision model gets a parts array");
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert!(parts[0]["text"].as_str().unwrap().contains("@shot.png"));
+        let label = parts[1]["text"].as_str().expect("a text label precedes the image");
+        assert!(label.starts_with("[image: @shot.png"), "{label}");
+        assert!(label.contains("image/png"), "{label}");
+        assert!(label.contains("640x480"), "dimensions are read from the bytes: {label}");
+        assert_eq!(parts[2]["type"], "image_url");
+        assert_eq!(
+            parts[2]["image_url"]["url"], url,
+            "the image bytes must be unchanged"
+        );
+    }
+
+    /// A mention of a file that was never attached is just prompt text: it is
+    /// not consumed, and it labels nothing.
+    #[test]
+    fn a_mention_with_no_matching_attachment_stays_literal() {
+        let url = png_data_url(2, 2);
+        let msg = ChatMessage::user_with_attachments(
+            "@ghost.png and what about this?",
+            vec![image_attachment("real.png", &url)],
+        );
+        let payload = build_openai_api_messages("gpt-4o", std::slice::from_ref(&msg));
+        let parts = payload[0]["content"].as_array().unwrap();
+        let prompt = parts[0]["text"].as_str().unwrap();
+        assert!(
+            prompt.contains("@ghost.png"),
+            "an unmatched mention is left in the prompt verbatim: {prompt}"
+        );
+        let label = parts[1]["text"].as_str().unwrap();
+        assert!(label.starts_with("[image: real.png"), "{label}");
+        assert!(!label.contains("ghost"), "{label}");
+    }
+
+    /// Two images and two mentions: each label sits directly before the image
+    /// it names, in attachment order.
+    #[test]
+    fn two_images_with_two_mentions_map_one_to_one() {
+        let first = png_data_url(10, 20);
+        let second = png_data_url(30, 40);
+        let msg = ChatMessage::user_with_attachments(
+            "compare @first.png with @second.png",
+            vec![
+                image_attachment("first.png", &first),
+                image_attachment("second.png", &second),
+            ],
+        );
+        let payload = build_openai_api_messages("gpt-4o", &[msg]);
+        let parts = payload[0]["content"].as_array().unwrap();
+        // prompt, label 1, image 1, label 2, image 2
+        assert_eq!(parts.len(), 5, "{parts:?}");
+        let first_label = parts[1]["text"].as_str().unwrap();
+        assert!(first_label.contains("@first.png") && first_label.contains("10x20"), "{first_label}");
+        assert_eq!(parts[2]["image_url"]["url"], first);
+        let second_label = parts[3]["text"].as_str().unwrap();
+        assert!(second_label.contains("@second.png") && second_label.contains("30x40"), "{second_label}");
+        assert_eq!(parts[4]["image_url"]["url"], second);
     }
 }
