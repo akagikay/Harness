@@ -1,5 +1,6 @@
 use futures_util::future::join_all;
 use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,30 +143,165 @@ fn retry_wait_within(backoff: Duration, deadline: Instant) -> Option<Duration> {
 /// the whole prefix into the same bubble. A deadline is a bound, not a hiccup.
 const MODEL_DEADLINE_ERROR: &str = "Model call deadline exceeded";
 
-/// One model call under the shared deadline.
+/// One model call's measured usage, in the shape the Stats graph needs it.
+///
+/// This is a per-call record, not an average: `prompt_tokens` IS the context
+/// the call was made at, so the graph can scale on it, `ttft_ms` is that
+/// call's prefill time, and `total_ms` bounds its decode. It is serde-ready
+/// because its destination is the turn's usage event; `ttft_ms` carries
+/// `#[serde(default)]` so a payload recorded before the field existed loads
+/// as "unmeasured" (0), never as an instant prefill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsageSample {
+    /// Request sent -> first content/reasoning delta. 0 means unmeasured:
+    /// the call streamed no delta, and a total duration is NOT a prefill.
+    #[serde(default)]
+    pub ttft_ms: u64,
+    /// Request sent -> the call returned.
+    pub total_ms: u64,
+    /// The request's size - also the context the sample was taken at.
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+}
+
+impl TurnUsageSample {
+    /// Prompt tokens per second of prefill.
+    ///
+    /// `None` when nothing was measured - no first delta (`ttft_ms == 0`) or
+    /// no prompt tokens. A zero rate would draw a point at the origin and
+    /// claim the model prefilled instantly or for free.
+    pub fn prefill_tok_s(&self) -> Option<f64> {
+        if self.ttft_ms == 0 || self.prompt_tokens == 0 {
+            return None;
+        }
+        Some(self.prompt_tokens as f64 * 1000.0 / self.ttft_ms as f64)
+    }
+
+    /// Completion tokens per second of decode - everything after the first
+    /// token. The 1 ms floor only keeps a same-millisecond call from dividing
+    /// by zero; it is a bound, not a claim about speed.
+    pub fn decode_tok_s(&self) -> Option<f64> {
+        if self.ttft_ms == 0 || self.completion_tokens == 0 {
+            return None;
+        }
+        let decode_ms = self.total_ms.saturating_sub(self.ttft_ms).max(1);
+        Some(self.completion_tokens as f64 * 1000.0 / decode_ms as f64)
+    }
+}
+
+/// What one model call measured about itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct CallTiming {
+    /// `None` when the call streamed no content/reasoning delta.
+    ttft: Option<Duration>,
+    total: Duration,
+}
+
+impl CallTiming {
+    fn sample(
+        &self,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        cached_tokens: usize,
+    ) -> TurnUsageSample {
+        TurnUsageSample {
+            ttft_ms: self.ttft.map(|d| d.as_millis() as u64).unwrap_or(0),
+            total_ms: self.total.as_millis() as u64,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+        }
+    }
+}
+
+/// Stamp the first content/reasoning delta of one call.
+///
+/// Tool-call events do not count: a tool call being written is not the
+/// model's answer being generated, and a tool-call-only reply has no prefill
+/// to graph.
+fn note_first_delta(first: &mut Option<Instant>, event: &HarnessEvent) {
+    if first.is_none()
+        && matches!(
+            event,
+            HarnessEvent::MessageDelta { .. } | HarnessEvent::ThoughtDelta { .. }
+        )
+    {
+        *first = Some(Instant::now());
+    }
+}
+
+/// How many events may queue between the model and the turn's sink while one
+/// call streams. The sink is the same one the runner writes to, so this only
+/// has to absorb a burst of deltas between two of its sends.
+const MODEL_EVENT_PROXY_DEPTH: usize = 64;
+
+/// One model call under the shared deadline, timed.
 ///
 /// `MODEL_CALL_DEADLINE_AT` only lets the CLIENT clamp its own retry sleeps; a
 /// stream that stalls without erroring had no bound in the runner at all, so
 /// the "one total deadline" was enforced on the paths that cooperated and
 /// hoped for the rest. The timeout here is the bound itself.
+///
+/// The returned [`CallTiming`] is the Stats graph's half of the call: prefill
+/// is request sent -> first content/reasoning delta, decode is everything
+/// after it. The adapter owns its event sender and the runner never sees
+/// those events, so the call streams through a proxy that forwards them here
+/// and stamps the first delta on the way. Forwarding happens inline, in the
+/// same select as the call, so no delta can arrive after the call's result
+/// and none is lost when it ends.
 async fn stream_with_deadline(
     model: &dyn ModelAdapter,
     messages: &[ChatMessage],
     tools: &serde_json::Value,
     event_tx: &mpsc::Sender<HarnessEvent>,
     deadline: Instant,
-) -> Result<crate::models::ModelTurnResult, String> {
+) -> Result<(crate::models::ModelTurnResult, CallTiming), String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(MODEL_DEADLINE_ERROR.to_string());
     }
-    match tokio::time::timeout(
-        remaining,
-        MODEL_CALL_DEADLINE_AT.scope(deadline, model.stream_completion(messages, tools, event_tx)),
-    )
-    .await
-    {
-        Ok(res) => res,
+    let (model_tx, mut model_rx) = mpsc::channel(MODEL_EVENT_PROXY_DEPTH);
+    let started = Instant::now();
+    let mut first_delta: Option<Instant> = None;
+
+    let call = MODEL_CALL_DEADLINE_AT.scope(deadline, async {
+        let fut = model.stream_completion(messages, tools, &model_tx);
+        tokio::pin!(fut);
+        let result = loop {
+            tokio::select! {
+                event = model_rx.recv() => {
+                    if let Some(event) = event {
+                        note_first_delta(&mut first_delta, &event);
+                        // A closed sink is the turn's problem, not the call's:
+                        // keep draining so the model never blocks on a dead UI.
+                        let _ = event_tx.send(event).await;
+                    }
+                }
+                result = &mut fut => break result,
+            }
+        };
+        // Everything the model sent before returning is already queued:
+        // forward it before the caller sees the result.
+        while let Ok(event) = model_rx.try_recv() {
+            note_first_delta(&mut first_delta, &event);
+            let _ = event_tx.send(event).await;
+        }
+        result
+    });
+
+    let call = tokio::time::timeout(remaining, call).await;
+    let total = started.elapsed();
+    match call {
+        Ok(result) => result.map(|turn| {
+            (
+                turn,
+                CallTiming {
+                    ttft: first_delta.map(|at| at.saturating_duration_since(started)),
+                    total,
+                },
+            )
+        }),
         Err(_) => Err(format!(
             "{} after {}s without a completed reply",
             MODEL_DEADLINE_ERROR,
@@ -622,6 +758,10 @@ pub struct AgentLoopRunner {
     /// partial context died with the task, so a follow-up "continue" started
     /// from scratch and the agent forgot its own previous tool calls.
     context_checkpoint: Option<Arc<dyn Fn(Vec<ChatMessage>) + Send + Sync>>,
+    /// Every model call's measured usage this run, in order. Shared rather
+    /// than owned because the runner is moved into the spawned turn: a caller
+    /// clones the handle first and reads the samples after the run.
+    usage_samples: Arc<std::sync::Mutex<Vec<TurnUsageSample>>>,
 }
 
 impl AgentLoopRunner {
@@ -652,7 +792,17 @@ impl AgentLoopRunner {
             task_attachments: Vec::new(),
             steer_inbox: None,
             context_checkpoint: None,
+            usage_samples: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    /// A handle to the per-call usage samples this run records.
+    ///
+    /// Clone it before handing the runner to a spawned task; each entry is one
+    /// model call with the context it was taken at and its measured
+    /// prefill/decode split.
+    pub fn usage_samples(&self) -> Arc<std::sync::Mutex<Vec<TurnUsageSample>>> {
+        self.usage_samples.clone()
     }
 
     /// Register a sync sink for periodic conversation snapshots.
@@ -1424,7 +1574,7 @@ impl AgentLoopRunner {
             // own retries through the task-local below.
             let model_deadline = Instant::now() + MODEL_CALL_DEADLINE;
 
-            let turn_result = loop {
+            let (turn_result, turn_timing) = loop {
                 if Instant::now() >= model_deadline {
                     let msg = format!(
                         "Model call did not complete within its {}s total retry budget.",
@@ -1467,7 +1617,7 @@ impl AgentLoopRunner {
                 };
 
                 match stream_res {
-                    Ok(res) => break res,
+                    Ok((res, timing)) => break (res, timing),
                     Err(err) => {
                         // A retry after deltas were already emitted is not a
                         // retry: the next attempt re-streams the whole answer
@@ -1611,6 +1761,19 @@ impl AgentLoopRunner {
             session_completion_tokens += turn_result.estimated_tokens;
             let turn_cached = turn_result.cached_tokens.min(turn_prompt);
             session_cached_tokens += turn_cached;
+
+            // The per-call sample the Stats graph scales on context. `turn_prompt`
+            // is the request's size (the context), the timing is this call's own
+            // prefill/decode split, and the rates are derived only from the parts
+            // that were actually measured.
+            self.usage_samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(turn_timing.sample(
+                    turn_prompt,
+                    turn_result.estimated_tokens,
+                    turn_cached,
+                ));
 
             let total_session_tokens = session_prompt_tokens + session_completion_tokens;
             // What the request actually carries: the conversation PLUS the tool
@@ -3047,9 +3210,12 @@ mod prefix_stability_tests {
         );
         // A budget, so a future change that grows the fixed part is caught here
         // rather than in production. It is pinned just above the measured total
-        // (7,517 tokens: system 2,144 + tools 5,370); the point is the canary.
+        // (7,638 tokens: system 2,144 + tools 5,491); the point is the canary.
+        // The last raise came with the browser_ui step enum advertising the
+        // interactions the parser already accepts (+121) - a real capability,
+        // so the budget moved by the measured amount, not by a guess.
         assert!(
-            system_toks + tool_toks <= 7_600,
+            system_toks + tool_toks <= 7_700,
             "the fixed per-request cost is ~{} tokens; that is a cost on EVERY turn, \
              so it must not grow silently",
             system_toks + tool_toks
@@ -4602,6 +4768,269 @@ mod permission_wait_tests {
         assert!(
             state.pending_permission_meta.read().await.is_empty(),
             "the prompt metadata must be removed too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod usage_sample_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    fn sample(ttft_ms: u64, total_ms: u64, prompt: usize, completion: usize) -> TurnUsageSample {
+        TurnUsageSample {
+            ttft_ms,
+            total_ms,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_tokens: 0,
+        }
+    }
+
+    /// The rates exist only where something was measured. A zero would be a
+    /// point at the origin claiming infinite speed.
+    #[test]
+    fn rates_are_none_without_a_first_token_or_tokens() {
+        // No first delta: the total duration says nothing about prefill.
+        let unmeasured = sample(0, 1200, 1000, 500);
+        assert_eq!(unmeasured.prefill_tok_s(), None);
+        assert_eq!(unmeasured.decode_tok_s(), None);
+
+        // A measured first token, but nothing to divide.
+        assert_eq!(sample(200, 1200, 0, 500).prefill_tok_s(), None);
+        assert_eq!(sample(200, 1200, 1000, 0).decode_tok_s(), None);
+
+        // Both measured: prompt over prefill, completion over the decode span.
+        let measured = sample(200, 1200, 1000, 500);
+        assert_eq!(measured.prefill_tok_s(), Some(5000.0));
+        assert_eq!(measured.decode_tok_s(), Some(500.0));
+
+        // The 1 ms floor: a call that returned in its first millisecond still
+        // has a finite rate rather than a division by zero.
+        assert_eq!(sample(200, 200, 0, 10).decode_tok_s(), Some(10_000.0));
+
+        // A payload from before `ttft_ms` existed loads as unmeasured, not as
+        // a failure and not as an instant prefill.
+        let old: TurnUsageSample = serde_json::from_str(
+            r#"{"total_ms":1200,"prompt_tokens":1000,"completion_tokens":500,"cached_tokens":0}"#,
+        )
+        .expect("a payload without ttft_ms still loads");
+        assert_eq!(old.ttft_ms, 0);
+        assert_eq!(old.prefill_tok_s(), None);
+    }
+
+    /// Streams one reasoning delta after `delay` (then spends `decode_for`
+    /// more), and reports usage.
+    struct DelayedDeltaModel {
+        delay: Duration,
+        decode_for: Duration,
+        prompt: usize,
+        completion: usize,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for DelayedDeltaModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            tokio::time::sleep(self.delay).await;
+            let _ = event_tx
+                .send(HarnessEvent::ThoughtDelta {
+                    delta: "thinking".to_string(),
+                })
+                .await;
+            tokio::time::sleep(self.decode_for).await;
+            Ok(ModelTurnResult {
+                content: Some("answer".to_string()),
+                estimated_tokens: self.completion,
+                prompt_tokens: self.prompt,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delayed_first_delta_records_ttft_and_the_rates() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let delay = Duration::from_millis(40);
+        let decode_for = Duration::from_millis(20);
+        let model = DelayedDeltaModel {
+            delay,
+            decode_for,
+            prompt: 1000,
+            completion: 500,
+        };
+        let (turn, timing) = stream_with_deadline(
+            &model,
+            &[],
+            &serde_json::json!([]),
+            &tx,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .expect("the call completes");
+
+        let ttft = timing.ttft.expect("a delta was streamed");
+        assert!(
+            ttft >= delay - Duration::from_millis(10) && ttft < Duration::from_secs(5),
+            "ttft {ttft:?} must be near the {delay:?} the model waited"
+        );
+        assert!(timing.total >= ttft, "ttft is part of the call, not beside it");
+        assert!(
+            timing.total.saturating_sub(ttft) >= decode_for - Duration::from_millis(5),
+            "decode spans the time after the first token: {:?} - {ttft:?}",
+            timing.total
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(HarnessEvent::ThoughtDelta { .. })),
+            "the delta was forwarded to the turn's sink"
+        );
+
+        let measured = timing.sample(turn.prompt_tokens, turn.estimated_tokens, 0);
+        let prefill = measured.prefill_tok_s().expect("prefill is measured");
+        assert!(prefill > 1000.0 && prefill.is_finite(), "{prefill}");
+        let decode = measured.decode_tok_s().expect("decode is measured");
+        assert!(decode > 0.0 && decode.is_finite(), "{decode}");
+    }
+
+    /// Answers without streaming a single delta.
+    struct SilentModel;
+
+    #[async_trait]
+    impl ModelAdapter for SilentModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            Ok(ModelTurnResult {
+                content: Some("no deltas".to_string()),
+                estimated_tokens: 3,
+                prompt_tokens: 100,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_with_no_delta_records_no_ttft_and_no_rates() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (turn, timing) = stream_with_deadline(
+            &SilentModel,
+            &[],
+            &serde_json::json!([]),
+            &tx,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .expect("the call completes");
+
+        assert_eq!(timing.ttft, None, "nothing streamed, so nothing was timed");
+        let measured = timing.sample(turn.prompt_tokens, turn.estimated_tokens, 0);
+        assert_eq!(measured.ttft_ms, 0);
+        assert_eq!(measured.prefill_tok_s(), None);
+        assert_eq!(
+            measured.decode_tok_s(),
+            None,
+            "a total duration is not a decode measurement"
+        );
+    }
+
+    /// Leaves an unanswered tool pair behind on its first call, so the loop
+    /// makes a second call with a larger context.
+    struct TwoStepModel {
+        calls: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for TwoStepModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                return Ok(ModelTurnResult {
+                    content: Some("calling".to_string()),
+                    tool_calls: vec![crate::engine::context::ToolCall {
+                        id: "call_1".to_string(),
+                        r#type: "function".to_string(),
+                        function: crate::engine::context::ToolFunctionCall {
+                            name: "no_such_tool".to_string(),
+                            arguments: "not json".to_string(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                });
+            }
+            Ok(ModelTurnResult {
+                content: Some("done".to_string()),
+                finish_reason: Some("stop".to_string()),
+                estimated_tokens: 1,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The graph's x axis: each sample knows the context it was taken at, and
+    /// a later call in a longer conversation reports a larger one.
+    #[tokio::test]
+    async fn a_second_turn_at_a_larger_context_records_a_larger_prompt() {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        let id = "ses_usage_scaling";
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "usage".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let (tx, _rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            Arc::new(TwoStepModel {
+                calls: std::sync::Mutex::new(0),
+            }),
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        let usage = runner.usage_samples();
+        runner
+            .run_with_messages(tx)
+            .await
+            .expect("the turn completes");
+
+        let samples = usage.lock().unwrap().clone();
+        assert_eq!(samples.len(), 2, "one sample per model call");
+        assert!(
+            samples[1].prompt_tokens > samples[0].prompt_tokens,
+            "the second call carries the first reply and the tool result: {:?}",
+            samples.iter().map(|s| s.prompt_tokens).collect::<Vec<_>>()
         );
     }
 }
