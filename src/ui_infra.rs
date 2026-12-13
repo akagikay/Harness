@@ -4269,4 +4269,229 @@ mod tests {
         assert!(rule_block(css, ".swarm-member-open {").contains("background: none"));
         assert!(rule_block(css, ".worker-panel-timeline {").contains("overflow-y: auto"));
     }
+
+    /// One composer button, and its glyph is the state: a square while a turn
+    /// runs with an empty composer. The second circular button it replaced is
+    /// gone from the markup, but the stop handler survives behind the one
+    /// click dispatch.
+    #[test]
+    fn the_composer_button_is_a_square_while_a_turn_runs() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        assert_eq!(
+            html.matches("id=\"btn-submit\"").count(),
+            1,
+            "the composer must carry exactly one action button"
+        );
+        assert!(
+            !html.contains("id=\"btn-stop-prompt\""),
+            "the separate stop button is back - the composer is one control"
+        );
+        let state = js_function(js, "composerActionIsStop");
+        assert!(state.contains("isMainSessionRunning"), "the square ignores whether a turn runs");
+        assert!(state.contains("composerHasDraft"), "the square ignores the draft");
+        let draft = js_function(js, "composerHasDraft");
+        assert!(draft.contains("taskInput.value.trim()"), "typing does not count as a draft");
+        assert!(draft.contains("stagedAttachments.length"), "a staged file does not count as a draft");
+        let paint = js_function(js, "paintComposerActionButton");
+        assert!(paint.contains("COMPOSER_STOP_GLYPH"), "the running state paints no square");
+        assert!(paint.contains("'Stop the turn'"), "the running state has no accessible name");
+        assert!(paint.contains("'btn-danger'"), "the square is not the danger fill");
+    }
+
+    /// Typing during a turn flips the same button back to Send: the input
+    /// listener repaints it, so a queued or steered message is never hidden
+    /// behind the stop square.
+    #[test]
+    fn typing_during_a_turn_flips_the_composer_button_to_send() {
+        let js = include_str!("web/static/app.js");
+        let at = js
+            .find("taskInput.addEventListener('input'")
+            .expect("app.js has no input listener");
+        let rest = &js[at..];
+        let end = rest.find("});").map(|i| i + 3).unwrap_or(rest.len());
+        let listener = &rest[..end];
+        assert!(
+            listener.contains("updateSubmitButtonState()"),
+            "typing does not repaint the button: {listener}"
+        );
+        let paint = js_function(js, "paintComposerActionButton");
+        assert!(paint.contains("COMPOSER_SEND_GLYPH"), "the draft state has no arrow");
+        assert!(paint.contains("'Send'"), "the draft state has no accessible name");
+    }
+
+    /// Idle is the arrow: the square needs a running turn, so an idle composer
+    /// always shows Send.
+    #[test]
+    fn an_idle_composer_shows_the_send_arrow() {
+        let js = include_str!("web/static/app.js");
+        let state = js_function(js, "composerActionIsStop");
+        let running = state.find("isMainSessionRunning").expect("no running check");
+        let draft = state.find("composerHasDraft").expect("no draft check");
+        assert!(running < draft, "the square must be gated on the turn first");
+        assert!(state.contains("&&"), "the square must need BOTH conditions");
+        assert!(
+            !state.contains("||"),
+            "idle or empty alone must never paint the square"
+        );
+    }
+
+    /// The one click dispatches to the two handlers the old buttons owned:
+    /// stop while the square shows, send otherwise (which honours send mode).
+    #[test]
+    fn the_composer_button_dispatches_stop_or_send_by_state() {
+        let js = include_str!("web/static/app.js");
+        let click = js_function(js, "handleComposerActionClick");
+        let stop = click.find("stopActiveSession()").expect("the square never stops the turn");
+        let send = click.find("handlePromptSubmit()").expect("the arrow never sends");
+        assert!(stop < send, "the stop branch must come first");
+        assert!(click.contains("composerActionIsStop()"), "the dispatch guesses the state");
+        assert!(
+            js.contains("btnSubmit.addEventListener('click', handleComposerActionClick)"),
+            "the dispatch is not bound to the button"
+        );
+        // Both old handlers are still defined and intact.
+        assert!(js.contains("async function stopActiveSession()"));
+        assert!(js.contains("async function handlePromptSubmit()"));
+    }
+
+    /// The Working row names the attachments the turn carries, using the same
+    /// @ names the mention picker offers, bounded to two plus "+N", and clears
+    /// with the row.
+    #[test]
+    fn the_working_row_names_the_turn_attachments() {
+        let js = include_str!("web/static/app.js");
+        let names = js_function(js, "stagedAttachmentMentionNames");
+        assert!(
+            names.contains("getStagedAttachmentMentionOptions()"),
+            "the row invented a second attachment naming rule"
+        );
+        let bounded = js_function(js, "formatTurnAttachmentNames");
+        assert!(bounded.contains("slice(0, max)"), "the names are not bounded");
+        assert!(
+            bounded.contains("+${unique.length - max}"),
+            "the overflow is not counted as +N"
+        );
+        let row = js_function(js, "renderProgressRow");
+        assert!(row.contains("activeTurnAttachmentNames"), "the row ignores the turn's files");
+        assert!(row.contains("msg-progress-attachments"), "the names have no place in the row");
+        let remember = js_function(js, "setActiveTurnAttachments");
+        assert!(remember.contains("renderProgressRow()"), "a steer does not repaint the row");
+        let clear = js_function(js, "clearProgressIndicator");
+        assert!(
+            clear.contains("activeTurnAttachmentNames = []"),
+            "the names outlive the row"
+        );
+        // The names are captured before the composer is cleared.
+        let submit = js_function(js, "submitPromptText");
+        let capture = submit.find("attachmentMentionNames").expect("the send never captures names");
+        let clear_input = submit
+            .find("clearStagedAttachments()")
+            .expect("the send never clears the composer");
+        assert!(capture < clear_input, "the names are read after the staged set is gone");
+    }
+
+    /// Every split is one separator with the full keyboard/ARIA contract, and
+    /// the stored value round-trips through localStorage and is clamped on
+    /// read.
+    #[test]
+    fn resize_splits_persist_and_clamp() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+
+        for (id, orientation) in [
+            ("inspector-resize-handle", "vertical"),
+            ("files-resize-handle", "horizontal"),
+            ("composer-resize-handle", "horizontal"),
+        ] {
+            let at = html
+                .find(&format!("id=\"{id}\""))
+                .unwrap_or_else(|| panic!("index.html has no #{id}"));
+            let open = html[..at].rfind('<').expect("a tag opens");
+            let close = at + html[at..].find('>').expect("the tag closes");
+            let tag = &html[open..=close];
+            assert!(tag.contains("role=\"separator\""), "#{id} is not a separator");
+            assert!(
+                tag.contains(&format!("aria-orientation=\"{orientation}\"")),
+                "#{id} has the wrong orientation"
+            );
+            assert!(tag.contains("tabindex=\"0\""), "#{id} cannot take keyboard focus");
+        }
+
+        let reader = js_function(js, "readStoredResize");
+        assert!(reader.contains("localStorage.getItem(key)"), "sizes are not read back");
+        let writer = js_function(js, "writeStoredResize");
+        assert!(writer.contains("localStorage.setItem(key"), "sizes are never persisted");
+        let clamp = js_function(js, "clampResizeValue");
+        assert!(
+            clamp.contains("Math.min(max") && clamp.contains("Math.max(min"),
+            "values are not clamped"
+        );
+        let maker = js_function(js, "makeResizableSplit");
+        assert!(
+            maker.contains("clampResizeValue(stored === null ? defaultValue : stored, min, maxValue())"),
+            "a stored value is not clamped on read"
+        );
+        assert!(maker.contains("writeStoredResize(key, value)"), "a drag is not persisted");
+        assert!(
+            maker.contains("handle.addEventListener('keydown'"),
+            "the separator ignores the keyboard"
+        );
+        assert!(
+            maker.contains("'ArrowLeft'") && maker.contains("'ArrowRight'"),
+            "the arrows do not move it"
+        );
+        assert!(
+            maker.contains("handle.addEventListener('dblclick'"),
+            "double-click does not reset"
+        );
+        assert!(maker.contains("setValue(defaultValue, true)"), "double-click does not reset to the default");
+        for key in [
+            "harness.resize.inspectorWidth",
+            "harness.resize.filesTree",
+            "harness.resize.composerHeight",
+        ] {
+            assert!(js.contains(key), "no persistence key for {key}");
+        }
+
+        let horizontal = rule_block(css, ".resize-handle-h {");
+        assert!(horizontal.contains("height: 6px"), "the horizontal hit area is not 6px");
+        let vertical = rule_block(css, ".resize-handle-v {");
+        assert!(vertical.contains("width: 6px"), "the vertical hit area is not 6px");
+        assert!(css.contains(".resize-handle:hover"), "the handle has no hover affordance");
+        assert!(css.contains(".resize-handle:focus-visible"), "the handle has no focus affordance");
+    }
+
+    /// The overlay layout keeps its own width: at 1024px (and on a phone) the
+    /// inspector is a fixed sheet and its handle steps aside, while the base
+    /// column reads the persisted variable.
+    #[test]
+    fn resize_handles_stay_usable_at_1024_and_phone_width() {
+        let css = include_str!("web/static/style.css");
+        let base = rule_block(css, ".inspector-pane {");
+        assert!(base.contains("width: 420px"), "the column lost its base width");
+        assert!(
+            css.contains("flex-basis: var(--inspector-width, auto)"),
+            "the column ignores the stored width"
+        );
+        let overlay = css_block(css, "@media (max-width: 64em) {");
+        assert!(
+            overlay.contains(".inspector-pane:not(.collapsed)"),
+            "the overlay tier lost its pane rule"
+        );
+        assert!(
+            overlay.contains("width: min(400px, 96vw)"),
+            "the overlay sheet no longer caps itself to the viewport"
+        );
+        assert!(
+            overlay.contains(".resize-handle-inspector") && overlay.contains("display: none"),
+            "the width handle still fights the overlay sheet at 1024px"
+        );
+        let phone = css_block(css, "@media (max-width: 52em) {");
+        assert!(
+            phone.contains("width: 100vw"),
+            "the phone tier no longer takes the full width"
+        );
+    }
 }

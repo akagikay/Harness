@@ -268,6 +268,10 @@
                             <div class="permission-dock-cards" id="permission-dock-cards"></div>
                         </div>
                         <div class="prompt-card" id="prompt-card">
+                            <!-- The composer's top edge is a drag handle: pulling it up
+                                 raises the textarea's floor so a long prompt stays in
+                                 view, and the value is remembered per browser. -->
+                            <div class="resize-handle resize-handle-h resize-handle-composer" id="composer-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Resize composer" aria-valuemin="24" aria-valuemax="420" aria-valuenow="24" tabindex="0" title="Drag to resize the composer · double-click to reset"></div>
                             <div id="composer-slash-row" class="composer-slash-row hidden">
                                 <div id="composer-slash-chip" class="composer-slash-chip">
                                     <span id="composer-slash-icon" class="composer-slash-icon"></span>
@@ -343,14 +347,15 @@
                                         <span class="mode-label">Safe (Ask)</span>
                                     </button>
 
-                                    <button class="btn-primary btn-circle" id="btn-submit" title="Send (Enter)">
+                                    <!-- One button, two jobs: the glyph is the state. A
+                                         square stops the running turn; an arrow sends,
+                                         and while a turn runs it queues or steers the
+                                         draft instead of hiding behind the square. -->
+                                    <button class="btn-primary btn-circle" id="btn-submit" title="Send (Enter)" aria-label="Send" data-composer-action="send">
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                                             <line x1="12" y1="19" x2="12" y2="5"></line>
                                             <polyline points="5 12 12 5 19 12"></polyline>
                                         </svg>
-                                    </button>
-                                    <button class="btn-danger btn-circle hidden" id="btn-stop-prompt" title="Stop Generation">
-                                        <span class="stop-sq">■</span>
                                     </button>
                                 </div>
                             </div>
@@ -360,6 +365,10 @@
 
                 <!-- 3. RIGHT COLLAPSIBLE INSPECTOR PANE -->
                 <aside class="inspector-pane collapsed" id="inspector-pane" aria-label="Workspace Inspector">
+                    <!-- The pane's inner (left) edge: drag to trade width with the
+                         conversation. Hidden in the <=64em overlay, where the pane
+                         is a sheet over the workspace rather than a column. -->
+                    <div class="resize-handle resize-handle-v resize-handle-inspector" id="inspector-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize inspector" aria-valuemin="280" aria-valuemax="720" aria-valuenow="420" tabindex="0" title="Drag to resize the inspector · double-click to reset"></div>
                     <div class="inspector-header">
                         <div class="inspector-tabs" role="tablist">
                             <button type="button" class="inspector-tab active" data-inspector-tab="swarm" role="tab">
@@ -612,38 +621,44 @@
                                 </div>
                             </div>
 
-                            <div class="inspector-section inspector-tree-section">
-                                <div class="card-head inspector-section-head">
-                                    <span>Workspace Tree</span>
-                                    <div class="inspector-head-actions">
-                                        <span class="workspace-root-chip" id="workspace-root-label">.</span>
-                                        <button type="button" class="btn-ghost btn-small" id="btn-workspace-refresh" title="Refresh Workspace Tree">↻</button>
+                            <div class="files-split" id="files-split">
+                                <div class="inspector-section inspector-tree-section">
+                                    <div class="card-head inspector-section-head">
+                                        <span>Workspace Tree</span>
+                                        <div class="inspector-head-actions">
+                                            <span class="workspace-root-chip" id="workspace-root-label">.</span>
+                                            <button type="button" class="btn-ghost btn-small" id="btn-workspace-refresh" title="Refresh Workspace Tree">↻</button>
+                                        </div>
+                                    </div>
+                                    <div class="workspace-tree-filter-wrap">
+                                        <input type="text" id="workspace-tree-filter" class="workspace-tree-filter" placeholder="Filter files…" autocomplete="off" aria-label="Filter workspace files">
+                                    </div>
+                                    <div class="workspace-tree-list" id="workspace-tree-list" role="tree" aria-label="Workspace files">
+                                        <div class="empty-state">Loading workspace tree...</div>
                                     </div>
                                 </div>
-                                <div class="workspace-tree-filter-wrap">
-                                    <input type="text" id="workspace-tree-filter" class="workspace-tree-filter" placeholder="Filter files…" autocomplete="off" aria-label="Filter workspace files">
-                                </div>
-                                <div class="workspace-tree-list" id="workspace-tree-list" role="tree" aria-label="Workspace files">
-                                    <div class="empty-state">Loading workspace tree...</div>
-                                </div>
-                            </div>
 
-                            <div class="workspace-file-viewer hidden" id="workspace-file-viewer">
-                                <div class="file-viewer-head">
-                                    <div class="file-viewer-meta">
-                                        <span class="file-viewer-path" id="file-viewer-path">--</span>
-                                        <span class="file-viewer-lang" id="file-viewer-lang">text</span>
+                                <!-- Tree over viewer: the split remembers its own height
+                                     so a deep tree and a long file can both be read. -->
+                                <div class="resize-handle resize-handle-h resize-handle-files" id="files-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Resize the file tree and file viewer" aria-valuemin="100" aria-valuemax="460" aria-valuenow="240" tabindex="0" title="Drag to resize the file tree · double-click to reset"></div>
+
+                                <div class="workspace-file-viewer hidden" id="workspace-file-viewer">
+                                    <div class="file-viewer-head">
+                                        <div class="file-viewer-meta">
+                                            <span class="file-viewer-path" id="file-viewer-path">--</span>
+                                            <span class="file-viewer-lang" id="file-viewer-lang">text</span>
+                                        </div>
+                                        <div class="file-viewer-actions">
+                                            <button type="button" class="btn-ghost btn-small hidden" id="btn-github-file-link" title="Copy a link to this file on GitHub">Copy link</button>
+                                            <button type="button" class="btn-ghost btn-small hidden" id="btn-open-github-file" title="Open this file on GitHub">GitHub</button>
+                                            <button type="button" class="btn-ghost btn-small hidden" id="btn-github-repo-link" title="Copy a link to this repository on GitHub">Copy repo link</button>
+                                            <button type="button" class="btn-ghost btn-small hidden" id="btn-toggle-md-preview">Preview</button>
+                                            <button type="button" class="btn-ghost btn-small" id="btn-copy-viewer-file">Copy</button>
+                                            <button type="button" class="btn-ghost btn-small" id="btn-close-file-viewer">✕</button>
+                                        </div>
                                     </div>
-                                    <div class="file-viewer-actions">
-                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-github-file-link" title="Copy a link to this file on GitHub">Copy link</button>
-                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-open-github-file" title="Open this file on GitHub">GitHub</button>
-                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-github-repo-link" title="Copy a link to this repository on GitHub">Copy repo link</button>
-                                        <button type="button" class="btn-ghost btn-small hidden" id="btn-toggle-md-preview">Preview</button>
-                                        <button type="button" class="btn-ghost btn-small" id="btn-copy-viewer-file">Copy</button>
-                                        <button type="button" class="btn-ghost btn-small" id="btn-close-file-viewer">✕</button>
-                                    </div>
+                                    <div class="file-viewer-body" id="file-viewer-body"></div>
                                 </div>
-                                <div class="file-viewer-body" id="file-viewer-body"></div>
                             </div>
                         </section>
 

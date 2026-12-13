@@ -33,6 +33,9 @@ let currentTheme = 'dark';
 let selectedSlashCommand = null;
 let stagedAttachments = [];
 let lastCurrentContextTokens = 0;
+// The textarea's floor while typing. The composer handle raises it; 24 is the
+// stylesheet's own min-height, so an untouched handle changes nothing.
+let composerMinHeight = 24;
 
 // FALLBACK only, used until `/api/ui/tokens` lands. The engine's real wait is
 // `PERMISSION_TIMEOUT_SECS` (src/engine/loop_runner.rs) and is fetched into
@@ -302,6 +305,12 @@ const btnCloseFileViewer = document.getElementById('btn-close-file-viewer');
 const btnGithubFileLink = document.getElementById('btn-github-file-link');
 const btnOpenGithubFile = document.getElementById('btn-open-github-file');
 const btnGithubRepoLink = document.getElementById('btn-github-repo-link');
+
+// Resizable panel handles. Each split keeps its own size under its own key.
+const inspectorResizeHandle = document.getElementById('inspector-resize-handle');
+const filesSplit = document.getElementById('files-split');
+const filesResizeHandle = document.getElementById('files-resize-handle');
+const composerResizeHandle = document.getElementById('composer-resize-handle');
 
 // Image Lightbox Elements
 const imageLightboxModal = document.getElementById('image-lightbox-modal');
@@ -628,9 +637,8 @@ const browserEntriesList = document.getElementById('browser-entries-list');
 const browserSearchInput = document.getElementById('browser-search-input');
 const browserSelectedLabel = document.getElementById('browser-selected-label');
 
-// Task Running & Stop Button Elements
+// Task Running Indicator Elements
 const taskRunningStrip = document.getElementById('task-running-strip');
-const btnStopPrompt = document.getElementById('btn-stop-prompt');
 const taskRunningLabel = document.getElementById('task-running-label');
 
 // Command Palette DOM Elements
@@ -2558,6 +2566,9 @@ document.addEventListener('DOMContentLoaded', () => {
     taskInput.addEventListener('input', () => {
         autoResizeTextarea();
         checkPromptAutocomplete();
+        // The composer button is a state, not a second control: typing during a
+        // turn must flip the square back to Send immediately.
+        updateSubmitButtonState();
     });
     taskInput.addEventListener('keydown', handleTaskInputKeydown);
 
@@ -2695,7 +2706,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     setDisplayVerbosity(activeDisplayVerbosity, false);
 
-    btnSubmit.addEventListener('click', handlePromptSubmit);
+    // One composer button carries both jobs now: the same click stops a turn
+    // (the square) or sends (the arrow), so the two handlers stay exactly as
+    // they were and only the state decides which one runs.
+    btnSubmit.addEventListener('click', handleComposerActionClick);
     // Ctrl+N and the command palette still create a PROJECT chat (with file &
     // shell tools). The dedicated sidebar CTA that used to do the same thing is
     // gone with its button, so there is nothing to bind here.
@@ -2893,6 +2907,9 @@ document.addEventListener('DOMContentLoaded', () => {
             switchInspectorTab(target);
         });
     });
+
+    // The three draggable splits: inspector width, Files tree/viewer, composer height.
+    initResizablePanels();
 
     // Swarm Board Composer & Subtabs
     document.querySelectorAll('.swarm-subtab').forEach(btn => {
@@ -4106,11 +4123,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Stop Task. The top-bar copy is gone: it and `btnStopPrompt` both called
-    // `stopActiveSession`, so a running turn had two visible stops that did the
-    // same thing. The composer one survives.
-    if (btnStopPrompt) btnStopPrompt.addEventListener('click', stopActiveSession);
-
     // Global keyboard shortcuts
     window.addEventListener('keydown', handleGlobalKeydown);
 });
@@ -4204,7 +4216,9 @@ function closeAllPopovers() {
 
 function autoResizeTextarea() {
     taskInput.style.height = 'auto';
-    taskInput.style.height = `${Math.min(160, taskInput.scrollHeight)}px`;
+    // The composer handle sets a floor, the 160px cap keeps a long paste from
+    // swallowing the transcript. The floor wins when it is the larger of the two.
+    taskInput.style.height = `${Math.max(composerMinHeight, Math.min(160, taskInput.scrollHeight))}px`;
 }
 
 // ==========================================================================
@@ -4968,23 +4982,76 @@ function setJsonStatus(message, isError) {
     themeJsonStatus.classList.toggle('is-error', !!isError);
 }
 
-function updateSubmitButtonState() {
+// The one composer button carries both actions, so its glyph, fill and
+// accessible name are painted from one state instead of two buttons racing to
+// hide each other. The arrow is the markup's initial glyph.
+const COMPOSER_SEND_GLYPH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="12" y1="19" x2="12" y2="5"></line>
+    <polyline points="5 12 12 5 19 12"></polyline>
+</svg>`;
+const COMPOSER_STOP_GLYPH = '<span class="stop-sq" aria-hidden="true">■</span>';
+let composerPaintedAction = '';
+
+/// Is there anything staged to send? Words, a slash directive or a file all
+/// count: any of them is a message the operator can queue or steer.
+function composerHasDraft() {
+    const text = taskInput ? taskInput.value.trim() : '';
+    return Boolean(text || selectedSlashCommand || stagedAttachments.length > 0);
+}
+
+/// The square only while a turn runs AND the composer is empty. Once the
+/// operator types, the same button becomes the send for that draft - that is
+/// what keeps a queued or steered message reachable mid-turn.
+function composerActionIsStop() {
+    return isMainSessionRunning && !composerHasDraft();
+}
+
+/// The single click path: the state decides which of the two old handlers runs.
+function handleComposerActionClick() {
+    if (composerActionIsStop()) {
+        stopActiveSession();
+        return;
+    }
+    handlePromptSubmit();
+}
+
+function paintComposerActionButton() {
     if (!btnSubmit) return;
+    const stop = composerActionIsStop();
+    const ready = isComposerReady();
     btnSubmit.classList.remove('hidden');
-    updateComposerReadiness();
+    btnSubmit.classList.toggle('btn-danger', stop);
+    btnSubmit.classList.toggle('btn-primary', !stop);
+    btnSubmit.dataset.composerAction = stop ? 'stop' : 'send';
+    if (composerPaintedAction !== btnSubmit.dataset.composerAction) {
+        composerPaintedAction = btnSubmit.dataset.composerAction;
+        btnSubmit.innerHTML = stop ? COMPOSER_STOP_GLYPH : COMPOSER_SEND_GLYPH;
+    }
+    // Stop is never disabled: a turn that cannot be sent can still be stopped.
+    btnSubmit.disabled = !stop && !ready;
+    btnSubmit.setAttribute(
+        'aria-label',
+        stop ? 'Stop the turn' : (ready ? 'Send' : 'Send (unavailable: configure a provider in Settings)'),
+    );
     // Readiness wins: a composer that cannot send must say why, whatever mode the
     // running session is in.
-    if (!isComposerReady()) {
+    if (stop) {
+        btnSubmit.title = 'Stop the turn';
+        return;
+    }
+    if (!ready) {
         btnSubmit.title = 'Configure a provider (Settings → AI Providers) before sending prompts.';
         return;
     }
-    if (isMainSessionRunning) {
-        btnSubmit.title = activeSendMode === 'steer'
-            ? 'Steer running agent (Enter)'
-            : 'Queue prompt for next turn (Enter)';
-    } else {
-        btnSubmit.title = 'Send (Enter)';
-    }
+    btnSubmit.title = isMainSessionRunning
+        ? (activeSendMode === 'steer' ? 'Steer running agent (Enter)' : 'Queue prompt for next turn (Enter)')
+        : 'Send (Enter)';
+}
+
+function updateSubmitButtonState() {
+    // Readiness also owns the suggestion chips and the "no provider" hint, so
+    // the button refresh stays on that one path.
+    updateComposerReadiness();
 }
 
 function updateBreadcrumbSessionUI(title) {
@@ -5007,7 +5074,6 @@ function updateTaskRunningIndicator() {
 
     if (taskRunningStrip) taskRunningStrip.classList.toggle('hidden', !active);
     updateSubmitButtonState();
-    if (btnStopPrompt) btnStopPrompt.classList.toggle('hidden', !isMainSessionRunning);
 
     if (taskRunningLabel) {
         if (isMainSessionRunning && agentsRunning > 0) {
@@ -5088,6 +5154,162 @@ function switchSwarmSubtab(subtab) {
         view.classList.toggle('active', match);
     });
     if (activeSwarmSubtab === 'graph') renderSwarmGraph();
+}
+
+// ==========================================================================
+// Resizable Panels
+// ==========================================================================
+// One divider recipe for the inspector width, the Files tree/viewer split and
+// the composer height. Each split owns one localStorage key, and a stored
+// value is clamped on read - a shrunken window or a hand-edited key must never
+// leave a panel that cannot be used.
+
+/// Read one stored size. Anything that is not a finite number reads as "no
+/// preference", so the caller falls back to its default.
+function readStoredResize(key) {
+    try {
+        const raw = localStorage.getItem(key);
+        if (raw === null || raw === '') return null;
+        const value = Number(raw);
+        return Number.isFinite(value) ? value : null;
+    } catch (_) {
+        // Private mode or blocked storage: the split still works this page.
+        return null;
+    }
+}
+
+function writeStoredResize(key, value) {
+    try {
+        localStorage.setItem(key, String(Math.round(value)));
+    } catch (_) {
+        // Nothing to remember the size with; the drag itself still applies.
+    }
+}
+
+/// Keep a size inside its bounds. A missing or corrupt entry lands on the
+/// minimum rather than producing a zero-width panel.
+function clampResizeValue(value, min, max) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return min;
+    return Math.min(max, Math.max(min, n));
+}
+
+/// Wire one separator.
+///
+/// `axis` is the dimension the pointer moves along; `invert` is for a pane
+/// that grows toward the pointer's NEGATIVE side (the inspector sits on the
+/// right, the composer at the bottom), so a left/up drag means bigger. `max`
+/// may be a function: the inspector's ceiling depends on the viewport.
+function makeResizableSplit({ handle, key, axis, invert = false, min, max, defaultValue, apply, step = 16 }) {
+    if (!handle) return null;
+    const maxValue = () => Math.max(min, Math.round(typeof max === 'function' ? max() : max));
+    const stored = readStoredResize(key);
+    // Clamped on READ: an out-of-bounds value from a wider window is folded
+    // back into this one's bounds before it ever reaches the layout.
+    let value = clampResizeValue(stored === null ? defaultValue : stored, min, maxValue());
+    // With no stored preference the stylesheet's own default is already on
+    // screen, so leave it alone until the operator actually moves something.
+    let painted = stored === null ? value : -1;
+
+    const paint = () => {
+        handle.setAttribute('aria-valuemin', String(min));
+        handle.setAttribute('aria-valuemax', String(maxValue()));
+        handle.setAttribute('aria-valuenow', String(Math.round(value)));
+    };
+    const setValue = (next, persist) => {
+        value = clampResizeValue(next, min, maxValue());
+        if (value !== painted) {
+            painted = value;
+            apply(value);
+        }
+        paint();
+        if (persist) writeStoredResize(key, value);
+    };
+    setValue(value, false);
+
+    let dragStart = 0;
+    let dragValue = 0;
+    handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragStart = axis === 'x' ? e.clientX : e.clientY;
+        dragValue = value;
+        handle.setPointerCapture(e.pointerId);
+        handle.classList.add('is-dragging');
+    });
+    handle.addEventListener('pointermove', (e) => {
+        if (!handle.hasPointerCapture(e.pointerId)) return;
+        const delta = (axis === 'x' ? e.clientX : e.clientY) - dragStart;
+        setValue(dragValue + (invert ? -delta : delta), false);
+    });
+    const endDrag = (e) => {
+        if (!handle.hasPointerCapture(e.pointerId)) return;
+        handle.releasePointerCapture(e.pointerId);
+        handle.classList.remove('is-dragging');
+        // Persist on release, not on every move: one write per drag.
+        writeStoredResize(key, value);
+    };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+
+    // The separator is a real tab stop, so the arrows must move it: the same
+    // step the pointer takes, with Home/End for the bounds.
+    handle.addEventListener('keydown', (e) => {
+        const backKey = axis === 'x' ? 'ArrowLeft' : 'ArrowUp';
+        const forwardKey = axis === 'x' ? 'ArrowRight' : 'ArrowDown';
+        let next = null;
+        if (e.key === backKey) next = value + (invert ? step : -step);
+        else if (e.key === forwardKey) next = value + (invert ? -step : step);
+        else if (e.key === 'Home') next = min;
+        else if (e.key === 'End') next = maxValue();
+        if (next === null) return;
+        e.preventDefault();
+        setValue(next, true);
+    });
+    handle.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        setValue(defaultValue, true);
+    });
+    // A viewport change can lower the ceiling; re-clamp what is on screen.
+    window.addEventListener('resize', () => setValue(value, false));
+    return { setValue, get value() { return value; } };
+}
+
+function initResizablePanels() {
+    // Inspector: grows leftward from its inner edge. The <=64em overlay keeps
+    // its own fixed sheet width (style.css), so this value only shapes the
+    // in-flow column.
+    makeResizableSplit({
+        handle: inspectorResizeHandle,
+        key: 'harness.resize.inspectorWidth',
+        axis: 'x',
+        invert: true,
+        min: 280,
+        max: () => Math.min(720, Math.max(320, Math.round(window.innerWidth * 0.55))),
+        defaultValue: 420,
+        apply: (px) => { if (inspectorPane) inspectorPane.style.setProperty('--inspector-width', `${px}px`); },
+    });
+    // Files: tree over viewer, so a downward drag gives the tree more room.
+    makeResizableSplit({
+        handle: filesResizeHandle,
+        key: 'harness.resize.filesTree',
+        axis: 'y',
+        min: 100,
+        max: 460,
+        defaultValue: 240,
+        apply: (px) => { if (filesSplit) filesSplit.style.setProperty('--files-tree-height', `${px}px`); },
+    });
+    // Composer: grows upward from its top edge; the value is the textarea floor.
+    makeResizableSplit({
+        handle: composerResizeHandle,
+        key: 'harness.resize.composerHeight',
+        axis: 'y',
+        invert: true,
+        min: 24,
+        max: () => Math.min(420, Math.max(120, Math.round(window.innerHeight * 0.45))),
+        defaultValue: 24,
+        apply: (px) => { composerMinHeight = px; autoResizeTextarea(); },
+    });
 }
 
 function getSwarmAvatarColors(name) {
@@ -8492,6 +8714,7 @@ function setComposerSlashCommand(commandName, meta = null) {
     if (composerSlashCmd) composerSlashCmd.textContent = `/${cleanCmd}`;
     if (composerSlashLabel) composerSlashLabel.textContent = label;
     if (composerSlashRow) composerSlashRow.classList.remove('hidden');
+    updateSubmitButtonState();
 }
 
 function clearComposerSlashCommand() {
@@ -8500,6 +8723,7 @@ function clearComposerSlashCommand() {
     if (composerSlashIcon) composerSlashIcon.innerHTML = '';
     if (composerSlashCmd) composerSlashCmd.textContent = '';
     if (composerSlashLabel) composerSlashLabel.textContent = '';
+    updateSubmitButtonState();
 }
 
 function parseSlashSubmission(rawTask) {
@@ -8660,6 +8884,7 @@ async function stageFiles(fileList) {
 function clearStagedAttachments() {
     stagedAttachments = [];
     renderComposerAttachments();
+    updateSubmitButtonState();
 }
 
 function removeStagedAttachment(id) {
@@ -8748,6 +8973,9 @@ async function submitPromptText(rawTask, clearInput = false) {
     const slashArgs = parsed.slashArgs;
     const content = parsed.content;
     const attachmentsToSend = clearInput ? stagedAttachments.map(a => ({ ...a })) : [];
+    // Named before the composer is cleared: the Working row and the @ picker
+    // read the same staged set, so the names cannot drift apart.
+    const attachmentMentionNames = attachmentsToSend.length ? stagedAttachmentMentionNames() : [];
 
     if (!content && !slashCommand && attachmentsToSend.length === 0) {
         // Reached by callers other than the Send button (a restored prompt
@@ -8786,6 +9014,7 @@ async function submitPromptText(rawTask, clearInput = false) {
 
             if (!isMainSessionRunning) {
                 setSessionRunning(true);
+                setActiveTurnAttachments(attachmentMentionNames);
                 activeReasoningDrawer = null;
                 activeMessageBox = null;
                 const optBubble = (!slashCommand && (content || attachmentsToSend.length > 0))
@@ -8894,8 +9123,10 @@ async function submitPromptText(rawTask, clearInput = false) {
                         // they reached the model; they belong on screen. A
                         // SteeringApplied pill marks them as used.
                         clearUserBubbleQueuedBadge(queuedBubble);
+                        setActiveTurnAttachments(attachmentMentionNames);
                     } else if (data.status === 'running' && data.turn_id) {
                         setSessionRunning(true);
+                        setActiveTurnAttachments(attachmentMentionNames);
                         activeTurnId = Number(data.turn_id);
                         if (queuedBubble) upgradeUserBubbleTurnId(queuedBubble, data.turn_id);
                         else if (data.turn_id && !slashCommand && (content || attachmentsToSend.length > 0)) {
@@ -8920,6 +9151,7 @@ async function submitPromptText(rawTask, clearInput = false) {
 
         // Brand new conversation -> POST /api/sessions
         setSessionRunning(true);
+        setActiveTurnAttachments(attachmentMentionNames);
         if (welcomeCanvas) welcomeCanvas.style.display = 'none';
         resetInspectorState();
         activeReasoningDrawer = null;
@@ -9558,6 +9790,12 @@ function getStagedAttachmentMentionOptions() {
         }));
 }
 
+/// The @ names of everything staged right now, exactly as the mention picker
+/// offers them - one naming rule for the picker and the Working row.
+function stagedAttachmentMentionNames() {
+    return getStagedAttachmentMentionOptions().map(opt => opt.name);
+}
+
 /// The slash commands the SERVER actually accepts, and nothing else.
 ///
 /// The list used to advertise twelve entries and the server accepted six of
@@ -10034,6 +10272,11 @@ function renderUserMessageOnce(content) {
 /// updates it IN PLACE. The old version recreated the element on every event,
 /// which reset the clock and made a two-minute `swarm_board wait` look frozen
 /// at the first second. Every end-of-turn path still clears it.
+/// The attachment names of the turn on screen. The Working row names what the
+/// turn is working on, and these are the same @ names the mention picker
+/// offers. Set when a turn starts or a steer lands, cleared with the row.
+let activeTurnAttachmentNames = [];
+
 const progressState = {
     kind: '',
     tool: '',
@@ -10078,6 +10321,23 @@ function formatProgressElapsed(ms) {
     return `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`;
 }
 
+/// Bounded attachment names for the progress row: two, then "+N", so a turn
+/// that sent ten files still reads as one line.
+function formatTurnAttachmentNames(names, max = 2) {
+    const unique = [...new Set((names || []).filter(Boolean))];
+    if (unique.length === 0) return '';
+    const shown = unique.slice(0, max).join(', ');
+    return unique.length > max ? `${shown} +${unique.length - max}` : shown;
+}
+
+/// Remember what the running turn carries and repaint the row in place: a
+/// steer lands under a row that is already on screen, and it must gain the
+/// names without waiting for the next event.
+function setActiveTurnAttachments(names) {
+    activeTurnAttachmentNames = Array.isArray(names) ? names : [];
+    if (progressState.kind) renderProgressRow();
+}
+
 function renderProgressRow() {
     if (!streamContainer || !progressState.kind) return;
     let row = document.getElementById('turn-progress');
@@ -10099,12 +10359,16 @@ function renderProgressRow() {
     const workerMeta = isSwarm && counts.workers > 0
         ? `<span class="msg-progress-meta">${counts.workers} worker${counts.workers === 1 ? '' : 's'} · ${counts.running} running</span>`
         : '';
+    const attachmentNames = formatTurnAttachmentNames(activeTurnAttachmentNames);
+    const attachmentMeta = attachmentNames
+        ? `<span class="msg-progress-attachments"> - ${escapeHtml(attachmentNames)}</span>`
+        : '';
     row.dataset.swarm = isSwarm ? '1' : '0';
     row.innerHTML = `
         <span class="pulse-dot"></span>
         <span class="pulse-dot"></span>
         <span class="pulse-dot"></span>
-        <span class="msg-progress-label">${progressRowLabel()}</span>
+        <span class="msg-progress-label">${progressRowLabel()}${attachmentMeta}</span>
         ${workerMeta}
         <span class="msg-progress-elapsed">${formatProgressElapsed(Date.now() - progressState.startedAt)}</span>
     `;
@@ -10144,6 +10408,9 @@ function clearProgressIndicator() {
     progressState.attempt = 0;
     progressState.maxAttempts = 0;
     progressState.startedAt = 0;
+    // The row and the names it carried are one thing: a turn boundary that
+    // cleared the row but kept the names would mislabel the next turn.
+    activeTurnAttachmentNames = [];
     // Every caller of this is a turn boundary (end, stop, a model output with
     // no swarm behind it), so the in-flight swarm calls recorded for the row
     // are over too. A detached worker still shows up through `sessionSubagents`.
@@ -13536,20 +13803,7 @@ async function refreshComposerReadiness() {
 /// Reflect readiness on the composer and the suggestion chips.
 function updateComposerReadiness() {
     const ready = isComposerReady();
-    if (btnSubmit) {
-        btnSubmit.disabled = !ready;
-        // The reason must reach a MOUSE user too: Chrome shows no tooltip on a
-        // disabled button, so "why is Send dead?" had no visible answer anywhere
-        // (round-10 UX P2-9). The hint below is the visible one; this is the
-        // accessible name for the disabled control.
-        btnSubmit.setAttribute(
-            'aria-label',
-            ready ? 'Send (Enter)' : 'Send (unavailable: configure a provider in Settings)',
-        );
-        btnSubmit.title = ready
-            ? 'Send (Enter)'
-            : 'Configure a provider (Settings → AI Providers) before sending prompts.';
-    }
+    paintComposerActionButton();
     document.querySelectorAll('[data-prompt]').forEach(chip => {
         chip.classList.toggle('disabled', !ready);
         chip.setAttribute('aria-disabled', ready ? 'false' : 'true');
