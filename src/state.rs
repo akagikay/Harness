@@ -8510,6 +8510,55 @@ mod auto_skill_router_tests {
         );
     }
 
+    /// A paused goal is not live either: its banner must be retired exactly
+    /// like a cleared one's, or the model keeps working toward an objective
+    /// the operator stopped. The first turn is asserted, so a change that
+    /// never injects the banner cannot make this test pass vacuously.
+    #[tokio::test]
+    async fn pausing_the_goal_retires_its_banner() {
+        let mut cfg = default_conf();
+        cfg.mock_mode = true;
+        cfg.goal = "an objective that will be paused".to_string();
+        let state = crate::state::AppState::new(cfg);
+        let session_id = "ses_goal_paused".to_string();
+        state
+            .create_session_with_options(
+                session_id.clone(),
+                "Paused".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let has_banner = |messages: &Vec<ChatMessage>| {
+            messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .map(|c| c.contains("[STANDING GOAL]"))
+                    .unwrap_or(false)
+            })
+        };
+        let (_turn, first, _steer) = state
+            .begin_turn_with_command(&session_id, "first", None, None)
+            .await
+            .expect("first turn");
+        assert!(has_banner(&first), "the live goal must be injected first: {first:?}");
+        {
+            let mut live = state.config.write().await;
+            live.goal_status = "paused".to_string();
+        }
+        let (_turn, second, _steer) = state
+            .begin_turn_with_command(&session_id, "second", None, None)
+            .await
+            .expect("second turn");
+        assert!(
+            !has_banner(&second),
+            "a paused goal must not keep its banner: {second:?}"
+        );
+    }
+
     #[tokio::test]
     async fn begin_turn_with_low_signal_message_injects_nothing() {
         let mut cfg = default_conf();
