@@ -506,7 +506,18 @@ const ctxRingLabel = document.getElementById('ctx-ring-label');
 const ctxBreakdownPopover = document.getElementById('ctx-breakdown-popover');
 const ctxBreakRows = document.getElementById('ctx-break-rows');
 const ctxBreakTotal = document.getElementById('ctx-break-total-tokens');
+const ctxBreakTotalHint = document.getElementById('ctx-break-total-hint');
+const ctxBreakNote = document.querySelector('#ctx-breakdown-popover .ctx-break-note');
 const btnCloseCtxBreakdown = document.getElementById('btn-close-ctx-breakdown');
+// The estimate that agrees with the ring, kept under the headline when the
+// headline is the provider's own count: two numbers that answer different
+// questions must be readable together, or the popover hides the very
+// comparison it exists for.
+const ctxBreakTotalEstimate = document.createElement('span');
+ctxBreakTotalEstimate.id = 'ctx-break-total-estimate';
+if (ctxBreakTotalHint && ctxBreakTotalHint.parentNode) {
+    ctxBreakTotalHint.parentNode.appendChild(ctxBreakTotalEstimate);
+}
 // The Stats tab's cells.
 const statTokensIn = document.getElementById('stat-tokens-in');
 const statTokensCached = document.getElementById('stat-tokens-cached');
@@ -520,6 +531,24 @@ const statTools = document.getElementById('stat-tools');
 const statCost = document.getElementById('stat-cost');
 const statWall = document.getElementById('stat-wall');
 const statsTurns = document.getElementById('stats-turns');
+// The Total tokens cell is not in the static markup, so it is built here in the
+// same shape as its neighbours and put first: it is the summary the other cells
+// break down. It reads "--" until something measures it - a total of 0 would
+// claim nothing was spent, which is not the same statement as "not read yet".
+const statsGrid = document.querySelector('#inspector-tab-stats .stats-grid');
+let statTotalTokens = null;
+let statTotalTokensSub = null;
+if (statsGrid) {
+    const cell = document.createElement('div');
+    cell.className = 'stats-cell';
+    cell.innerHTML = `
+        <span class="stats-label">Total tokens</span>
+        <strong class="stats-value" id="stat-total-tokens">--</strong>
+        <span class="stats-sub" id="stat-total-tokens-sub">in + out</span>`;
+    statsGrid.prepend(cell);
+    statTotalTokens = cell.querySelector('#stat-total-tokens');
+    statTotalTokensSub = cell.querySelector('#stat-total-tokens-sub');
+}
 // One session's measured telemetry. Per-turn rows are pushed as turns complete,
 // so the averages are over finished turns only - a live estimate is not an
 // average, and mixing the two is how a stat becomes a lie.
@@ -540,6 +569,13 @@ let lastUsageSample = null;
 // The server's estimated cost for the session, or null until it reports one:
 // the Stats cell shows "--" rather than a confident $0.0000.
 let lastCostUsd = null;
+// The server's own ledger for this session (GET /api/sessions/:id/cost), kept
+// as a FLOOR under the live totals rather than a replacement. Both count the
+// same events, so the larger figure is the truer one: a compacted history no
+// longer replays the old usage samples, while the server rollup keeps every
+// one - and a lagging fetch must never LOWER a number already measured. null
+// until the fetch answers, never zero.
+let sessionLedger = null;
 // A reconnect to the same session replays the whole stored transcript, usage
 // events included. That replay must not ADD to the ledger again - it is the
 // same numbers the client already folded in - so the first replay after an
@@ -559,6 +595,9 @@ function resetTurnStats(sessionId) {
     sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
     lastUsageSample = null;
     lastCostUsd = null;
+    // Another conversation's server ledger is not this one's: the fetch that
+    // follows (or the replay) fills it in for the session now on screen.
+    sessionLedger = null;
     renderTurnStats();
 }
 
@@ -4871,6 +4910,13 @@ function switchInspectorTab(tabName) {
     });
     if (tabName === 'workspace') {
         loadWorkspaceTree();
+    }
+    if (tabName === 'stats') {
+        // Opening the ledger re-reads the server's copy: the live mirror only
+        // knows what this page has seen, and the total must not be short by a
+        // turn that ran before it connected.
+        refreshSessionLedger(currentSessionId);
+        renderTurnStats();
     }
 }
 
@@ -10345,6 +10391,9 @@ function replayHistoryEvents(events) {
     resetInspectorState();
 
     if (!events || events.length === 0) {
+        // Nothing to replay, but the server may still hold spend this view has
+        // no events for: read it rather than leaving the total at "--".
+        refreshSessionLedger(currentSessionId);
         if (welcomeCanvas) {
             welcomeCanvas.style.display = 'flex';
             streamContainer.appendChild(welcomeCanvas);
@@ -10360,6 +10409,11 @@ function replayHistoryEvents(events) {
     sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
     lastUsageSample = null;
     lastCostUsd = null;
+    // The replay is a replace, so the server ledger is re-read to floor what
+    // the replay may have lost (a compacted history drops old usage events).
+    // Kicked off here, before the synchronous replay below, so its answer
+    // always lands after it and can only fill gaps, never overwrite a sample.
+    refreshSessionLedger(currentSessionId);
     events.forEach(ev => handleHarnessEvent(ev, true));
     scrollToBottom(true);
 }
@@ -10862,6 +10916,9 @@ function handleHarnessEvent(event, isReplay = false) {
             clearAllPendingPermissions();
             if (!isReplay) clearProgressIndicator(); // the turn is over
             finishSession(data.final_answer || '', data.total_steps || 0, data.duration_secs || 0, isReplay);
+            // The turn's samples are all in the server ledger now: reconcile the
+            // Stats tab with it instead of trusting only what this client saw.
+            if (!isReplay) refreshSessionLedger(currentSessionId);
             break;
     }
 
@@ -17341,27 +17398,49 @@ async function openCtxBreakdown() {
     }
 }
 
-// Draw the breakdown. Percentages are of the ESTIMATED total, and the note under
-// them says the figures are estimates - a breakdown that looked exact would be
-// claiming a precision the estimator does not have.
+// Draw the breakdown. The headline is the provider's own prompt count when the
+// usage stream carried one, otherwise the harness estimate - and every section
+// row is an estimate, marked with a tilde and said so in the footer. An
+// estimate is fine; an estimate wearing the provider's label is not.
 function renderCtxBreakdown(data) {
     if (!ctxBreakRows || !ctxBreakTotal) return;
-    const total = data.estimated_tokens || 0;
-    ctxBreakTotal.textContent = total.toLocaleString();
-    const label = { system: 'System prompt', skills: 'Skills & MCP', user: 'Your turns', assistant: 'Model replies', tool: 'Tool calls' };
+    const estimate = data.estimated_tokens || 0;
+    const provider = typeof data.provider_prompt_tokens === 'number' ? data.provider_prompt_tokens : null;
+    ctxBreakTotal.textContent = (provider === null ? estimate : provider).toLocaleString();
+    if (ctxBreakTotalHint) {
+        ctxBreakTotalHint.textContent = provider === null
+            ? 'harness estimate in window · the provider has not reported usage yet'
+            : 'prompt tokens · last request · provider count when reported';
+    }
+    if (ctxBreakTotalEstimate) {
+        ctxBreakTotalEstimate.textContent = provider === null ? '' : `ring estimate: ${estimate.toLocaleString()}`;
+        ctxBreakTotalEstimate.classList.toggle('hidden', provider === null);
+    }
+    // `tool_schema` is part of the total because the ring counts it: the tool
+    // surface rides every request, so a composition that left it out read 2,056
+    // while the ring beside it read 7.7k.
+    const label = { system: 'System prompt', skills: 'Skills & MCP', tool_schema: 'Tool schemas', user: 'Your turns', assistant: 'Model replies', tool: 'Tool calls' };
     const buckets = Array.isArray(data.buckets) ? data.buckets : [];
     ctxBreakRows.innerHTML = '';
     buckets.forEach(b => {
         const toks = b.tokens || 0;
-        const pct = total > 0 ? Math.round((toks / total) * 1000) / 10 : 0;
+        // Percentages are of the composition estimate, the sum of these rows -
+        // the provider's headline is a different measurement and cannot be
+        // their denominator.
+        const pct = estimate > 0 ? Math.round((toks / estimate) * 1000) / 10 : 0;
         const row = document.createElement('div');
         row.className = toks === 0 ? 'ctx-break-row zero' : 'ctx-break-row';
         row.innerHTML = `
             <span class="ctx-break-row-name">${escapeHtml(label[b.bucket] || b.bucket)}</span>
             <span class="ctx-break-row-bar"><span class="ctx-break-row-fill" style="width:${pct}%"></span></span>
-            <span class="ctx-break-row-tokens">${formatTokenCount(toks)}</span>`;
+            <span class="ctx-break-row-tokens" title="estimated">~${formatTokenCount(toks)}</span>`;
         ctxBreakRows.appendChild(row);
     });
+    if (ctxBreakNote) {
+        ctxBreakNote.textContent = provider === null
+            ? 'The provider has not reported usage yet, so the headline is a harness estimate. The section rows are estimates too: a calibrated character count, not a tokeniser.'
+            : "The headline is the prompt count from the usage stream - the provider's own number when it sends one, the harness estimate when it does not. The section rows and the ring estimate are estimates: a calibrated character count, not a tokeniser.";
+    }
 }
 
 // Fold one turn's telemetry into the ledger and redraw.
@@ -17447,17 +17526,72 @@ function recordTurnStats(data, isReplay = false) {
         renderTurnStats();
     }
 
+/// Read this session's spend from the server ledger (GET /api/sessions/:id/cost).
+///
+/// The live mirror forgets everything on a session switch, and a compacted
+/// history no longer replays the old usage events - the server rollup is the
+/// only place that spend still exists. It is kept as a floor (see
+/// renderTurnStats), so a late or lower answer can never rewrite a measured
+/// number downward.
+async function refreshSessionLedger(sessionId) {
+    if (!sessionId) return;
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/cost`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        // The operator may have moved on while this was in flight: another
+        // conversation's ledger must not land in this one's cells.
+        if (currentSessionId !== sessionId) return;
+        sessionLedger = {
+            prompt: typeof data.prompt_tokens === 'number' ? data.prompt_tokens : null,
+            completion: typeof data.completion_tokens === 'number' ? data.completion_tokens : null,
+            cached: typeof data.cached_tokens === 'number' ? data.cached_tokens : null,
+            modelTurns: typeof data.model_turns === 'number' ? data.model_turns : null,
+            cost: typeof data.estimated_cost_usd === 'number' ? data.estimated_cost_usd : null,
+        };
+        // Cost has no live sample after a replay that lost its usage events;
+        // the ledger's estimate is still a measured figure, not a guess.
+        if (lastCostUsd === null && sessionLedger.cost !== null) lastCostUsd = sessionLedger.cost;
+        renderTurnStats();
+    } catch (e) {
+        // The live mirror is still on screen: a failed read must not blank it.
+    }
+}
+
     function renderTurnStats() {
     // The conversation's OWN totals, not the last turn's: the panel is titled
     // "Measured over this session" and must say that. Written even when empty
     // (0s, not stale values) - a reset that leaves the previous numbers on
     // screen is a reset that looks like it failed.
-    const pct = sessionTotals.prompt > 0 ? (sessionTotals.cached / sessionTotals.prompt) * 100 : 0;
-    if (statTokensIn) statTokensIn.textContent = sessionTotals.prompt.toLocaleString();
-    if (statTokensCached) statTokensCached.textContent = sessionTotals.cached.toLocaleString();
+    //
+    // The live mirror and the server ledger are merged per direction by taking
+    // the larger: both are cumulative counts of the same events, so a
+    // disagreement is staleness, and a fetch that lags must not lower a number
+    // already measured. A direction neither source has measured is null and
+    // reads "--", never 0.
+    const led = sessionLedger;
+    const merged = (live, fromLedger) => {
+        const ledVal = typeof fromLedger === 'number' ? fromLedger : null;
+        if (sessionTotals.modelCalls === 0) return ledVal;
+        return ledVal === null ? live : Math.max(live, ledVal);
+    };
+    const inTok = merged(sessionTotals.prompt, led && led.prompt);
+    const outTok = merged(sessionTotals.completion, led && led.completion);
+    const cachedTok = merged(sessionTotals.cached, led && led.cached);
+    const calls = merged(sessionTotals.modelCalls, led && led.modelTurns);
+    const totalTok = inTok === null || outTok === null ? null : inTok + outTok;
+    const pct = inTok && cachedTok ? (cachedTok / inTok) * 100 : 0;
+    if (statTokensIn) statTokensIn.textContent = inTok === null ? '--' : inTok.toLocaleString();
+    if (statTokensCached) statTokensCached.textContent = cachedTok === null ? '--' : cachedTok.toLocaleString();
     if (statCacheRate) statCacheRate.textContent = `${pct.toFixed(1)}% of prompt`;
-    if (statTokensOut) statTokensOut.textContent = sessionTotals.completion.toLocaleString();
-    if (statModelCalls) statModelCalls.textContent = String(sessionTotals.modelCalls);
+    if (statTokensOut) statTokensOut.textContent = outTok === null ? '--' : outTok.toLocaleString();
+    if (statModelCalls) statModelCalls.textContent = calls === null ? '--' : String(calls);
+    if (statTotalTokens) statTotalTokens.textContent = totalTok === null ? '--' : totalTok.toLocaleString();
+    if (statTotalTokensSub) {
+        statTotalTokensSub.textContent = inTok === null && outTok === null
+            ? 'in + out'
+            : `${inTok === null ? '--' : formatTokenCount(inTok)} in · ${outTok === null ? '--' : formatTokenCount(outTok)} out`;
+    }
     // The compact summary's derived figures. Cost and wall time are "--" until
     // the data that measures them exists - a 0 would be a lie with a number's
     // confidence.

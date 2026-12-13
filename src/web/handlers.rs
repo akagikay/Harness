@@ -23,7 +23,9 @@ use crate::config::{
     CustomProvider, HarnessConfig, PermissionLevel, PermissionsConfig, SkillDefinition,
     MAX_AUTO_CONTINUE_DELAY_SECS,
 };
-use crate::engine::context::{format_attachments_as_text, ChatAttachment, ChatMessage};
+use crate::engine::context::{
+    format_attachments_as_text, ChatAttachment, ChatMessage, ConversationContext,
+};
 use crate::engine::events::HarnessEvent;
 use crate::engine::loop_runner::AgentLoopRunner;
 use crate::engine::swarm::{
@@ -2233,6 +2235,15 @@ pub struct SessionCostRollup {
     /// than an accumulator, which is why it is never summed install-wide.
     pub current_context_tokens: usize,
     pub max_context_tokens: usize,
+    /// The prompt size of the MOST RECENT model call. `prompt_tokens` is
+    /// cumulative within a run, so this is its delta under the same restart
+    /// rule as the totals: the provider's own count when it reported usage,
+    /// the harness estimate when it did not. Point-in-time, like the context
+    /// window, so it is never summed and never leaks into `totals_json`; the
+    /// context breakdown serves it so the popover can show a measured prompt
+    /// rather than only an estimate.
+    #[serde(skip)]
+    pub last_request_prompt_tokens: Option<usize>,
     /// The previous sample's running totals. The engine's counters are
     /// CUMULATIVE within one run and restart at zero on the next run of the
     /// same session, so a sample BELOW the previous one means "a new run
@@ -2302,6 +2313,7 @@ impl SessionCostRollup {
         current_context_tokens: usize,
         max_context_tokens: usize,
     ) {
+        self.last_request_prompt_tokens = Some(cumulative_delta(prompt_tokens, self.last_prompt_tokens));
         self.prompt_tokens += cumulative_delta(prompt_tokens, self.last_prompt_tokens);
         self.completion_tokens +=
             cumulative_delta(completion_tokens, self.last_completion_tokens);
@@ -2578,14 +2590,28 @@ pub async fn get_cost(State(state): State<AppState>) -> Json<serde_json::Value> 
 /// their own turns, the model's replies, the skills and MCP instructions that
 /// ride in the system prompt, and the tool calls with their replies.
 ///
-/// Every number is an ESTIMATE, and the response says so. `estimate_message_tokens`
+/// Every ROW is an ESTIMATE, and the response says so. `estimate_message_tokens`
 /// is calibrated against observed provider counts, but it is still a weighted
 /// character count, not a tokeniser. The UI labels it "estimated" because a
 /// confident-looking number nobody can check is worse than a hedged one.
 ///
+/// `estimated_tokens` is the meter's estimate; `provider_prompt_tokens` is the
+/// prompt size the provider itself reported for the last call, when the usage
+/// stream carried one. They answer different questions - "what is in the
+/// window" versus "what did the model actually receive" - so the response
+/// carries both rather than passing one off as the other.
+///
 /// Buckets, in order: `system` (base prompt), `skills` (injected instructions),
-/// `user`, `assistant`, `tool`. The system/skills split is by MARKER rather than
-/// by inspecting content, so it reflects provenance instead of a guess.
+/// `tool_schema` (the tool surface that rides every request), `user`,
+/// `assistant`, `tool`. The system/skills split is by MARKER rather than by
+/// inspecting content, so it reflects provenance instead of a guess.
+///
+/// The total is the METER's number, built the way `loop_runner` builds it: the
+/// conversation estimate from [`ConversationContext::estimate_tokens`] plus the
+/// schema estimate from the registry cache. The popover used to sum only the
+/// messages, so it read 2,056 while the ring beside it read 7.7k - the whole
+/// tool surface was missing from the breakdown, and a breakdown that does not
+/// add up to the number it explains is worse than no breakdown.
 pub async fn get_session_context(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2593,13 +2619,51 @@ pub async fn get_session_context(
     if !state.ensure_session_loaded(&id).await {
         return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
     }
-    let lock = state.sessions.read().await;
-    let Some(session) = lock.get(&id) else {
-        return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+
+    // Read config and registry BEFORE the session lock: neither has any
+    // business being awaited under it, and the schema number has to be the one
+    // the runner meters - the same registry, the same mode flags, the same
+    // memoised estimate. `true` for subagents because this is a top-level
+    // session's view, exactly as `depth < max_depth` is true for the runner
+    // that meters it.
+    let (knowledge_only, max_tool_output_bytes) = {
+        let conf = state.config.read().await;
+        (conf.knowledge_only, conf.max_tool_output_bytes)
+    };
+    let (_, tools_schema_tokens) = state
+        .get_registry_snapshot()
+        .await
+        .get_tools_schema_for_mode_cached(true, knowledge_only);
+
+    // The last model call's prompt size from the cost ledger: the provider's
+    // own count when it reported usage, the harness estimate when it did not.
+    // None until this process has seen a usage sample for the session, which
+    // is why the UI falls back to the estimate and SAYS so rather than
+    // presenting one as the other.
+    let provider_prompt_tokens = {
+        let ledger = cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger
+            .sessions
+            .get(&id)
+            .and_then(|rollup| rollup.last_request_prompt_tokens)
     };
 
+    let messages = {
+        let lock = state.sessions.read().await;
+        let Some(session) = lock.get(&id) else {
+            return Err(ApiError::from((StatusCode::NOT_FOUND, "Session not found".to_string())));
+        };
+        session.llm_messages.clone()
+    };
+    let message_count = messages.len();
+
+    // One context for the whole answer: the rows and the total are read from
+    // the same object with the same estimator the runner meters, so the
+    // breakdown cannot disagree with itself or with the ring.
+    let ctx = ConversationContext::from_messages(messages, max_tool_output_bytes);
+
     let mut buckets: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
-    for msg in &session.llm_messages {
+    for msg in &ctx.messages {
         let toks = crate::engine::context::estimate_message_tokens(msg);
         let bucket = if msg.role == "system" {
             if is_skill_or_mcp_instruction(msg.content.as_deref().unwrap_or("")) {
@@ -2615,31 +2679,40 @@ pub async fn get_session_context(
         entry.1 += 1;
     }
 
-    let order = ["system", "skills", "user", "assistant", "tool"];
+    let order = ["system", "skills", "tool_schema", "user", "assistant", "tool"];
     let rows: Vec<serde_json::Value> = order
         .iter()
         .map(|k| {
+            if *k == "tool_schema" {
+                // Not a message: one tool surface, so no message count.
+                return serde_json::json!({ "bucket": k, "tokens": tools_schema_tokens, "messages": 0 });
+            }
             let (toks, count) = buckets.get(*k).copied().unwrap_or((0, 0));
             serde_json::json!({ "bucket": k, "tokens": toks, "messages": count })
         })
         .collect();
 
-    let total: usize = rows.iter().map(|r| r["tokens"].as_u64().unwrap_or(0) as usize).sum();
+    let total = ctx.estimate_tokens().saturating_add(tools_schema_tokens);
     // A census of the roles actually present: honest data the UI can show, and
     // what revealed during development that the system prompt had not reached
     // `llm_messages` yet mid-turn - the composition was answering correctly about
     // a list that did not contain one.
     let mut role_census: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for msg in &session.llm_messages {
+    for msg in &ctx.messages {
         *role_census.entry(msg.role.as_str()).or_insert(0) += 1;
     }
     Ok(Json(serde_json::json!({
         "session_id": id,
         "estimated_tokens": total,
+        "tools_schema_tokens": tools_schema_tokens,
+        // The provider's own prompt count for the last call when the usage
+        // stream has one; null when it has reported nothing (the UI then shows
+        // the estimate and says it is one).
+        "provider_prompt_tokens": provider_prompt_tokens,
         "estimated": true,
-        "method": "weighted character count, calibrated against provider counts; not a tokeniser",
+        "method": "rows are a weighted character count, calibrated against provider counts; the provider prompt is the usage stream's own count when reported; not a tokeniser",
         "buckets": rows,
-        "message_count": session.llm_messages.len(),
+        "message_count": message_count,
         "role_census": role_census,
     })))
 }
@@ -11909,15 +11982,20 @@ mod login_throttle {
             );
         }
     /// The context breakdown must attribute each role, split skills out of the
-    /// system prompt, and label itself an estimate.
+    /// system prompt, count the tool schemas the meter counts, and label itself
+    /// an estimate.
     ///
     /// The web console's ring shows a total; the click behind it needs "what took
     /// the space". This pins the attribution: a system message carrying an
-    /// injected-instruction marker counts as skills, not base prompt, and every
-    /// message lands in a bucket that exists.
+    /// injected-instruction marker counts as skills, not base prompt, every
+    /// message lands in a bucket that exists, and the total is the METER's
+    /// number - the same context estimate plus the same registry schema estimate
+    /// the runner sends in `TokenUsageUpdate`. The two used to disagree (2,056 in
+    /// the popover against 7.7k on the ring) because the schema tokens were in
+    /// neither the rows nor the total.
     #[tokio::test]
     async fn a_context_breakdown_attributes_each_role_and_label_itself_an_estimate() {
-        use crate::engine::context::ChatMessage;
+        use crate::engine::context::{ChatMessage, ConversationContext};
         let state = crate::state::AppState::new(crate::config::HarnessConfig::default());
         let sid = "ses-ctx-test".to_string();
         state
@@ -11931,26 +12009,50 @@ mod login_throttle {
                 "idle",
             )
             .await;
+        let messages = vec![
+            // The base prompt: long, and NOT carrying a skill marker.
+            ChatMessage::system("You are the Harness agent. ".repeat(400)),
+            // An injected instruction: must be counted as skills.
+            ChatMessage::system("Skill /compaction applies here. ".repeat(40)),
+            ChatMessage::user("audit the prefix"),
+            ChatMessage::assistant(Some("reading files".into()), None, None),
+            ChatMessage {
+                role: "tool".into(),
+                content: Some("file contents".into()),
+                reasoning_content: None,
+                tool_call_id: Some("c1".into()),
+                tool_calls: None,
+                attachments: Vec::new(),
+            },
+        ];
         {
             let mut lock = state.sessions.write().await;
             if let Some(s) = lock.get_mut(&sid) {
-                s.llm_messages = vec![
-                    // The base prompt: long, and NOT carrying a skill marker.
-                    ChatMessage::system("You are the Harness agent. ".repeat(400)),
-                    // An injected instruction: must be counted as skills.
-                    ChatMessage::system("Skill /compaction applies here. ".repeat(40)),
-                    ChatMessage::user("audit the prefix"),
-                    ChatMessage::assistant(Some("reading files".into()), None, None),
-                    ChatMessage {
-                        role: "tool".into(),
-                        content: Some("file contents".into()),
-                        reasoning_content: None,
-                        tool_call_id: Some("c1".into()),
-                        tool_calls: None,
-                        attachments: Vec::new(),
-                    },
-                ];
+                s.llm_messages = messages.clone();
             }
+        }
+
+        // The meter's own number, computed from the same two functions the
+        // runner uses: the conversation estimate plus the schema estimate.
+        let meter_schema = state
+            .get_registry_snapshot()
+            .await
+            .get_tools_schema_for_mode_cached(true, false)
+            .1;
+        assert!(meter_schema > 0, "a default registry has a tool surface to count");
+        let meter_total =
+            ConversationContext::from_messages(messages, 16 * 1024).estimate_tokens() + meter_schema;
+
+        // Two usage samples for the session, the way the event sink records
+        // them: `prompt_tokens` is cumulative within a run, so the second
+        // call's prompt is the delta (1,700 - 1,000) and that is what the
+        // breakdown must serve as the provider's last count.
+        {
+            let mut ledger =
+                super::super::cost_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            let rollup = ledger.sessions.entry(sid.clone()).or_default();
+            rollup.fold_token_usage(1_000, 100, 0, 5_000, 262_144);
+            rollup.fold_token_usage(1_700, 200, 0, 5_600, 262_144);
         }
 
         let res = super::super::get_session_context(
@@ -11965,11 +12067,15 @@ mod login_throttle {
             body["method"].as_str().unwrap_or("").contains("not a tokeniser"),
             "the method note must say it is not a tokeniser"
         );
-        // Five buckets, in a stable order.
+        // Six buckets, in a stable order: the five message buckets plus the
+        // tool surface.
         let buckets = body["buckets"].as_array().unwrap();
-        assert_eq!(buckets.len(), 5);
+        assert_eq!(buckets.len(), 6);
         let names: Vec<&str> = buckets.iter().map(|b| b["bucket"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["system", "skills", "user", "assistant", "tool"]);
+        assert_eq!(
+            names,
+            vec!["system", "skills", "tool_schema", "user", "assistant", "tool"]
+        );
         // The base prompt is attributed to system, the injected instruction to skills.
         let sys = buckets.iter().find(|b| b["bucket"] == "system").unwrap();
         let skl = buckets.iter().find(|b| b["bucket"] == "skills").unwrap();
@@ -11983,6 +12089,15 @@ mod login_throttle {
             assert_eq!(b["messages"].as_u64().unwrap(), 1, "{want} is attributed");
             assert!(b["tokens"].as_u64().unwrap() > 0, "{want} has tokens");
         }
+        // The schema row is the meter's schema number, and the total is the
+        // meter's total - not a hand sum that can drift from either.
+        let schema = buckets.iter().find(|b| b["bucket"] == "tool_schema").unwrap();
+        assert_eq!(schema["tokens"].as_u64().unwrap() as usize, meter_schema);
+        assert_eq!(body["tools_schema_tokens"].as_u64().unwrap() as usize, meter_schema);
+        assert_eq!(body["estimated_tokens"].as_u64().unwrap() as usize, meter_total);
+        // The provider's own count rides beside the estimate, not in place of
+        // it: the delta of the two recorded samples.
+        assert_eq!(body["provider_prompt_tokens"], serde_json::json!(700));
         // The buckets account for the whole total, so the breakdown cannot claim
         // more or less than the total it explains.
         let sum: u64 = buckets.iter().map(|b| b["tokens"].as_u64().unwrap()).sum();
@@ -11994,6 +12109,12 @@ mod login_throttle {
         )
         .await;
         assert!(missing.is_err(), "an unknown session must 404");
+        // Leave the shared process ledger as it was found.
+        super::super::cost_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .remove(&sid);
     }
 
     }
