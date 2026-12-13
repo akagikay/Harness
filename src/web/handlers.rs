@@ -33,8 +33,8 @@ use crate::engine::swarm::{
 };
 use crate::models::{
     capabilities::{
-        effective_max_context_tokens, resolve_model_capabilities, ModelCapabilities,
-        ModelModalityCaps, ModelReasoningSpec,
+        classify_model_kind, effective_max_context_tokens, resolve_model_capabilities,
+        ModelCapabilities, ModelKind, ModelModalityCaps, ModelReasoningSpec,
     },
     google_search_client::{is_google_search_model, GoogleSearchClient},
     mock_client::MockClient,
@@ -5683,6 +5683,10 @@ pub struct RemoteModelItem {
     pub provider_name: String,
     pub reasoning: ModelReasoningSpec,
     pub modalities: ModelModalityCaps,
+    /// The server's own classification (conversational / auxiliary / unknown),
+    /// so the web list applies the SAME non-chat rule as the turn path instead
+    /// of growing a second copy of the heuristics.
+    pub kind: ModelKind,
     /// The window the PROVIDER reported, or `null` when nobody knows. Guessing here
     /// made the picker state a context length as fact for every unrecognised model.
     pub max_context_tokens: Option<usize>,
@@ -5932,6 +5936,7 @@ async fn fetch_models_for_provider(
                 provider_name: provider_name.clone(),
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
+                kind: classify_model_kind(id, Some(item)),
                 // What is actually KNOWN: what the provider said, or a family rule that
                 // matches this id. `null` only when nobody knows, which is the
                 // one case the picker must not state a number for - it used to
@@ -6056,6 +6061,7 @@ pub async fn list_all_provider_models(
                         provider_name: p_clone.name.clone(),
                         reasoning: caps.reasoning,
                         modalities: caps.modalities,
+                        kind: classify_model_kind(&p_clone.default_model, None),
                         // Synthesised from the provider's configured model: no window
                         // was reported, so none is claimed.
                         max_context_tokens: None,
@@ -6103,6 +6109,7 @@ pub async fn list_all_provider_models(
                             provider_name: p_clone.name.clone(),
                             reasoning: caps.reasoning,
                             modalities: caps.modalities,
+                            kind: classify_model_kind(&p_clone.default_model, None),
                             max_context_tokens: None,
                             experimental: is_google_search_model(&p_clone.default_model),
                         });
@@ -6157,6 +6164,7 @@ pub async fn list_all_provider_models(
                 },
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
+                kind: classify_model_kind(&conf.model, None),
                 max_context_tokens: None,
                 experimental: is_google_search_model(&conf.model),
             });

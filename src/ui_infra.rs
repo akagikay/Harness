@@ -3958,6 +3958,151 @@ mod tests {
         }
     }
 
+    /// The provider detail pane is the form the page exists for: every field
+    /// it shows is an id in the markup AND a binding in app.js. The base URL
+    /// must be a wrapping field - the one-line input is what clipped
+    /// "https://integrate.api.nvidi...".
+    #[test]
+    fn the_provider_detail_fields_are_declared_and_bound() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        for id in [
+            "edit-provider-name",
+            "edit-provider-id",
+            "edit-provider-base",
+            "edit-provider-key",
+            "edit-provider-model",
+            "provider-detail-title",
+            "provider-detail-id",
+            "provider-detail-in-use",
+            "provider-models-list",
+            "provider-models-status",
+            "btn-edit-provider-fetch-models",
+            "btn-test-provider-connection",
+            "btn-save-custom-provider",
+            "btn-delete-selected-provider",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "index.html is missing #{id}");
+            assert!(
+                js.contains(&format!("getElementById('{id}')")),
+                "app.js never binds #{id} - the element is dead"
+            );
+        }
+        let base = html
+            .lines()
+            .find(|l| l.contains("id=\"edit-provider-base\""))
+            .expect("no #edit-provider-base");
+        assert!(
+            base.trim_start().starts_with("<textarea"),
+            "the base URL field clips instead of wrapping: {base}"
+        );
+    }
+
+    /// The provider page's buttons are the shared chip family, never a new
+    /// one: the card footer, the detail action row and the add card.
+    #[test]
+    fn the_provider_actions_are_one_button_family() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        // The action row keeps every named control, and Delete is the danger.
+        for marker in [
+            "class=\"btn-card-action\" id=\"btn-edit-provider-fetch-models\"",
+            "class=\"btn-card-action\" id=\"btn-test-provider-connection\"",
+            "class=\"btn-card-action danger\" id=\"btn-delete-selected-provider\"",
+            "class=\"btn-card-action primary\" id=\"btn-save-custom-provider\"",
+        ] {
+            assert!(html.contains(marker), "index.html lost `{marker}`");
+        }
+        for action in ["test", "edit"] {
+            assert!(
+                js.contains(&format!("class=\"btn-card-action\" data-provider-action=\"{action}\"")),
+                "the provider card's {action} action left the chip family"
+            );
+        }
+        assert!(
+            js.contains("class=\"btn-card-action danger\" data-provider-action=\"delete\""),
+            "the provider card's delete action is not the danger chip"
+        );
+
+        // Every `btn-*` class the provider page applies is a known name: a
+        // fifth family fails here the moment it is written.
+        const KNOWN: [&str; 8] = [
+            "btn-card-action", "btn-primary", "btn-secondary", "btn-ghost",
+            "btn-danger", "btn-small", "btn-circle", "btn-pill",
+        ];
+        let menu = html
+            .split_once("id=\"provider-menu\"")
+            .and_then(|(_, rest)| rest.split_once("</section>"))
+            .map(|(menu, _)| menu)
+            .expect("the provider page is not one section");
+        let mut rest = menu;
+        while let Some(i) = rest.find("class=\"") {
+            let after = &rest[i + "class=\"".len()..];
+            let Some(end) = after.find('"') else { break };
+            for token in after[..end].split_whitespace().filter(|t| t.starts_with("btn-")) {
+                assert!(
+                    KNOWN.contains(&token),
+                    "the provider page grew `{token}`, a fifth button family"
+                );
+            }
+            rest = &after[end + 1..];
+        }
+    }
+
+    /// The provider models list shows only models that can hold a turn. The
+    /// server classifies each id with the same rule the turn path uses
+    /// (`kind`), and the list reads that answer instead of keeping a second
+    /// heuristic that could disagree with it.
+    #[test]
+    fn the_provider_model_list_filters_to_chat_models() {
+        let js = include_str!("web/static/app.js");
+        let list = js_function(js, "renderProviderModels");
+        assert!(list.contains("isChatModel"), "the provider model list no longer filters");
+        let filter = js_function(js, "isChatModel");
+        assert!(filter.contains("kind"), "the filter ignores the server's classification");
+        assert!(filter.contains("auxiliary"), "the filter does not drop auxiliary models");
+
+        // A sample list: by the server's own rule the embedding is not a chat
+        // model (so the filter drops it) and the chat id is not auxiliary.
+        // `kind` is serialised snake_case, the string the filter compares to.
+        use crate::models::capabilities::{classify_model_kind, ModelKind};
+        let embedding = classify_model_kind("nvidia/nv-embed-v1", None);
+        assert_eq!(embedding, ModelKind::Auxiliary, "nv-embed is no longer auxiliary");
+        assert_eq!(
+            serde_json::to_value(embedding).unwrap(),
+            serde_json::json!("auxiliary"),
+            "the serialised kind is not the string the list filters on"
+        );
+        assert_ne!(
+            classify_model_kind("nvidia/llama-3.1-nemotron-70b-instruct", None),
+            ModelKind::Auxiliary,
+            "a chat model is now classified auxiliary"
+        );
+    }
+
+    /// The models list's two columns: the id takes the room and ellipsises, the
+    /// context badge has a fixed right-aligned column, and the scroll area has
+    /// a styled bar so a long list is visibly scrollable.
+    #[test]
+    fn the_provider_models_list_aligns_ctx_and_scrolls_visibly() {
+        let css = include_str!("web/static/style.css");
+        let row = rule_block(css, ".provider-model-row {");
+        assert!(
+            row.contains("grid-template-columns: minmax(0, 1fr) 7ch"),
+            "the context badge has no fixed column"
+        );
+        let ctx = rule_block(css, ".provider-model-row-ctx {");
+        assert!(ctx.contains("text-align: right"), "the context badge is not right-aligned");
+        let list = rule_block(css, ".provider-models-list {");
+        assert!(list.contains("overflow-y: auto"), "the model list does not scroll");
+        assert!(list.contains("scrollbar-width: thin"), "the scrollbar is not styled");
+        let thumb = rule_block(css, ".provider-models-list::-webkit-scrollbar-thumb {");
+        assert!(
+            thumb.contains("background: var(--border-strong)"),
+            "the scrollbar thumb is invisible"
+        );
+    }
+
     /// No page markup still names a button family this wave removed: the list
     /// is the rename map, and every name on it now resolves to one of the
     /// four. Only CLASS lists are read - `id="btn-browser-audit"` is an

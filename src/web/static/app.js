@@ -14373,8 +14373,7 @@ function renderConfiguredProviders() {
 
     if (providers.length === 0) {
         const empty = document.createElement('div');
-        empty.className = 'provider-card-item';
-        empty.style.cssText = 'display:flex;flex-direction:column;gap:8px;align-items:flex-start';
+        empty.className = 'provider-card-item provider-card-empty';
         const title = document.createElement('span');
         title.className = 'provider-card-name';
         title.textContent = 'No provider configured';
@@ -14407,6 +14406,10 @@ function renderConfiguredProviders() {
         const local = isLocalProviderUrl(p.api_base);
         const keyState = local ? ' · local' : (p.api_key ? '' : ' · no API key');
         const models = providerModelCount(p.id);
+        const name = p.name || p.id || '';
+        // One line each, ellipsised by the stylesheet; the title carries the
+        // whole value so a clipped URL or model id is still readable.
+        const modelLine = `${p.default_model || 'no default model'}${keyState}${models > 0 ? ` · ${models} models` : ''}`;
 
         // The whole row is the click target: a provider list where only a small
         // button selects is a list you have to aim at.
@@ -14414,11 +14417,11 @@ function renderConfiguredProviders() {
         card.innerHTML = `
             <div class="provider-card-meta">
                 <div class="provider-card-title-row">
-                    <span class="provider-card-name">${escapeHtml(p.name)}</span>
+                    <span class="provider-card-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
                     ${isInUse ? `<span class="badge-active-provider" title="The model currently selected comes from this provider">model in use</span>` : ''}
                 </div>
-                <span class="provider-card-url">${escapeHtml(p.api_base)}</span>
-                <span class="provider-card-model">${escapeHtml(p.default_model || 'no default model')}${escapeHtml(keyState)}${models > 0 ? ` · ${models} models` : ''}</span>
+                <span class="provider-card-url" title="${escapeHtml(p.api_base)}">${escapeHtml(p.api_base)}</span>
+                <span class="provider-card-model" title="${escapeHtml(modelLine)}">${escapeHtml(modelLine)}</span>
             </div>
             <div class="provider-card-actions">
                 <button class="btn-card-action" data-provider-action="test" data-provider-id="${escapeHtml(p.id)}">Test</button>
@@ -14430,10 +14433,12 @@ function renderConfiguredProviders() {
     });
 }
 
-/// How many of this provider's models the browser already knows about.
+/// How many of this provider's models the browser already knows about, counted
+/// the same way the models list below shows them: chat models only, so the card
+/// and the list never disagree.
 function providerModelCount(providerId) {
     return (allProviderModelGroups || []).reduce((n, g) => (
-        g.provider_id === providerId ? n + (g.models || []).length : n), 0);
+        g.provider_id === providerId ? n + (g.models || []).filter(isChatModel).length : n), 0);
 }
 
 function isLocalProviderUrl(u) {
@@ -14456,7 +14461,13 @@ window.selectProvider = function (pId) {
     if (emptyCol) emptyCol.classList.add('hidden');
     if (detail) detail.classList.remove('hidden');
 
-    document.getElementById('provider-detail-title').textContent = p.name || p.id;
+    const detailTitle = document.getElementById('provider-detail-title');
+    if (detailTitle) {
+        detailTitle.textContent = p.name || p.id;
+        detailTitle.title = p.name || p.id;
+    }
+    const detailId = document.getElementById('provider-detail-id');
+    if (detailId) detailId.textContent = p.id || '';
     const inUse = document.getElementById('provider-detail-in-use');
     if (inUse) inUse.classList.toggle('hidden', !(p.id && p.id === ((currentConfig && currentConfig.provider) || '')));
 
@@ -14490,6 +14501,20 @@ function hideProviderDetail() {
     if (emptyCol) emptyCol.classList.remove('hidden');
     const md = document.getElementById('provider-model-detail');
     if (md) md.classList.add('hidden');
+    const detailId = document.getElementById('provider-detail-id');
+    if (detailId) detailId.textContent = '';
+}
+
+/// Whether a listed model can hold a turn.
+///
+/// The server classifies every model it returns (`kind`, from the same
+/// `classify_model_kind` the turn path uses: embeddings, rerankers, speech,
+/// image/video generators, moderation and classifier/router models are
+/// `auxiliary`). This list must not grow a second copy of those heuristics -
+/// it reads the server's answer, and an unknown model stays listed exactly as
+/// the server treats it.
+function isChatModel(m) {
+    return !!m && !!m.id && m.kind !== 'auxiliary';
 }
 
 /// This provider's models, from what `/api/models/all` already returned.
@@ -14503,17 +14528,26 @@ function renderProviderModels(providerId) {
     if (!list) return;
     list.innerHTML = '';
     const group = (allProviderModelGroups || []).find(g => g.provider_id === providerId);
-    const models = (group && group.models) || [];
+    const all = (group && group.models) || [];
+    const models = all.filter(isChatModel);
+    const hidden = all.length - models.length;
     if (models.length === 0) {
-        if (status) status.textContent = 'No models listed yet — press "Fetch models" to ask this provider.';
+        if (status) status.textContent = hidden > 0
+            ? `No chat models listed - ${hidden} non-chat model${hidden === 1 ? '' : 's'} hidden.`
+            : 'No models listed yet — press "Fetch models" to ask this provider.';
         return;
     }
-    if (status) status.textContent = `${models.length} model${models.length === 1 ? '' : 's'} · from ${group.provider_name || providerId}`;
+    if (status) {
+        status.textContent = `${models.length} chat model${models.length === 1 ? '' : 's'}`
+            + `${hidden > 0 ? ` · ${hidden} non-chat hidden` : ''}`
+            + ` · from ${group.provider_name || providerId}`;
+    }
     models.forEach(m => {
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'btn-card-action provider-model-row';
         row.dataset.modelId = m.id;
+        row.title = m.id;
         const ctx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
             ? formatTokenCount(m.max_context_tokens) : 'ctx ?';
         row.innerHTML = `<span class="provider-model-row-id">${escapeHtml(m.id)}</span><span class="provider-model-row-ctx">${escapeHtml(ctx)}</span>`;
@@ -14919,7 +14953,12 @@ async function loadProviderEditorModelChoices() {
         });
         if (!res.ok) throw new Error((await res.text()) || `Status ${res.status}`);
         const models = await res.json();
-        providerEditorModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        const listed = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        // The same chat filter as the models list, with the backend's
+        // user-selected carve-out: the model already in the field stays
+        // offered even when it is an auxiliary one.
+        const currentModel = (document.getElementById('edit-provider-model')?.value || '').trim();
+        providerEditorModelChoices = listed.filter(m => isChatModel(m) || m.id === currentModel);
         // Same stale-prefill trap as onboarding (round-11 UX P1-1): a value left
         // in the model field that this provider does not list would filter the
         // fresh rows out of existence, showing "No matching items" beside a

@@ -1456,9 +1456,14 @@
     </div>
 
     <div class="provider-menu-col provider-menu-col-detail hidden" id="provider-menu-col-detail">
-        <!-- The selected provider: identity, credentials, default model. -->
-        <div class="provider-menu-col-head">
-            <span class="provider-menu-col-title" id="provider-detail-title">Provider</span>
+        <!-- The selected provider: identity, credentials, default model. The id
+             sits under the display name, so a long name can never push it out
+             of the header or run into it. -->
+        <div class="provider-menu-col-head provider-detail-head">
+            <div class="provider-detail-identity">
+                <span class="provider-menu-col-title" id="provider-detail-title">Provider</span>
+                <span class="provider-detail-id" id="provider-detail-id"></span>
+            </div>
             <span class="badge-active-provider hidden" id="provider-detail-in-use" title="The model currently selected comes from this provider">model in use</span>
         </div>
         <div class="provider-menu-detail-body">
@@ -1471,29 +1476,26 @@
                     <label for="edit-provider-id">Provider ID</label>
                     <input type="text" id="edit-provider-id" class="form-input" placeholder="e.g. custom-openai">
                 </div>
-            </div>
-            <div class="form-grid">
                 <div class="form-group">
                     <label for="edit-provider-base">API Base URL</label>
-                    <input type="text" id="edit-provider-base" class="form-input" placeholder="https://api.openai.com/v1">
+                    <!-- A textarea, not a one-line input: a base URL is longer
+                         than the column and must wrap instead of clipping. -->
+                    <textarea id="edit-provider-base" class="form-input provider-url-input" rows="2" spellcheck="false" placeholder="https://api.openai.com/v1"></textarea>
                 </div>
                 <div class="form-group">
                     <label for="edit-provider-key">API Key</label>
                     <input type="password" id="edit-provider-key" class="form-input" placeholder="Stored key — leave blank to keep">
-                    <span class="form-hint" id="provider-key-state">Required when changing the base URL.</span>
+                    <span class="form-hint provider-key-hint" id="provider-key-state">Required when changing the base URL.</span>
                 </div>
-            </div>
-            <div class="form-group">
-                <div class="label-with-action">
+                <div class="form-group provider-field-wide">
                     <label for="edit-provider-model">Default Model</label>
-                    <button type="button" class="btn-card-action" id="btn-edit-provider-fetch-models">↻ Fetch models</button>
+                    <div class="ui-combobox" id="edit-provider-model-combobox">
+                        <input type="text" id="edit-provider-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="e.g. deepseek/deepseek-r1">
+                        <button type="button" class="ui-combobox-chevron" id="btn-edit-provider-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
+                        <div class="ui-combobox-menu hidden" id="edit-provider-model-menu"></div>
+                    </div>
+                    <input type="hidden" id="edit-provider-effort" value="high">
                 </div>
-                <div class="ui-combobox" id="edit-provider-model-combobox">
-                    <input type="text" id="edit-provider-model" class="form-input ui-combobox-input" autocomplete="off" placeholder="e.g. deepseek/deepseek-r1">
-                    <button type="button" class="ui-combobox-chevron" id="btn-edit-provider-model-dropdown" title="Show available models and thinking level" aria-label="Show available models and thinking level">▾</button>
-                    <div class="ui-combobox-menu hidden" id="edit-provider-model-menu"></div>
-                </div>
-                <input type="hidden" id="edit-provider-effort" value="high">
             </div>
         </div>
 
@@ -1532,11 +1534,18 @@
             <p class="form-hint" id="provider-model-source"></p>
         </div>
 
+        <!-- One action row for the whole provider: the list/probe actions on
+             the left, the destructive and the persisting ones on the right.
+             Every button is the same chip, so no row is taller than its
+             neighbour. -->
         <div class="provider-menu-actions">
-            <button type="button" class="btn-card-action" id="btn-test-provider-connection">⚡ Test Connection</button>
+            <div class="provider-menu-actions-left">
+                <button type="button" class="btn-card-action" id="btn-edit-provider-fetch-models">↻ Fetch models</button>
+                <button type="button" class="btn-card-action" id="btn-test-provider-connection">⚡ Test Connection</button>
+            </div>
             <div class="provider-menu-actions-right">
                 <button type="button" class="btn-card-action danger" id="btn-delete-selected-provider">Delete</button>
-                <button type="button" class="btn-primary btn-small" id="btn-save-custom-provider">Save</button>
+                <button type="button" class="btn-card-action primary" id="btn-save-custom-provider">Save</button>
             </div>
         </div>
     </div>
@@ -1598,7 +1607,7 @@
             <button type="button" class="btn-primary" id="btn-save-new-provider">Add provider</button>
         </div>
     </div>
-</div><div class="configured-providers-list" id="configured-providers-container"></div>
+</div>
                     </section>
 
                     <!-- PAGE 2B: ORCHESTRATOR MODE & SUBAGENT ROUTING -->

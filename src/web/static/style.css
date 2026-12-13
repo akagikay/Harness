@@ -9614,6 +9614,33 @@ body[data-verbosity="compact"] .ag-activity-steps {
     align-items: center;
     justify-content: space-between;
     gap: var(--space-4);
+    min-width: 0;
+}
+
+/* The detail header stacks the display name over its id: the two used to
+   share one line, so a long name pushed the id out of the pane. */
+.provider-detail-head {
+    align-items: flex-start;
+}
+
+.provider-detail-identity {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+}
+
+.provider-detail-head .provider-menu-col-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.provider-detail-id {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
 }
 
 .provider-menu-col-title {
@@ -9641,6 +9668,33 @@ body[data-verbosity="compact"] .ag-activity-steps {
     gap: var(--space-5);
 }
 
+/* A grid cell defaults to min-width:auto, so a long URL or key hint clipped
+   instead of shrinking the column. */
+.provider-menu-detail-body .form-group {
+    min-width: 0;
+}
+
+.provider-field-wide {
+    grid-column: 1 / -1;
+}
+
+/* The base URL is the one value that is routinely longer than its column:
+   a wrapping monospace textarea keeps every character readable and
+   selectable, where the single-line input cut it off at the pane's edge. */
+.provider-url-input {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    resize: vertical;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.provider-key-hint {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .configured-providers-list {
     display: flex;
     flex-direction: column;
@@ -9649,10 +9703,13 @@ body[data-verbosity="compact"] .ag-activity-steps {
 
 /* One provider in the list. The whole row is the target (app.js makes it a
    tab stop too), and selected/in-use are different states: selected is what
-   the right pane shows, active is whose model is in force. */
+   the right pane shows, active is whose model is in force. Every card is the
+   same grid - meta on top, an evenly split action footer - so the list reads
+   as one column of identical cards. */
 .provider-menu-row {
-    justify-content: space-between;
-    gap: var(--space-4);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-3);
     padding: var(--space-4);
     border: 1px solid transparent;
     transition: background var(--motion-fast) ease, border-color var(--motion-fast) ease;
@@ -9690,6 +9747,22 @@ body[data-verbosity="compact"] .ag-activity-steps {
     flex-wrap: wrap;
 }
 
+/* Inside a provider card every line is ONE line: the name shares its row with
+   the in-use badge (which never shrinks), and the URL and model line ellipsise
+   with the full value in their title. */
+.provider-menu-row .provider-card-title-row {
+    flex-wrap: nowrap;
+    min-width: 0;
+}
+
+.provider-menu-row .provider-card-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .provider-card-name {
     font-weight: 600;
     color: var(--text-primary);
@@ -9708,10 +9781,41 @@ body[data-verbosity="compact"] .ag-activity-steps {
     color: var(--text-muted);
 }
 
+.provider-menu-row .provider-card-url,
+.provider-menu-row .provider-card-model {
+    display: block;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* The empty state is a card too, but its hint is prose: it wraps. */
+.provider-card-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding: var(--space-4);
+}
+
 .provider-card-actions {
     display: flex;
     gap: var(--space-2);
     flex-shrink: 0;
+}
+
+/* The provider footer is three equal columns, so Test/Edit/Delete line up
+   across cards instead of each sizing to its own label. */
+.provider-menu-row .provider-card-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.provider-menu-row .provider-card-actions .btn-card-action {
+    width: 100%;
+    min-width: 0;
+    text-align: center;
 }
 
 /* The "model in use" pill. Colour is never the only signal - it is a worded
@@ -9719,6 +9823,7 @@ body[data-verbosity="compact"] .ag-activity-steps {
 .badge-active-provider {
     display: inline-flex;
     align-items: center;
+    flex-shrink: 0;
     padding: var(--space-1) var(--space-3);
     border-radius: 999px;
     font-size: var(--text-sm);
@@ -9739,10 +9844,12 @@ body[data-verbosity="compact"] .ag-activity-steps {
     align-items: center;
     justify-content: space-between;
     gap: var(--space-4);
+    flex-wrap: wrap;
     padding-top: var(--space-5);
     border-top: 1px solid var(--border-subtle);
 }
 
+.provider-menu-actions-left,
 .provider-menu-actions-right {
     display: flex;
     align-items: center;
@@ -9755,21 +9862,54 @@ body[data-verbosity="compact"] .ag-activity-steps {
     gap: var(--space-1);
     max-height: 260px;
     overflow-y: auto;
+    /* A scroll area must say it scrolls: a thin themed bar on both engines,
+       and a stable gutter so the rows do not jump when it appears. */
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+    scrollbar-gutter: stable;
+}
+
+.provider-models-list::-webkit-scrollbar {
+    width: 10px;
+}
+
+.provider-models-list::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.provider-models-list::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border: 2px solid transparent;
+    border-radius: var(--radius-sm);
+    background-clip: padding-box;
+}
+
+.provider-models-list::-webkit-scrollbar-thumb:hover {
+    background-color: var(--text-muted);
 }
 
 .provider-model-row {
     width: 100%;
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 7ch;
     align-items: center;
-    justify-content: space-between;
     gap: var(--space-4);
     text-align: left;
     font-family: var(--font-mono);
     font-size: var(--text-sm);
 }
 
+.provider-model-row-id {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .provider-model-row-ctx {
     color: var(--text-dim);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
     flex-shrink: 0;
 }
 
@@ -9781,6 +9921,12 @@ body[data-verbosity="compact"] .ag-activity-steps {
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     background: color-mix(in srgb, var(--surface-1) 60%, transparent);
+}
+
+/* A model id has no spaces and can be longer than the pane: wrap it rather
+   than let it run under the edge. */
+.provider-model-detail .provider-menu-col-title {
+    overflow-wrap: anywhere;
 }
 
 .provider-model-spec {
@@ -9887,6 +10033,13 @@ body[data-verbosity="compact"] .ag-activity-steps {
 @media (max-width: 64em) {
     .provider-menu {
         grid-template-columns: minmax(0, 1fr);
+    }
+    /* The detail form is two columns only while there is room for two. */
+    .provider-menu-detail-body .form-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .provider-field-wide {
+        grid-column: auto;
     }
 }
 .standing-goal-badge.paused {
