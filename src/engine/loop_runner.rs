@@ -1055,6 +1055,17 @@ impl AgentLoopRunner {
         } else {
             ""
         };
+        // Never answer from memory when the tools can check: the model's
+        // knowledge may be stale, and one search is cheap next to a confident
+        // wrong answer. Only offered when the request actually carries it.
+        let google_search_guidance = format!(
+            "{google_search_guidance}{}",
+            if self.registry.get_contract("web_search").is_some() {
+                "- If you don't have information, use web search (`web_search`) - do not answer strictly from your knowledge.\n"
+            } else {
+                ""
+            }
+        );
 
         // In Knowledge mode the local filesystem and shell tools are not sent
         // at all (see `knowledge_section`), so host shell advice would be
@@ -3769,6 +3780,13 @@ mod advertised_tools_tests {
             "knowledge mode carries no filesystem tools, but the prompt says: {offenders:?}"
         );
         assert!(kprompt.contains("`web_search`"), "web tools stay in knowledge mode");
+        // When a search tool is carried, the prompt tells the model not to
+        // answer from memory alone; it is appended only when the request
+        // actually carries web_search (the same filter the tool list applies).
+        assert!(
+            kprompt.contains("do not answer strictly from your knowledge"),
+            "knowledge mode carries web_search, so the prompt must say to use it"
+        );
     }
 }
 
