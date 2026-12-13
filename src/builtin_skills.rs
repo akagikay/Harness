@@ -143,21 +143,40 @@ Run multi-part work as a swarm of background workers while you stay the SOLE ORC
 ## When to use / when not
 Swarm pays off when the task splits into >=2 disjoint slices that can run in parallel AND each slice is independently verifiable (its own files, its own tests). Do NOT swarm a single-file edit, a one-step fix, or a question - do those directly; spawn/board/wait overhead costs more than the work.
 
+## Decomposition
+Rule of thumb: one worker = one coherent change it can verify alone (with its test).
+- **By file ownership:** one slice per file set; never two writers in one file.
+- **By interface:** one worker per seam, with the contract in the prompt (types, signatures, errors).
+- **By verification:** one worker per independently checkable slice - own test command, own acceptance criteria.
+- **By phase:** investigate -> design -> implement -> verify.
+- **Research vs implementation:** read-only scouts map unknown ground first; implementers edit only after the map exists.
+Do NOT split a single-file fix, a one-step change, or a question - a slice too small to verify is overhead.
+
+## Dispatch
+Every worker prompt carries: owned files, the contract, acceptance criteria, what to read first, what NOT to touch, and the result schema. Batch at most 8 workers; use a wave of 2-4 when slices are tightly coupled. Pick the role/specialist per slice and the model per difficulty: cheap/fast for read-only scouts, strongest for the hard core. When the map is unknown, run read-only scouts first and decompose from their findings.
+
 ## Ownership rule
 Every worker prompt names the files it owns. No two workers own one path: record each claim on the board (`swarm_board{action:"create_job", job_tag:"...", title:"..."}` per slice) and arbitrate overlaps before spawning. A worker that needs an unowned path messages the coordinator BEFORE touching it: `swarm_board{action:"send_message", target:"coordinator", content:"need <path>: <reason>"}`.
 
-## Delegation loop
-1. Frame the board: `swarm_board{action:"set_title", title:"..."}`, then one job per slice.
-2. Spawn a batch: `invoke_subagent{tasks:[{role, prompt, files, job_tag, specialist, read_only}], wait:false}` - at most 8 per batch, `read_only:true` for scouts.
-3. Wait zero-CPU: `swarm_board{action:"wait", since:<seq>, wait_all:true}`. Never busy-poll the board with repeated status reads.
-4. Triage every finished worker: completed / failed / blocked. Retry once with a tighter prompt (the failing test and the exact file), reassign the slice, or finish it yourself after the batch settles. Do not respawn an ambiguous prompt blindly.
-5. `swarm_board{action:"complete_job", job_tag:"..."}` only when the slice is accepted.
+## Workflow
+1. **Survey:** map the task - files, tests, seams; scouts when the ground is unknown.
+2. **Decompose:** cut slices by the rules above; state each contract and acceptance.
+3. **Board:** `swarm_board{action:"set_title", title:"..."}`, then one job per slice with deliverable, contract, constraints and owned files.
+4. **Spawn:** `invoke_subagent{tasks:[{role, prompt, files, job_tag, specialist, read_only}], wait:false}` - at most 8 per batch.
+5. **Wait zero-CPU:** `swarm_board{action:"wait", since:<seq>, wait_all:true}`. Never busy-poll the board with repeated status reads.
+6. **Triage:** each finished worker is done / blocked / failed. Retry once with a tighter prompt (the failing test and the exact file), reassign the slice, or finish it yourself. Do not respawn an ambiguous prompt blindly.
+7. **Integrate:** read the real diffs and run the suite yourself.
+8. **Verify:** the verifier specialist accepts against the contract.
+9. **Report:** accepted slices, evidence, open blockers; `swarm_board{action:"complete_job", job_tag:"..."}` only when the slice is accepted.
+
+## Coordination
+A worker that needs another's change messages the peer or the coordinator and marks its task blocked with the reason; the orchestrator arbitrates (order, ownership, or takes the slice over).
 
 ## Worker contract
 End every worker prompt with the result schema: `status`, `files_changed`, `tests_run` (exact commands), `blockers`, `acceptance_notes`. A blocked worker messages the coordinator immediately instead of waiting silently.
 
 ## Integration + acceptance
-Read the real diffs (`read_file`, `bash{command:"git diff"}`), run the suite yourself (`bash{command:"cargo test"}`), then route the acceptance check to the read-only `verifier` specialist (`specialist:"verifier"`). Trust a worker summary only after that evidence exists.
+Read the real diffs (`read_file`, `bash{command:"git diff"}`), run the suite yourself (`bash{command:"cargo test"}`), then route the acceptance check to the read-only `verifier` specialist (`specialist:"verifier"`). Trust a worker summary only after that evidence exists. When a worker blocks: retry with a tighter prompt, reassign, or do it yourself. Abandon the swarm when slices keep colliding or overhead exceeds the work - finish serially and keep the board as the record.
 
 ## Restart caveat
 Workers do not survive a restart. Keep waves short and checkpoint the plan (jobs, owners, acceptance criteria) as an artifact: `create_artifact{title:"...", content:"..."}`.
@@ -754,6 +773,61 @@ mod tests {
                 skill.content.contains(required),
                 "the swarm-orchestrator body must keep {required:?}"
             );
+        }
+    }
+
+    /// The swarm body is an operating manual, not just an ownership rule: it
+    /// must say how to cut slices, what a worker prompt carries, and the order
+    /// of the loop. Each phrase below is one of those instructions; dropping it
+    /// leaves the orchestrator improvising.
+    #[test]
+    fn swarm_decomposes_dispatches_and_runs_the_loop_in_order() {
+        let skill = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "swarm-orchestrator")
+            .expect("skill present");
+        for required in [
+            "## Decomposition",
+            "one coherent change it can verify alone",
+            "never two writers in one file",
+            "## Dispatch",
+            "what to read first",
+            "what NOT to touch",
+            "wave of 2-4",
+            "read-only scouts first",
+            "cheap/fast for read-only scouts",
+            "strongest for the hard core",
+            "## Coordination",
+            "marks its task blocked with the reason",
+            "the orchestrator arbitrates",
+            "Abandon the swarm",
+        ] {
+            assert!(
+                skill.content.contains(required),
+                "the swarm-orchestrator body must keep {required:?}"
+            );
+        }
+        // The loop is ordered: a body that spawns before it decomposes, or
+        // reports before it verifies, teaches the wrong sequence.
+        let steps = [
+            "1. **Survey:**",
+            "2. **Decompose:**",
+            "3. **Board:**",
+            "4. **Spawn:**",
+            "5. **Wait zero-CPU:**",
+            "6. **Triage:**",
+            "7. **Integrate:**",
+            "8. **Verify:**",
+            "9. **Report:**",
+        ];
+        let mut last = 0;
+        for step in steps {
+            let at = skill
+                .content
+                .find(step)
+                .unwrap_or_else(|| panic!("the swarm workflow is missing {step:?}"));
+            assert!(at >= last, "the swarm workflow runs {step:?} out of order");
+            last = at;
         }
     }
 
