@@ -3689,6 +3689,181 @@ mod tests {
         }
     }
 
+    /// The Stats graph draws one bar per recorded sample, in order, and a
+    /// sample nothing timed is a placeholder - never a zero-height bar that
+    /// would read as a fast turn. Both rates come from the same two numbers the
+    /// stack is drawn from, and the title names every one of them.
+    #[test]
+    fn the_stats_graph_keeps_one_bar_per_sample_and_placeholders_for_unmeasured_ones() {
+        let js = include_str!("web/static/app.js");
+
+        let model = js_function(js, "turnGraphModel");
+        assert!(model.contains("turnStats.map("), "the graph is not drawn per sample");
+        assert!(
+            !model.contains(".filter("),
+            "the model drops samples instead of keeping a placeholder for them"
+        );
+        // Measured needs BOTH halves: a first token and a total containing it.
+        let guard_at = model.find("const measured =").expect("no measured guard");
+        let guard = &model[guard_at..guard_at + model[guard_at..].find(';').expect("no guard end")];
+        assert!(guard.contains("ttft !== null"), "a missing first token still counts as measured");
+        assert!(guard.contains("total !== null"), "a missing total still counts as measured");
+        assert!(guard.contains("total >= ttft"), "a total shorter than its prefill is accepted");
+        assert!(
+            model.contains("prompt / (ttft / 1000)"),
+            "prefill is not prompt over the first-token time"
+        );
+        assert!(
+            model.contains("completion / (decodeMs / 1000)"),
+            "decode is not completion over the decode span"
+        );
+
+        let title = js_function(js, "turnGraphTitle");
+        for name in ["Turn #", "prompt", "completion", "ttft", "prefill", "decode"] {
+            assert!(title.contains(name), "the title never names {name}");
+        }
+        assert!(title.contains("'--'"), "an unmeasured field has no '--'");
+
+        let render = js_function(js, "renderTurnGraph");
+        assert!(render.contains("model.forEach("), "the renderer walks something other than every bar");
+        assert_eq!(
+            render.matches("statsGraph.appendChild(bar)").count(),
+            1,
+            "a bar is built but not appended exactly once"
+        );
+        let measured_branch = render.find("if (b.measured)").expect("no measured branch");
+        let placeholder = render.find("stats-graph-placeholder").expect("no placeholder");
+        assert!(measured_branch < placeholder, "the placeholder is not the unmeasured branch");
+        assert!(
+            !render[measured_branch..placeholder].contains("is-empty"),
+            "a measured bar is also drawn empty"
+        );
+        assert!(render.contains("placeholder.textContent = '--'"), "an unmeasured bar shows no '--'");
+        // The placeholder branch sizes nothing: only the measured branch
+        // touches the stack height.
+        let after = &render[placeholder..];
+        let placeholder_end = after.find("const x =").expect("no axis label after the placeholder");
+        assert!(
+            !after[..placeholder_end].contains("--bar-total"),
+            "the placeholder claims a height, so it would read as a measured bar"
+        );
+    }
+
+    /// The x axis toggle changes the label under a bar, never the samples: the
+    /// model and the title do not read it, and the toggle only flips a flag.
+    #[test]
+    fn the_stats_graph_axis_toggle_relabels_not_reorders() {
+        let js = include_str!("web/static/app.js");
+        let render = js_function(js, "renderTurnGraph");
+        let axis = render.find("statsGraphAxis === 'context'").expect("the axis never reads the toggle");
+        let line = render[axis..].split('\n').next().unwrap_or("");
+        assert!(line.contains("formatTokenCount("), "the context axis prints no size");
+        assert!(line.contains("#${b.turn}"), "the turn axis prints no index");
+
+        for name in ["turnGraphModel", "turnGraphTitle"] {
+            let body = js_function(js, name);
+            assert!(!body.contains("statsGraphAxis"), "{name} reads the axis toggle");
+            assert!(!body.contains("statsGraphWidth"), "{name} reads the width toggle");
+        }
+
+        let toggle = js_function(js, "toggleGraphAxis");
+        assert!(toggle.contains("statsGraphAxis ="), "the toggle does not flip the flag");
+        assert!(toggle.contains("renderTurnGraph()"), "the toggle does not repaint");
+        assert!(!toggle.contains("turnStats"), "the toggle rewrites the samples");
+    }
+
+    /// The width toggle changes only widths: the bar still carries the same
+    /// title and stack, and the toggle never touches the samples.
+    #[test]
+    fn the_stats_graph_width_toggle_changes_widths_not_data() {
+        let js = include_str!("web/static/app.js");
+        let render = js_function(js, "renderTurnGraph");
+        let guard = render.find("statsGraphWidth === 'context'").expect("the width never reads the toggle");
+        let width = render.find("--bar-width").expect("no context width is set");
+        assert!(guard < width, "the context width is not behind its toggle");
+        let line = render[width..].split('\n').next().unwrap_or("");
+        assert!(line.contains("b.prompt"), "the context width is not the prompt share");
+        assert!(
+            render.contains("statsGraph.classList.toggle('is-context'"),
+            "the container never switches to the context layout"
+        );
+
+        let toggle = js_function(js, "toggleGraphWidth");
+        assert!(toggle.contains("statsGraphWidth ="), "the toggle does not flip the flag");
+        assert!(toggle.contains("renderTurnGraph()"), "the toggle does not repaint");
+        assert!(!toggle.contains("turnStats"), "the toggle rewrites the samples");
+    }
+
+    /// The summary line is the median of what was measured and "--" when
+    /// nothing was: an empty median list is null, and null formats as "--".
+    #[test]
+    fn the_stats_graph_summary_is_dashes_with_no_measurements() {
+        let js = include_str!("web/static/app.js");
+        let median = js_function(js, "medianOf");
+        assert!(median.contains("typeof v === 'number'"), "the median trusts non-numbers");
+        assert!(median.contains("Number.isFinite(v)"), "the median trusts a non-finite rate");
+        assert!(
+            median.contains("if (!sorted.length) return null"),
+            "an empty median is not null, so it could format as a number"
+        );
+
+        let summary = js_function(js, "graphSummaryText");
+        assert!(
+            summary.contains("medianOf(model.map(b => b.prefillTokS))"),
+            "the summary has no median prefill"
+        );
+        assert!(
+            summary.contains("medianOf(model.map(b => b.decodeTokS))"),
+            "the summary has no median decode"
+        );
+        assert!(summary.contains("v === null ? '--'"), "a missing median does not read '--'");
+    }
+
+    /// The graph's ids are in the markup AND bound, the legend names both
+    /// halves of the stack, and at the overlay width the bars fold away while
+    /// the summary line stays.
+    #[test]
+    fn the_stats_graph_controls_are_declared_bound_and_fold_at_64em() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+
+        for id in ["stats-graph", "stats-graph-summary", "btn-graph-x", "btn-graph-scale"] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "index.html is missing #{id}");
+            assert!(
+                js.contains(&format!("getElementById('{id}')")),
+                "app.js never binds #{id} - the element is dead"
+            );
+        }
+        assert!(html.contains("stats-graph-legend"), "no legend under the graph");
+        assert!(
+            html.contains("stats-graph-swatch is-prefill") && html.contains("stats-graph-swatch is-decode"),
+            "the legend does not name both halves of the stack"
+        );
+
+        // Theme tokens only: no rule paints a colour of its own.
+        for rule in [".stats-graph {", ".stats-graph-stack {", ".stats-graph-placeholder {"] {
+            let block = rule_block(css, rule);
+            assert!(block.contains("var(--"), "{rule} has no theme token");
+        }
+
+        // The overlay tier block is the one the layout already uses.
+        let narrow = css_block(css, "@media (max-width: 64em) {");
+        assert!(narrow.contains(".stats-graph,"), "the bars do not fold at 64em");
+        assert!(narrow.contains(".stats-graph-toggles"), "the toggles stay with nothing to toggle");
+        assert!(narrow.contains(".stats-graph-legend"), "the legend does not fold at 64em");
+        let summary_at = narrow
+            .find(".stats-graph-summary {")
+            .expect("the summary has no narrow rule");
+        let summary = &narrow[summary_at..];
+        let summary = &summary[..summary.find('}').unwrap_or(summary.len())];
+        assert!(
+            !summary.contains("display: none"),
+            "the summary folds too - nothing of the graph is left"
+        );
+    }
+
+
     /// The live tool verb has exactly ONE painter: the progress row. The
     /// activity-group summary used to call the same formatter, so a running
     /// tool drew two identical bars side by side ("the 2 browsing bars bug").

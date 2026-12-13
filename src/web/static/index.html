@@ -756,6 +756,24 @@
                                     <span class="rsi-panel-title">Per turn</span>
                                     <span class="rsi-panel-sub">Prefill and decode for each completed turn</span>
                                 </div>
+                                <!-- Two views of the SAME samples: the x axis names the
+                                     turn or the context it ran at, and the width either
+                                     stays even or carries the context. Neither toggle
+                                     adds, drops or reorders a bar. -->
+                                <div class="stats-graph-toggles">
+                                    <button type="button" class="stats-graph-toggle" id="btn-graph-x" aria-pressed="false" title="x axis: turn index or context size">x: turn</button>
+                                    <button type="button" class="stats-graph-toggle" id="btn-graph-scale" aria-pressed="false" title="Bar width: even, or scaled on prompt tokens">width: even</button>
+                                </div>
+                            </div>
+                            <div class="stats-graph" id="stats-graph" role="img" aria-label="Prefill and decode time per turn">
+                                <div class="empty-state">No finished turn yet. Speeds appear here as turns complete.</div>
+                            </div>
+                            <div class="stats-graph-foot">
+                                <div class="stats-graph-legend" aria-hidden="true">
+                                    <span class="stats-graph-key"><span class="stats-graph-swatch is-prefill"></span>prefill</span>
+                                    <span class="stats-graph-key"><span class="stats-graph-swatch is-decode"></span>decode</span>
+                                </div>
+                                <div class="stats-graph-summary" id="stats-graph-summary">median prefill -- · median decode --</div>
                             </div>
                             <div class="stats-turns" id="stats-turns">
                                 <div class="empty-state">No finished turn yet. Speeds appear here as turns complete.</div>

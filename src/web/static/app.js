@@ -549,6 +549,11 @@ const statWall = document.getElementById('stat-wall');
 const statProcesses = document.getElementById('stat-processes');
 const statProcessesSub = document.getElementById('stat-processes-sub');
 const statsTurns = document.getElementById('stats-turns');
+// The Stats graph and its two view switches.
+const statsGraph = document.getElementById('stats-graph');
+const statsGraphSummary = document.getElementById('stats-graph-summary');
+const btnGraphX = document.getElementById('btn-graph-x');
+const btnGraphScale = document.getElementById('btn-graph-scale');
 // The Total tokens cell is not in the static markup, so it is built here in the
 // same shape as its neighbours and put first: it is the summary the other cells
 // break down. It reads "--" until something measures it - a total of 0 would
@@ -571,6 +576,17 @@ if (statsGrid) {
 // so the averages are over finished turns only - a live estimate is not an
 // average, and mixing the two is how a stat becomes a lie.
 let turnStats = [];
+// The Stats graph's two view switches: what the x axis names and whether a
+// bar's width carries context. They re-draw the SAME samples - no toggle
+// filters, reorders or re-measures anything.
+let statsGraphAxis = 'turn';
+let statsGraphWidth = 'even';
+// The live model call's clock, for the graph. The engine's usage sample does
+// not reach this client yet, so TTFT is measured here: iteration started ->
+// first content/reasoning delta, and the call's total is the time to its usage
+// event. Both stay null on a replay, which draws a placeholder rather than a
+// zero-height bar that would read as "fast".
+let callClock = null;
 // Which session the ledger above belongs to. The engine's TokenUsageUpdate
 // carries NO session id, so the reset is driven by the SESSION SWITCH itself
 // (loadHistoricalSession / startNewConversation / the history replay), which is
@@ -610,6 +626,9 @@ let skipReplayUsage = false;
 function resetTurnStats(sessionId) {
     lastStatsSessionId = sessionId || null;
     turnStats = [];
+    // A new conversation has no open call: the old clock's first delta would
+    // otherwise be attributed to its first sample.
+    callClock = null;
     sessionTotals = { prompt: 0, completion: 0, cached: 0, modelCalls: 0 };
     lastUsageSample = null;
     lastCostUsd = null;
@@ -3198,6 +3217,9 @@ document.addEventListener('DOMContentLoaded', () => {
             showToast('Stats counters reset.', 'info', 2500);
         });
     }
+    paintGraphToggles();
+    if (btnGraphX) btnGraphX.addEventListener('click', toggleGraphAxis);
+    if (btnGraphScale) btnGraphScale.addEventListener('click', toggleGraphWidth);
 
     // Prompt Attach Menu, File Picker, Drag & Drop, and Clipboard Image Paste
     if (btnPromptAttach) {
@@ -11168,12 +11190,15 @@ function handleHarnessEvent(event, isReplay = false) {
             activeReasoningBlockIndex += 1;
             activeReasoningDrawer = null;
             activeMessageBox = null;
+            // And it is a new model call: the graph's TTFT clock starts here.
+            if (!isReplay) noteCallStarted();
             break;
 
         case 'ThoughtDelta':
             // `isReplay` is passed through so the accordion gets the same guard
             // the answer bubble has (see `appendReasoningDelta`).
             if (!isReplay) modelOutputStarted(); // reasoning is real output, unless a swarm is running
+            if (!isReplay) noteFirstDelta();
             appendReasoningDelta(data.delta || '', isReplay);
             break;
 
@@ -11188,6 +11213,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // user has moved on to a different one.
             appendMessageDelta(data.delta || '', isReplay);
             if (!isReplay) modelOutputStarted(); // the streaming answer IS the progress, unless a swarm is running
+            if (!isReplay) noteFirstDelta();
             break;
 
         case 'PermissionRequested':
@@ -11385,6 +11411,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // abandoned on screen claiming it is still awaiting approval.
             clearAllPendingPermissions();
             if (!isReplay) clearProgressIndicator(); // the turn is over
+            callClock = null; // a turn that ended leaves no open call clock
             finishSession(data.final_answer || '', data.total_steps || 0, data.duration_secs || 0, isReplay);
             // The turn's samples are all in the server ledger now: reconcile the
             // Stats tab with it instead of trusting only what this client saw.
@@ -18058,20 +18085,14 @@ function recordTurnStats(data, isReplay = false) {
     // DOWN means a new run and the whole value counts; otherwise it is the
     // delta. `lastUsageSample` is the previous SERVER sample for the same
     // comparison, and it follows the same one-run boundary.
-    if (lastUsageSample) {
-        const dPrompt = prompt >= lastUsageSample.prompt ? prompt - lastUsageSample.prompt : prompt;
-        const dCompletion = completion >= lastUsageSample.completion ? completion - lastUsageSample.completion : completion;
-        sessionTotals.prompt += dPrompt;
-        sessionTotals.completion += dCompletion;
-        sessionTotals.cached += cached >= lastUsageSample.cached ? cached - lastUsageSample.cached : cached;
-        sessionTotals.modelCalls += 1;
-    } else {
-        // The first sample of a run: its whole value is the run's first call.
-        sessionTotals.prompt += prompt;
-        sessionTotals.completion += completion;
-        sessionTotals.cached += cached;
-        sessionTotals.modelCalls += 1;
-    }
+    const prevSample = lastUsageSample;
+    const dPrompt = prevSample && prompt >= prevSample.prompt ? prompt - prevSample.prompt : prompt;
+    const dCompletion = prevSample && completion >= prevSample.completion ? completion - prevSample.completion : completion;
+    const dCached = prevSample && cached >= prevSample.cached ? cached - prevSample.cached : cached;
+    sessionTotals.prompt += dPrompt;
+    sessionTotals.completion += dCompletion;
+    sessionTotals.cached += dCached;
+    sessionTotals.modelCalls += 1;
     lastUsageSample = { prompt, completion, cached };
 
     const prev = turnStats.length ? turnStats[turnStats.length - 1] : null;
@@ -18086,10 +18107,30 @@ function recordTurnStats(data, isReplay = false) {
     const sameRun = prev && prompt >= prev.prompt && completion >= prev.completion;
     const prefill = (secs > 0 && sameRun) ? Math.round((prompt - prev.prompt) / secs) : null;
     const decode = (secs > 0 && sameRun) ? Math.round((completion - prev.completion) / secs) : null;
+
+    // The call's own timing, for the graph. A future server sample carries
+    // ttft_ms/total_ms; until it does, the browser's clock is the measure (see
+    // callClock). A replay has neither, so both stay null - the graph draws it
+    // as a placeholder with "--", never a zero-height bar.
+    const clock = !isReplay ? callClock : null;
+    const ttft = typeof data.ttft_ms === 'number' && data.ttft_ms > 0
+        ? Math.round(data.ttft_ms)
+        : (clock && clock.firstDeltaAt !== null ? Math.max(0, Math.round(clock.firstDeltaAt - clock.startedAt)) : null);
+    const total = typeof data.total_ms === 'number' && data.total_ms > 0
+        ? Math.round(data.total_ms)
+        : (clock ? Math.max(0, Math.round(performance.now() - clock.startedAt)) : null);
+    callClock = null;
+
     turnStats.push({
         at: now, prompt, completion, cached, prefill, decode,
         replay: Boolean(isReplay),
         ctx: data.current_context_tokens || 0,
+        // The call's share of the counters, for the graph: it scales on THIS
+        // call's context, not the run's sum.
+        callPrompt: dPrompt,
+        callCompletion: dCompletion,
+        ttft,
+        total,
     });
     renderTurnStats();
 }
@@ -18220,6 +18261,10 @@ async function refreshSessionLedger(sessionId) {
         }
     }
 
+    // The graph draws from the same samples as the rows; it is painted before
+    // the early return so an empty ledger still gets its summary line.
+    renderTurnGraph();
+
     // The per-turn rows, newest first.
     if (!statsTurns) return;
     if (!turnStats.length) {
@@ -18247,6 +18292,171 @@ async function refreshSessionLedger(sessionId) {
             <span class="stats-turn-meta">${formatTokenCount(t.prompt)} in · ${formatTokenCount(t.completion)} out</span>`;
         statsTurns.appendChild(row);
     });
+}
+
+/// Start the graph's clock for one model call.
+///
+/// Called on the live `IterationStep`, which the loop emits at the top of every
+/// iteration: that is the call boundary the client can see. TTFT is then
+/// iteration -> first delta, which is prefill and not queue or context-build
+/// time, and the total is iteration -> the call's usage event.
+function noteCallStarted() {
+    callClock = { startedAt: performance.now(), firstDeltaAt: null };
+}
+
+/// Stamp the first content/reasoning delta of the open call, once.
+function noteFirstDelta() {
+    if (callClock && callClock.firstDeltaAt === null) callClock.firstDeltaAt = performance.now();
+}
+
+/// The Stats graph's model: one entry per recorded sample, in order.
+///
+/// A bar is MEASURED only when both halves of its split exist - a first token
+/// and a total that contains it. Everything else stays a placeholder: a bar
+/// drawn from a missing number is a zero-height "fast" turn, a claim nothing
+/// measured. The rates derive from the same two numbers the stack is drawn
+/// from, so a bar and its title cannot disagree.
+function turnGraphModel() {
+    return turnStats.map((t, i) => {
+        const ttft = typeof t.ttft === 'number' && t.ttft > 0 ? t.ttft : null;
+        const total = typeof t.total === 'number' && t.total > 0 ? t.total : null;
+        const measured = ttft !== null && total !== null && total >= ttft;
+        const decodeMs = measured ? total - ttft : null;
+        const prompt = t.callPrompt || 0;
+        const completion = t.callCompletion || 0;
+        return {
+            turn: i + 1,
+            prompt,
+            completion,
+            context: t.ctx || 0,
+            ttft,
+            total,
+            measured,
+            prefillMs: measured ? ttft : null,
+            decodeMs,
+            prefillTokS: measured && prompt > 0 ? Math.round(prompt / (ttft / 1000)) : null,
+            decodeTokS: measured && completion > 0 && decodeMs > 0 ? Math.round(completion / (decodeMs / 1000)) : null,
+        };
+    });
+}
+
+/// Median of the finite numbers in `values`, or null when none is a number.
+///
+/// The graph's summary asks this of every bar, placeholders included, so the
+/// filter lives here rather than at each call site.
+function medianOf(values) {
+    const sorted = values
+        .filter(v => typeof v === 'number' && Number.isFinite(v))
+        .sort((a, b) => a - b);
+    if (!sorted.length) return null;
+    const mid = Math.floor(sorted.length / 2);
+    return Math.round(sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+/// One bar's title: every number it draws, named, with "--" where a value was
+/// never measured - the same placeholders the bar itself shows.
+function turnGraphTitle(b) {
+    const rate = (v) => v === null ? '--' : `${v.toLocaleString()} tok/s`;
+    const ms = (v) => v === null ? '--' : `${v.toLocaleString()} ms`;
+    return `Turn #${b.turn} · ${b.prompt.toLocaleString()} prompt · ${b.completion.toLocaleString()} completion`
+        + ` · ttft ${ms(b.ttft)} · prefill ${rate(b.prefillTokS)} · decode ${rate(b.decodeTokS)}`;
+}
+
+/// The one-line summary under the graph: medians over the measured turns, or
+/// "--" for a rate nothing measured.
+function graphSummaryText(model) {
+    const rate = (v) => v === null ? '--' : `${v.toLocaleString()} tok/s`;
+    return `median prefill ${rate(medianOf(model.map(b => b.prefillTokS)))}`
+        + ` · median decode ${rate(medianOf(model.map(b => b.decodeTokS)))}`;
+}
+
+function renderTurnGraphSummary(model) {
+    if (statsGraphSummary) statsGraphSummary.textContent = graphSummaryText(model);
+}
+
+/// Keep the two switch buttons saying what they currently do.
+function paintGraphToggles() {
+    if (btnGraphX) {
+        btnGraphX.textContent = `x: ${statsGraphAxis}`;
+        btnGraphX.setAttribute('aria-pressed', String(statsGraphAxis === 'context'));
+    }
+    if (btnGraphScale) {
+        btnGraphScale.textContent = `width: ${statsGraphWidth}`;
+        btnGraphScale.setAttribute('aria-pressed', String(statsGraphWidth === 'context'));
+    }
+}
+
+/// Flip the x axis between the turn index and the context size. The bars, their
+/// order and their titles are the same; only the label under each changes.
+function toggleGraphAxis() {
+    statsGraphAxis = statsGraphAxis === 'turn' ? 'context' : 'turn';
+    paintGraphToggles();
+    renderTurnGraph();
+}
+
+/// Flip the bar width between even and context-scaled. Nothing but the width
+/// changes - the model, the stack and the title are the same reading.
+function toggleGraphWidth() {
+    statsGraphWidth = statsGraphWidth === 'even' ? 'context' : 'even';
+    paintGraphToggles();
+    renderTurnGraph();
+}
+
+/// Draw the graph: one column per sample, its height the stacked prefill and
+/// decode time, its width even or the context share. The two toggles only
+/// change the axis label and the width; the title and the stack come from the
+/// model, never from a toggle.
+function renderTurnGraph() {
+    if (!statsGraph) return;
+    const model = turnGraphModel();
+    const maxTotal = model.reduce((m, b) => b.measured ? Math.max(m, b.total) : m, 0);
+    const maxPrompt = model.reduce((m, b) => Math.max(m, b.prompt), 0);
+    statsGraph.classList.toggle('is-context', statsGraphWidth === 'context');
+    statsGraph.innerHTML = '';
+    if (!model.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.textContent = 'No finished turn yet. Speeds appear here as turns complete.';
+        statsGraph.appendChild(empty);
+    }
+    model.forEach(b => {
+        const bar = document.createElement('div');
+        bar.className = b.measured ? 'stats-graph-bar' : 'stats-graph-bar is-empty';
+        bar.title = turnGraphTitle(b);
+        if (statsGraphWidth === 'context' && maxPrompt > 0) {
+            bar.style.setProperty('--bar-width', `${Math.max(6, Math.round((b.prompt / maxPrompt) * 100))}%`);
+        }
+        const plot = document.createElement('span');
+        plot.className = 'stats-graph-plot';
+        if (b.measured) {
+            plot.style.setProperty('--bar-total', `${maxTotal > 0 ? Math.max(4, Math.round((b.total / maxTotal) * 100)) : 0}%`);
+            const stack = document.createElement('span');
+            stack.className = 'stats-graph-stack';
+            const prefill = document.createElement('span');
+            prefill.className = 'stats-graph-seg is-prefill';
+            prefill.style.flexGrow = String(b.prefillMs);
+            stack.appendChild(prefill);
+            if (b.decodeMs > 0) {
+                const decode = document.createElement('span');
+                decode.className = 'stats-graph-seg is-decode';
+                decode.style.flexGrow = String(b.decodeMs);
+                stack.appendChild(decode);
+            }
+            plot.appendChild(stack);
+        } else {
+            const placeholder = document.createElement('span');
+            placeholder.className = 'stats-graph-placeholder';
+            placeholder.textContent = '--';
+            plot.appendChild(placeholder);
+        }
+        const x = document.createElement('span');
+        x.className = 'stats-graph-x';
+        x.textContent = statsGraphAxis === 'context' ? formatTokenCount(b.context || b.prompt) : `#${b.turn}`;
+        bar.appendChild(plot);
+        bar.appendChild(x);
+        statsGraph.appendChild(bar);
+    });
+    renderTurnGraphSummary(model);
 }
 
 function updateTokenUsageDisplay(data) {
