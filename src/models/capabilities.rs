@@ -222,6 +222,14 @@ pub struct ModelCapabilities {
 
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 const MIN_PLAUSIBLE_CONTEXT_WINDOW: usize = 1024;
+/// Upper bound for a context window a provider reports.
+///
+/// 1M-token windows are ordinary now (Gemini, Claude `1m`, Qwen `1m`) and 2M is
+/// the largest one a shipping model states (Gemini 1.5 Pro), so a figure above
+/// 2M is far more likely to be a byte count, a vocabulary size or a stray u64
+/// than a token window. The family table below is deliberately NOT filtered by
+/// this: it is a guess keyed on an id, not a claim the provider made.
+const MAX_PLAUSIBLE_CONTEXT_WINDOW: usize = 2_097_152;
 
 fn parse_plausible_context_len(val: &Value) -> Option<usize> {
     let raw = if let Some(n) = val.as_u64() {
@@ -233,7 +241,9 @@ fn parse_plausible_context_len(val: &Value) -> Option<usize> {
     } else {
         None
     }?;
-    (raw >= MIN_PLAUSIBLE_CONTEXT_WINDOW).then_some(raw)
+    (MIN_PLAUSIBLE_CONTEXT_WINDOW..=MAX_PLAUSIBLE_CONTEXT_WINDOW)
+        .contains(&raw)
+        .then_some(raw)
 }
 
 fn has_delimited_token(s: &str, token: &str) -> bool {
@@ -468,8 +478,74 @@ fn decoded_model_kind(raw: &str) -> ModelKind {
     ModelKind::Unknown
 }
 
-/// NVIDIA's model-type vocabulary (`model_type` / `type` / nested equivalents).
-const AUXILIARY_TYPE_TOKENS: &[&str] = &["embed", "rank", "rerank", "retrieval", "grounding"];
+/// Model-type vocabulary (`model_type` / `type` / nested equivalents) that
+/// names something which does not take a turn, plus the families providers
+/// declare there instead of in the id. Compared against `canonical_model_type`,
+/// so separators are already gone (`dall-e` is `dalle`, `e5-` is `e5`).
+const AUXILIARY_TYPE_TOKENS: &[&str] = &[
+    "embed",
+    "rank",
+    "rerank",
+    "retrieval",
+    "grounding",
+    // Speech / audio in, audio out.
+    "whisper",
+    "tts",
+    "speech",
+    "transcribe",
+    "audio",
+    // Image / video generators.
+    "dalle",
+    "stablediffusion",
+    "flux",
+    "sora",
+    "veo",
+    "imagen",
+    "midjourney",
+    // Moderation / guard rails.
+    "moderation",
+    "guard",
+    "shield",
+    // Decision / classification models. `judge` is only listed here: the
+    // directive is to drop it when metadata says so, not on the name alone.
+    "classifier",
+    "router",
+    "judge",
+    // Embedding families that name themselves instead of saying "embedding".
+    "bge",
+    "e5",
+    "gte",
+];
+
+/// Markers in a model id (the last path segment) that name a non-turn model.
+///
+/// Long markers are matched as substrings of the separator-free name, so
+/// `stable-diffusion` (`stablediffusion`) and `dall-e` (`dalle`) match however
+/// the provider spells them. Short markers are matched as whole tokens only:
+/// `tts` must never fire on a chat model that merely has those letters inside
+/// another word.
+const AUXILIARY_NAME_SUBSTRINGS: &[&str] = &[
+    // The original five stay substrings: their answers must not move.
+    "embed",
+    "rank",
+    "rerank",
+    "retrieval",
+    "grounding",
+    "whisper",
+    "speech",
+    "transcribe",
+    "audio",
+    "moderation",
+    "guard",
+    "shield",
+    "classifier",
+    "router",
+    "dalle",
+    "stablediffusion",
+    "imagen",
+    "midjourney",
+];
+const AUXILIARY_NAME_TOKENS: &[&str] = &["tts", "bge", "e5", "gte", "flux", "sora", "veo"];
 const CONVERSATIONAL_TYPE_TOKENS: &[&str] = &[
     "chat", "vlm", "completion", "qa", "instruct", "llm", "code", "reasoning", "base",
 ];
@@ -500,6 +576,15 @@ const AUXILIARY_PIPELINE_TAGS: &[&str] = &[
     "masked",
     "clustering",
     "retrieval",
+    // Speech / audio / generation tasks are not text turns either.
+    "texttospeech",
+    "speech",
+    "audio",
+    "texttoimage",
+    "texttovideo",
+    "imagegeneration",
+    "videogeneration",
+    "moderation",
 ];
 
 /// Where a provider may state a model's type, most specific first.
@@ -562,14 +647,30 @@ fn decoded_pipeline_kind(raw: &str) -> ModelKind {
     ModelKind::Unknown
 }
 
+/// Name-only fallback for `classify_model_kind`: long markers anywhere in the
+/// separator-free name, short ones as whole tokens.
+fn name_is_auxiliary(short: &str) -> bool {
+    let canonical = canonical_model_type(short);
+    if AUXILIARY_NAME_SUBSTRINGS
+        .iter()
+        .any(|token| canonical.contains(token))
+    {
+        return true;
+    }
+    AUXILIARY_NAME_TOKENS
+        .iter()
+        .any(|token| has_delimited_token(short, token))
+}
+
 /// Classify a model from provider metadata, then from its name as a last resort.
 ///
 /// Precedence: provider-declared type field (top level or nested under
 /// `metadata` / `model_info` / `capabilities` / `provider` /
 /// `architecture.model_type`) -> `pipeline_tag` / `pipeline` ->
-/// `architecture.modality` (must name `text` on the output side) -> the id's own
-/// name. Anything unrecognised returns `Unknown`, and callers treat `Unknown` as
-/// selectable: a wrongly hidden model is a worse bug than a wrongly listed one.
+/// `architecture.modality` / `output_modalities` (must name `text` on the output
+/// side) -> the id's own name. Anything unrecognised returns `Unknown`, and
+/// callers treat `Unknown` as selectable: a wrongly hidden model is a worse bug
+/// than a wrongly listed one.
 pub fn classify_model_kind(model_id: &str, api_item: Option<&Value>) -> ModelKind {
     if let Some(item) = api_item {
         // 1. Provider-declared model type.
@@ -609,15 +710,34 @@ pub fn classify_model_kind(model_id: &str, api_item: Option<&Value>) -> ModelKin
                 return ModelKind::Auxiliary;
             }
         }
+
+        // 3b. Output modalities listed as an array: text-only output can hold a
+        // turn, a model that emits images / audio / video cannot.
+        let output_modalities = item
+            .get("output_modalities")
+            .or_else(|| item.pointer("/architecture/output_modalities"))
+            .or_else(|| item.pointer("/capabilities/output_modalities"));
+        if let Some(arr) = output_modalities.and_then(|v| v.as_array()) {
+            let outputs: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(canonical_model_type)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !outputs.is_empty() {
+                return if outputs.iter().all(|out| out.contains("text")) {
+                    ModelKind::Conversational
+                } else {
+                    ModelKind::Auxiliary
+                };
+            }
+        }
     }
 
     // 4. Name / id heuristic, and only when it says something recognisable.
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
-    if AUXILIARY_TYPE_TOKENS
-        .iter()
-        .any(|token| short.contains(token))
-    {
+    if name_is_auxiliary(short) {
         return ModelKind::Auxiliary;
     }
     ModelKind::Unknown
@@ -804,6 +924,14 @@ pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>
     }
     if short.contains("grok-3") {
         return Some(131_072);
+    }
+
+    // A delimited "1m" in an id no family above claimed is the provider
+    // spelling "one million tokens" - the modern long-context models this
+    // table would otherwise call unknown. Delimited, so a "1m" buried in a
+    // parameter count does not count as a claim.
+    if has_delimited_token(short, "1m") {
+        return Some(1_000_000);
     }
 
     None
@@ -1260,6 +1388,11 @@ mod tests {
         assert_eq!(infer_model_context_window("x-ai/grok-3", None), 131_072);
         assert_eq!(infer_model_context_window("x-ai/grok-4", None), 256_000);
         assert_eq!(infer_model_context_window("some-vendor/custom-model", None), 128_000);
+
+        // A delimited "1m" in an id no family claimed is still a 1M claim.
+        assert_eq!(infer_model_context_window("some-vendor/long-context-1m", None), 1_000_000);
+        // ...but those letters inside a word are not a claim.
+        assert_eq!(infer_model_context_window("some-vendor/gpt-1mini", None), 128_000);
     }
 
     /// A context window nested inside `metadata` must be read, because NVIDIA NIM
@@ -1332,6 +1465,29 @@ mod tests {
         let wide = json!({ "metadata": { "max_sequence_length": 512_000 } });
         assert_eq!(reported_model_context_window(Some(&wide)), Some(512_000));
 
+        // Up to 2M is believed: 1M windows are shipping and Gemini states 2M.
+        for value in [1_000_000usize, 1_048_576, 2_000_000, MAX_PLAUSIBLE_CONTEXT_WINDOW] {
+            let item = json!({ "context_length": value });
+            assert_eq!(
+                reported_model_context_window(Some(&item)),
+                Some(value),
+                "{value} is a real token window and must be accepted"
+            );
+        }
+
+        // Above the cap - and an absurd u64 - is not a window: reject it
+        // rather than state it as fact.
+        for value in [MAX_PLAUSIBLE_CONTEXT_WINDOW + 1, 10_000_000] {
+            let item = json!({ "context_length": value });
+            assert_eq!(
+                reported_model_context_window(Some(&item)),
+                None,
+                "{value} is not a plausible token window"
+            );
+        }
+        let absurd_u64 = json!({ "context_length": u64::MAX });
+        assert_eq!(reported_model_context_window(Some(&absurd_u64)), None);
+
         // An empty object is still "nothing known", not a panic or a zero.
         assert_eq!(reported_model_context_window(Some(&json!({}))), None);
         assert_eq!(reported_model_context_window(None), None);
@@ -1340,8 +1496,9 @@ mod tests {
     /// A non-chat model must not be offered for running turns.
     ///
     /// The picker currently lists whatever a provider advertises, which includes
-    /// embeddings, rerankers and classifiers. Precedence is the provider's own
-    /// declared type, then `pipeline_tag`, then the architecture modality, then
+    /// embeddings, rerankers, speech models, image generators, guard models and
+    /// classifiers. Precedence is the provider's own declared type, then
+    /// `pipeline_tag`, then the architecture modality / output modalities, then
     /// the name as a last resort. When in doubt the model is KEPT: a wrongly
     /// hidden model is a worse bug than a wrongly listed one.
     #[test]
@@ -1361,6 +1518,8 @@ mod tests {
         assert_eq!(classify_model_kind("org/thing", Some(&piped)), ModelKind::Auxiliary);
         let piped2 = json!({ "id": "org/thing", "pipeline_tag": "text-generation" });
         assert_eq!(classify_model_kind("org/thing", Some(&piped2)), ModelKind::Conversational);
+        let speech_pipe = json!({ "id": "org/thing", "pipeline_tag": "automatic-speech-recognition" });
+        assert_eq!(classify_model_kind("org/thing", Some(&speech_pipe)), ModelKind::Auxiliary);
 
         // Unknown stays selectable: never hide on a guess.
         let unknown = json!({ "id": "org/mystery" });
@@ -1375,6 +1534,113 @@ mod tests {
         // looks like.
         assert!(is_model_selectable_for_turns("nvidia/nv-embed", Some(&embedding), true));
         assert!(is_model_selectable_for_turns("nvidia/nv-embed", None, true));
+
+        // Name-only families, no metadata: the ones that are not turn models
+        // must be auxiliary, case-insensitively, without touching the chat list
+        // below.
+        let excluded = [
+            // Embeddings.
+            "nvidia/nv-embed-v2",
+            "BAAI/bge-large-en-v1.5",
+            "intfloat/e5-large-v2",
+            "Alibaba-NLP/gte-Qwen2-7B-instruct",
+            // Rerankers / rankers.
+            "BAAI/bge-reranker-v2-m3",
+            "nvidia/ranking-vlm",
+            // Speech / audio.
+            "openai/whisper-large-v3",
+            "coqui/tts-1",
+            "fish-audio/fish-speech",
+            "openai/gpt-4o-audio-preview",
+            // Image / video generators.
+            "black-forest-labs/FLUX.1-dev",
+            "openai/dall-e-3",
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            "openai/sora-2",
+            "google/veo-3",
+            "google/imagen-3",
+            "midjourney/midjourney-v6",
+            // Moderation / guard models.
+            "openai/omni-moderation-latest",
+            "meta-llama/Llama-Guard-3-8B",
+            "nvidia/nemoguard-jailbreak",
+            "org/safety-classifier",
+            // Decision-style models.
+            "org/model-router-7b",
+        ];
+        for id in excluded {
+            assert_eq!(
+                classify_model_kind(id, None),
+                ModelKind::Auxiliary,
+                "{id} is not a turn-taking LLM and must be classified auxiliary"
+            );
+            assert!(
+                !is_model_selectable_for_turns(id, None, false),
+                "{id} must not be offered in the picker"
+            );
+            assert!(
+                is_model_selectable_for_turns(id, None, true),
+                "{id} must still be usable once the user picks it"
+            );
+        }
+
+        // Real chat models that MUST survive the heuristics. `command-r` and
+        // `o1` are short names, `gemma-2` has a bare number, and
+        // `watts-assistant` has "tts" inside a word - the last one is the pin
+        // that token matching, not substring matching, decides TTS.
+        let chat = [
+            "command-r",
+            "o1",
+            "gemma-2",
+            "llama-3.1-8b",
+            "deepseek-chat",
+            "qwen2.5-coder",
+            "openai/gpt-4o",
+            "anthropic/claude-sonnet-4",
+            "mistralai/mistral-large-2411",
+            "qwen/qwen3-235b-a22b",
+            "google/gemini-2.5-flash",
+            "openai/gpt-oss-20b",
+            "acme/watts-assistant",
+        ];
+        for id in chat {
+            assert_eq!(
+                classify_model_kind(id, None),
+                ModelKind::Unknown,
+                "{id} is a chat model and must not be named auxiliary"
+            );
+            assert!(
+                is_model_selectable_for_turns(id, None, false),
+                "{id} must stay selectable"
+            );
+        }
+
+        // Metadata still beats the name in both directions.
+        let chat_named_speech = json!({ "id": "org/whisper-chat", "model_type": "chat" });
+        assert_eq!(
+            classify_model_kind("org/whisper-chat", Some(&chat_named_speech)),
+            ModelKind::Conversational
+        );
+        let declared_judge = json!({ "id": "org/thing", "model_type": "judge" });
+        assert_eq!(
+            classify_model_kind("org/thing", Some(&declared_judge)),
+            ModelKind::Auxiliary,
+            "a decision model is dropped when its metadata says so"
+        );
+
+        // Output modalities, when present: text-only can hold a turn, anything
+        // else cannot.
+        let text_out = json!({ "id": "org/mystery", "output_modalities": ["text"] });
+        assert_eq!(classify_model_kind("org/mystery", Some(&text_out)), ModelKind::Conversational);
+        let image_out = json!({ "id": "org/mystery", "output_modalities": ["text", "image"] });
+        assert_eq!(classify_model_kind("org/mystery", Some(&image_out)), ModelKind::Auxiliary);
+
+        // A VLM pipeline still outputs text and must stay selectable.
+        let vlm_pipe = json!({ "id": "org/thing", "pipeline_tag": "image-text-to-text" });
+        assert!(
+            is_model_selectable_for_turns("org/thing", Some(&vlm_pipe), false),
+            "image-text-to-text is a chat pipeline, not a generator"
+        );
     }
 
     #[test]
@@ -1509,5 +1775,16 @@ mod tests {
         // Exact spellings still win over fuzzy ones in the same object.
         let mixed = json!({ "metadata": { "max_model_len": 65_536, "maxModelLen": 1_048_576 } });
         assert_eq!(reported_model_context_window(Some(&mixed)), Some(65_536));
+
+        // A flat 1M still beats top_provider, the way the original reader did.
+        let million_flat = json!({
+            "max_model_len": 1_048_576,
+            "top_provider": { "context_length": 32_768 },
+        });
+        assert_eq!(reported_model_context_window(Some(&million_flat)), Some(1_048_576));
+
+        // Case does not matter for the fuzzy pass either.
+        let upper = json!({ "metadata": { "MAX_MODEL_LEN": 1_048_576 } });
+        assert_eq!(reported_model_context_window(Some(&upper)), Some(1_048_576));
     }
 }
