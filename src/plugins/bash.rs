@@ -9,7 +9,8 @@ use tokio::time::timeout;
 use super::contract::{
     OutputContract, ToolContract, ToolFailureMode, ToolFieldSpec, ToolPermission,
 };
-use super::ToolPlugin;
+use super::{SessionToolContext, ToolPlugin};
+use crate::state::ProcessRegistryHandle;
 
 pub struct BashPlugin;
 
@@ -61,6 +62,46 @@ fn decode_capped(bytes: &[u8], truncated: bool, cap: usize, label: &str) -> Stri
     text
 }
 
+/// Where a spawned shell is recorded, when a live [`AppState`] is in reach.
+///
+/// A tool call without a harness state (the unit tests, an embedded registry)
+/// still runs the shell - it just has nowhere to list it.
+struct ShellTracking {
+    processes: ProcessRegistryHandle,
+    session_id: Option<String>,
+    tool_call_id: Option<String>,
+}
+
+/// Record the shell's exit (or survival) and whatever it left behind.
+///
+/// Runs on every exit path - success, timeout, and a reap that timed out - so
+/// no shell can return from the tool while its entry still claims to be
+/// running. Discovery happens only once the shell itself is reaped: while it
+/// is alive, its children are its business, and the running shell entry
+/// already covers them.
+async fn settle_tracked(
+    tracking: Option<&ShellTracking>,
+    tracked: Option<(u64, u32)>,
+    exit_code: Option<i32>,
+    shell_still_alive: bool,
+    sandbox: &Path,
+) {
+    let (Some(tracking), Some((id, pid))) = (tracking, tracked) else {
+        return;
+    };
+    let mut registry = tracking.processes.lock().await;
+    if shell_still_alive {
+        registry.mark_background(id);
+    } else {
+        registry.mark_exited(id, exit_code);
+        registry.discover_survivors(
+            pid,
+            &sandbox.display().to_string(),
+            tracking.session_id.as_deref(),
+        );
+    }
+}
+
 /// Spawn the shell in `sandbox`, capture bounded stdout/stderr, and honour the
 /// timeout.
 ///
@@ -70,10 +111,14 @@ fn decode_capped(bytes: &[u8], truncated: bool, cap: usize, label: &str) -> Stri
 /// and reach the network. That is why the tool is declared
 /// `ShellOrNetwork` and requires approval in Safe mode, and why every
 /// invocation is logged (see `BashPlugin::execute`).
+///
+/// When `tracking` is present, the shell is registered in the harness process
+/// registry at spawn and the entry is settled before this returns.
 async fn execute_shell(
     command_str: &str,
     timeout_secs: u64,
     sandbox: &Path,
+    tracking: Option<&ShellTracking>,
 ) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -125,6 +170,13 @@ async fn execute_shell(
         }
     }
 
+    // Its own process group on Unix, so a child the shell leaves behind is
+    // still recognisable after the shell is reaped (see
+    // `ProcessRegistry::discover_survivors`). Windows has no process groups;
+    // there the parent pid survives the parent, and that is the handle used.
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     cmd.current_dir(sandbox)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -136,6 +188,27 @@ async fn execute_shell(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Err(format!("Failed to spawn process: {}", e)),
+    };
+
+    // Register the shell the moment it exists: everything below can return
+    // early, and an early return that forgot the registry would leave a shell
+    // running with no record of it.
+    let tracked: Option<(u64, u32)> = match (tracking, child.id()) {
+        (Some(tracking), Some(pid)) => {
+            let mut registry = tracking.processes.lock().await;
+            Some((
+                registry.register(
+                    pid,
+                    command_str,
+                    &sandbox.display().to_string(),
+                    tracking.session_id.clone(),
+                    tracking.tool_call_id.clone(),
+                    false,
+                ),
+                pid,
+            ))
+        }
+        _ => None,
     };
 
     // Detach the pipes from the child so the reads do not borrow it: this
@@ -169,6 +242,10 @@ async fn execute_shell(
             let _ = child.kill().await;
             // Reap so the killed shell does not linger as a zombie.
             let _ = child.wait().await;
+            // The shell is gone but its children are not: a daemon started by
+            // the timed-out command is still running, and the operator must
+            // still be able to see and stop it.
+            settle_tracked(tracking, tracked, None, false, sandbox).await;
             return Err(format!("Command timed out after {} seconds.", timeout_secs));
         }
     };
@@ -183,6 +260,23 @@ async fn execute_shell(
             child.wait().await.ok()
         }
     };
+    // `wait` reaped it in every branch above unless it errored; in that one
+    // case the shell may still be alive, and the record must say so rather
+    // than claim an exit that did not happen.
+    let shell_still_alive = status.is_none()
+        && child
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_none();
+    settle_tracked(
+        tracking,
+        tracked,
+        status.as_ref().and_then(|s| s.code()),
+        shell_still_alive,
+        sandbox,
+    )
+    .await;
     let code = status.as_ref().and_then(|s| s.code()).unwrap_or(-1);
     let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
 
@@ -205,6 +299,33 @@ async fn execute_shell(
             code, stdout, stderr
         ))
     }
+}
+
+/// Validate the arguments, log the invocation, and run the shell.
+///
+/// The log line is not optional: the shell runs privileged and uncontained,
+/// so an operator must be able to audit what ran with what rights instead of
+/// relying on a sandbox that does not exist here.
+async fn run_bash(
+    args: Value,
+    sandbox: &Path,
+    tracking: Option<ShellTracking>,
+) -> Result<String, String> {
+    let command_str = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing required parameter 'command'".to_string())?;
+
+    let timeout_secs = clamp_timeout_secs(args.get("timeout_secs").and_then(|v| v.as_u64()));
+
+    eprintln!(
+        "[harness-bash] privileged shell (NOT sandboxed) cwd={} timeout={}s cmd={:?}",
+        sandbox.display(),
+        timeout_secs,
+        command_str
+    );
+
+    execute_shell(command_str, timeout_secs, sandbox, tracking.as_ref()).await
 }
 
 #[async_trait]
@@ -243,24 +364,28 @@ impl ToolPlugin for BashPlugin {
     }
 
     async fn execute(&self, args: Value, sandbox: &Path) -> Result<String, String> {
-        let command_str = args
-            .get("command")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing required parameter 'command'".to_string())?;
+        run_bash(args, sandbox, None).await
+    }
 
-        let timeout_secs = clamp_timeout_secs(args.get("timeout_secs").and_then(|v| v.as_u64()));
-
-        // The shell runs privileged and uncontained. Never pretend otherwise:
-        // log every invocation so an operator can audit what ran with what
-        // rights, instead of relying on a sandbox that does not exist here.
-        eprintln!(
-            "[harness-bash] privileged shell (NOT sandboxed) cwd={} timeout={}s cmd={:?}",
-            sandbox.display(),
-            timeout_secs,
-            command_str
-        );
-
-        execute_shell(command_str, timeout_secs, sandbox).await
+    /// The agent path: the same shell, with the harness state in reach, so the
+    /// spawn is recorded in the process registry and the view can show it
+    /// while it runs and after it is gone.
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        sandbox: &Path,
+        ctx: Option<&SessionToolContext>,
+    ) -> Result<String, String> {
+        let tracking = ctx.and_then(|ctx| {
+            ctx.state.as_ref().map(|state| ShellTracking {
+                processes: state.processes.clone(),
+                session_id: Some(ctx.session_id.clone()),
+                // The tool call id is not carried into the tool context; the
+                // field stays in the entry for a caller that can supply it.
+                tool_call_id: None,
+            })
+        });
+        run_bash(args, sandbox, tracking).await
     }
 
     fn contract(&self) -> ToolContract {
@@ -321,6 +446,7 @@ impl ToolPlugin for BashPlugin {
 #[cfg(test)]
 mod harness_tests {
     use super::*;
+    use crate::state::{ProcessRegistry, ProcessRegistryHandle, ProcessState};
 
     /// `bash` stays privileged, so its own contract must say so. The old
     /// description claimed "inside the sandbox workspace" while `cd C:\Users`
@@ -584,5 +710,110 @@ mod harness_tests {
         assert!(err.contains("Stderr:"), "stderr must be surfaced: {}", err);
 
         let _ = tokio::fs::remove_dir_all(&sandbox);
+    }
+
+    /// One tracked shell, for the registry tests below.
+    fn tracked_shell() -> (ProcessRegistryHandle, ShellTracking) {
+        let processes: ProcessRegistryHandle =
+            std::sync::Arc::new(tokio::sync::Mutex::new(ProcessRegistry::new()));
+        let tracking = ShellTracking {
+            processes: processes.clone(),
+            session_id: Some("ses-process-view".to_string()),
+            tool_call_id: None,
+        };
+        (processes, tracking)
+    }
+
+    /// A foreground command is recorded at spawn and settled with its real
+    /// exit code when the tool returns - not left claiming to run.
+    #[tokio::test]
+    async fn a_foreground_command_is_recorded_and_settled_with_its_exit_code() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "harness_bash_proc_fg_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        tokio::fs::create_dir_all(&sandbox).await.unwrap();
+        let (processes, tracking) = tracked_shell();
+
+        let err = execute_shell("exit 3", 10, &sandbox, Some(&tracking))
+            .await
+            .expect_err("a non-zero exit is an error");
+        assert!(err.contains("exit code 3"), "{err}");
+
+        let entries = { processes.lock().await.list() };
+        assert_eq!(entries.len(), 1, "one shell, one entry: {entries:?}");
+        let shell = &entries[0];
+        assert_eq!(shell.state, ProcessState::Exited);
+        assert_eq!(shell.exit_code, Some(3));
+        assert!(!shell.background, "a foreground shell is not a background job");
+        assert_eq!(shell.command, "exit 3");
+        assert_eq!(shell.session_id.as_deref(), Some("ses-process-view"));
+
+        let _ = tokio::fs::remove_dir_all(&sandbox).await;
+    }
+
+    /// A child that outlives its tool call must stay listed - running and
+    /// marked background - until it is stopped, and its record must survive
+    /// the stop as a recent entry.
+    ///
+    /// The child is a REAL sleeper started through the real shell: a daemonized
+    /// child is exactly the case where the shell exits first, and a mock would
+    /// prove nothing about the process-table discovery.
+    #[tokio::test]
+    async fn a_background_child_stays_listed_until_it_is_stopped() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "harness_bash_proc_bg_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        tokio::fs::create_dir_all(&sandbox).await.unwrap();
+        let (processes, tracking) = tracked_shell();
+
+        // The sleeper is detached from the shell's own lifetime: `Start-Process`
+        // returns at once on Windows; on Unix the `&` job keeps running after
+        // `sh` exits (with its pipes redirected so the capture can reach EOF).
+        #[cfg(target_os = "windows")]
+        let cmd = "Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden";
+        #[cfg(not(target_os = "windows"))]
+        let cmd = "sleep 60 >/dev/null 2>&1 &";
+
+        execute_shell(cmd, 30, &sandbox, Some(&tracking))
+            .await
+            .expect("the shell itself succeeds");
+
+        let survivor = {
+            let mut registry = processes.lock().await;
+            let all = registry.list();
+            assert!(
+                all.iter().any(|e| e.state == ProcessState::Exited),
+                "the shell that returned must be recorded as exited: {all:?}"
+            );
+            all.into_iter()
+                .find(|e| e.state == ProcessState::Running && e.background)
+                .expect("the detached child must be listed as running/background")
+        };
+        assert_eq!(survivor.session_id.as_deref(), Some("ses-process-view"));
+        assert!(survivor.pid > 0);
+        assert!(
+            survivor.command.chars().count() <= crate::state::MAX_PROCESS_COMMAND_CHARS,
+            "the command is bounded at the source: {} chars",
+            survivor.command.chars().count()
+        );
+
+        // Stop kills that pid, and the record stays as a recent exited entry.
+        let stopped = {
+            let mut registry = processes.lock().await;
+            registry.stop(survivor.id).expect("the survivor stops")
+        };
+        assert_eq!(stopped.state, ProcessState::Exited);
+        let after = { processes.lock().await.list() };
+        let row = after
+            .iter()
+            .find(|e| e.id == survivor.id)
+            .expect("the stopped record is kept as recent");
+        assert_eq!(row.state, ProcessState::Exited);
+
+        let _ = tokio::fs::remove_dir_all(&sandbox).await;
     }
 }

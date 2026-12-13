@@ -523,6 +523,13 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     let exact = match path {
         // Read-only observation of the running agent.
         "/api/metrics" => Some(View),
+        // The live child-process view. Reading it is observation, like the
+        // metrics above. Stopping one is the same authority as stopping a
+        // session or a subagent (`RunAgent`): it is work the agent started,
+        // and the capability that may start it is the one that may end it -
+        // never a weaker door for a Viewer. The kill itself is by pid, and the
+        // handler never builds a shell string out of the command.
+        "/api/processes" => Some(if read { View } else { RunAgent }),
         "/api/security/status" => Some(View),
         // `me` and `logout` need a session and nothing more. Both fall to
         // `View`, which every role holds - if either fell through to the
@@ -751,6 +758,11 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     }
     if path.starts_with("/api/server/runs/") {
         return if read { Some(View) } else { Some(RunAgent) };
+    }
+    // `/api/processes/:id/stop` (and any later per-process sub-route): the
+    // same read/write split as the collection itself.
+    if path.starts_with("/api/processes/") {
+        return Some(if read { View } else { RunAgent });
     }
     if path.starts_with("/api/accounts/") {
         return Some(ManageAccounts);

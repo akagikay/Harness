@@ -509,6 +509,13 @@ const ctxBreakTotal = document.getElementById('ctx-break-total-tokens');
 const ctxBreakTotalHint = document.getElementById('ctx-break-total-hint');
 const ctxBreakNote = document.querySelector('#ctx-breakdown-popover .ctx-break-note');
 const btnCloseCtxBreakdown = document.getElementById('btn-close-ctx-breakdown');
+// The child-process chip and its popover. The chip is hidden at zero; the
+// popover lists every tracked shell and background job with a Stop per row.
+const btnProcessChip = document.getElementById('btn-process-chip');
+const processChipLabel = document.getElementById('process-chip-label');
+const processPopover = document.getElementById('process-popover');
+const processList = document.getElementById('process-list');
+const btnCloseProcessPopover = document.getElementById('btn-close-process-popover');
 // The estimate that agrees with the ring, kept under the headline when the
 // headline is the provider's own count: two numbers that answer different
 // questions must be readable together, or the popover hides the very
@@ -530,6 +537,8 @@ const statTurns = document.getElementById('stat-turns');
 const statTools = document.getElementById('stat-tools');
 const statCost = document.getElementById('stat-cost');
 const statWall = document.getElementById('stat-wall');
+const statProcesses = document.getElementById('stat-processes');
+const statProcessesSub = document.getElementById('stat-processes-sub');
 const statsTurns = document.getElementById('stats-turns');
 // The Total tokens cell is not in the static markup, so it is built here in the
 // same shape as its neighbours and put first: it is the summary the other cells
@@ -3139,6 +3148,30 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
+    // The process chip: same open/close shape as the ring, and its own clicks
+    // (including Stop) must not reach the document's outside-tap close.
+    if (btnProcessChip) {
+        btnProcessChip.addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggleProcessPopover();
+        });
+    }
+    if (processPopover) {
+        processPopover.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const stop = e.target.closest('[data-stop-process]');
+            if (stop) stopProcess(stop.getAttribute('data-stop-process'));
+        });
+    }
+    if (btnCloseProcessPopover) {
+        btnCloseProcessPopover.addEventListener('click', () => {
+            if (processPopover) processPopover.classList.add('hidden');
+            if (btnProcessChip) {
+                btnProcessChip.setAttribute('aria-expanded', 'false');
+                btnProcessChip.focus();
+            }
+        });
+    }
     if (document.getElementById('btn-stats-reset')) {
         document.getElementById('btn-stats-reset').addEventListener('click', () => {
             // Reset the ledger only, never the conversation. The button is titled
@@ -4104,6 +4137,9 @@ function bootstrapAfterAuth() {
         try { fn(); } catch (_) {}
     }
     fetchMetrics();
+    // Live child processes: the composer chip, its popover and the Stats line
+    // all read this one poll.
+    fetchProcesses();
     // Live auto-update progress (download %, verify, install, restart).
     fetchUpdateStatus();
     fetchProjects();
@@ -4118,6 +4154,10 @@ function bootstrapAfterAuth() {
     // so a signed-out visitor costs the server nothing at all.
     startAdaptivePoll('metrics', fetchMetrics, 2500, 15000,
         () => isMainSessionRunning || activeSubagentsCount > 0);
+    startAdaptivePoll('processes', fetchProcesses, 2500, 15000,
+        () => isMainSessionRunning
+            || processRunningCount > 0
+            || (processPopover && !processPopover.classList.contains('hidden')));
     startAdaptivePoll('update', fetchUpdateStatus, 1200, 30000,
         () => updateStatus.phase !== 'idle' && updateStatus.phase !== 'up_to_date');
     const wakePollsOnTurnStart = () => Object.values(adaptivePolls).forEach(p => p && p.wake());
@@ -4145,11 +4185,13 @@ function closeAllPopovers() {
         // closed on its own x and on Escape, but NOT when the operator opened
         // the model picker or the attach menu - so two popovers could be open
         // at once, and the stale one kept answering clicks meant for the other.
-        ctxBreakdownPopover
+        ctxBreakdownPopover,
+        processPopover
     ].forEach(el => {
         if (el) el.classList.add('hidden');
     });
     if (btnCtxRing) btnCtxRing.setAttribute('aria-expanded', 'false');
+    if (btnProcessChip) btnProcessChip.setAttribute('aria-expanded', 'false');
     // The two composer pills announce their popovers the same way the context
     // ring does, and a close path that forgot one left a collapsed pill
     // claiming its menu was open.
@@ -4229,6 +4271,121 @@ function setMetricsStale(stale) {
     } else {
         strip.title = '';
     }
+}
+
+// ── Child processes ───────────────────────────────────────────────────────
+// The chip is the live count of shells and background jobs the harness
+// spawned; the popover is the per-process view behind it, with a Stop per
+// row. Command text is model-written, so every row is built through
+// escapeHtml - never as markup - and Stop sends the numeric id only.
+let processEntries = [];
+let processRunningCount = 0;
+
+/// Short age from the server's RFC 3339 start stamp.
+function processAge(startedAt) {
+    const t = Date.parse(startedAt || '');
+    if (!Number.isFinite(t)) return '';
+    const secs = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (secs < 60) return `${secs}s`;
+    if (secs < 3600) return `${Math.floor(secs / 60)}m ${secs % 60}s`;
+    return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+}
+
+/// Draw the chip, the Stats line and (when open) the per-process rows from
+/// one snapshot, so the count and the list can never disagree.
+function renderProcesses() {
+    const running = processEntries.filter(p => p.state === 'running');
+    processRunningCount = running.length;
+    if (btnProcessChip) {
+        // Hidden at zero: a chip that always says "0 running" is furniture.
+        btnProcessChip.classList.toggle('hidden', running.length === 0);
+        btnProcessChip.setAttribute(
+            'aria-label',
+            `${running.length} running process${running.length === 1 ? '' : 'es'} - open the list`
+        );
+    }
+    if (processChipLabel) processChipLabel.textContent = `${running.length} running`;
+    if (statProcesses) statProcesses.textContent = String(running.length);
+    if (statProcessesSub) {
+        statProcessesSub.textContent = processEntries.length > running.length
+            ? `${processEntries.length - running.length} finished kept`
+            : 'running now';
+    }
+    if (!processList) return;
+    if (processEntries.length === 0) {
+        processList.innerHTML = '<div class="empty-state">No shell has run in this harness process yet.</div>';
+        return;
+    }
+    processList.innerHTML = processEntries.map(p => {
+        const id = Number(p.id) || 0;
+        const pid = Number(p.pid) || 0;
+        const exited = p.state !== 'running';
+        const exitLabel = exited
+            ? `<span class="process-row-exit">${p.exit_code == null ? 'exited' : 'exit ' + (Number(p.exit_code) || 0)}</span>`
+            : '';
+        const badge = p.background ? '<span class="process-row-badge">background</span>' : '';
+        const session = p.session_id
+            ? `<span class="process-row-session" title="${escapeHtml(String(p.session_id))}">${escapeHtml(String(p.session_id))}</span>`
+            : '';
+        return `<div class="process-row${exited ? ' is-exited' : ''}">
+            <div class="process-row-main">
+                <code class="process-row-cmd" title="${escapeHtml(String(p.command || ''))}">${escapeHtml(String(p.command || ''))}</code>
+                <div class="process-row-meta">
+                    <span>pid ${pid}</span>
+                    <span>${escapeHtml(processAge(p.started_at))}</span>
+                    ${session}${badge}${exitLabel}
+                </div>
+            </div>
+            <button type="button" class="btn-ghost process-row-stop${exited ? ' hidden' : ''}" data-stop-process="${id}">Stop</button>
+        </div>`;
+    }).join('');
+}
+
+async function fetchProcesses() {
+    try {
+        const res = await fetch('/api/processes');
+        if (!res.ok) return;
+        const data = await res.json();
+        processEntries = Array.isArray(data.processes) ? data.processes : [];
+        renderProcesses();
+    } catch (_) {
+        // Keep the last snapshot: a failed poll is not "nothing is running".
+    }
+}
+
+/// Stop one tracked process by id. The command text never leaves the browser
+/// as anything but display - the server kills the pid the id names.
+async function stopProcess(id) {
+    const num = Number(id);
+    if (!Number.isFinite(num) || num <= 0) return;
+    try {
+        const res = await fetch(`/api/processes/${encodeURIComponent(num)}/stop`, { method: 'POST' });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            showToast(err.error || `Could not stop the process (HTTP ${res.status})`, 'warning', 3500);
+        }
+    } catch (e) {
+        showToast('Could not stop the process: ' + e.message, 'error', 3500);
+    } finally {
+        fetchProcesses();
+    }
+}
+
+/// Open/close the process popover, anchored above the chip the way the context
+/// breakdown is anchored to its ring.
+function toggleProcessPopover() {
+    if (!processPopover || !btnProcessChip) return;
+    const wasHidden = processPopover.classList.contains('hidden');
+    closeAllPopovers();
+    if (!wasHidden) return;
+    const rect = btnProcessChip.getBoundingClientRect();
+    const width = processPopover.offsetWidth || 380;
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+    processPopover.style.left = `${left}px`;
+    processPopover.style.bottom = `${Math.min(window.innerHeight - 8, window.innerHeight - rect.top + 8)}px`;
+    processPopover.classList.remove('hidden');
+    btnProcessChip.setAttribute('aria-expanded', 'true');
+    fetchProcesses();
 }
 
 function setSendMode(mode, persist = false) {

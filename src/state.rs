@@ -1480,6 +1480,413 @@ fn validated_undo_boundary(messages: &[ChatMessage], idx: usize) -> Option<usize
     Some(idx)
 }
 
+// ---------------------------------------------------------------------------
+// Child processes: what the harness spawned, what is still alive, what it left
+// behind.
+// ---------------------------------------------------------------------------
+//
+// A shell command is the one tool that starts something the harness does not
+// own afterwards: `Start-Process`, a PowerShell background job, or `sleep 60 &`
+// outlive the tool call that started them, and before this registry the only
+// record was the model's own transcript line. The registry is the operator's
+// view of the machine the harness is actually driving - and the shutdown log is
+// the record of what it left running when it died.
+//
+// One entry per child the harness spawns. A foreground shell is registered at
+// spawn and marked exited when the tool returns; whatever the shell leaves
+// behind is discovered from the process table (sysinfo, no probe process) and
+// stays listed as running/background until it exits or is stopped.
+
+/// Most FINISHED processes kept for the view.
+///
+/// A running entry is never dropped to make room: it is a fact about the
+/// machine, and forgetting one is exactly the failure this registry exists to
+/// prevent. The live count below is therefore a size the view is built for,
+/// not a hard cap that would silently untrack a burst of concurrent shells.
+pub const MAX_RECENT_PROCESSES: usize = 64;
+/// The live count the process view is sized for (see above: not a hard cap).
+pub const MAX_LIVE_PROCESSES: usize = 64;
+/// The command text is model-written and attacker-influenced, so it is bounded
+/// where it ENTERS the registry - every reader then gets a bounded string and
+/// no renderer has to remember to trim it.
+pub const MAX_PROCESS_COMMAND_CHARS: usize = 200;
+/// The working directory is bounded for the same reason: it comes from the
+/// workspace path, which can be arbitrarily deep.
+const MAX_PROCESS_CWD_CHARS: usize = 300;
+
+/// The live registry, shared by every clone of [`AppState`].
+pub type ProcessRegistryHandle = Arc<Mutex<ProcessRegistry>>;
+
+/// Whether a tracked child is still running, as far as the registry knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessState {
+    Running,
+    Exited,
+}
+
+/// One child process the harness spawned, as the process view shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProcessEntry {
+    /// Monotonic within one harness run; the handle the stop route takes.
+    pub id: u64,
+    pub pid: u32,
+    /// Bounded at [`MAX_PROCESS_COMMAND_CHARS`] when it was registered.
+    pub command: String,
+    pub cwd: String,
+    pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub state: ProcessState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// True when it outlived the tool call that started it - a daemonized
+    /// child, a `Start-Process`, a background job.
+    pub background: bool,
+    /// The OS start time, compared on reconcile so a REUSED pid is never
+    /// mistaken for the process that owned it. Not part of the API.
+    #[serde(skip)]
+    started_ticks: u64,
+}
+
+/// Why a stop was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessStopError {
+    /// No entry with that id (it may have aged out of the recent list).
+    NotFound,
+    /// The process already finished - nothing to kill.
+    AlreadyExited,
+    /// It is alive but the OS refused the kill (permissions, or it vanished
+    /// between the liveness check and the signal).
+    NotKillable,
+}
+
+/// The bounded, in-memory list behind the process view.
+#[derive(Debug, Default)]
+pub struct ProcessRegistry {
+    next_id: u64,
+    entries: VecDeque<ProcessEntry>,
+}
+
+/// One line of text for a display string: a multi-line command would break
+/// the row (and the shutdown log) into something that does not read as one.
+fn one_line(raw: &str) -> String {
+    raw.replace('\r', " ").replace('\n', " ")
+}
+
+/// Keep at most `max` chars, marking a cut with an ellipsis so a truncated
+/// command never looks like a complete one.
+fn bounded_chars(raw: &str, max: usize) -> String {
+    if raw.chars().count() <= max {
+        return raw.to_string();
+    }
+    let mut out: String = raw.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The OS start time of `pid`, or 0 when it is already gone.
+fn process_start_ticks(pid: u32) -> u64 {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = sysinfo::System::new();
+    if !sys.refresh_process(pid) {
+        return 0;
+    }
+    sys.process(pid).map(|p| p.start_time()).unwrap_or(0)
+}
+
+impl ProcessRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a shell the harness just spawned and return its handle id.
+    pub fn register(
+        &mut self,
+        pid: u32,
+        command: &str,
+        cwd: &str,
+        session_id: Option<String>,
+        tool_call_id: Option<String>,
+        background: bool,
+    ) -> u64 {
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.entries.push_back(ProcessEntry {
+            id,
+            pid,
+            command: bounded_chars(&one_line(command), MAX_PROCESS_COMMAND_CHARS),
+            cwd: bounded_chars(&one_line(cwd), MAX_PROCESS_CWD_CHARS),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            session_id,
+            tool_call_id,
+            state: ProcessState::Running,
+            exit_code: None,
+            background,
+            started_ticks: process_start_ticks(pid),
+        });
+        self.trim();
+        id
+    }
+
+    /// The tool call that owned this process returned and the process is gone.
+    pub fn mark_exited(&mut self, id: u64, exit_code: Option<i32>) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.state = ProcessState::Exited;
+            entry.exit_code = exit_code;
+        }
+        self.trim();
+    }
+
+    /// The tool call returned but the process did not: it keeps running on its
+    /// own, so it is listed as background until it exits.
+    pub fn mark_background(&mut self, id: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.background = true;
+        }
+    }
+
+    /// Record whatever `root_pid` left running after it exited.
+    ///
+    /// The shell is reaped before this runs, so its children are orphans. They
+    /// are still recognisable in the process table: Windows keeps the parent
+    /// pid of an orphan pointing at its dead creator, and on Unix the shell was
+    /// spawned as its own process group leader (`process_group(0)`), so a
+    /// surviving child that did not `setsid` is still in that group. A child
+    /// that daemonized properly escapes both, which is the honest limit of
+    /// this - it is a view of the machine, not a cgroup.
+    ///
+    /// Returns how many new entries were recorded.
+    pub fn discover_survivors(
+        &mut self,
+        root_pid: u32,
+        cwd: &str,
+        session_id: Option<&str>,
+    ) -> usize {
+        let root = sysinfo::Pid::from_u32(root_pid);
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes();
+
+        let mut found: Vec<(u32, String, String, u64)> = Vec::new();
+        for (pid, proc_) in sys.processes() {
+            if *pid == root {
+                continue;
+            }
+            // A zombie holds a slot in the table but runs nothing.
+            if proc_.status() == sysinfo::ProcessStatus::Zombie {
+                continue;
+            }
+            let mut cursor = *pid;
+            let mut belongs = false;
+            // Walk up at most a bounded depth: a cycle in the parent map would
+            // otherwise loop forever, and 16 levels is deeper than any tool
+            // call's tree.
+            for _ in 0..16 {
+                let Some(p) = sys.process(cursor) else { break };
+                let Some(parent) = p.parent() else { break };
+                if parent == root {
+                    belongs = true;
+                    break;
+                }
+                cursor = parent;
+            }
+            #[cfg(unix)]
+            if !belongs {
+                if let Some(gid) = proc_.group_id() {
+                    if sysinfo::Gid::try_from(root_pid as usize).map(|g| g == gid).unwrap_or(false) {
+                        belongs = true;
+                    }
+                }
+            }
+            if !belongs {
+                continue;
+            }
+            let pid_u32 = pid.as_u32();
+            // Already tracked as a live entry (the shell's own child may have
+            // been registered by an earlier call): never duplicate a row.
+            if self
+                .entries
+                .iter()
+                .any(|e| e.pid == pid_u32 && e.state == ProcessState::Running)
+            {
+                continue;
+            }
+            let cmd = {
+                let joined = proc_.cmd().join(" ");
+                if joined.trim().is_empty() {
+                    proc_.name().to_string()
+                } else {
+                    joined
+                }
+            };
+            let dir = proc_
+                .cwd()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| cwd.to_string());
+            found.push((pid_u32, cmd, dir, proc_.start_time()));
+        }
+
+        found.sort_by_key(|(pid, ..)| *pid);
+        // One shell cannot fill the view on its own; the cap bounds a fork bomb
+        // without ever dropping an entry that is already tracked.
+        found.truncate(MAX_LIVE_PROCESSES);
+        let recorded = found.len();
+        for (pid, cmd, dir, ticks) in found {
+            self.next_id = self.next_id.saturating_add(1);
+            let id = self.next_id;
+            self.entries.push_back(ProcessEntry {
+                id,
+                pid,
+                command: bounded_chars(&one_line(&cmd), MAX_PROCESS_COMMAND_CHARS),
+                cwd: bounded_chars(&one_line(&dir), MAX_PROCESS_CWD_CHARS),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                session_id: session_id.map(str::to_string),
+                tool_call_id: None,
+                state: ProcessState::Running,
+                exit_code: None,
+                background: true,
+                started_ticks: ticks,
+            });
+        }
+        self.trim();
+        recorded
+    }
+
+    /// Drop the oldest FINISHED entries beyond the recent bound.
+    fn trim(&mut self) {
+        let mut exited = self
+            .entries
+            .iter()
+            .filter(|e| e.state == ProcessState::Exited)
+            .count();
+        while exited > MAX_RECENT_PROCESSES {
+            let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| e.state == ProcessState::Exited)
+            else {
+                break;
+            };
+            self.entries.remove(pos);
+            exited -= 1;
+        }
+    }
+
+    /// Compare every running entry against the real process table.
+    ///
+    /// This is what keeps the view honest after a crash, a cancelled turn, or
+    /// a shell whose exit never reached its bookkeeping: an entry whose pid is
+    /// gone - or whose pid now names a LATER process (the start time moved) -
+    /// is marked exited rather than listed as running forever.
+    pub fn reconcile(&mut self) {
+        let mut sys = sysinfo::System::new();
+        for entry in self.entries.iter_mut() {
+            if entry.state != ProcessState::Running {
+                continue;
+            }
+            let pid = sysinfo::Pid::from_u32(entry.pid);
+            if !sys.refresh_process(pid) {
+                entry.state = ProcessState::Exited;
+                entry.exit_code = None;
+                continue;
+            }
+            if let Some(proc_) = sys.process(pid) {
+                if entry.started_ticks != 0 && proc_.start_time() != entry.started_ticks {
+                    // Same number, different process: the one we recorded is
+                    // gone and killing this pid would kill a stranger.
+                    entry.state = ProcessState::Exited;
+                    entry.exit_code = None;
+                }
+            }
+        }
+        self.trim();
+    }
+
+    /// Newest first, after reconciling against the machine.
+    pub fn list(&mut self) -> Vec<ProcessEntry> {
+        self.reconcile();
+        self.entries.iter().rev().cloned().collect()
+    }
+
+    /// How many tracked processes are running right now.
+    pub fn running_count(&mut self) -> usize {
+        self.reconcile();
+        self.entries
+            .iter()
+            .filter(|e| e.state == ProcessState::Running)
+            .count()
+    }
+
+    /// Kill one tracked process BY PID and mark its record exited.
+    ///
+    /// The pid is the only thing that reaches the OS: the command text is
+    /// attacker-influenced and is never interpolated into a shell string.
+    pub fn stop(&mut self, id: u64) -> Result<ProcessEntry, ProcessStopError> {
+        self.reconcile();
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return Err(ProcessStopError::NotFound);
+        };
+        if self.entries[pos].state != ProcessState::Running {
+            return Err(ProcessStopError::AlreadyExited);
+        }
+        let pid = sysinfo::Pid::from_u32(self.entries[pos].pid);
+        let mut sys = sysinfo::System::new();
+        if !sys.refresh_process(pid) {
+            self.entries[pos].state = ProcessState::Exited;
+            self.entries[pos].exit_code = None;
+            return Err(ProcessStopError::AlreadyExited);
+        }
+        let Some(proc_) = sys.process(pid) else {
+            self.entries[pos].state = ProcessState::Exited;
+            return Err(ProcessStopError::AlreadyExited);
+        };
+        if self.entries[pos].started_ticks != 0
+            && proc_.start_time() != self.entries[pos].started_ticks
+        {
+            self.entries[pos].state = ProcessState::Exited;
+            return Err(ProcessStopError::AlreadyExited);
+        }
+        if !proc_.kill() {
+            return Err(ProcessStopError::NotKillable);
+        }
+        self.entries[pos].state = ProcessState::Exited;
+        self.entries[pos].exit_code = None;
+        Ok(self.entries[pos].clone())
+    }
+}
+
+impl Drop for ProcessRegistry {
+    /// Killing the harness must not lose the record of what it left running.
+    ///
+    /// The registry is in memory only, so the one durable channel left at
+    /// shutdown is the log: reconcile against the machine first (an entry
+    /// whose process died an hour ago must not be reported as left running),
+    /// then name every survivor with its pid and command.
+    fn drop(&mut self) {
+        self.reconcile();
+        let running: Vec<&ProcessEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.state == ProcessState::Running)
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        eprintln!(
+            "[harness-processes] {} child process(es) still running at shutdown:",
+            running.len()
+        );
+        for entry in running {
+            eprintln!(
+                "  #{} pid {} background={} {}",
+                entry.id, entry.pid, entry.background, entry.command
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<HarnessConfig>>,
@@ -1526,6 +1933,9 @@ pub struct AppState {
     /// Per-session persist serialization locks so `persist_session_record` never holds the
     /// global `sessions` write lock across synchronous SQLite disk I/O.
     pub persist_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Every child process the harness spawned, live and recently finished.
+    /// See [`ProcessRegistry`].
+    pub processes: ProcessRegistryHandle,
 }
 
 /// What the atomic turn-start gate decided.
@@ -1617,6 +2027,7 @@ impl AppState {
             auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
             interrupted_on_boot: Arc::new(RwLock::new(Vec::new())),
             persist_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            processes: Arc::new(Mutex::new(ProcessRegistry::new())),
         }
     }
 
@@ -1797,6 +2208,7 @@ if !saved_conf.onboarded {
             auto_continue_attempts: Arc::new(RwLock::new(HashMap::new())),
             interrupted_on_boot: Arc::new(RwLock::new(interrupted_ids)),
             persist_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            processes: Arc::new(Mutex::new(ProcessRegistry::new())),
         }
     }
 
@@ -8479,5 +8891,166 @@ mod discord_notify_tests {
             discord_ui_base_url("192.168.1.4", 9000).as_deref(),
             Some("http://192.168.1.4:9000")
         );
+    }
+}
+
+#[cfg(test)]
+mod process_registry_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A real long-running child, for the liveness tests: the registry's whole
+    /// job is what the OS actually has, so a fake pid would prove nothing.
+    fn spawn_sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "sleep 60"]);
+            c
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a real sleeper")
+    }
+
+    /// A burst of live entries is kept in full - the recent bound may only
+    /// ever drop entries that have already finished.
+    #[test]
+    fn the_registry_is_bounded_but_never_drops_a_running_entry() {
+        let mut reg = ProcessRegistry::new();
+        let extra = 6;
+        let ids: Vec<u64> = (0..MAX_LIVE_PROCESSES + extra)
+            .map(|i| reg.register(0, &format!("synthetic {i}"), ".", None, None, false))
+            .collect();
+        assert_eq!(
+            reg.entries
+                .iter()
+                .filter(|e| e.state == ProcessState::Running)
+                .count(),
+            MAX_LIVE_PROCESSES + extra,
+            "the live bound is a size, not permission to forget a running process"
+        );
+
+        // Finishing them trims the dead tail to the recent bound, oldest first.
+        for id in &ids {
+            reg.mark_exited(*id, Some(0));
+        }
+        assert_eq!(
+            reg.entries
+                .iter()
+                .filter(|e| e.state == ProcessState::Exited)
+                .count(),
+            MAX_RECENT_PROCESSES
+        );
+        assert!(
+            !reg.entries.iter().any(|e| e.id == ids[0]),
+            "the oldest finished entry is the one dropped"
+        );
+        assert!(
+            reg.entries.iter().any(|e| e.id == *ids.last().unwrap()),
+            "the newest finished entry survives"
+        );
+    }
+
+    /// The command is model-written and attacker-influenced: bounded and
+    /// single-line before it is ever stored, so no renderer has to remember.
+    #[test]
+    fn the_command_text_is_bounded_and_single_line_at_the_source() {
+        let mut reg = ProcessRegistry::new();
+        let long = format!("echo {}\nsecond line", "x".repeat(500));
+        let id = reg.register(0, &long, ".", None, None, false);
+        let entry = reg.entries.iter().find(|e| e.id == id).expect("entry");
+        assert!(
+            entry.command.chars().count() <= MAX_PROCESS_COMMAND_CHARS,
+            "{} chars",
+            entry.command.chars().count()
+        );
+        assert!(!entry.command.contains('\n'), "{}", entry.command);
+        assert!(entry.command.ends_with('…'), "a cut must be marked: {}", entry.command);
+    }
+
+    /// A pid that now names a DIFFERENT process must be recorded as gone, not
+    /// kept as running - and never killed on a stop.
+    #[test]
+    fn reconcile_does_not_trust_a_pid_that_names_a_different_process() {
+        let mut child = spawn_sleeper();
+        let mut reg = ProcessRegistry::new();
+        let id = reg.register(child.id(), "sleep 60", ".", None, None, false);
+        // The recorded process "started" at another time, so the live pid is
+        // a later process that reused the number.
+        reg.entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .expect("entry")
+            .started_ticks = 1;
+        reg.reconcile();
+        assert_eq!(
+            reg.entries.iter().find(|e| e.id == id).unwrap().state,
+            ProcessState::Exited,
+            "a reused pid must not be mistaken for the recorded process"
+        );
+        assert_eq!(reg.stop(id), Err(ProcessStopError::AlreadyExited));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Stop kills exactly the named pid, and a second stop (or an unknown id)
+    /// is refused instead of signalling something else.
+    #[test]
+    fn stop_kills_the_right_pid_and_refuses_an_exited_one() {
+        let mut victim = spawn_sleeper();
+        let mut bystander = spawn_sleeper();
+        let mut reg = ProcessRegistry::new();
+        let victim_id = reg.register(
+            victim.id(),
+            "sleep 60 (victim)",
+            ".",
+            Some("ses-proc".to_string()),
+            None,
+            false,
+        );
+        let bystander_id = reg.register(bystander.id(), "sleep 60 (bystander)", ".", None, None, false);
+
+        let stopped = reg.stop(victim_id).expect("a live process stops");
+        assert_eq!(stopped.pid, victim.id(), "the named pid is the one killed");
+        assert_eq!(stopped.state, ProcessState::Exited);
+        assert_eq!(reg.stop(victim_id), Err(ProcessStopError::AlreadyExited));
+        assert_eq!(reg.stop(u64::MAX), Err(ProcessStopError::NotFound));
+
+        // The victim terminates; the bystander is untouched.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if victim.try_wait().expect("wait the victim").is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stopped process must actually terminate"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            bystander.try_wait().expect("poll the bystander").is_none(),
+            "only the named pid may be killed"
+        );
+        assert_eq!(
+            reg.entries
+                .iter()
+                .find(|e| e.id == bystander_id)
+                .expect("bystander entry")
+                .state,
+            ProcessState::Running
+        );
+
+        let _ = reg.stop(bystander_id);
+        let _ = bystander.wait();
     }
 }

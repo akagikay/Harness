@@ -53,7 +53,7 @@ use crate::plugins::custom_tool::{
     custom_tools_dir, delete_custom_tool, save_custom_tool, validate_tool_name, CustomToolSpec,
 };
 use crate::plugins::{is_builtin_tool_name, PluginRegistry, ToolPlugin};
-use crate::state::{AppState, QueuedPrompt};
+use crate::state::{AppState, ProcessState, ProcessStopError, QueuedPrompt};
 
 /// One error body shape for the whole HTTP surface: `{"error": "<message>"}`.
 ///
@@ -2163,6 +2163,60 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<MetricsResponse>
 }
 
 // ============================================================================
+// Child processes: the live shell/background-job view, and stopping one
+// ============================================================================
+
+/// `GET /api/processes`: every tracked child, live and recently finished.
+///
+/// Bounded fields only: the registry already truncated the command and cwd at
+/// the source, and the pid/exit/state are small scalars. `running` is the count
+/// the composer chip shows, computed after the registry reconciled against the
+/// real process table - the same snapshot the rows come from, so the count and
+/// the list cannot disagree.
+#[derive(Serialize)]
+pub struct ProcessListResponse {
+    pub processes: Vec<crate::state::ProcessEntry>,
+    pub running: usize,
+}
+
+pub async fn get_processes(State(state): State<AppState>) -> Json<ProcessListResponse> {
+    let mut registry = state.processes.lock().await;
+    let processes = registry.list();
+    let running = processes
+        .iter()
+        .filter(|p| p.state == ProcessState::Running)
+        .count();
+    Json(ProcessListResponse { processes, running })
+}
+
+/// `POST /api/processes/:id/stop`: kill one tracked child by pid.
+///
+/// 404 for an id that is not tracked (aged out of the recent list), 409 for one
+/// that already exited. The command text never reaches the OS - only the pid
+/// does (see `ProcessRegistry::stop`).
+pub async fn stop_process(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<crate::state::ProcessEntry>, ApiError> {
+    let mut registry = state.processes.lock().await;
+    match registry.stop(id) {
+        Ok(entry) => Ok(Json(entry)),
+        Err(ProcessStopError::NotFound) => Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("No process with id {id}"),
+        ))),
+        Err(ProcessStopError::AlreadyExited) => Err(ApiError::from((
+            StatusCode::CONFLICT,
+            "The process already exited".to_string(),
+        ))),
+        Err(ProcessStopError::NotKillable) => Err(ApiError::from((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The operating system refused to kill the process".to_string(),
+        ))),
+    }
+}
+
+// ============================================================================
 // Cost visibility: per-session + install-wide token, cache and compaction
 // accounting, and the reporting half of a cost ceiling (wave 8I)
 // ============================================================================
@@ -3973,6 +4027,59 @@ mod ui_structure_tests {
         assert!(
             STYLE_CSS[override_at..].contains("min-height: min(60vh, 420px)"),
             "the stacked settings pane needs a min-height so it keeps a usable viewport"
+        );
+    }
+
+    /// The child-process chip is hidden at zero, and the command it shows is
+    /// model-written: it must be escaped before it reaches `innerHTML`, and the
+    /// Stop action must carry the numeric id rather than the command text.
+    #[test]
+    fn the_process_chip_is_hidden_at_zero_and_rows_escape_the_command() {
+        assert!(
+            INDEX_HTML.contains(r#"id="btn-process-chip""#),
+            "the composer needs the process chip"
+        );
+        assert!(
+            INDEX_HTML.contains(r#"class="process-chip hidden""#),
+            "the chip must START hidden - the poll decides when there is something to show"
+        );
+        assert!(
+            INDEX_HTML.contains(r#"id="process-popover""#),
+            "the chip needs a popover to open"
+        );
+        assert!(
+            INDEX_HTML.contains(r#"id="stat-processes""#),
+            "the Stats tab needs its process line"
+        );
+        assert!(
+            STYLE_CSS.contains(".process-chip {") && STYLE_CSS.contains(".process-popover {"),
+            "the chip and popover need their own rules"
+        );
+
+        let render_at = APP_JS
+            .find("function renderProcesses()")
+            .expect("renderProcesses is defined");
+        let render_end = APP_JS[render_at..]
+            .find("async function fetchProcesses")
+            .map(|i| render_at + i)
+            .expect("renderProcesses ends where fetchProcesses begins");
+        let render = &APP_JS[render_at..render_end];
+        assert!(
+            render.contains("classList.toggle('hidden', running.length === 0)"),
+            "the chip must disappear at zero: {render}"
+        );
+        assert!(
+            render.contains("escapeHtml(String(p.command || ''))"),
+            "the command is model-written and must be escaped before innerHTML"
+        );
+        assert!(
+            render.contains(r#"data-stop-process="${id}""#),
+            "Stop must carry the numeric id, never the command"
+        );
+        // And the stop path posts that id - the server kills the pid it names.
+        assert!(
+            APP_JS.contains("/api/processes/${encodeURIComponent(num)}/stop"),
+            "the stop action must call the id route"
         );
     }
 
@@ -14309,5 +14416,136 @@ mod server_scope_and_admin_race_tests {
             1,
             "two concurrent setups must not create two first admins"
         );
+    }
+}
+
+#[cfg(test)]
+mod process_api_tests {
+    use super::*;
+    use axum::http::Method;
+
+    /// A real long-running child, so the stop path kills something that exists.
+    fn spawn_sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "sleep 60"]);
+            c
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a real sleeper")
+    }
+
+    /// The API shape: bounded entries, a `running` count that agrees with the
+    /// rows, and every field the UI reads.
+    #[tokio::test]
+    async fn the_process_api_lists_bounded_entries_and_the_running_count() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let mut child = spawn_sleeper();
+        let (live_id, exited_id) = {
+            let mut reg = state.processes.lock().await;
+            // Model-written, so it is registered long and cut at the source.
+            let live = reg.register(
+                child.id(),
+                &format!("echo {}\nsecond line", "x".repeat(500)),
+                "C:\\workspace\\deep",
+                Some("ses-api".to_string()),
+                Some("call_1".to_string()),
+                false,
+            );
+            let exited = reg.register(0, "exit 0", ".", None, None, false);
+            reg.mark_exited(exited, Some(0));
+            (live, exited)
+        };
+
+        let Json(body) = get_processes(axum::extract::State(state)).await;
+        assert_eq!(body.running, 1, "one live entry, one finished one");
+        assert_eq!(body.processes.len(), 2);
+        let live = body
+            .processes
+            .iter()
+            .find(|p| p.id == live_id)
+            .expect("live entry");
+        assert_eq!(live.state, ProcessState::Running);
+        assert_eq!(live.session_id.as_deref(), Some("ses-api"));
+        assert_eq!(live.tool_call_id.as_deref(), Some("call_1"));
+        assert!(
+            live.command.chars().count() <= crate::state::MAX_PROCESS_COMMAND_CHARS,
+            "the command is bounded at the source: {} chars",
+            live.command.chars().count()
+        );
+        assert!(!live.command.contains('\n'), "one line: {}", live.command);
+        assert!(!live.started_at.is_empty());
+        let exited = body
+            .processes
+            .iter()
+            .find(|p| p.id == exited_id)
+            .expect("finished entry");
+        assert_eq!(exited.state, ProcessState::Exited);
+        assert_eq!(exited.exit_code, Some(0));
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Stopping is the same authority as driving the agent, and the door
+    /// refuses what it cannot honestly do: 404 for an unknown id, 409 for one
+    /// that already exited.
+    #[tokio::test]
+    async fn stopping_a_process_needs_the_bash_authority_and_refuses_bad_ids() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let mut child = spawn_sleeper();
+        let (live_id, exited_id) = {
+            let mut reg = state.processes.lock().await;
+            let live = reg.register(child.id(), "sleep 60", ".", None, None, false);
+            let exited = reg.register(0, "exit 0", ".", None, None, false);
+            reg.mark_exited(exited, Some(0));
+            (live, exited)
+        };
+
+        let Json(stopped) = stop_process(axum::extract::State(state.clone()), Path(live_id))
+            .await
+            .expect("a live process stops");
+        assert_eq!(stopped.pid, child.id(), "the named pid is the one killed");
+        assert_eq!(stopped.state, ProcessState::Exited);
+
+        let again = stop_process(axum::extract::State(state.clone()), Path(live_id))
+            .await
+            .expect_err("a stopped process cannot be stopped twice");
+        assert_eq!(again.status, StatusCode::CONFLICT);
+        let exited = stop_process(axum::extract::State(state.clone()), Path(exited_id))
+            .await
+            .expect_err("an exited process is not killable");
+        assert_eq!(exited.status, StatusCode::CONFLICT);
+        let unknown = stop_process(axum::extract::State(state.clone()), Path(u64::MAX))
+            .await
+            .expect_err("an unknown id is a 404");
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+
+        // The capability: a Viewer may watch the list, only a caller that may
+        // drive the agent (the one that may run bash) may stop one.
+        assert_eq!(
+            crate::web::security::route_capability(&Method::GET, "/api/processes"),
+            Some(crate::accounts::Capability::View)
+        );
+        assert_eq!(
+            crate::web::security::route_capability(&Method::POST, "/api/processes/1/stop"),
+            Some(crate::accounts::Capability::RunAgent)
+        );
+        assert!(
+            !crate::accounts::AccountRole::Viewer.has(crate::accounts::Capability::RunAgent),
+            "a Viewer must not be able to stop what it may only watch"
+        );
+
+        let _ = child.wait();
     }
 }

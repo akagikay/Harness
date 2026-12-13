@@ -298,6 +298,14 @@
                                 </div>
 
                                 <div class="toolbar-right">
+<!-- The child-process chip: how many shells and background jobs the
+     harness is running right now. Hidden at zero (renderProcesses
+     toggles `hidden`), because a permanent "0 running" is noise. It
+     opens the list where each one can be stopped. -->
+                    <button type="button" class="process-chip hidden" id="btn-process-chip" aria-haspopup="dialog" aria-expanded="false" title="Child processes started by the agent">
+                        <span class="dot-live" aria-hidden="true"></span>
+                        <span class="process-chip-label" id="process-chip-label">0 running</span>
+                    </button>
 <!-- The context ring: a filled circle, not a number.
                                  The old top-bar pill read "ctx ? · 0%" and was
                                  removed for duplicating the inspector. This is not
@@ -717,6 +725,11 @@
                                     <span class="stats-sub">estimated USD</span>
                                 </div>
                                 <div class="stats-cell">
+                                    <span class="stats-label">Processes</span>
+                                    <strong class="stats-value" id="stat-processes">0</strong>
+                                    <span class="stats-sub" id="stat-processes-sub">running now</span>
+                                </div>
+                                <div class="stats-cell">
                                     <span class="stats-label">Wall time</span>
                                     <strong class="stats-value" id="stat-wall">&mdash;</strong>
                                     <span class="stats-sub">first to last sample</span>
@@ -774,6 +787,17 @@
                 model's own count differs slightly; the shape is what matters.
             </p>
         </div>
+    </div>
+
+    <!-- PROCESS POPOVER: what the running chip opens. One row per child the
+         harness spawned; command text is model-written, so app.js builds every
+         row through escapeHtml and the Stop action sends only the id. -->
+    <div id="process-popover" class="popover-menu process-popover hidden" role="dialog" aria-label="Child processes">
+        <div class="popover-header">
+            <span>Child processes</span>
+            <button type="button" class="btn-ghost" id="btn-close-process-popover" title="Close">✕</button>
+        </div>
+        <div class="popover-list process-list" id="process-list"></div>
     </div>
 
     <!-- MODEL SELECTOR POPOVER (Provider-Grouped + Context/Cap Filters + Hover Details + Cascading Thinking Effort) -->

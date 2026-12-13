@@ -163,6 +163,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/filesystem/delete", post(handlers::delete_path))
         .route("/api/permissions/:perm_id/decision", post(handlers::decide_permission))
         .route("/api/metrics", get(handlers::get_metrics))
+        // The live child-process view, and the one action on it. The registry
+        // sits on AppState, so this answers for the shells the agent actually
+        // spawned - not a second, guessed list.
+        .route("/api/processes", get(handlers::get_processes))
+        .route("/api/processes/:id/stop", post(handlers::stop_process))
         .route("/api/ui/tokens", get(handlers::get_ui_tokens))
         // Cost visibility (wave 8I): the per-session and install-wide token,
         // cache and compaction aggregate that used to exist only as a stream
@@ -309,6 +314,8 @@ pub fn build_server_router(state: AppState) -> Router {
         .route("/api/filesystem/rename", post(handlers::rename_path))
         .route("/api/filesystem/delete", post(handlers::delete_path))
         .route("/api/metrics", get(handlers::get_metrics))
+        .route("/api/processes", get(handlers::get_processes))
+        .route("/api/processes/:id/stop", post(handlers::stop_process))
         .route("/api/ui/tokens", get(handlers::get_ui_tokens))
         // Cost visibility (wave 8I), on the headless router too: an execution
         // server has no UI, so a run's spend would otherwise be invisible.
