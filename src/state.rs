@@ -4641,8 +4641,11 @@ if !saved_conf.onboarded {
                     // The marker means "unchanged": the UI echoes back the
                     // masked value it was shown. An explicit "" clears the
                     // override, which is how a conversation goes back to
-                    // inheriting the project/global webhook.
-                    if hook != crate::secret_redaction::SECRET_REDACTED {
+                    // inheriting the project/global webhook. The comparison
+                    // ignores surrounding whitespace because the stored value
+                    // is trimmed - a padded echo of the mask would otherwise
+                    // persist the marker itself as the webhook.
+                    if !crate::config::is_redaction_marker(&hook) {
                         session.discord_webhook_url = hook.trim().to_string();
                     }
                 }
@@ -4703,7 +4706,14 @@ if !saved_conf.onboarded {
             .to_string();
 
         let mut secrets = collect_secret_values(&cfg);
-        secrets.push(conversation);
+        // The conversation webhook is a bearer token too, but only a real one
+        // is pushed: `str::replace` treats "" as a match at every position, so
+        // an empty needle shreds the summary into marker fragments whenever no
+        // conversation-level override is set.
+        let conversation_secret = conversation.trim();
+        if !conversation_secret.is_empty() {
+            secrets.push(conversation_secret.to_string());
+        }
         let title = scrub_secret_values(&title, &secrets);
         let excerpt = scrub_secret_values(&excerpt, &secrets);
         let content = build_discord_rsi_message(
@@ -5169,7 +5179,19 @@ pub async fn post_discord_webhook(url: &str, content: &str) -> Result<(), String
         }))
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| {
+            // reqwest's Display appends " for url (...)" and that URL is the
+            // Discord webhook - the bearer token. This string becomes a Warning
+            // kept in session history and persisted, so the URL is dropped; a
+            // timeout still reads as one.
+            let timed_out = e.is_timeout();
+            let e = e.without_url();
+            if timed_out {
+                format!("request timed out after {}s", DISCORD_POST_TIMEOUT.as_secs())
+            } else {
+                format!("request failed: {e}")
+            }
+        })?;
     if !resp.status().is_success() {
         return Err(format!("Discord answered HTTP {}", resp.status().as_u16()));
     }
@@ -8812,6 +8834,41 @@ mod discord_notify_tests {
         (format!("http://{addr}/hook"), hits)
     }
 
+    /// A real endpoint that records every body it receives.
+    async fn capturing_webhook_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use axum::{routing::post, Router};
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = bodies.clone();
+        let app = Router::new().route(
+            "/hook",
+            post(move |body: String| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().await.push(body);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind capture webhook");
+        let addr = listener.local_addr().expect("capture webhook addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/hook"), bodies)
+    }
+
+    /// A webhook URL on a port nothing listens on: bind, read the port, drop.
+    async fn closed_port_webhook_url(token: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a throwaway port");
+        let addr = listener.local_addr().expect("throwaway addr");
+        drop(listener);
+        format!("http://{addr}/api/webhooks/1234567890/{token}")
+    }
+
     async fn session_with_answer(state: &AppState, id: &str) {
         state
             .create_session_with_options(
@@ -8875,6 +8932,48 @@ mod discord_notify_tests {
         );
     }
 
+    /// The webhook URL IS the bearer token, and reqwest's Display used to print
+    /// it - the Warning then carried it into history, the API and the DB.
+    #[tokio::test]
+    async fn a_failed_post_never_leaks_the_webhook_url_into_history() {
+        let token = "super-secret-token";
+        let url = closed_port_webhook_url(token).await;
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        cfg.discord_webhook_url = url.clone();
+        let state = AppState::new(cfg);
+        let id = "ses_discord_leak".to_string();
+        session_with_answer(&state, &id).await;
+
+        let handle = state
+            .notify_rsi_turn_finished(&id, Some("rsi"), "completed")
+            .await
+            .expect("a webhook resolved");
+        handle.await.expect("the detached task joins");
+
+        let lock = state.sessions.read().await;
+        let session = lock.get(&id).expect("session survives");
+        let warnings: Vec<&str> = session
+            .history
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::Warning { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!warnings.is_empty(), "the transport failure is surfaced");
+        for warning in warnings {
+            assert!(
+                !warning.contains(&url),
+                "the URL must not reach history: {warning}"
+            );
+            assert!(
+                !warning.contains(token),
+                "the token must not reach history: {warning}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_conversation_webhook_round_trips_the_redaction_marker() {
         let mut cfg = HarnessConfig::default();
@@ -8906,6 +9005,39 @@ mod discord_notify_tests {
         assert_eq!(
             state.sessions.read().await.get(&id).unwrap().discord_webhook_url,
             ""
+        );
+    }
+
+    /// The mask is compared whitespace aside: a padded echo must not persist
+    /// the marker itself as the webhook.
+    #[tokio::test]
+    async fn a_padded_marker_does_not_overwrite_the_conversation_webhook() {
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_padded_marker".to_string();
+        session_with_answer(&state, &id).await;
+
+        assert!(
+            state
+                .update_session_meta(
+                    &id, None, None, None, None, None, None, None,
+                    Some("https://discord.com/api/webhooks/x".into()),
+                )
+                .await
+        );
+        assert!(
+            state
+                .update_session_meta(
+                    &id, None, None, None, None, None, None, None,
+                    Some(format!("  {}  ", crate::secret_redaction::SECRET_REDACTED)),
+                )
+                .await
+        );
+        assert_eq!(
+            state.sessions.read().await.get(&id).unwrap().discord_webhook_url,
+            "https://discord.com/api/webhooks/x",
+            "a padded marker is still the marker"
         );
     }
 
@@ -8968,6 +9100,37 @@ mod discord_notify_tests {
 
         assert_eq!(conv_hits.load(Ordering::SeqCst), 1, "smallest level is used");
         assert_eq!(global_hits.load(Ordering::SeqCst), 0, "global is shadowed");
+    }
+
+    /// With no conversation-level override, the empty string must not become a
+    /// scrub needle: `str::replace("")` matches at every position and left the
+    /// summary as marker fragments.
+    #[tokio::test]
+    async fn an_empty_conversation_webhook_does_not_shred_the_summary() {
+        let (url, bodies) = capturing_webhook_server().await;
+        let mut cfg = HarnessConfig::default();
+        cfg.mock_mode = true;
+        cfg.discord_webhook_url = url;
+        let state = AppState::new(cfg);
+        let id = "ses_discord_empty_conv".to_string();
+        session_with_answer(&state, &id).await;
+
+        let handle = state
+            .notify_rsi_turn_finished(&id, Some("rsi"), "completed")
+            .await
+            .expect("a webhook resolved");
+        handle.await.expect("the detached task joins");
+
+        let bodies = bodies.lock().await;
+        let body = bodies.first().expect("one message was posted");
+        assert!(
+            body.contains("the final answer"),
+            "the summary must survive the scrub: {body}"
+        );
+        assert!(
+            !body.contains(crate::secret_redaction::SECRET_REDACTED),
+            "nothing was secret, so no marker may appear: {body}"
+        );
     }
 
     #[test]
