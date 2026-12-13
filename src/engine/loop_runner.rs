@@ -3802,6 +3802,29 @@ mod advertised_tools_tests {
             "knowledge mode carries web_search, so the prompt must say to use it"
         );
     }
+
+    /// The prompt is paid for on EVERY turn, so the same guidance in two
+    /// sections is pure waste. This canary fails when a substantial line is
+    /// sent twice - short lines (the workspace path, punctuation) are exempt
+    /// because repetition there is structural, not duplicated guidance.
+    #[tokio::test]
+    async fn no_substantial_prompt_line_is_sent_twice() {
+        let mut cfg = HarnessConfig::default();
+        cfg.orchestrator.enabled = true;
+        let runner = runner_for(cfg, 0).await;
+        let prompt = runner.build_system_prompt();
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for line in prompt.lines() {
+            let t = line.trim();
+            if t.len() < 40 {
+                continue;
+            }
+            *seen.entry(t).or_default() += 1;
+        }
+        let mut dupes: Vec<(&str, usize)> = seen.into_iter().filter(|(_, n)| *n > 1).collect();
+        dupes.sort();
+        assert!(dupes.is_empty(), "the prompt repeats these lines: {dupes:#?}");
+    }
 }
 
 #[cfg(test)]
