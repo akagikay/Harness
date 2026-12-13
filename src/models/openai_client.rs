@@ -214,9 +214,15 @@ fn mentions_attachment(text: &str, name: &str) -> bool {
 /// decoding an 18 MB payload just to read four bytes of width would be waste.
 fn data_url_image_dimensions(data_url: Option<&str>) -> Option<(u32, u32)> {
     let b64 = data_url?.split_once(";base64,")?.1;
-    let prefix_len = b64.len().min(8192) & !3;
+    // Slice BYTES, not the str: base64 is ASCII by definition, but the payload
+    // comes from the operator (or a hand-edited session) and a multibyte
+    // character straddling the cut would panic a str slice at a non-char
+    // boundary - inside the turn task, so the turn would die instead of
+    // returning an error.
+    let raw = b64.as_bytes();
+    let prefix_len = raw.len().min(8192) & !3;
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&b64[..prefix_len])
+        .decode(&raw[..prefix_len])
         .ok()?;
     crate::plugins::send_image::image_dimensions(&bytes)
 }
@@ -2119,5 +2125,18 @@ mod tests {
         let second_label = parts[3]["text"].as_str().unwrap();
         assert!(second_label.contains("@second.png") && second_label.contains("30x40"), "{second_label}");
         assert_eq!(parts[4]["image_url"]["url"], second);
+    }
+
+    /// The dimension read decodes only a prefix of the base64 payload. That
+    /// prefix is cut at a multiple of 4 BYTES; a multibyte character
+    /// straddling the cut used to panic the str slice - inside the turn task,
+    /// so a malformed attachment killed the turn instead of yielding None.
+    #[test]
+    fn a_non_ascii_data_url_does_not_panic_the_dimension_read() {
+        // 'é' starts at byte 8191 and spans 8191..8193, so the 8192-byte cut
+        // falls inside it.
+        let payload = format!("{}é{}", "a".repeat(8191), "b".repeat(32));
+        let url = format!("data:image/png;base64,{payload}");
+        assert_eq!(data_url_image_dimensions(Some(&url)), None);
     }
 }

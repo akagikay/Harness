@@ -3779,7 +3779,21 @@ mod advertised_tools_tests {
             offenders.is_empty(),
             "knowledge mode carries no filesystem tools, but the prompt says: {offenders:?}"
         );
-        assert!(kprompt.contains("`web_search`"), "web tools stay in knowledge mode");
+        // Assert on the TOOL LIST line, not the whole prompt: the search
+        // guidance below also contains `web_search`, so a whole-prompt
+        // contains() would pass even if the tool were filtered out.
+        let tool_line = kprompt
+            .lines()
+            .find(|l| l.contains("Everything is a Plugin"))
+            .expect("the prompt names the tool surface");
+        assert!(
+            tool_line.contains("`web_search`"),
+            "web tools stay in knowledge mode: {tool_line}"
+        );
+        assert!(
+            !tool_line.contains("`read_file`"),
+            "knowledge mode carries no filesystem tools: {tool_line}"
+        );
         // When a search tool is carried, the prompt tells the model not to
         // answer from memory alone; it is appended only when the request
         // actually carries web_search (the same filter the tool list applies).
