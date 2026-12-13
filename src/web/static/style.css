@@ -2911,6 +2911,41 @@ a.md-url-link:hover {
     min-width: 0;
 }
 
+/* The full payload, one disclosure away. PermissionRequested arrives BEFORE
+   ToolCallStarted, so at decision time this card is the only surface that has
+   the arguments - the hint can name them but cannot hold them. Wrapped rather
+   than truncated, and its own scroll box so a long command cannot push the
+   decision buttons out of the dock. */
+.permission-card-details {
+    min-width: 0;
+}
+
+.permission-card-summary {
+    cursor: pointer;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    user-select: none;
+}
+
+.permission-card-summary:hover {
+    color: var(--text-primary);
+}
+
+.permission-card-args {
+    margin: var(--space-2) 0 0;
+    padding: var(--space-3);
+    max-height: 200px;
+    overflow: auto;
+    background: var(--bg-input);
+    border: var(--border-width) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 .permission-card-actions {
     display: flex;
     justify-content: flex-end;

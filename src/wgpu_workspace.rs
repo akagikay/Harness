@@ -298,6 +298,8 @@ pub enum WsHit {
     ToolRow { item_idx: usize, tool_idx: usize },
     PermApprove { perm_id: String, always: bool },
     PermDeny(String),
+    /// Open or close the full-argument disclosure on this ask.
+    PermToggleArgs(String),
     ComposerBox,
     /// The queued-prompt tray. Selecting it jumps the stream to the notice
     /// explaining what a queued prompt does, rather than being a dead click.
@@ -401,11 +403,18 @@ pub enum TranscriptItem {
         tool: String,
         description: String,
         /// The one-line human action the ask names: the tool and the first
-        /// argument that says what it will touch. The card is a decision, not
-        /// a JSON viewer, so the raw payload never reaches it.
+        /// argument that says what it will touch.
         action: String,
         /// The rest of the payload, bounded to one line behind the action.
         hint: String,
+        /// The FULL payload, pretty-printed for the disclosure. At decision
+        /// time this is the only surface that has it: PermissionRequested is
+        /// emitted before ToolCallStarted, so the tool card does not exist yet.
+        args: String,
+        /// Whether the disclosure is open.
+        args_expanded: bool,
+        /// First visible line of an open disclosure taller than its box.
+        args_scroll: usize,
         decided: Option<bool>,
         /// "approve & always allow" is a different promise than a one-shot
         /// approval, and a replay must keep the difference (engine/events.rs:31).
@@ -419,9 +428,20 @@ pub enum TranscriptItem {
     },
 }
 
+/// One pending ask as the dock paints it: the compact line plus the state of
+/// its full-argument disclosure.
 #[derive(Debug, Clone)]
-pub enum WorkspaceCmd {
-    LoadInitial,
+struct DockedPermission {
+    perm_id: String,
+    action: String,
+    hint: String,
+    args: String,
+    expanded: bool,
+    scroll: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkspaceCmd {    LoadInitial,
     RefreshSessions,
     RefreshInspector {
         tab: InspectorTab,
@@ -749,8 +769,8 @@ fn permission_verdict(decided: Option<bool>, always_allow: bool, reason: Option<
 /// The one-line human action a permission ask names: the tool and the first
 /// argument that says what it will touch. `browser_ui` reads action + target
 /// ("browser_ui navigate testgun.html") because either alone is ambiguous.
-/// The card is a decision, not a JSON viewer - everything else is a bounded
-/// hint.
+/// The compact line is the headline; the full payload lives in the card's
+/// disclosure, since nothing else on screen has it at decision time.
 fn permission_action(tool: &str, args: &serde_json::Value) -> String {
     let pick = |keys: &[&str]| -> String {
         keys.iter()
@@ -792,12 +812,64 @@ fn permission_hint(args: &serde_json::Value) -> String {
     compact_line(&text, 96)
 }
 
-/// A router-applied skill directive: icon "skill" plus the router's own
-/// `auto · N%` args. Returns the thinking line it folds into the activity
-/// group as, or None when this is an explicit /slash command (which keeps its
-/// banner).
-fn routed_skill_line(icon: &str, args: &str, label: &str) -> Option<String> {
-    if !icon.eq_ignore_ascii_case("skill") || !args.trim().to_ascii_lowercase().starts_with("auto") {
+/// The FULL payload for the disclosure, pretty-printed so a long command or a
+/// nested argument object is readable line by line. Empty for an empty object,
+/// matching the hint: there is nothing to disclose.
+fn permission_args_json(args: &serde_json::Value) -> String {
+    let text = serde_json::to_string_pretty(args).unwrap_or_default();
+    if text == "{}" || text == "null" {
+        return String::new();
+    }
+    text
+}
+
+/// One line of the disclosure's mono text: the painter's 1.45x line height at
+/// 10.5px, used for the wheel's scroll bounds.
+const PERM_ARGS_LINE_H: f32 = 16.0;
+/// The most the open disclosure grows before it scrolls instead: the ask must
+/// not push its own decision buttons off the dock.
+const PERM_ARGS_MAX_H: f32 = 96.0;
+/// The toggle row above the disclosure.
+const PERM_ARGS_TOGGLE_H: f32 = 14.0;
+
+/// Height of the open payload box for this width, capped so it scrolls.
+fn permission_args_box_height(painter: &mut Painter, args: &str, width: f32) -> f32 {
+    let total = painter.measure_wrapped_height_pub(
+        args,
+        (width - 16.0).max(60.0),
+        FontKind::Mono,
+        10.5,
+        false,
+        false,
+    );
+    (total + 8.0).clamp(28.0, PERM_ARGS_MAX_H)
+}
+
+/// Height the disclosure adds to a permission card: the toggle row, plus the
+/// payload box when it is open. Zero when there is no payload to show.
+fn permission_args_block_height(painter: &mut Painter, args: &str, expanded: bool, width: f32) -> f32 {
+    if args.trim().is_empty() {
+        return 0.0;
+    }
+    PERM_ARGS_TOGGLE_H
+        + if expanded {
+            6.0 + permission_args_box_height(painter, args, width)
+        } else {
+            0.0
+        }
+}
+
+/// A router-applied skill directive: its args carry the router's own marker
+/// (`AUTO_ROUTED_SKILL_MARKER`, src/state.rs). Returns the thinking line it
+/// folds into the activity group as, or None when this is an explicit /slash
+/// command (which keeps its banner) - even one whose args happen to start
+/// with "auto", because the operator's words are not the router's marker.
+fn routed_skill_line(args: &str, label: &str) -> Option<String> {
+    if !args
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(crate::state::AUTO_ROUTED_SKILL_MARKER)
+    {
         return None;
     }
     let pct = args
@@ -3084,6 +3156,10 @@ pub struct WorkspaceApp {
     /// allocates them, and it is the only way a test can tell "the field was
     /// populated" from "the operator can see it". The two are different claims and
     /// conflating them is how a feature ships correct and invisible.
+    /// The argument disclosure painted this frame: which ask it belongs to,
+    /// its clip box and the payload's full wrapped height. The wheel reads it
+    /// so a scroll over an open payload moves the payload, not the stream.
+    perm_args_view: Option<(String, Rect, f32)>,
     last_drawn_texts: Vec<String>,
     last_max_stream_scroll: usize,
 }
@@ -3208,6 +3284,7 @@ impl WorkspaceApp {
             last_shape_hits: 0,
             last_shape_misses: 0,
             seen_replay_perm_ids: HashSet::new(),
+            perm_args_view: None,
             last_drawn_texts: Vec::new(),
             last_max_stream_scroll: 0,
         }
@@ -4140,11 +4217,10 @@ impl WorkspaceApp {
                 command,
                 args,
                 label,
-                icon,
                 ..
             } => {
                 self.active_turn_id = Some(turn_id);
-                if let Some(line) = routed_skill_line(&icon, &args, &label) {
+                if let Some(line) = routed_skill_line(&args, &label) {
                     // A routed skill is thinking, not an announcement: one
                     // line inside the activity group (the latest pick wins),
                     // and the group stays running for the work that follows.
@@ -4270,6 +4346,9 @@ impl WorkspaceApp {
                     self.items.push(TranscriptItem::Permission {
                         action: permission_action(&tool, &args),
                         hint: permission_hint(&args),
+                        args: permission_args_json(&args),
+                        args_expanded: false,
+                        args_scroll: 0,
                         perm_id,
                         tool,
                         description,
@@ -5541,6 +5620,34 @@ impl WorkspaceApp {
             MouseScrollDelta::LineDelta(_, y) => -(y * 48.0).round() as i32,
             MouseScrollDelta::PixelDelta(pos) => -(pos.y).round() as i32,
         };
+        // An open argument disclosure owns the wheel under the pointer: it is
+        // the one region with its own overflow, and scrolling the stream
+        // behind it would slide the card out from under the cursor instead.
+        // Only when no overlay is up - an overlay covers (or sits over) the
+        // dock, and its own scroll must win.
+        if self.overlay == OverlayKind::None {
+            if let Some((perm_id, area, total_h)) = self.perm_args_view.clone() {
+                if self.pointer.is_some_and(|(x, y)| rect_contains(area, x, y)) {
+                    let max_scroll =
+                        ((total_h - area.h).max(0.0) / PERM_ARGS_LINE_H).ceil() as usize;
+                    let step = ((-px_step).unsigned_abs() as usize).max(1);
+                    if let Some(TranscriptItem::Permission { args_scroll, .. }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, TranscriptItem::Permission { perm_id: id, .. } if *id == perm_id))
+                    {
+                        if px_step < 0 {
+                            *args_scroll = args_scroll.saturating_sub(step);
+                        } else {
+                            *args_scroll = (*args_scroll + step).min(max_scroll);
+                        }
+                    }
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
         // The Settings hub's page pane scrolls under the wheel when the pointer
         // is over it. Checked first: the hub covers the surfaces below, so a
         // wheel over it must not scroll the stream or the rail behind it.
@@ -6104,6 +6211,21 @@ WsHit::RenameSave => {
                     {
                         if id == &perm_id {
                             *decided = Some(false);
+                            break;
+                        }
+                    }
+                }
+            }
+            WsHit::PermToggleArgs(perm_id) => {
+                for item in self.items.iter_mut().rev() {
+                    if let TranscriptItem::Permission {
+                        perm_id: id,
+                        args_expanded,
+                        ..
+                    } = item
+                    {
+                        if id == &perm_id {
+                            *args_expanded = !*args_expanded;
                             break;
                         }
                     }
@@ -7151,6 +7273,9 @@ WsHit::RenameSave => {
         let h = (painter.height() as f32 / painter.scale()).max(200.0);
         self.size = (w, h);
         self.hits.clear();
+        // Rebuilt by this frame: a disclosure that is gone must not keep the
+        // wheel captured over the pixels where it used to be.
+        self.perm_args_view = None;
         if let Some(gradient) = self.theme.gradient_for("bg_base") {
             // Band it over the whole window: this is the largest surface, and
             // it is where a gradient actually reads as depth.
@@ -8413,7 +8538,7 @@ WsHit::RenameSave => {
         texts: &mut Vec<StyledTextDraw>,
         area: Rect,
         is_hovered: &impl Fn(&WsHit) -> bool,
-        docked_perms: &[(String, String, String)],
+        docked_perms: &[DockedPermission],
     ) {
         let col_w = (area.w - 36.0).min(L.stream_max_w).max(240.0);
         let col_x = area.x + (area.w - col_w) * 0.5;
@@ -8439,7 +8564,7 @@ WsHit::RenameSave => {
             // dock actually paints are skipped; any overflow stays here so no
             // request is ever unreachable.
             if let TranscriptItem::Permission { perm_id, decided: None, .. } = &item {
-                if docked_perms.iter().any(|(id, ..)| id == perm_id) {
+                if docked_perms.iter().any(|d| &d.perm_id == perm_id) {
                     continue;
                 }
             }
@@ -8509,10 +8634,11 @@ WsHit::RenameSave => {
                     }
                     (ah, blocks)
                 }
-                TranscriptItem::Permission { action, hint, .. } => {
+                TranscriptItem::Permission { action, hint, args, args_expanded, .. } => {
                     let ah = painter.measure_wrapped_height_pub(action, col_w - 40.0, FontKind::Sans, 13.0, true, false);
                     let hint_h = if hint.is_empty() { 0.0 } else { 14.0 };
-                    (ah + hint_h + 66.0, Vec::new())
+                    let args_h = permission_args_block_height(painter, args, *args_expanded, col_w - 44.0);
+                    (ah + hint_h + args_h + 66.0, Vec::new())
                 }
                 TranscriptItem::Notice { text, .. } => {
                     let th = painter.measure_wrapped_height_pub(text, col_w - 28.0, FontKind::Sans, 12.5, false, false);
@@ -8984,6 +9110,9 @@ WsHit::RenameSave => {
                     perm_id,
                     action,
                     hint,
+                    args,
+                    args_expanded,
+                    args_scroll,
                     decided,
                     always_allow,
                     reason,
@@ -9037,6 +9166,22 @@ WsHit::RenameSave => {
                             clip: Some(area),
                         });
                     }
+                    let hint_h = if hint.is_empty() { 0.0 } else { 14.0 };
+                    Self::paint_permission_args(
+                        painter,
+                        texts,
+                        &mut self.hits,
+                        &mut self.perm_args_view,
+                        &self.theme,
+                        perm_id,
+                        args,
+                        *args_expanded,
+                        *args_scroll,
+                        card_r.x + 30.0,
+                        card_r.y + 10.0 + ah + hint_h + 4.0,
+                        card_r.w - 44.0,
+                        f32::INFINITY,
+                    );
                     let by = card_r.y + card.h - 32.0;
                     if let Some(ans) = decided {
                         texts.push(StyledTextDraw {
@@ -9198,24 +9343,138 @@ WsHit::RenameSave => {
     /// to two, or one when the viewport cannot hold two above the composer.
     /// The stream skips exactly these ids and keeps any overflow, so an ask is
     /// never unreachable just because the dock is full.
-    fn docked_permissions(&self, composer_y: f32) -> Vec<(String, String, String)> {
-        let room_for_two = composer_y - 6.0 >= 20.0 + 2.0 * 58.0 + 6.0 + 12.0;
-        let max = if room_for_two { 2 } else { 1 };
-        self.items
-            .iter()
-            .rev()
-            .filter_map(|item| match item {
-                TranscriptItem::Permission {
-                    perm_id,
-                    action,
-                    hint,
-                    decided: None,
-                    ..
-                } => Some((perm_id.clone(), action.clone(), hint.clone())),
-                _ => None,
-            })
-            .take(max)
-            .collect()
+    fn docked_permissions(&self, composer_y: f32) -> Vec<DockedPermission> {
+        let mut out = Vec::new();
+        // The header and padding are always spent; each card then claims its
+        // compact height. An expanded payload is capped while painting, so
+        // this floor is what decides how many asks fit.
+        let mut used = 20.0 + 12.0;
+        for item in self.items.iter().rev() {
+            let TranscriptItem::Permission {
+                perm_id,
+                action,
+                hint,
+                args,
+                args_expanded,
+                args_scroll,
+                decided: None,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let card_h = 58.0
+                + if args.trim().is_empty() { 0.0 } else { PERM_ARGS_TOGGLE_H };
+            if !out.is_empty() && used + card_h + 6.0 > composer_y - 6.0 {
+                break;
+            }
+            used += card_h + 6.0;
+            out.push(DockedPermission {
+                perm_id: perm_id.clone(),
+                action: action.clone(),
+                hint: hint.clone(),
+                args: args.clone(),
+                expanded: *args_expanded,
+                scroll: *args_scroll,
+            });
+            if out.len() == 2 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The disclosure under a permission ask: a toggle row and, when open, the
+    /// full payload in a wrapped, clipped, wheel-scrollable mono box. Returns
+    /// the height it used, so the card's buttons sit below it.
+    ///
+    /// An associated function over the fields it writes rather than a method:
+    /// the transcript paints from a borrow of its item, and `&mut self` there
+    /// would conflict with the item it is drawing.
+    ///
+    /// This is the only surface that holds the payload at decision time:
+    /// PermissionRequested is emitted before ToolCallStarted, so the tool card
+    /// that will eventually carry the call does not exist yet.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_permission_args(
+        painter: &mut Painter,
+        texts: &mut Vec<StyledTextDraw>,
+        hits: &mut Vec<(Rect, WsHit)>,
+        args_view: &mut Option<(String, Rect, f32)>,
+        theme: &Theme,
+        perm_id: &str,
+        args: &str,
+        expanded: bool,
+        scroll: usize,
+        x: f32,
+        y: f32,
+        width: f32,
+        box_cap: f32,
+    ) -> f32 {
+        if args.trim().is_empty() {
+            return 0.0;
+        }
+        let toggle = Rect { x, y, w: width, h: PERM_ARGS_TOGGLE_H };
+        texts.push(StyledTextDraw {
+            rect: toggle,
+            text: if expanded { "▾ Hide arguments".into() } else { "▸ Full arguments".into() },
+            rgb: theme.text_muted,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 10.0,
+            bold: false,
+            italic: false,
+            wrap: false,
+            clip: None,
+        });
+        hits.push((toggle, WsHit::PermToggleArgs(perm_id.to_string())));
+        let mut used = PERM_ARGS_TOGGLE_H;
+        if !expanded {
+            return used;
+        }
+        let box_h = permission_args_box_height(painter, args, width).min(box_cap);
+        if box_h <= 0.0 {
+            // No room above the composer: the toggle stays, the box does not
+            // paint (an empty scroll region would only swallow the wheel).
+            return used;
+        }
+        let box_r = Rect { x, y: y + PERM_ARGS_TOGGLE_H + 2.0, w: width, h: box_h };
+        painter.fill_round_rect_rgba_pub(
+            box_r,
+            L.radius_sm,
+            ThemeTokens::rgba(theme.bg_input, 255),
+            None,
+        );
+        painter.stroke_round_rect_rgba_pub(box_r, L.radius_sm, theme.border_subtle, None);
+        let inner_w = (box_r.w - 16.0).max(60.0);
+        let total_h =
+            painter.measure_wrapped_height_pub(args, inner_w, FontKind::Mono, 10.5, false, false);
+        let max_scroll = ((total_h - box_r.h).max(0.0) / PERM_ARGS_LINE_H).ceil() as usize;
+        let scroll = scroll.min(max_scroll);
+        texts.push(StyledTextDraw {
+            rect: Rect {
+                x: box_r.x + 8.0,
+                y: box_r.y + 4.0 - scroll as f32 * PERM_ARGS_LINE_H,
+                w: inner_w,
+                h: total_h.max(box_r.h),
+            },
+            text: args.to_string(),
+            rgb: theme.text_secondary,
+            centred: false,
+            left_pad: 0.0,
+            caret_chars: None,
+            font: FontKind::Mono,
+            size_px: 10.5,
+            bold: false,
+            italic: false,
+            wrap: true,
+            clip: Some(box_r),
+        });
+        *args_view = Some((perm_id.to_string(), box_r, total_h));
+        used += 6.0 + box_h;
+        used
     }
 
     /// Pending approvals, docked directly above the composer.
@@ -9235,7 +9494,7 @@ WsHit::RenameSave => {
         shell_x: f32,
         center_w: f32,
         composer_y: f32,
-        pending: &[(String, String, String)],
+        pending: &[DockedPermission],
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) -> f32 {
         if pending.is_empty() {
@@ -9243,10 +9502,47 @@ WsHit::RenameSave => {
         }
         let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
         let dock_x = shell_x + (center_w - dock_w) * 0.5;
-        let card_h = 58.0;
         let header_h = 20.0;
+        let card_w = dock_w - 12.0;
+        let args_w = card_w - 31.0;
+        // Each card is its compact ask plus whatever its disclosure adds; the
+        // dock grows upward from the composer, so its own height must be the
+        // sum or the top card would overlap the one above it.
+        let toggle_hs: Vec<f32> = pending
+            .iter()
+            .map(|p| if p.args.trim().is_empty() { 0.0 } else { PERM_ARGS_TOGGLE_H })
+            .collect();
+        let wanted_box_hs: Vec<f32> = pending
+            .iter()
+            .map(|p| {
+                if p.expanded {
+                    permission_args_box_height(painter, &p.args, args_w)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let shown = pending.len();
-        let dock_h = header_h + shown as f32 * card_h + (shown.saturating_sub(1)) as f32 * 6.0 + 12.0;
+        let gaps = (shown.saturating_sub(1)) as f32 * 6.0;
+        // The dock cannot cover the composer it exists to unblock, so an open
+        // payload is capped by the room above it - it scrolls anyway.
+        let available = ((composer_y - 6.0) - header_h - 12.0 - gaps).max(0.0);
+        let base_sum: f32 = toggle_hs.iter().map(|t| 58.0 + t).sum();
+        let mut room = (available - base_sum).max(0.0);
+        let mut box_hs = vec![0.0; shown];
+        for (i, want) in wanted_box_hs.iter().enumerate() {
+            if *want <= 0.0 {
+                continue;
+            }
+            box_hs[i] = want.min(room);
+            room -= box_hs[i];
+        }
+        let card_hs: Vec<f32> = (0..shown)
+            .map(|i| {
+                58.0 + toggle_hs[i] + if box_hs[i] > 0.0 { 6.0 + box_hs[i] } else { 0.0 }
+            })
+            .collect();
+        let dock_h = header_h + card_hs.iter().sum::<f32>() + gaps + 12.0;
         let dock_y = (composer_y - dock_h - 6.0).max(0.0);
         let dock = Rect { x: dock_x, y: dock_y, w: dock_w, h: dock_h };
         painter.fill_round_rect_rgba_pub(
@@ -9262,7 +9558,7 @@ WsHit::RenameSave => {
             None,
         );
         let head = if pending.len() == 1 {
-            format!("Waiting for approval: {}", pending[0].1)
+            format!("Waiting for approval: {}", pending[0].action)
         } else {
             format!("Waiting for approval ({} requests)", pending.len())
         };
@@ -9282,7 +9578,9 @@ WsHit::RenameSave => {
         });
 
         let mut y = dock_y + header_h;
-        for (perm_id, action, hint) in pending.iter().cloned() {
+        for (i, p) in pending.iter().cloned().enumerate() {
+            let card_h = card_hs[i];
+            let DockedPermission { perm_id, action, hint, args, expanded, scroll } = p;
             let card = Rect { x: dock_x + 6.0, y, w: dock_w - 12.0, h: card_h };
             painter.fill_round_rect_rgba_pub(
                 card,
@@ -9343,6 +9641,21 @@ WsHit::RenameSave => {
                     clip: None,
                 });
             }
+            Self::paint_permission_args(
+                painter,
+                texts,
+                &mut self.hits,
+                &mut self.perm_args_view,
+                &self.theme,
+                &perm_id,
+                &args,
+                expanded,
+                scroll,
+                card.x + 23.0,
+                card.y + 31.0,
+                card.w - 31.0,
+                box_hs[i],
+            );
             let by = card.y + card_h - 27.0;
             let d_r = Rect { x: card.x + 8.0, y: by, w: 64.0, h: 21.0 };
             let a_r = Rect { x: d_r.x + 72.0, y: by, w: 76.0, h: 21.0 };
@@ -12271,6 +12584,10 @@ mod tests {
     /// A routed skill is thinking, not an announcement: it folds into the
     /// activity group as ONE line (the latest pick updates it), and an
     /// explicit /slash directive keeps its banner.
+    ///
+    /// The distinction is the router's marker in the args, never "args starts
+    /// with auto": `/code auto fix` is an explicit command whose args the
+    /// operator wrote, and the old prefix guess folded it as thinking.
     #[test]
     fn a_routed_skill_folds_into_the_activity_group() {
         let mut app = WorkspaceApp::new();
@@ -12279,7 +12596,7 @@ mod tests {
                 HarnessEvent::SystemCommand {
                     turn_id: 1,
                     command: label.split(' ').next().unwrap_or("skill").into(),
-                    args: "auto · 85%".into(),
+                    args: format!("{} 85%", crate::state::AUTO_ROUTED_SKILL_MARKER),
                     icon: "skill".into(),
                     label: label.into(),
                     timestamp: "t".into(),
@@ -12331,12 +12648,25 @@ mod tests {
             },
             false,
         );
+        // An explicit skill command whose args start with "auto" is still the
+        // operator's own directive, not router output.
+        app.apply_event(
+            HarnessEvent::SystemCommand {
+                turn_id: 1,
+                command: "code".into(),
+                args: "auto fix the parser".into(),
+                icon: "skill".into(),
+                label: "Skill: code".into(),
+                timestamp: "t".into(),
+            },
+            false,
+        );
         assert_eq!(
             app.items
                 .iter()
                 .filter(|i| matches!(i, TranscriptItem::SystemBanner { .. }))
                 .count(),
-            1,
+            2,
             "an explicit /slash directive lost its banner"
         );
     }
@@ -12947,6 +13277,9 @@ mod tests {
                     description: "run cargo test".into(),
                     action: format!("{tool} run cargo test"),
                     hint: String::new(),
+                    args: "{\n  \"command\": \"cargo test\"\n}".into(),
+                    args_expanded: false,
+                    args_scroll: 0,
                     decided: None,
                     always_allow: false,
                     reason: None,
@@ -12994,6 +13327,91 @@ mod tests {
         }
     }
 
+    /// The ask must be readable IN FULL before it is answered. PermissionRequested
+    /// arrives before ToolCallStarted, so at decision time this card is the only
+    /// surface that holds the payload: the compact line names the call, and the
+    /// disclosure carries the whole pretty-printed arguments, wrapped and
+    /// scrollable - while each action still has exactly one decision.
+    #[test]
+    fn a_permission_disclosure_holds_the_full_payload_and_one_decision_per_action() {
+        let mut app = sample_app();
+        app.items.clear();
+        let long_command = format!("cargo test --all-targets -- --nocapture {}", "x".repeat(400));
+        let args = serde_json::json!({ "command": long_command, "timeout": 30 });
+        app.apply_event(
+            HarnessEvent::PermissionRequested {
+                perm_id: "p1".into(),
+                session_id: "s1".into(),
+                tool: "bash".into(),
+                description: "run the tests".into(),
+                args,
+                subagent_id: None,
+                subagent_role: None,
+            },
+            false,
+        );
+
+        let (stored_args, hint) = app
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TranscriptItem::Permission { args, hint, .. } => Some((args.clone(), hint.clone())),
+                _ => None,
+            })
+            .expect("the ask is not in the transcript");
+        // The card source holds the whole payload - not just the bounded hint.
+        assert!(stored_args.contains(&"x".repeat(400)), "the disclosure truncated the payload");
+        assert!(stored_args.contains('\n'), "the payload is not pretty-printed");
+        assert!(stored_args.contains("\"timeout\": 30"), "a second argument was dropped");
+        assert!(hint.chars().count() <= 96, "the compact hint is unbounded: {hint}");
+
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        for approve in [false, true] {
+            let n = app
+                .hits
+                .iter()
+                .filter(|(_, h)| matches!(h, WsHit::PermApprove { perm_id, always } if perm_id == "p1" && *always == approve))
+                .count();
+            assert_eq!(n, 1, "the ask carries {n} approve hits, not one");
+        }
+        assert_eq!(
+            app.hits.iter().filter(|(_, h)| matches!(h, WsHit::PermDeny(id) if id == "p1")).count(),
+            1,
+            "the ask carries more than one deny"
+        );
+
+        let toggle = app
+            .hits
+            .iter()
+            .find(|(_, h)| matches!(h, WsHit::PermToggleArgs(id) if id == "p1"))
+            .map(|(r, _)| *r)
+            .expect("the full-argument disclosure has no toggle");
+        app.handle_click(toggle.x + toggle.w * 0.5, toggle.y + toggle.h * 0.5);
+        let mut painter = Painter::new(1280, 800, 1.0);
+        app.paint(&mut painter);
+        let (_, box_r, total_h) = app
+            .perm_args_view
+            .clone()
+            .expect("an open disclosure did not register its scroll box");
+        assert!(
+            total_h > box_r.h,
+            "the test payload must overflow the box to prove it scrolls"
+        );
+
+        app.update_hover(box_r.x + box_r.w * 0.5, box_r.y + box_r.h * 0.5);
+        app.handle_wheel(MouseScrollDelta::LineDelta(0.0, -3.0));
+        let scrolled = app
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TranscriptItem::Permission { args_scroll, .. } => Some(*args_scroll),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert!(scrolled > 0, "a wheel over the open payload did not scroll it");
+    }
+
     /// A full dock is not a lost ask.
     ///
     /// The dock shows at most two (one on a short viewport). The stream skips
@@ -13012,6 +13430,9 @@ mod tests {
                 description: "run cargo test".into(),
                 action: "bash run cargo test".into(),
                 hint: String::new(),
+                args: "{\"command\":\"cargo test\"}".into(),
+                args_expanded: false,
+                args_scroll: 0,
                 decided: None,
                 always_allow: false,
                 reason: None,
@@ -14420,6 +14841,9 @@ mod tests {
                 description: "run cargo test".into(),
                 action: "bash run cargo test".into(),
                 hint: String::new(),
+                args: "{}".into(),
+                args_expanded: false,
+                args_scroll: 0,
                 decided: Some(true),
                 always_allow: false,
                 reason: None,
@@ -14456,6 +14880,9 @@ mod tests {
             description: "rm -rf".into(),
             action: "bash rm -rf".into(),
             hint: String::new(),
+            args: "{}".into(),
+            args_expanded: false,
+            args_scroll: 0,
             decided: None,
             always_allow: false,
             reason: None,

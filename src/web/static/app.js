@@ -5066,7 +5066,7 @@ function paintComposerActionButton() {
         return;
     }
     btnSubmit.title = isMainSessionRunning
-        ? (activeSendMode === 'steer' ? 'Steer running agent (Enter)' : 'Queue prompt for next turn (Enter)')
+        ? `${activeSendMode === 'steer' ? 'Steer running agent (Enter)' : 'Queue prompt for next turn (Enter)'} · Esc stops the turn`
         : 'Send (Enter)';
 }
 
@@ -5222,15 +5222,30 @@ function clampResizeValue(value, min, max) {
 /// that grows toward the pointer's NEGATIVE side (the inspector sits on the
 /// right, the composer at the bottom), so a left/up drag means bigger. `max`
 /// may be a function: the inspector's ceiling depends on the viewport.
-function makeResizableSplit({ handle, key, axis, invert = false, min, max, defaultValue, apply, step = 16 }) {
+/// `measure` reads the pane's painted size - with no stored value that is the
+/// truth the stylesheet already applied, so the separator starts from it
+/// instead of a fixed default the CSS tiers (380/420/460) disagree with.
+function makeResizableSplit({ handle, key, axis, invert = false, min, max, defaultValue, measure, apply, step = 16 }) {
     if (!handle) return null;
     const maxValue = () => Math.max(min, Math.round(typeof max === 'function' ? max() : max));
     const stored = readStoredResize(key);
+    // A stored value is the operator's; only an unset one is seeded from the
+    // pane. A pane that is collapsed or in a hidden tab measures 0 at boot,
+    // so the seed is retried when it becomes measurable.
+    let needsSeed = stored === null;
+    const seedFromMeasurement = () => {
+        if (!needsSeed || typeof measure !== 'function') return;
+        const size = Math.round(Number(measure()));
+        if (!Number.isFinite(size) || size <= 0) return;
+        needsSeed = false;
+        setValue(size, false);
+    };
     // Clamped on READ: an out-of-bounds value from a wider window is folded
     // back into this one's bounds before it ever reaches the layout.
     let value = clampResizeValue(stored === null ? defaultValue : stored, min, maxValue());
     // With no stored preference the stylesheet's own default is already on
-    // screen, so leave it alone until the operator actually moves something.
+    // screen, so leave it alone until the operator actually moves something
+    // (or the pane turns out to be measurable at a size the default misses).
     let painted = stored === null ? value : -1;
 
     const paint = () => {
@@ -5248,12 +5263,19 @@ function makeResizableSplit({ handle, key, axis, invert = false, min, max, defau
         if (persist) writeStoredResize(key, value);
     };
     setValue(value, false);
+    // At init a visible pane can usually be measured; the inspector cannot
+    // (it starts collapsed), so openInspector seeds it when the open ends.
+    seedFromMeasurement();
 
     let dragStart = 0;
     let dragValue = 0;
     handle.addEventListener('pointerdown', (e) => {
         if (e.button !== 0) return;
         e.preventDefault();
+        // The pane is open by the time it is draggable: seed from what is
+        // really painted BEFORE the drag baseline, or the first move would
+        // jump from the fixed default to the tier width plus the delta.
+        seedFromMeasurement();
         dragStart = axis === 'x' ? e.clientX : e.clientY;
         dragValue = value;
         handle.setPointerCapture(e.pointerId);
@@ -5268,6 +5290,7 @@ function makeResizableSplit({ handle, key, axis, invert = false, min, max, defau
         if (!handle.hasPointerCapture(e.pointerId)) return;
         handle.releasePointerCapture(e.pointerId);
         handle.classList.remove('is-dragging');
+        needsSeed = false; // a drag is a choice; never re-seed over it
         // Persist on release, not on every move: one write per drag.
         writeStoredResize(key, value);
     };
@@ -5286,22 +5309,27 @@ function makeResizableSplit({ handle, key, axis, invert = false, min, max, defau
         else if (e.key === 'End') next = maxValue();
         if (next === null) return;
         e.preventDefault();
+        seedFromMeasurement();
         setValue(next, true);
     });
     handle.addEventListener('dblclick', (e) => {
         e.preventDefault();
+        needsSeed = false;
         setValue(defaultValue, true);
     });
     // A viewport change can lower the ceiling; re-clamp what is on screen.
-    window.addEventListener('resize', () => setValue(value, false));
-    return { setValue, get value() { return value; } };
+    window.addEventListener('resize', () => {
+        seedFromMeasurement();
+        setValue(value, false);
+    });
+    return { setValue, seedFromMeasurement, get value() { return value; } };
 }
 
 function initResizablePanels() {
     // Inspector: grows leftward from its inner edge. The <=64em overlay keeps
     // its own fixed sheet width (style.css), so this value only shapes the
     // in-flow column.
-    makeResizableSplit({
+    const inspectorSplit = makeResizableSplit({
         handle: inspectorResizeHandle,
         key: 'harness.resize.inspectorWidth',
         axis: 'x',
@@ -5309,8 +5337,26 @@ function initResizablePanels() {
         min: 280,
         max: () => Math.min(720, Math.max(320, Math.round(window.innerWidth * 0.55))),
         defaultValue: 420,
+        // The stylesheet tiers this pane (380/420/460). It starts collapsed
+        // (width 0) and the overlay sheet is not this column, so both read 0 -
+        // the seed then lands on the first interaction or the open's end.
+        measure: () => {
+            if (!inspectorPane || inspectorPane.classList.contains('swarm-expanded')) return 0;
+            if (window.matchMedia('(max-width: 64em)').matches) return 0;
+            return inspectorPane.getBoundingClientRect().width;
+        },
         apply: (px) => { if (inspectorPane) inspectorPane.style.setProperty('--inspector-width', `${px}px`); },
     });
+    if (inspectorPane && inspectorSplit) {
+        // The open animation is what gives the pane its real width; seeding at
+        // its end makes aria-valuenow agree with the painted column before the
+        // first drag, not after it.
+        inspectorPane.addEventListener('transitionend', (e) => {
+            if (e.target === inspectorPane && e.propertyName === 'width') {
+                inspectorSplit.seedFromMeasurement();
+            }
+        });
+    }
     // Files: tree over viewer, so a downward drag gives the tree more room.
     makeResizableSplit({
         handle: filesResizeHandle,
@@ -5319,6 +5365,8 @@ function initResizablePanels() {
         min: 100,
         max: 460,
         defaultValue: 240,
+        // The dragged height is the tree list's, not the whole split's.
+        measure: () => (workspaceTreeList ? workspaceTreeList.getBoundingClientRect().height : 0),
         apply: (px) => { if (filesSplit) filesSplit.style.setProperty('--files-tree-height', `${px}px`); },
     });
     // Composer: grows upward from its top edge; the value is the textarea floor.
@@ -5330,6 +5378,7 @@ function initResizablePanels() {
         min: 24,
         max: () => Math.min(420, Math.max(120, Math.round(window.innerHeight * 0.45))),
         defaultValue: 24,
+        measure: () => (taskInput ? taskInput.getBoundingClientRect().height : 0),
         apply: (px) => { composerMinHeight = px; autoResizeTextarea(); },
     });
 }
@@ -5505,6 +5554,7 @@ function resetInspectorState() {
     // Same for the progress row: it describes the turn of the session being
     // left, and its ticker must not survive the switch.
     clearProgressIndicator();
+    clearActiveTurnAttachments();
     toolCallsMap.clear();
     sessionSubagents.clear();
     swarmBoardMessages = [];
@@ -8611,6 +8661,7 @@ async function stopActiveSession() {
         // stopped turn's Error, so nothing else will ever clear these. The
         // row and the group must stop claiming work the moment Stop lands.
         clearProgressIndicator();
+        clearActiveTurnAttachments();
         sealActivityGroup(false);
         setSessionRunning(false);
         fetchSessionSwarmState(targetId);
@@ -9145,7 +9196,7 @@ async function submitPromptText(rawTask, clearInput = false) {
                         // they reached the model; they belong on screen. A
                         // SteeringApplied pill marks them as used.
                         clearUserBubbleQueuedBadge(queuedBubble);
-                        setActiveTurnAttachments(attachmentMentionNames);
+                        appendActiveTurnAttachments(attachmentMentionNames);
                     } else if (data.status === 'running' && data.turn_id) {
                         setSessionRunning(true);
                         setActiveTurnAttachments(attachmentMentionNames);
@@ -10055,6 +10106,14 @@ function handleTaskInputKeydown(e) {
         return;
     }
 
+    // Mid-turn the single button is Send once there is a draft, so Escape is
+    // the stop that does not depend on the draft - or on discarding it.
+    if (e.key === 'Escape' && isMainSessionRunning) {
+        e.preventDefault();
+        stopActiveSession();
+        return;
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         handlePromptSubmit();
@@ -10296,7 +10355,8 @@ function renderUserMessageOnce(content) {
 /// at the first second. Every end-of-turn path still clears it.
 /// The attachment names of the turn on screen. The Working row names what the
 /// turn is working on, and these are the same @ names the mention picker
-/// offers. Set when a turn starts or a steer lands, cleared with the row.
+/// offers. Set when a turn starts, appended to on a steer, and cleared only at
+/// a real turn boundary - not when the first delta replaces the row.
 let activeTurnAttachmentNames = [];
 
 const progressState = {
@@ -10357,6 +10417,24 @@ function formatTurnAttachmentNames(names, max = 2) {
 /// names without waiting for the next event.
 function setActiveTurnAttachments(names) {
     activeTurnAttachmentNames = Array.isArray(names) ? names : [];
+    if (progressState.kind) renderProgressRow();
+}
+
+/// A steer ADDS to the turn's names. Replacing them with the steer's own set
+/// (usually empty - a steer is often plain text) erased the files the turn was
+/// already working on.
+function appendActiveTurnAttachments(names) {
+    const add = Array.isArray(names) ? names : [];
+    if (add.length === 0) return;
+    setActiveTurnAttachments([...activeTurnAttachmentNames, ...add]);
+}
+
+/// A real turn boundary only - completion, error, stop, or a session switch.
+/// The first output delta is not one: the turn is still running and still owns
+/// its attachment names.
+function clearActiveTurnAttachments() {
+    if (activeTurnAttachmentNames.length === 0) return;
+    activeTurnAttachmentNames = [];
     if (progressState.kind) renderProgressRow();
 }
 
@@ -10430,12 +10508,12 @@ function clearProgressIndicator() {
     progressState.attempt = 0;
     progressState.maxAttempts = 0;
     progressState.startedAt = 0;
-    // The row and the names it carried are one thing: a turn boundary that
-    // cleared the row but kept the names would mislabel the next turn.
-    activeTurnAttachmentNames = [];
-    // Every caller of this is a turn boundary (end, stop, a model output with
-    // no swarm behind it), so the in-flight swarm calls recorded for the row
-    // are over too. A detached worker still shows up through `sessionSubagents`.
+    // The attachment names are NOT cleared here: this also runs on the first
+    // output delta (modelOutputStarted), which is mid-turn. The real
+    // boundaries call clearActiveTurnAttachments - completion, error, stop,
+    // session switch - so a reasoning delta or a tool phase keeps them.
+    // The in-flight swarm calls recorded for the row are over, though: a
+    // detached worker still shows up through `sessionSubagents`.
     swarmToolCalls.clear();
     const row = document.getElementById('turn-progress');
     if (row) row.remove();
@@ -10843,6 +10921,7 @@ function finalizeOrphanedStreamStates(outcome = 'stopped') {
     // calls it was tracking are over - a stale "waiting" here would survive
     // into the next turn.
     clearProgressIndicator();
+    clearActiveTurnAttachments();
     if (!streamContainer) return;
     const label = outcome === 'failed' ? 'Failed' : 'Stopped';
     streamContainer.querySelectorAll('.tool-status-pill.running, .tool-status-pill.retrying').forEach(pill => {
@@ -10866,6 +10945,7 @@ function replayHistoryEvents(events) {
     // The row belonged to the DOM just wiped - its ticker would keep running
     // against nothing. A running session rebuilds it from the replay below.
     clearProgressIndicator();
+    clearActiveTurnAttachments();
     // The transcript is empty, so nothing is "already drawn": forget the record of
     activeActivityGroup = null;
     // which reasoning blocks this client created, or the replay guard in
@@ -11105,6 +11185,13 @@ function handleHarnessEvent(event, isReplay = false) {
             activeReasoningDrawer = null;
             activeMessageBox = null;
             const atts = Array.isArray(data.attachments) ? data.attachments : [];
+            // The turn's own files, from the server rather than the composer:
+            // this is what a queued prompt gets when it finally starts, and a
+            // reconnect replays them. An event with no attachments leaves the
+            // names alone - a plain steer must not erase the turn's files.
+            if (atts.length > 0) {
+                setActiveTurnAttachments(atts.map(a => a && a.name).filter(Boolean));
+            }
             if ((data.content || '').trim() || atts.length > 0) {
                 sealActivityGroup(isReplay);
                 renderOrUpgradeUserMessage(turnId || null, data.content || '', atts);
@@ -11458,7 +11545,7 @@ function renderSystemCommandBanner(data) {
     const args = String(data.args || '').trim();
     const label = String(data.label || (cmd ? `/${cmd}` : 'System Directive')).trim();
     const iconKey = data.icon || cmd || 'skill';
-    const isAuto = args.startsWith('auto');
+    const isAuto = isAutoRoutedSkill(data);
 
     const banner = document.createElement('div');
     banner.className = 'system-command-banner';
@@ -11479,13 +11566,16 @@ function renderSystemCommandBanner(data) {
     return banner;
 }
 
-/// A router-applied skill directive: icon "skill" plus the router's own
-/// `auto · N%` args. An explicit /slash command never carries that marker.
+/// The token the skill router stamps on its SystemCommand args (src/state.rs
+/// `AUTO_ROUTED_SKILL_MARKER`). Only the router writes it; an explicit /slash
+/// command's args are the operator's own words, so "auto" at the start of them
+/// proves nothing.
+const AUTO_ROUTED_SKILL_MARKER = 'auto-routed ·';
+
+/// A router-applied skill directive: the args carry the router's marker.
 function isAutoRoutedSkill(data) {
     if (!data) return false;
-    const icon = String(data.icon || '').trim().toLowerCase();
-    const args = String(data.args || '').trim().toLowerCase();
-    return icon === 'skill' && args.startsWith('auto');
+    return String(data.args || '').trim().toLowerCase().startsWith(AUTO_ROUTED_SKILL_MARKER);
 }
 
 /// Fold a routed skill into the activity group as ONE compact thinking line.
@@ -12788,8 +12878,8 @@ function handleArtifactCreated(data, isReplay) {
 /// The one-line human action a permission ask names: the tool and the first
 /// argument that says what it will touch. `browser_ui` reads action + target
 /// ("browser_ui navigate testgun.html") because either alone is ambiguous.
-/// The card is a decision, not a JSON viewer - everything else is a bounded
-/// hint.
+/// The compact line is the decision's headline; the full payload lives in the
+/// card's disclosure, because nothing else on screen has it at decision time.
 function permissionActionText(tool, args) {
     const safe = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
     const pick = (...keys) => {
@@ -12840,19 +12930,26 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
     // cards that still carry it, and it is removed the moment it is answered.
     card.setAttribute('data-pending', '1');
     markPendingPermission(permId, tool);
-    // The ask is a decision, not a payload dump: one line naming the call, a
-    // bounded hint for the rest of the arguments, and the three answers. The
-    // full monospace arguments box (and its byte count) is gone - if the
-    // details matter the hint and the tool's own card carry them.
+    // The ask is a decision, not a payload dump: one line naming the call and a
+    // bounded hint for the rest of the arguments. The FULL payload stays one
+    // disclosure away - PermissionRequested arrives BEFORE ToolCallStarted, so
+    // at decision time this card is the only surface that has it at all.
     const action = permissionActionText(tool, args);
-    const argsJson = JSON.stringify(args && typeof args === 'object' ? args : {});
-    const hint = argsJson && argsJson !== '{}' ? compactPreviewText(argsJson, 96) : '';
+    const argsObject = args && typeof args === 'object' ? args : null;
+    const compactJson = argsObject ? JSON.stringify(argsObject) : '';
+    const prettyJson = argsObject ? JSON.stringify(argsObject, null, 2) : '';
+    const hasArgs = Boolean(compactJson && compactJson !== '{}');
+    const hint = hasArgs ? compactPreviewText(compactJson, 96) : '';
     card.innerHTML = `
         <div class="permission-card-head">
             <span class="perm-shield-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
             <span class="permission-card-action">Request permission for <span class="permission-card-tool">${escapeHtml(action)}</span></span>
         </div>
-        ${hint ? `<span class="permission-card-hint" title="${escapeHtml(compactPreviewText(argsJson, 240))}">${escapeHtml(hint)}</span>` : ''}
+        ${hint ? `<span class="permission-card-hint" title="${escapeHtml(compactPreviewText(compactJson, 240))}">${escapeHtml(hint)}</span>` : ''}
+        ${hasArgs ? `<details class="permission-card-details">
+            <summary class="permission-card-summary">Full arguments</summary>
+            <pre class="permission-card-args">${escapeHtml(prettyJson)}</pre>
+        </details>` : ''}
         <div class="permission-card-actions">
             <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0" title="Deny this call">Deny</button>
             <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1" title="Approve this one call">Approve</button>
@@ -13092,6 +13189,8 @@ function finishSessionWithError(message, isReplay = false) {
 function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
     sealActivityGroup(isReplay);
     if (!isReplay) clearProgressIndicator();
+    // A completed turn is a real boundary: its attachment names are done.
+    clearActiveTurnAttachments();
     streamContainer.querySelectorAll('.reasoning-accordion .pulse-dot').forEach(dot => {
         dot.classList.add('idle');
     });

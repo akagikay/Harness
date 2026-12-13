@@ -3188,7 +3188,7 @@ mod tests {
             one_px, 261,
             "a border literal moved - migrate it onto --border-width or update the count"
         );
-        assert_eq!(token_borders, 18, "a --border-width border was removed");
+        assert_eq!(token_borders, 19, "a --border-width border was removed");
         assert_eq!(
             literal_shadows, 31,
             "a box-shadow literal moved - migrate it onto --shadow-* or update the count"
@@ -4446,9 +4446,10 @@ mod tests {
             "the timeout label must name the engine's wait, not a hardcoded number"
         );
 
-        // The card is one compact ask: the action line names the call, the
-        // arguments are a bounded one-line hint, and there is no second
-        // payload surface left to dismiss.
+        // The card stays one compact ask, but the FULL payload is one
+        // disclosure away: PermissionRequested arrives before the tool call,
+        // so nothing else on screen has the arguments when the operator
+        // decides. Escaped, pretty-printed, wrapped and scrollable.
         assert!(
             render.contains("Request permission for"),
             "the ask does not say what it is asking for"
@@ -4461,14 +4462,42 @@ mod tests {
             !render.contains("the agent is paused"),
             "the pause clause is back on the card"
         );
-        assert!(!render.contains("permission-args"), "the arguments box is back");
-        assert!(!render.contains("formatBytes("), "the arguments byte count is back");
-        assert!(!js.contains("permission-args"), "a stale args disclosure is still wired");
+        assert!(render.contains("<details"), "the full payload has no disclosure");
+        assert!(
+            render.contains("JSON.stringify(argsObject, null, 2)"),
+            "the disclosure is not the pretty-printed payload"
+        );
+        assert!(
+            render.contains("escapeHtml(prettyJson)"),
+            "the payload is injected unescaped"
+        );
+        assert!(
+            render.find("escapeHtml(prettyJson)").unwrap_or(0) > render.find("permission-card-args").unwrap_or(0),
+            "the escaped payload is not the one inside the args box"
+        );
+        assert!(
+            !render.contains("formatBytes("),
+            "the arguments byte count is back"
+        );
+        // One decision per action: each of the three buttons names this card's
+        // own perm id once, so answering one answers one.
+        assert_eq!(
+            render.matches("data-perm-id=\"${permId}\"").count(),
+            3,
+            "the card no longer carries exactly one decision per action"
+        );
         let hint = rule_block(css, ".permission-card-hint {");
         assert!(
             hint.contains("text-overflow: ellipsis") && hint.contains("white-space: nowrap"),
             "the argument hint is not bounded to one truncated line"
         );
+        let args_box = rule_block(css, ".permission-card-args {");
+        for needle in ["white-space: pre-wrap", "overflow-wrap: anywhere", "overflow: auto", "max-height"] {
+            assert!(
+                args_box.contains(needle),
+                "the full-payload box cannot wrap/scroll: it is missing `{needle}`"
+            );
+        }
 
         // The stylesheet still bounds the dock so it cannot cover the
         // composer it sits on.
@@ -4488,8 +4517,26 @@ mod tests {
         let js = include_str!("web/static/app.js");
 
         let auto = js_function(js, "isAutoRoutedSkill");
-        assert!(auto.contains("'skill'"), "the router marker is not the skill icon");
-        assert!(auto.contains("startsWith('auto')"), "the router marker is not the auto args");
+        assert!(
+            auto.contains("AUTO_ROUTED_SKILL_MARKER"),
+            "the router marker is not read from the args"
+        );
+        assert!(
+            !auto.contains("startsWith('auto')"),
+            "the marker is still guessed from free text - an explicit /code auto ... would fold"
+        );
+        assert!(
+            !auto.contains("icon"),
+            "the marker is still inferred from the icon, which an explicit skill command also carries"
+        );
+        // The web's copy of the token is the same one the router writes.
+        assert!(
+            js.contains(&format!(
+                "const AUTO_ROUTED_SKILL_MARKER = '{}';",
+                crate::state::AUTO_ROUTED_SKILL_MARKER
+            )),
+            "app.js and AUTO_ROUTED_SKILL_MARKER disagree about the router token"
+        );
 
         let line = js_function(js, "renderRoutedSkillLine");
         assert!(line.contains("ensureActivityGroup("), "the routed line has no activity group");
@@ -4675,6 +4722,34 @@ mod tests {
         assert!(js.contains("async function handlePromptSubmit()"));
     }
 
+    /// With a draft the single button is Send - a steer must be sendable - so a
+    /// running turn keeps a second stop affordance that does not depend on the
+    /// draft: Esc in the composer.
+    #[test]
+    fn escape_stops_a_running_turn_without_discarding_the_draft() {
+        let js = include_str!("web/static/app.js");
+        let keys = js_function(js, "handleTaskInputKeydown");
+        let esc = keys
+            .find("e.key === 'Escape' && isMainSessionRunning")
+            .expect("Esc is not a stop while a turn runs");
+        let arm = &keys[esc..];
+        assert!(
+            arm.find("stopActiveSession()").is_some(),
+            "Esc does not reach the stop path"
+        );
+        assert!(
+            !arm.contains("taskInput.value = ''"),
+            "the Esc stop discards the draft it should preserve"
+        );
+        // The button still sends the draft: the stop is the second path, not a
+        // reversal of the send state.
+        let state = js_function(js, "composerActionIsStop");
+        assert!(
+            state.contains("isMainSessionRunning && !composerHasDraft()"),
+            "the button no longer lets a mid-turn draft send"
+        );
+    }
+
     /// The Working row names the attachments the turn carries, using the same
     /// @ names the mention picker offers, bounded to two plus "+N", and clears
     /// with the row.
@@ -4697,10 +4772,42 @@ mod tests {
         assert!(row.contains("msg-progress-attachments"), "the names have no place in the row");
         let remember = js_function(js, "setActiveTurnAttachments");
         assert!(remember.contains("renderProgressRow()"), "a steer does not repaint the row");
+        // A steer ADDS to the turn's names; an empty steer must not erase them.
+        let append = js_function(js, "appendActiveTurnAttachments");
+        assert!(
+            append.contains("activeTurnAttachmentNames, ...add"),
+            "a steer replaces the turn's names instead of appending"
+        );
+        assert!(append.contains("add.length === 0"), "an empty steer still rewrites the set");
+        assert!(
+            js.contains("appendActiveTurnAttachments(attachmentMentionNames)"),
+            "the steer path does not append its names"
+        );
+        // The row is not the owner: the first reasoning/message delta clears the
+        // row (modelOutputStarted) while the turn continues, so the names must
+        // not be cleared there. Only the real boundaries clear them.
         let clear = js_function(js, "clearProgressIndicator");
         assert!(
-            clear.contains("activeTurnAttachmentNames = []"),
-            "the names outlive the row"
+            !clear.contains("activeTurnAttachmentNames = []"),
+            "the first output delta clears the turn's names"
+        );
+        let boundary = js_function(js, "clearActiveTurnAttachments");
+        assert!(boundary.contains("activeTurnAttachmentNames = []"), "nothing clears the names");
+        for end in ["finishSession", "replayHistoryEvents", "finalizeOrphanedStreamStates"] {
+            assert!(
+                js_function(js, end).contains("clearActiveTurnAttachments()"),
+                "{end} is a turn boundary but keeps the names"
+            );
+        }
+        assert!(
+            js_function(js, "stopActiveSession").contains("clearActiveTurnAttachments()"),
+            "a stop keeps the names"
+        );
+        // A queued prompt that later starts gets its names from the server's
+        // own UserMessage, not from the composer that queued it.
+        assert!(
+            js.contains("setActiveTurnAttachments(atts.map(a => a && a.name).filter(Boolean))"),
+            "the UserMessage event does not set the turn's names"
         );
         // The names are captured before the composer is cleared.
         let submit = js_function(js, "submitPromptText");
@@ -4767,6 +4874,36 @@ mod tests {
             "double-click does not reset"
         );
         assert!(maker.contains("setValue(defaultValue, true)"), "double-click does not reset to the default");
+        // No stored value: the separator starts from the pane's MEASURED size.
+        // The stylesheet tiers the inspector (380/420/460), so a fixed default
+        // made aria-valuenow and the first drag disagree with the screen.
+        assert!(
+            maker.contains("typeof measure"),
+            "the split never measures the pane it controls"
+        );
+        assert!(
+            maker.contains("setValue(size, false)"),
+            "the measured seed does not go through the clamp"
+        );
+        let pointer_at = maker
+            .find("handle.addEventListener('pointerdown'")
+            .expect("no pointerdown");
+        let pointer = &maker[pointer_at..];
+        let seed_at = pointer.find("seedFromMeasurement();").expect("a drag never seeds");
+        let baseline = pointer.find("dragValue = value;").expect("no drag baseline");
+        assert!(
+            seed_at < baseline,
+            "the drag baseline is taken before the measured seed, so the first move jumps"
+        );
+        let init = js_function(js, "initResizablePanels");
+        assert!(
+            init.contains("getBoundingClientRect().width"),
+            "the inspector width is never measured"
+        );
+        assert!(
+            init.contains("seedFromMeasurement"),
+            "the open transition never re-seeds a pane that was collapsed at boot"
+        );
         for key in [
             "harness.resize.inspectorWidth",
             "harness.resize.filesTree",

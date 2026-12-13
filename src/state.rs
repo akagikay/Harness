@@ -996,6 +996,16 @@ pub fn build_slash_command_directive(
     }
 }
 
+/// The prefix the skill router stamps on the `SystemCommand` args it emits.
+///
+/// The UI folds a routed skill into the activity group's thinking line and
+/// keeps an explicit `/slash` command as a banner. It used to guess from
+/// `args.starts_with("auto")`, which an operator's own `/code auto fix` also
+/// matched - so an explicit command lost its banner and read as router output.
+/// Only the router writes this token, so both surfaces read the marker instead
+/// of inferring from free text the operator controls.
+pub const AUTO_ROUTED_SKILL_MARKER: &str = "auto-routed ·";
+
 /// Automatically route a plain user message to matching skills.
 ///
 /// Returns `(command, label, directive)` triples — the same shape as
@@ -3918,14 +3928,21 @@ if !saved_conf.onboarded {
                         .split("confidence ")
                         .nth(1)
                         .and_then(|s| s.trim_end_matches('.').parse::<f32>().ok())
-                        .map(|c| format!("auto · {}%", (c * 100.0).round() as u32));
+                        .map(|c| format!("{}%", (c * 100.0).round() as u32));
                     pct
                 })
-                .unwrap_or_else(|| "auto".to_string());
+                .unwrap_or_default();
             let sys_evt = HarnessEvent::SystemCommand {
                 turn_id,
                 command,
-                args: auto_meta,
+                // The router's own marker, not a guess from the text: an
+                // explicit /slash command's args are the operator's words and
+                // may start with "auto" too (see AUTO_ROUTED_SKILL_MARKER).
+                args: if auto_meta.is_empty() {
+                    AUTO_ROUTED_SKILL_MARKER.to_string()
+                } else {
+                    format!("{AUTO_ROUTED_SKILL_MARKER} {auto_meta}")
+                },
                 icon: "skill".to_string(),
                 label,
                 timestamp: timestamp.clone(),
@@ -7473,6 +7490,64 @@ mod auto_skill_router_tests {
         assert!(directive.contains("builtin://code"));
         assert!(directive.contains("Skill Instructions:"));
         assert!(directive.contains("Read before writing."));
+    }
+
+    /// The UI tells router output from an explicit directive by the marker in
+    /// the args, so the marker must exist on the router's event and nowhere
+    /// else - an explicit `/web-research auto ...` keeps the operator's own
+    /// words, which is exactly the case the old prefix guess folded.
+    #[tokio::test]
+    async fn only_the_router_marks_its_system_command() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(default_conf(), db);
+        let id = "ses_router_marker".to_string();
+        state
+            .create_session_with_options(id.clone(), "marker".into(), "project".into(), None, None, None, "idle")
+            .await;
+
+        state
+            .begin_turn_with_command_and_attachments(
+                &id,
+                "Refactor the router and run the tests to verify it",
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .expect("routed turn starts");
+        state
+            .begin_turn_with_command_and_attachments(
+                &id,
+                "",
+                Vec::new(),
+                Some("web-research"),
+                Some("auto sources"),
+            )
+            .await
+            .expect("explicit turn starts");
+
+        let history = {
+            let lock = state.sessions.read().await;
+            lock.get(&id).expect("the session exists").history.clone()
+        };
+        let commands: Vec<(String, String)> = history
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::SystemCommand { command, args, .. } => {
+                    Some((command.clone(), args.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            commands.iter().any(|(c, a)| c == "code"
+                && a.starts_with(crate::state::AUTO_ROUTED_SKILL_MARKER)),
+            "the router's directive is not marked: {commands:?}"
+        );
+        assert!(
+            commands.iter().any(|(c, a)| c == "web-research" && a == "auto sources"),
+            "the explicit command's args were rewritten: {commands:?}"
+        );
     }
 
     #[test]
