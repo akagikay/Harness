@@ -9220,15 +9220,22 @@ body[data-verbosity="compact"] .msg-footer-bar {
     border-color: color-mix(in srgb, var(--accent-blue) 28%, transparent);
 }
 
+/* The time label and the row actions share the second grid cell and trade
+   places by visibility, never by display: a display swap changed the row's
+   height on hover (text line out, taller buttons in), so the row grew a few
+   px under the pointer. Both boxes always exist, hence the reserved height
+   below is met by the same content in every state - hover, active, and
+   keyboard focus (`:focus-within`) included. */
 .conv-row-top {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
+    column-gap: var(--space-3);
     min-width: 0;
     /* Belt and braces: the title is what varies, so the row is capped at the
        rail's width whatever its content length. */
     max-width: 100%;
+    min-height: calc(var(--space-6) * 2 + var(--space-2));
 }
 .conv-row-title {
     font-size: 0.8rem;
@@ -9236,22 +9243,35 @@ body[data-verbosity="compact"] .msg-footer-bar {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    flex: 1 1 0;
+    grid-column: 1;
+    grid-row: 1;
     min-width: 0;
 }
+.conv-row-top .session-sidebar-time {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    visibility: visible;
+}
 .conv-row-actions {
-    display: none;
+    display: flex;
     align-items: center;
     gap: var(--space-1);
     flex-shrink: 0;
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    visibility: hidden;
 }
 .conv-row-item:hover .conv-row-actions,
+.conv-row-item:focus-within .conv-row-actions,
 .conv-row-item.active .conv-row-actions {
-    display: flex;
+    visibility: visible;
 }
 .conv-row-item:hover .session-sidebar-time,
+.conv-row-item:focus-within .session-sidebar-time,
 .conv-row-item.active .session-sidebar-time {
-    display: none;
+    visibility: hidden;
 }
 .btn-ghost.danger:hover {
     background: color-mix(in srgb, var(--accent-red) 18%, transparent);

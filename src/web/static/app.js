@@ -32,6 +32,11 @@ let activeDisplayVerbosity = 'compact';
 let currentTheme = 'dark';
 let selectedSlashCommand = null;
 let stagedAttachments = [];
+// Unsent composer drafts, one slot per conversation (`'__new__'` while no
+// session exists yet). Switching conversations stashes the live composer
+// here and restores the destination's slot, so a draft typed in A never
+// appears in B - and going A -> New -> A does not lose it.
+const composerDraftStash = new Map();
 let lastCurrentContextTokens = 0;
 // The textarea's floor while typing. The composer handle raises it; 24 is the
 // stylesheet's own min-height, so an untouched handle changes nothing.
@@ -3265,7 +3270,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const items = e.clipboardData && e.clipboardData.files ? e.clipboardData.files : null;
             if (items && items.length > 0) {
                 e.preventDefault();
-                await stageFiles(items);
+                const caretStart = taskInput.selectionStart;
+                const caretEnd = taskInput.selectionEnd;
+                const landed = await stageFiles(items);
+                insertAttachmentMentions(landed, caretStart, caretEnd);
             }
         });
     }
@@ -3286,7 +3294,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const files = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : null;
             if (files && files.length > 0) {
                 e.preventDefault();
-                await stageFiles(files);
+                const landed = await stageFiles(files);
+                if (document.activeElement === taskInput) {
+                    insertAttachmentMentions(landed, taskInput.selectionStart, taskInput.selectionEnd);
+                } else {
+                    insertAttachmentMentions(landed);
+                }
             }
         });
     }
@@ -8711,7 +8724,49 @@ function formatTimeAgo(isoString) {
     return `${Math.floor(diffSec / 86400)}d`;
 }
 
+// The stash slot a session id owns: the real id, or `'__new__'` for the
+// not-yet-created conversation the composer sits in before its first send.
+function composerStashKey(sessionId) {
+    return sessionId ? String(sessionId) : '__new__';
+}
+
+// Snapshot the live composer (text, staged attachments, slash chip) under
+// the CURRENT conversation's key. Called at the top of every conversation
+// switch, before `currentSessionId` moves, so the draft is filed under the
+// conversation it was typed in - never the one being opened.
+function stashComposerDraft() {
+    composerDraftStash.set(composerStashKey(currentSessionId), {
+        text: taskInput ? taskInput.value : '',
+        attachments: stagedAttachments.map(a => ({ ...a })),
+        slashCommand: selectedSlashCommand ? { ...selectedSlashCommand } : null,
+    });
+}
+
+// Put one conversation's stashed draft back in the composer. A conversation
+// with no slot gets a clean composer: restoring "nothing" must still clear
+// the previous conversation's words, or they leak across the switch.
+function restoreComposerDraft(sessionId) {
+    const slot = composerDraftStash.get(composerStashKey(sessionId));
+    if (taskInput) taskInput.value = slot ? (slot.text || '') : '';
+    stagedAttachments = slot ? (slot.attachments || []).map(a => ({ ...a })) : [];
+    if (slot && slot.slashCommand) {
+        setComposerSlashCommand(slot.slashCommand.command, slot.slashCommand);
+    } else {
+        clearComposerSlashCommand();
+    }
+    renderComposerAttachments();
+    if (taskInput) autoResizeTextarea();
+    updateSubmitButtonState();
+}
+
+// Forget one conversation's draft. A send clears the slot it just sent
+// from, so the same words cannot resurrect when the operator comes back.
+function clearComposerStash(sessionId) {
+    composerDraftStash.delete(composerStashKey(sessionId));
+}
+
 function startNewConversation(knowledgeMode = false) {
+    stashComposerDraft();
     if (activeEventSource) {
         activeEventSource.close();
         activeEventSource = null;
@@ -8725,8 +8780,6 @@ function startNewConversation(knowledgeMode = false) {
     activeTurnId = null;
     queuedPrompts = [];
     renderQueuedPromptsTray();
-    clearComposerSlashCommand();
-    clearStagedAttachments();
     syncShouldAutoScrollFlag(true);
     resetInspectorState();
 
@@ -8753,7 +8806,7 @@ function startNewConversation(knowledgeMode = false) {
         streamContainer.appendChild(welcomeCanvas);
     }
     document.querySelectorAll('.session-tree-item').forEach(el => el.classList.remove('active'));
-    taskInput.value = '';
+    restoreComposerDraft('__new__');
     autoResizeTextarea();
     taskInput.focus();
 
@@ -8873,9 +8926,71 @@ function getAttachmentCompatibilityWarning(att, caps) {
     return '';
 }
 
+// The name a file is staged under. A real picker filename that collides
+// with nothing staged stays exactly as it is. A clipboard generic
+// (`image.png` from Chrome, the `attachment` fallback) or an already-staged
+// name is renamed kind-prefix + counter + extension (`image-1.png`,
+// `image-2.png`, ...): two pastes of `image.png` cannot share one mention
+// name, because the mention dedupe would silently drop one of them.
+function uniqueStagedAttachmentName(rawName, kind, mimeType) {
+    const original = String(rawName || '').trim();
+    const dot = original.lastIndexOf('.');
+    const stem = dot > 0 ? original.slice(0, dot) : original;
+    const originalExt = dot > 0 ? original.slice(dot) : '';
+    const genericStems = new Set(['', 'attachment', 'image', 'blob', 'screenshot']);
+    const isGeneric = genericStems.has(stem.toLowerCase());
+    const taken = new Set(stagedAttachments.map(a => String(a.name || '').toLowerCase()));
+    if (original && !isGeneric && !taken.has(original.toLowerCase())) return original;
+
+    const kindPrefixes = { image: 'image', video: 'video', audio: 'audio', pdf: 'pdf', text: 'attachment', file: 'attachment' };
+    const prefix = (!stem || stem.toLowerCase() === 'attachment')
+        ? (kindPrefixes[kind] || 'attachment')
+        : stem;
+    let ext = originalExt;
+    if (!ext) {
+        const subtype = String(mimeType || '').split('/')[1] || '';
+        const extBySubtype = {
+            png: '.png', jpeg: '.jpeg', jpg: '.jpg', gif: '.gif', webp: '.webp', bmp: '.bmp',
+            'svg+xml': '.svg', mp4: '.mp4', webm: '.webm', quicktime: '.mov',
+            mpeg: '.mp3', wav: '.wav', ogg: '.ogg', pdf: '.pdf', plain: '.txt',
+        };
+        ext = extBySubtype[subtype] || (kind === 'text' ? '.txt' : '');
+    }
+    for (let n = 1; ; n += 1) {
+        const candidate = `${prefix}-${n}${ext}`;
+        if (!taken.has(candidate.toLowerCase())) return candidate;
+    }
+}
+
+// Insert `@name` for each file that actually staged, at the caret range
+// `start..end` (or at the end of the composer when no range is given).
+// A separating space goes in first when the character before the caret is
+// not whitespace - the serializer only labels a media part when `@name`
+// sits on token boundaries, so a mention glued to a word never lands.
+function insertAttachmentMentions(names, start, end) {
+    if (!taskInput || !names || names.length === 0) return;
+    const value = taskInput.value;
+    const clamp = (pos, fallback) => {
+        const n = (typeof pos === 'number' && Number.isFinite(pos)) ? pos : fallback;
+        return Math.min(Math.max(n, 0), value.length);
+    };
+    const from = clamp(start, value.length);
+    const to = Math.max(from, clamp(end, from));
+    const before = from > 0 ? value[from - 1] : '';
+    const separator = (before && !/\s/.test(before)) ? ' ' : '';
+    const mentionText = `${separator}${names.map(name => `@${name}`).join(' ')} `;
+    taskInput.value = value.slice(0, from) + mentionText + value.slice(to);
+    const caret = from + mentionText.length;
+    taskInput.selectionStart = caret;
+    taskInput.selectionEnd = caret;
+    autoResizeTextarea();
+    updateSubmitButtonState();
+}
+
 async function stageFiles(fileList) {
     const incoming = Array.from(fileList || []);
-    if (incoming.length === 0) return;
+    const landed = [];
+    if (incoming.length === 0) return landed;
 
     const maxCount = 8;
     const maxMediaBytes = 18 * 1024 * 1024;
@@ -8892,8 +9007,9 @@ async function stageFiles(fileList) {
         // escape as an unhandled rejection - the same silence this guard
         // exists to remove.
         const kind = inferAttachmentKind(file);
-        const name = file.name || (kind === 'text' ? 'attachment.txt' : 'attachment');
         const mimeType = file.type || (kind === 'text' ? 'text/plain' : 'application/octet-stream');
+        const name = uniqueStagedAttachmentName(
+            file.name || (kind === 'text' ? 'attachment.txt' : 'attachment'), kind, mimeType);
 
         // EVERY read is guarded. A file the browser cannot read - locked,
         // permission-denied, a special file - makes `readFileAsText` /
@@ -8903,6 +9019,7 @@ async function stageFiles(fileList) {
         // are all bare), so it surfaced only as an unhandled rejection in the
         // console: no chip, no toast, nothing. The operator clicked Attach,
         // chose a file, and got no response of any kind.
+        const stagedBefore = stagedAttachments.length;
         try {
             if (kind === 'text') {
                 if (file.size > maxTextBytes) {
@@ -8948,10 +9065,15 @@ async function stageFiles(fileList) {
             // rest.
             showToast(`Could not read "${name}" - it was skipped.`, 'error');
         }
+        // Only a file that actually landed in the staged set is reported:
+        // the paste/drop handlers insert a mention for exactly these names,
+        // and a skipped or oversize file must insert nothing.
+        if (stagedAttachments.length > stagedBefore) landed.push(name);
     }
 
     renderComposerAttachments();
     updateSubmitButtonState();
+    return landed;
 }
 
 function clearStagedAttachments() {
@@ -9080,6 +9202,7 @@ async function submitPromptText(rawTask, clearInput = false) {
                 autoResizeTextarea();
                 clearComposerSlashCommand();
                 clearStagedAttachments();
+                clearComposerStash(currentSessionId);
             }
             if (welcomeCanvas) welcomeCanvas.style.display = 'none';
 
@@ -9247,6 +9370,7 @@ async function submitPromptText(rawTask, clearInput = false) {
             autoResizeTextarea();
             clearComposerSlashCommand();
             clearStagedAttachments();
+            clearComposerStash(currentSessionId);
         }
 
         try {
@@ -13311,6 +13435,7 @@ function appendSystemWarning(msg) {
 
 // Historical Session Viewer
 async function loadHistoricalSession(id, task) {
+    stashComposerDraft();
     if (sseReconnectTimer) {
         clearTimeout(sseReconnectTimer);
         sseReconnectTimer = null;
@@ -13322,6 +13447,7 @@ async function loadHistoricalSession(id, task) {
     }
     activeEventStreamSessionId = null;
     currentSessionId = id;
+    restoreComposerDraft(id);
     // A different conversation: its stats ledger starts empty. The engine's
     // TokenUsageUpdate carries no session id, so the switch is the reset.
     resetTurnStats(id);

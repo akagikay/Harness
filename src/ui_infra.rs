@@ -5065,4 +5065,266 @@ mod tests {
             "the phone tier no longer takes the full width"
         );
     }
+
+    /// A pasted or dropped file names itself in the prompt: `stageFiles`
+    /// reports exactly the names that landed, generic clipboard names are
+    /// uniquified (`image.png` -> `image-1.png`, `image-2.png`, ...) while a
+    /// real picker filename is untouched, and the handlers insert
+    /// `@<name> ` for the landed names at the caret.
+    #[test]
+    fn pasted_files_insert_a_mention_at_the_caret_under_a_unique_name() {
+        let js = include_str!("web/static/app.js");
+
+        let unique = js_function(js, "uniqueStagedAttachmentName");
+        assert!(
+            unique.contains("genericStems") && unique.contains("'attachment'") && unique.contains("'image'"),
+            "the generic clipboard names are not recognised: {unique}"
+        );
+        assert!(
+            unique.contains("taken.has(original.toLowerCase())"),
+            "an already-staged name is not de-duplicated: {unique}"
+        );
+        assert!(
+            unique.contains("`${prefix}-${n}${ext}`"),
+            "the deduplicated name is not kind-prefix + counter + extension: {unique}"
+        );
+
+        let stage = js_function(js, "stageFiles");
+        assert!(
+            stage.contains("landed.push(name)"),
+            "stageFiles does not report which names landed"
+        );
+        assert!(stage.contains("return landed;"), "stageFiles returns no landed names");
+        assert!(
+            stage.contains("stagedAttachments.length > stagedBefore"),
+            "a skipped file would still be reported as landed"
+        );
+
+        let insert = js_function(js, "insertAttachmentMentions");
+        assert!(
+            insert.contains("names.map(name => `@${name}`)"),
+            "the inserted text is not `@<name>` per landed file: {insert}"
+        );
+        assert!(
+            insert.contains(r"!/\s/.test(before)"),
+            "no separating space is added after a non-whitespace character"
+        );
+        assert!(
+            insert.contains("value.slice(0, from)") && insert.contains("value.slice(to)"),
+            "the mention does not replace the caret range: {insert}"
+        );
+        assert!(
+            insert.contains("taskInput.selectionStart = caret")
+                && insert.contains("taskInput.selectionEnd = caret"),
+            "the caret is not left after the inserted mention"
+        );
+
+        let paste_at = js
+            .find("taskInput.addEventListener('paste'")
+            .expect("there is no paste handler");
+        let paste = &js[paste_at..(paste_at + 700).min(js.len())];
+        assert!(
+            paste.contains("insertAttachmentMentions(landed, caretStart, caretEnd)"),
+            "the paste handler does not insert at the captured caret range: {paste}"
+        );
+
+        let drop_at = js
+            .find("promptCard.addEventListener('drop'")
+            .expect("there is no drop handler");
+        let drop = &js[drop_at..(drop_at + 800).min(js.len())];
+        assert!(
+            drop.contains("insertAttachmentMentions(landed, taskInput.selectionStart, taskInput.selectionEnd)"),
+            "a drop on the focused composer does not insert at the caret: {drop}"
+        );
+        assert!(
+            drop.contains("insertAttachmentMentions(landed)"),
+            "a drop away from the composer does not insert at the end: {drop}"
+        );
+    }
+
+    /// The composer belongs to its conversation: leaving one stashes text,
+    /// attachments and the slash chip under its session id (or `__new__`),
+    /// returning restores them, a send clears the slot it sent from, and
+    /// switching model or provider touches none of it.
+    #[test]
+    fn the_composer_draft_belongs_to_its_conversation() {
+        let js = include_str!("web/static/app.js");
+
+        let key = js_function(js, "composerStashKey");
+        assert!(key.contains("'__new__'"), "the not-yet-created slot is not `__new__`: {key}");
+
+        let stash = js_function(js, "stashComposerDraft");
+        for needle in [
+            "composerDraftStash.set(composerStashKey(currentSessionId)",
+            "taskInput.value",
+            "stagedAttachments.map(a => ({ ...a }))",
+            "selectedSlashCommand ? { ...selectedSlashCommand } : null",
+        ] {
+            assert!(stash.contains(needle), "the stash does not snapshot ({needle}): {stash}");
+        }
+
+        let restore = js_function(js, "restoreComposerDraft");
+        for needle in [
+            "composerDraftStash.get(composerStashKey(sessionId))",
+            "slot ? (slot.text || '') : ''",
+            "setComposerSlashCommand(slot.slashCommand.command, slot.slashCommand)",
+            "clearComposerSlashCommand()",
+            "renderComposerAttachments()",
+        ] {
+            assert!(restore.contains(needle), "the restore lacks ({needle}): {restore}");
+        }
+
+        // New: stash under the outgoing conversation, restore `__new__`,
+        // and never blanket-clear the composer on the way.
+        let fresh = js_function(js, "startNewConversation");
+        let stash_at = fresh.find("stashComposerDraft()").expect("New does not stash the outgoing draft");
+        let restore_at = fresh
+            .find("restoreComposerDraft('__new__')")
+            .expect("New does not restore the `__new__` slot");
+        assert!(stash_at < restore_at, "New restores before it has stashed");
+        for gone in ["clearStagedAttachments()", "clearComposerSlashCommand()", "taskInput.value = ''"] {
+            assert!(!fresh.contains(gone), "New still blanket-clears the composer ({gone})");
+        }
+
+        // An existing conversation: stash, move the session id, restore.
+        let load = js_function(js, "loadHistoricalSession");
+        let stash_at = load.find("stashComposerDraft()").expect("loading does not stash the outgoing draft");
+        let move_at = load.find("currentSessionId = id;").expect("loading never sets the session id");
+        let restore_at = load.find("restoreComposerDraft(id);").expect("loading does not restore the draft");
+        assert!(
+            stash_at < move_at && move_at < restore_at,
+            "the draft is filed after (or restored before) the session id moves"
+        );
+
+        // A send forgets the slot it sent from, on both send paths.
+        assert_eq!(
+            js.matches("clearComposerStash(currentSessionId);").count(),
+            2,
+            "a send path does not clear the sent draft's stash slot"
+        );
+
+        // Model and provider switches repaint around the draft; they must
+        // never clear text, attachments, or the slash chip.
+        let model = js_function(js, "selectModel");
+        let conversation = js_function(js, "applyConversationConfig");
+        for (name, body) in [("selectModel", model), ("applyConversationConfig", conversation)] {
+            for gone in [
+                "clearStagedAttachments()",
+                "clearComposerSlashCommand()",
+                "taskInput.value",
+                "stashComposerDraft()",
+                "restoreComposerDraft(",
+            ] {
+                assert!(
+                    !body.contains(gone),
+                    "{name} touches the composer draft ({gone}) - a model/provider switch must not"
+                );
+            }
+        }
+        assert!(
+            model.contains("renderComposerAttachments()"),
+            "selectModel no longer repaints the staged chips in place"
+        );
+    }
+
+    /// Hovering a conversation row must not resize it: the time label and
+    /// the row actions occupy the same grid cell and trade places by
+    /// visibility (hover, focus-within, and active alike), and the row top
+    /// carries a reserved height.
+    #[test]
+    fn conversation_rows_do_not_grow_on_hover() {
+        let css = include_str!("web/static/style.css");
+
+        let top = rule_block(css, ".conv-row-top {");
+        assert!(top.contains("display: grid"), "the row top is not the shared-cell grid");
+        assert!(
+            top.contains("min-height:") && top.contains("var(--space-"),
+            "the row top lost its reserved height: {top}"
+        );
+
+        let actions = rule_block(css, ".conv-row-actions {");
+        assert!(actions.contains("display: flex"), "the actions lost their box");
+        assert!(
+            actions.contains("visibility: hidden"),
+            "the actions are hidden by removal instead of visibility: {actions}"
+        );
+        assert!(
+            actions.contains("grid-column: 2") && actions.contains("grid-row: 1"),
+            "the actions do not share the time label's cell: {actions}"
+        );
+
+        let time = rule_block(css, ".conv-row-top .session-sidebar-time {");
+        assert!(
+            time.contains("visibility: visible") && time.contains("grid-column: 2"),
+            "the time label does not keep its box in the shared cell: {time}"
+        );
+
+        let shown = rule_block(css, ".conv-row-item:hover .conv-row-actions,");
+        assert!(shown.contains("visibility: visible"), "hover does not show the actions: {shown}");
+        assert!(!shown.contains("display"), "hover still swaps display on the actions: {shown}");
+        assert!(
+            css.contains(":focus-within .conv-row-actions"),
+            "keyboard focus does not reveal the actions by the same rule"
+        );
+
+        let hidden = rule_block(css, ".conv-row-item:hover .session-sidebar-time,");
+        assert!(hidden.contains("visibility: hidden"), "hover does not hide the time: {hidden}");
+        assert!(!hidden.contains("display"), "hover still swaps display on the time: {hidden}");
+        assert!(
+            css.contains(":focus-within .session-sidebar-time"),
+            "keyboard focus does not hide the time by the same rule"
+        );
+    }
+
+    /// API-key and token fields are not logins: Chrome offers to "save the
+    /// password" for a password input with no autocomplete attribution, so
+    /// every non-login password field says `autocomplete="off"`, while the
+    /// real login/account fields keep their values.
+    #[test]
+    fn api_key_password_fields_are_not_login_passwords() {
+        let html = include_str!("web/static/index.html");
+        let line_for = |id: &str| {
+            html.lines()
+                .find(|l| l.contains(&format!("id=\"{id}\"")))
+                .unwrap_or_else(|| panic!("index.html has no #{id}"))
+        };
+
+        for line in html.lines().filter(|l| l.contains("type=\"password\"")) {
+            assert!(
+                line.contains("autocomplete="),
+                "a password field has no autocomplete attribution (Chrome reads it as a login): {line}"
+            );
+        }
+
+        for id in [
+            "cfg-api-key",
+            "edit-provider-key",
+            "add-provider-key",
+            "onboarding-api-key",
+            "edit-server-token",
+            "google-mcp-api-key",
+            "cfg-search-api-key",
+        ] {
+            let line = line_for(id);
+            assert!(
+                line.contains("autocomplete=\"off\""),
+                "#{id} is not marked autocomplete=\"off\": {line}"
+            );
+        }
+
+        for (id, value) in [
+            ("auth-password", "current-password"),
+            ("acct-cur-password", "current-password"),
+            ("acct-new-password", "new-password"),
+            ("acct-confirm-password", "new-password"),
+            ("acct-add-password", "new-password"),
+            ("acct-new-confirm", "new-password"),
+        ] {
+            let line = line_for(id);
+            assert!(
+                line.contains(&format!("autocomplete=\"{value}\"")),
+                "the login field #{id} lost its autocomplete=\"{value}\": {line}"
+            );
+        }
+    }
 }
