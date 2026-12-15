@@ -752,6 +752,10 @@ pub struct AgentLoopRunner {
     pub prior_messages: Vec<ChatMessage>,
     pub task_attachments: Vec<ChatAttachment>,
     pub steer_inbox: Option<Arc<tokio::sync::Mutex<VecDeque<String>>>>,
+    /// Modify mode: advertise and execute only the tool-management surface.
+    /// A RUNNER flag (not config) because it is per-session and set at turn
+    /// setup from the session row.
+    pub modify_mode: bool,
     /// Optional sink that receives a snapshot of the conversation after every
     /// model round-trip. A turn that dies mid-way (stream error, cancellation,
     /// a bad model reply) still keeps the work it already did: without this the
@@ -791,6 +795,7 @@ impl AgentLoopRunner {
             prior_messages: Vec::new(),
             task_attachments: Vec::new(),
             steer_inbox: None,
+            modify_mode: false,
             context_checkpoint: None,
             usage_samples: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -944,6 +949,12 @@ impl AgentLoopRunner {
         self
     }
 
+    /// Enter Modify mode for this run: the tool surface is the allowlist.
+    pub fn with_modify_mode(mut self, modify: bool) -> Self {
+        self.modify_mode = modify;
+        self
+    }
+
     fn check_permission_policy(&self, tool_name: &str, registry: &PluginRegistry) -> PermissionLevel {
         if let Some(contract) = registry.get_contract(tool_name) {
             self.config
@@ -1040,7 +1051,7 @@ impl AgentLoopRunner {
             String::new()
         };
 
-        let delegation_guidance = if self.depth < self.max_depth {
+        let delegation_guidance = if self.depth < self.max_depth && !self.modify_mode {
             "- Parallel Subagents (`invoke_subagent`): For complex multi-file edits, independent research, or parallel verification, spawn specialized subagents (single `role`+`prompt` or a parallel `tasks` array; optional `files` + `include_board: true`; `read_only: true` for safe inspection; background by default with `wait: false`).\n"
         } else {
             ""
@@ -1050,7 +1061,7 @@ impl AgentLoopRunner {
             .registry
             .get_contract("mcp_google_ai_search_search")
             .is_some();
-        let google_search_guidance = if has_google_ai_search {
+        let google_search_guidance = if has_google_ai_search && !self.modify_mode {
             "- Google AI Grounded Search (`mcp_google_ai_search_search`): Use for AI-synthesized grounded search answers with citations (`mode: \"ai_overview\"` or `\"web\"`), especially when `web_search` or `web_fetch` is blocked or lacks synthesis.\n"
         } else {
             ""
@@ -1060,7 +1071,7 @@ impl AgentLoopRunner {
         // wrong answer. Only offered when the request actually carries it.
         let google_search_guidance = format!(
             "{google_search_guidance}{}",
-            if self.registry.get_contract("web_search").is_some() {
+            if !self.modify_mode && self.registry.get_contract("web_search").is_some() {
                 "- If you don't have information, use web search (`web_search`) - do not answer strictly from your knowledge.\n"
             } else {
                 ""
@@ -1081,22 +1092,34 @@ impl AgentLoopRunner {
         // Advertise exactly the tools that are actually registered AND sent.
         // `bash` is opt-in (it is uncontained), so naming it in the prompt when
         // it is absent would send the model after a tool that cannot run - and
-        // the same is true of the two mode filters the schema already applies:
-        // a max-depth subagent has no `invoke_subagent`, and a Knowledge-Work
-        // conversation has no filesystem/shell tools. The prompt used to list
-        // every registered contract regardless, so the model was told about
-        // tools the request did not carry.
+        // the same is true of the mode filters the schema already applies:
+        // a max-depth subagent has no `invoke_subagent`, a Knowledge-Work
+        // conversation has no filesystem/shell tools, and a Modify-mode session
+        // has only the tool-management surface. The prompt used to list every
+        // registered contract regardless, so the model was told about tools
+        // the request did not carry.
         let tool_list = self
             .registry
             .get_contracts()
             .into_iter()
-            .filter(|c| self.depth < self.max_depth || c.name != "invoke_subagent")
+            // ONE predicate for all three filters, so the precedence is
+            // explicit: Modify mode wins over knowledge_only and max-depth -
+            // its allowlist is already the stricter, different set, and
+            // intersecting with the knowledge filter would drop `manage_tools`
+            // and leave the mode with nothing to do.
             .filter(|c| {
-                !self.config.knowledge_only
-                    || crate::plugins::is_tool_allowed_in_knowledge_mode(
-                        &c.name,
-                        Some(c),
-                    )
+                if self.modify_mode {
+                    return crate::plugins::is_tool_allowed_in_modify_mode(&c.name);
+                }
+                if self.depth >= self.max_depth && c.name == "invoke_subagent" {
+                    return false;
+                }
+                if self.config.knowledge_only
+                    && !crate::plugins::is_tool_allowed_in_knowledge_mode(&c.name, Some(c))
+                {
+                    return false;
+                }
+                true
             })
             .map(|c| format!("`{}`", c.name))
             .collect::<Vec<_>>()
@@ -1109,7 +1132,15 @@ impl AgentLoopRunner {
             ""
         };
 
-        let orchestrator_section = if self.depth == 0 && self.config.orchestrator.enabled {
+        // The Modify-mode section: what exists, and how to leave. Written after
+        // `knowledge_section` in the prompt so it wins when both flags are set.
+        let modify_section = if self.modify_mode {
+            "\nExecution Mode: Modify (tool management only). Only `manage_tools` and `request_mode_switch` are available. Create, inspect and remove custom tools; when the tool work is done, call `request_mode_switch` to return to normal mode and wait for the operator's decision. Do not attempt any other action - no other tools exist in this mode."
+        } else {
+            ""
+        };
+
+        let orchestrator_section = if self.depth == 0 && self.config.orchestrator.enabled && !self.modify_mode {
             let prompt_body = if self.config.orchestrator.system_prompt.trim().is_empty() {
                 crate::config::default_orchestrator_system_prompt()
             } else {
@@ -1175,7 +1206,7 @@ impl AgentLoopRunner {
         format!(
             "You are Harness, an autonomous agent runtime\n\
              Workspace Root: {}\n\
-             {}{}{}\n\
+             {}{}{}{}\n\
              Principles & Capabilities:\n\
              1. 'Everything is a Plugin': Utilize {}.\n\
              2. Modular Tool Contracts & Custom Tools (`manage_tools`):\n\
@@ -1204,6 +1235,7 @@ impl AgentLoopRunner {
             host_env_line,
             subagent_note,
             knowledge_section,
+            modify_section,
             tool_list,
             delegation_guidance,
             google_search_guidance,
@@ -1446,11 +1478,17 @@ impl AgentLoopRunner {
             } else {
                 self.registry.clone()
             };
-            let (tools_schema, tools_schema_tokens) = active_registry
-                .get_tools_schema_for_mode_cached(
+            let (tools_schema, tools_schema_tokens) = if self.modify_mode {
+                // Modify mode owns its surface: bypass the cache keyed on the
+                // normal-mode flags, or a previously cached full schema would
+                // be handed to the model inside the mode that exists to shrink it.
+                active_registry.get_tools_schema_for_modify_mode()
+            } else {
+                active_registry.get_tools_schema_for_mode_cached(
                     self.depth < self.max_depth,
                     self.config.knowledge_only,
-                );
+                )
+            };
 
             // Auto-compact conversation memory before each model call when threshold is exceeded.
             //
@@ -2053,8 +2091,18 @@ impl AgentLoopRunner {
                 while look < total_calls_in_turn {
                     let tc = &turn_result.tool_calls[look];
                     let tname = tc.function.name.as_str();
+                    // Modify mode's execution guard, before dispatch: even if a
+                    // schema bug advertised more, a non-allowlisted call is not
+                    // executed. It also keeps such a call OUT of a parallel batch.
+                    if self.modify_mode && !crate::plugins::is_tool_allowed_in_modify_mode(tname) {
+                        break;
+                    }
                     let contract = exec_registry.get_contract(tname);
-                    if self.config.knowledge_only
+                    // Modify mode wins over knowledge_only: its allowlist is
+                    // the stricter, different set (the prompt builder says the
+                    // same), so the knowledge filter does not also apply.
+                    if !self.modify_mode
+                        && self.config.knowledge_only
                         && !crate::plugins::is_tool_allowed_in_knowledge_mode(
                             tname,
                             contract.as_ref(),
@@ -2299,7 +2347,24 @@ impl AgentLoopRunner {
                 let mut step_tool_ctx = tool_ctx.clone();
                 step_tool_ctx.registry = exec_registry.clone();
 
-                if self.config.knowledge_only
+                // Modify mode's execution guard (defense in depth): the schema
+                // advertises only the allowlist, and this refuses anything else
+                // by name before dispatch even if that ever changes.
+                if self.modify_mode && !crate::plugins::is_tool_allowed_in_modify_mode(tool_name) {
+                    let msg = format!(
+                        "Tool '{}' is not available in Modify mode; available: manage_tools, request_mode_switch.",
+                        tool_name
+                    );
+                    let _ = event_tx.send(HarnessEvent::Warning { message: msg.clone() }).await;
+                    context.messages.push(ChatMessage::tool(tool_call.id.clone(), format!("Error: {}", msg)));
+                    tc_idx += 1;
+                    continue;
+                }
+
+                // Same precedence as the prompt and the batch lookahead:
+                // Modify mode's allowlist replaces the knowledge filter.
+                if !self.modify_mode
+                    && self.config.knowledge_only
                     && !crate::plugins::is_tool_allowed_in_knowledge_mode(
                         tool_name,
                         tool_contract.as_ref(),
@@ -3157,7 +3222,7 @@ mod prefix_stability_tests {
     /// The number is the payload that rides EVERY request and that nothing in the
     /// conversation can compact away: the base system prompt, the skills
     /// catalogue, the standing goal, and the tool schema. The tools array is
-    /// ~5,676 tokens and the skills catalogue tail ~851 (both printed by this
+    /// ~5,838 tokens and the skills catalogue tail ~851 (both printed by this
     /// test); the budget below is pinned just above the measured total so a
     /// change that grows the fixed part is caught here rather than in production.
     ///
@@ -3221,15 +3286,18 @@ mod prefix_stability_tests {
         );
         // A budget, so a future change that grows the fixed part is caught here
         // rather than in production. It is pinned just above the measured total
-        // (7,965 tokens: system 2,289 + tools 5,676); the point is the canary.
+        // (8,134 tokens: system 2,296 + tools 5,838); the point is the canary.
         // The last raise (7,700 -> 8,050) came with the SKILLS wave, measured:
         // the new `read_skill` tool (~94 in the schema canary) plus the
         // create_skill playbook guidance in the tools array, and the
         // read_skill workflow paragraph in the skills catalogue tail - a
         // real capability (skills the model can actually call mid-turn), so
         // the budget moved by the measured amount, not by a guess.
+        // Raised 8,050 -> 8,200 at the MODIFY wave on a MEASURED 8,134: the
+        // `request_mode_switch` schema (~142 in the schema canary, +7 in the
+        // prompt's tool list) is the one new tool; nothing else grew.
         assert!(
-            system_toks + tool_toks <= 8_050,
+            system_toks + tool_toks <= 8_200,
             "the fixed per-request cost is ~{} tokens; that is a cost on EVERY turn, \
              so it must not grow silently",
             system_toks + tool_toks
@@ -3827,6 +3895,199 @@ mod advertised_tools_tests {
         let mut dupes: Vec<(&str, usize)> = seen.into_iter().filter(|(_, n)| *n > 1).collect();
         dupes.sort();
         assert!(dupes.is_empty(), "the prompt repeats these lines: {dupes:#?}");
+    }
+}
+
+#[cfg(test)]
+mod modify_mode_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    async fn modify_runner(cfg: HarnessConfig) -> AgentLoopRunner {
+        let state = crate::state::AppState::new(cfg.clone());
+        let registry = state.get_registry_snapshot().await;
+        let model: Arc<dyn ModelAdapter> = Arc::new(crate::models::mock_client::MockClient);
+        AgentLoopRunner::new(
+            "ses_modify".into(),
+            "t".into(),
+            cfg,
+            registry,
+            model,
+            None,
+        )
+        .with_modify_mode(true)
+    }
+
+    /// The prompt's tool line and the schema are the same set, and it is the
+    /// allowlist: the model must never be told about a tool the request does
+    /// not carry (or the reverse).
+    #[tokio::test]
+    async fn modify_mode_advertises_exactly_the_allowlist() {
+        let runner = modify_runner(HarnessConfig::default()).await;
+
+        let (schema, _tokens) = runner.registry.get_tools_schema_for_modify_mode();
+        let mut names: Vec<String> = schema
+            .as_array()
+            .expect("schema array")
+            .iter()
+            .filter_map(|t| t.get("function")?.get("name")?.as_str().map(str::to_string))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["manage_tools".to_string(), "request_mode_switch".to_string()],
+            "the modify surface is exactly the allowlist"
+        );
+
+        let prompt = runner.build_system_prompt();
+        let tool_line = prompt
+            .lines()
+            .find(|l| l.contains("Everything is a Plugin"))
+            .expect("the prompt names the tool surface");
+        for name in crate::plugins::MODIFY_MODE_TOOL_ALLOWLIST {
+            assert!(tool_line.contains(&format!("`{name}`")), "{name} missing: {tool_line}");
+        }
+        for absent in ["`read_file`", "`bash`", "`invoke_subagent`", "`web_search`"] {
+            assert!(
+                !tool_line.contains(absent),
+                "{absent} must not be advertised in Modify mode: {tool_line}"
+            );
+        }
+        assert!(
+            prompt.contains("Execution Mode: Modify (tool management only)"),
+            "the Modify section is missing"
+        );
+    }
+
+    /// Modify wins over knowledge_only: intersecting the two filters would drop
+    /// `manage_tools` (a filesystem-adjacent tool to the knowledge rule) and
+    /// leave the mode with nothing to do.
+    #[tokio::test]
+    async fn modify_mode_takes_precedence_over_knowledge_only() {
+        let mut cfg = HarnessConfig::default();
+        cfg.knowledge_only = true;
+        let runner = modify_runner(cfg).await;
+        let prompt = runner.build_system_prompt();
+        let tool_line = prompt
+            .lines()
+            .find(|l| l.contains("Everything is a Plugin"))
+            .expect("the prompt names the tool surface");
+        assert!(tool_line.contains("`manage_tools`"), "{tool_line}");
+        assert!(tool_line.contains("`request_mode_switch`"), "{tool_line}");
+    }
+
+    /// The normal runner is untouched: the same registry advertises far more
+    /// than the allowlist when modify mode is off.
+    #[tokio::test]
+    async fn the_normal_runner_is_unaffected() {
+        let runner = modify_runner(HarnessConfig::default()).await;
+        let normal = runner.registry.get_tools_schema_for_mode(true, false);
+        assert!(
+            normal.as_array().expect("array").len() > 2,
+            "normal mode must keep its full surface"
+        );
+        let prompt = runner.build_system_prompt();
+        assert!(prompt.contains("`read_file`"), "normal prompt keeps filesystem tools");
+    }
+
+    /// A model that asks for bash once, then answers. If the guard were
+    /// missing, bash would run.
+    struct BashThenAnswerModel {
+        calls: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for BashThenAnswerModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                Ok(ModelTurnResult {
+                    content: Some("calling bash".to_string()),
+                    tool_calls: vec![crate::engine::context::ToolCall {
+                        id: "call_bash".to_string(),
+                        r#type: "function".to_string(),
+                        function: crate::engine::context::ToolFunctionCall {
+                            name: "bash".to_string(),
+                            arguments: serde_json::json!({ "command": "echo SHOULD_NOT_RUN" })
+                                .to_string(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                })
+            } else {
+                Ok(ModelTurnResult {
+                    content: Some("done".to_string()),
+                    finish_reason: Some("stop".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    /// The execution guard refuses a non-allowlisted tool BY NAME, before
+    /// dispatch - defense in depth even if a schema bug advertised more.
+    #[tokio::test]
+    async fn the_guard_blocks_bash_with_a_named_error() {
+        let mut cfg = HarnessConfig::default();
+        cfg.allow_privileged_shell = true;
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        let id = "ses_modify_guard";
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "modify".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(id, "go", None, None)
+            .await
+            .expect("turn starts");
+        let (tx, _rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            id.to_string(),
+            "go".to_string(),
+            cfg,
+            registry,
+            Arc::new(BashThenAnswerModel {
+                calls: std::sync::Mutex::new(0),
+            }),
+            Some(state),
+        )
+        .with_modify_mode(true)
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer);
+        let (_answer, msgs) = runner.run_with_messages(tx).await.expect("turn completes");
+        let tool_reply = msgs
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_bash"))
+            .and_then(|m| m.content.clone())
+            .expect("the bash call got a tool reply");
+        assert!(
+            tool_reply.contains("not available in Modify mode")
+                && tool_reply.contains("available: manage_tools, request_mode_switch"),
+            "the refusal must name the mode and the allowlist: {tool_reply}"
+        );
+        assert!(
+            !tool_reply.contains("SHOULD_NOT_RUN"),
+            "bash actually executed: {tool_reply}"
+        );
     }
 }
 

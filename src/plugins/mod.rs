@@ -21,6 +21,7 @@ pub mod github_link;
 pub mod send_image;
 pub mod mcp;
 pub mod meta_tools;
+pub mod mode_tool;
 pub mod path_access_tool;
 pub mod search;
 pub mod skill_tool;
@@ -44,6 +45,7 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "swarm_board",
     "create_artifact",
     "manage_tools",
+    "request_mode_switch",
     "undo_read",
     "goal_control",
     "create_skill",
@@ -113,6 +115,16 @@ pub fn is_tool_allowed_in_knowledge_mode(
         }
     }
     true
+}
+
+/// The tools a Modify-mode session may use: tool management, and the request
+/// that leaves the mode. This is the WHOLE advertised surface and the execution
+/// guard's allowlist - one list, so prompt, schema and guard cannot disagree.
+pub const MODIFY_MODE_TOOL_ALLOWLIST: &[&str] = &["manage_tools", "request_mode_switch"];
+
+/// Whether a tool may be advertised and executed in Modify mode.
+pub fn is_tool_allowed_in_modify_mode(name: &str) -> bool {
+    MODIFY_MODE_TOOL_ALLOWLIST.contains(&name)
 }
 
 #[derive(Clone)]
@@ -303,6 +315,7 @@ impl PluginRegistry {
         self.register(Arc::new(swarm_tools::SwarmBoardPlugin));
         self.register(Arc::new(swarm_tools::CreateArtifactPlugin));
         self.register(Arc::new(meta_tools::ManageToolsPlugin));
+        self.register(Arc::new(mode_tool::RequestModeSwitchPlugin));
         self.register(Arc::new(meta_tools::UndoReadPlugin));
         self.register(Arc::new(meta_tools::GoalControlPlugin));
         self.register(Arc::new(skill_tool::CreateSkillPlugin));
@@ -428,21 +441,42 @@ impl PluginRegistry {
         (arc_built, tokens)
     }
 
+    /// The tool schema in Modify mode: ONLY the tool-management surface.
+    ///
+    /// Deliberately bypasses `schema_cache`: the surface is two tools, and
+    /// correctness (the allowlist is the whole surface) matters more than
+    /// memoising a build this small. A cached entry keyed on the normal mode
+    /// flags could otherwise answer with the full schema.
+    pub fn get_tools_schema_for_modify_mode(&self) -> (Arc<Value>, usize) {
+        let built = self
+            .build_tools_schema_with(|name, _| is_tool_allowed_in_modify_mode(name));
+        let tokens = crate::engine::context::estimate_tool_schema_tools(&built);
+        (Arc::new(built), tokens)
+    }
+
     /// The actual build, separated out so the memoising wrapper above stays short
     /// and the body of this one is exactly what it was before.
     fn build_tools_schema_for_mode(&self, allow_subagents: bool, knowledge_only: bool) -> Value {
+        self.build_tools_schema_with(|name, contract| {
+            if !allow_subagents && name == "invoke_subagent" {
+                return false;
+            }
+            if knowledge_only && !is_tool_allowed_in_knowledge_mode(name, contract) {
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Build the advertised array from a predicate over (name, contract).
+    fn build_tools_schema_with(
+        &self,
+        keep: impl Fn(&str, Option<&contract::ToolContract>) -> bool,
+    ) -> Value {
         let mut list: Vec<Value> = self
             .tools
             .values()
-            .filter(|t| {
-                if !allow_subagents && t.name() == "invoke_subagent" {
-                    return false;
-                }
-                if knowledge_only && !is_tool_allowed_in_knowledge_mode(t.name(), Some(&t.contract())) {
-                    return false;
-                }
-                true
-            })
+            .filter(|t| keep(t.name(), Some(&t.contract())))
             .map(|t| {
                 serde_json::json!({
                     "type": "function",
@@ -1006,11 +1040,11 @@ impl ToolPlugin for ProbeTool {
     /// The advertised tool surface is a fixed cost on EVERY request, and it is the
     /// single largest line in the prompt.
     ///
-    /// Measured at this wave: 22 advertised schemas totalling ~5,676 tokens
-    /// (19,866 bytes) for the default registry, where `browser_ui` alone is
-    /// ~1,095 and the new `read_skill` is ~94. That is the largest single line
-    /// in every prompt the harness sends, so it is the one thing worth
-    /// measuring continuously rather than once.
+    /// Measured at this wave: 23 advertised schemas totalling ~5,838 tokens
+    /// (20,432 bytes) for the default registry, where `browser_ui` alone is
+    /// ~1,095 and the newest `request_mode_switch` is ~142. That is the largest
+    /// single line in every prompt the harness sends, so it is the one thing
+    /// worth measuring continuously rather than once.
     ///
     /// Run with `cargo test --lib advertised_tool_surface -- --nocapture` for the
     /// per-tool breakdown.
@@ -1047,7 +1081,7 @@ impl ToolPlugin for ProbeTool {
         // anyone adding a tool with a long description hears about it here rather
         // than by noticing the prompt got bigger in production.
         assert!(
-            tools.len() <= 22,
+            tools.len() <= 23,
             "the harness advertises {} tools; the surface is a fixed per-request cost, so it must not grow silently: {per:?}",
             tools.len()
         );
@@ -1055,8 +1089,11 @@ impl ToolPlugin for ProbeTool {
         // `read_skill` (~94 by the per-tool line above) plus the create_skill
         // tool-playbook guidance now in its description and schema. Measured,
         // not guessed; the next raise needs its own wave saying so.
+        // Raised 5,800 -> 5,900 at the MODIFY wave on a MEASURED 5,838: the
+        // `request_mode_switch` tool (~142 by the per-tool line above) is what
+        // Modify mode exists to call; nothing else changed size.
         assert!(
-            tokens <= 5_800,
+            tokens <= 5_900,
             "the advertised schema costs ~{tokens} tokens on every request; it is the largest line in the prompt, so it must not grow without a wave that says so"
         );
     }

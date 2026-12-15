@@ -128,6 +128,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/:id/continue", post(handlers::continue_session_turn))
         .route("/api/sessions/:id/compact", post(handlers::compact_session))
         .route("/api/sessions/:id/message", post(handlers::send_session_message))
+        .route("/api/sessions/:id/modify-mode", post(handlers::set_modify_mode))
+        .route(
+            "/api/sessions/:id/mode-switch/:request_id/decision",
+            post(handlers::decide_mode_switch),
+        )
         .route("/api/sessions/:id/queue", get(handlers::get_session_queue))
         .route("/api/sessions/:id/queue/:queue_id", delete(handlers::delete_queued_prompt))
         .route("/api/sessions/:id/queue/:queue_id/steer", post(handlers::steer_queued_prompt))

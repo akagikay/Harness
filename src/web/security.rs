@@ -711,6 +711,18 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
             // under this prefix is the stop button, which stays RunAgent.
             return Some(if read { View } else { RunAgent });
         }
+        // Answering an agent's mode-switch request mirrors the permission
+        // decision route: it is the same "may decide what the agent is blocked
+        // on" capability. Without this arm it would fall into the stored-session
+        // fallthrough below and a Viewer could never answer the card.
+        if rest.contains("/mode-switch/") {
+            return Some(DecidePermissions);
+        }
+        // The direct Modify toggle writes stored session state (like a rename
+        // or a re-model), so it is the session-config level, not a turn.
+        if rest.ends_with("/modify-mode") {
+            return Some(ManageWorkspace);
+        }
         // An unnamed session sub-route is a WRITE to stored workspace history,
         // not a read. `PATCH`/`DELETE /api/sessions/:id` rename, re-project,
         // re-model and permanently delete a session (`handlers.rs:4205`,
@@ -1369,6 +1381,28 @@ mod capability_tests {
         assert!(!AccountRole::Viewer.has(Capability::RunAgent));
         assert!(!AccountRole::Viewer.has(Capability::DecidePermissions));
         assert!(!AccountRole::Viewer.has(Capability::ManageWorkspace));
+    }
+
+    /// The mode-switch decision is the permission decision's twin: whoever may
+    /// answer a blocked agent's tool prompt may answer its mode request. The
+    /// direct toggle writes stored session state, so it is the same level as
+    /// renaming or re-modelling a session.
+    #[test]
+    fn mode_switch_routes_mirror_their_decision_levels() {
+        assert_eq!(
+            post("/api/sessions/s1/mode-switch/r1/decision"),
+            Some(Capability::DecidePermissions),
+            "answering a mode switch is a decision on a blocked agent"
+        );
+        assert_eq!(
+            post("/api/sessions/s1/modify-mode"),
+            Some(Capability::ManageWorkspace),
+            "the direct toggle writes stored session state"
+        );
+        assert!(
+            !AccountRole::Viewer.has(Capability::DecidePermissions),
+            "a viewer cannot answer what it cannot run"
+        );
     }
 
     /// Deny by default: an unlisted `/api/*` route must not be public.

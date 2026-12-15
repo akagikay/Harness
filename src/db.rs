@@ -298,6 +298,11 @@ pub struct DbConversationRecord {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: bool,
+    /// The session's "Modify" mode: a tool-management-only surface entered by
+    /// agent request or operator toggle. Persisted beside `orchestrator_mode`
+    /// so a restart or fork keeps the mode the conversation was in.
+    #[serde(default)]
+    pub modify_mode: bool,
     /// Per-conversation Discord webhook for RSI summaries. A credential, so it
     /// is redacted on the way out and restored when the marker comes back.
     #[serde(default)]
@@ -794,6 +799,7 @@ impl HarnessDb {
                 reasoning_effort TEXT NOT NULL DEFAULT '',
                 server_id TEXT NOT NULL DEFAULT 'local',
                 orchestrator_mode INTEGER NOT NULL DEFAULT 0,
+                modify_mode INTEGER NOT NULL DEFAULT 0,
                 discord_webhook_url TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -1060,6 +1066,12 @@ impl HarnessDb {
         add_column_if_missing(
             &conn,
             "ALTER TABLE conversations ADD COLUMN discord_webhook_url TEXT NOT NULL DEFAULT ''",
+        )?;
+        // Modify mode rides beside orchestrator_mode. The DEFAULT is what makes
+        // an upgrade safe: a pre-existing conversation starts in normal mode.
+        add_column_if_missing(
+            &conn,
+            "ALTER TABLE conversations ADD COLUMN modify_mode INTEGER NOT NULL DEFAULT 0",
         )?;
         // The DEFAULT is what makes this safe. An existing row gets '[]' - the empty
         // set - which the scope predicate reads as EVERY server, which is what that
@@ -1557,8 +1569,8 @@ impl HarnessDb {
         conv: &DbConversationRecord,
     ) -> Result<(), String> {
         conn.execute(
-            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO conversations (id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url, modify_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                title = excluded.title,
@@ -1569,7 +1581,8 @@ impl HarnessDb {
                server_id = excluded.server_id,
                orchestrator_mode = excluded.orchestrator_mode,
                updated_at = excluded.updated_at,
-               discord_webhook_url = excluded.discord_webhook_url",
+               discord_webhook_url = excluded.discord_webhook_url,
+               modify_mode = excluded.modify_mode",
             params![
                 conv.id,
                 conv.project_id,
@@ -1582,7 +1595,8 @@ impl HarnessDb {
                 i32::from(conv.orchestrator_mode),
                 conv.created_at,
                 conv.updated_at,
-                self.seal(&conv.discord_webhook_url)?
+                self.seal(&conv.discord_webhook_url)?,
+                i32::from(conv.modify_mode)
             ],
         )
         .map_err(|e| format!("Failed to upsert conversation: {}", e))?;
@@ -1669,7 +1683,7 @@ impl HarnessDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url
+                "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url, modify_mode
                  FROM conversations
                  ORDER BY updated_at DESC, created_at DESC
                  LIMIT 100",
@@ -1679,6 +1693,7 @@ impl HarnessDb {
         let rows = stmt
             .query_map([], |row| {
                 let orch: i32 = row.get(8)?;
+                let modify: i32 = row.get(12)?;
                 Ok(DbConversationRecord {
                     id: row.get(0)?,
                     project_id: row.get(1)?,
@@ -1692,6 +1707,7 @@ impl HarnessDb {
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
                     discord_webhook_url: row.get(11)?,
+                    modify_mode: modify != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1711,11 +1727,12 @@ impl HarnessDb {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let rec: Option<DbConversationRecord> = conn
             .query_row(
-            "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url
+            "SELECT id, project_id, title, status, model, provider_id, reasoning_effort, server_id, orchestrator_mode, created_at, updated_at, discord_webhook_url, modify_mode
              FROM conversations WHERE id = ?1",
             params![id],
             |row| {
                 let orch: i32 = row.get(8)?;
+                let modify: i32 = row.get(12)?;
                 Ok(DbConversationRecord {
                     id: row.get(0)?,
                     project_id: row.get(1)?,
@@ -1729,6 +1746,7 @@ impl HarnessDb {
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
                     discord_webhook_url: row.get(11)?,
+                    modify_mode: modify != 0,
                 })
             },
         )
@@ -4361,6 +4379,7 @@ mod tests {
             reasoning_effort: "high".to_string(),
             server_id: "local".to_string(),
             orchestrator_mode: false,
+            modify_mode: false,
             discord_webhook_url: "https://discord.com/api/webhooks/sample".to_string(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),
@@ -6545,6 +6564,7 @@ mod encryption_tests {
             reasoning_effort: String::new(),
             server_id: "local".to_string(),
             orchestrator_mode: false,
+            modify_mode: false,
             discord_webhook_url: String::new(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),

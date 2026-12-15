@@ -178,6 +178,9 @@ fn prompt_sections(config: &HarnessConfig, skills_snippet: &str, tools: &Value) 
     };
     let profiles = serde_json::to_value(&config.orchestrator.subagent_profiles)
         .unwrap_or(Value::Array(Vec::new()));
+    // `modify_mode` is deliberately absent: it is per-session runner state
+    // (`Session.modify_mode`), not a config flag, so a config manifest has
+    // nothing to record for it.
     let mode = json!({
         "knowledge_only": config.knowledge_only,
         "orchestrator_enabled": config.orchestrator.enabled,

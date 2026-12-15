@@ -253,6 +253,8 @@ pub struct SessionSummary {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: bool,
+    /// Whether this session is in Modify mode (tool management only).
+    pub modify_mode: bool,
     /// Per-conversation Discord webhook. A credential, so it is answered as
     /// the redaction marker whenever one is stored - exactly like `api_key`.
     pub discord_webhook_url: String,
@@ -287,6 +289,7 @@ pub async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSum
             reasoning_effort: s.reasoning_effort.clone(),
             server_id: s.server_id.clone(),
             orchestrator_mode: s.orchestrator_mode,
+            modify_mode: s.modify_mode,
             discord_webhook_url: redacted_webhook(&s.discord_webhook_url),
             knowledge_only: crate::config::is_knowledge_only_project(&s.project_id),
         })
@@ -1017,12 +1020,13 @@ pub fn spawn_session_turn(
             // survive a restart: see `AppState::sync_subagent_definitions_into_board`.
             state.sync_subagent_definitions_into_board(&session_id).await;
             let config = { state.config.read().await.clone() };
-            let (session_server_id, session_orch_mode, sess_model, sess_provider, sess_effort, turn_command) = {
+            let (session_server_id, session_orch_mode, session_modify_mode, sess_model, sess_provider, sess_effort, turn_command) = {
                 let lock = state.sessions.read().await;
                 lock.get(&session_id)
                     .map(|s| (
                         s.server_id.clone(),
                         s.orchestrator_mode,
+                        s.modify_mode,
                         s.model.clone(),
                         s.provider_id.clone(),
                         s.reasoning_effort.clone(),
@@ -1034,6 +1038,7 @@ pub fn spawn_session_turn(
                     .unwrap_or_else(|| (
                         config.active_server_id.clone(),
                         config.orchestrator.enabled,
+                        false,
                         String::new(),
                         String::new(),
                         String::new(),
@@ -1242,6 +1247,7 @@ pub fn spawn_session_turn(
                 .with_prior_messages(current_prior)
                 .with_task_attachments(current_attachments)
                 .with_steer_inbox(current_steer)
+                .with_modify_mode(session_modify_mode)
                 .with_context_checkpoint(move |snapshot| {
                     // `try_send` never blocks inside the runner: if the queue is
                     // full the snapshot is dropped rather than stalling a turn.
@@ -2066,6 +2072,107 @@ pub async fn decide_permission(
         }
     }
     Err(ApiError::from((StatusCode::NOT_FOUND, "Permission request not found".to_string())))
+}
+
+#[derive(Deserialize)]
+pub struct ModeSwitchDecisionRequest {
+    pub approved: bool,
+}
+
+/// `POST /api/sessions/:id/mode-switch/:request_id/decision` - a human's answer
+/// to an agent-requested mode switch.
+///
+/// This resolves the waiter and nothing else: the tool that made the request
+/// applies the flag when it receives the answer, so there is one apply path and
+/// the endpoint cannot set a mode the request did not name.
+pub async fn decide_mode_switch(
+    State(state): State<AppState>,
+    Path((id, request_id)): Path<(String, String)>,
+    Json(payload): Json<ModeSwitchDecisionRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(owner) = state.mode_switch_session_for(&request_id).await else {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("Mode switch request '{}' not found", request_id),
+        )));
+    };
+    if owner != id {
+        return Err(ApiError::from((
+            StatusCode::CONFLICT,
+            format!(
+                "Mode switch request '{}' belongs to session '{}', not '{}'",
+                request_id, owner, id
+            ),
+        )));
+    }
+    let target = state
+        .mode_switch_target_for(&request_id)
+        .await
+        .unwrap_or_default();
+    let current = if state.session_modify_mode(&id).await.unwrap_or(false) {
+        "modify"
+    } else {
+        "normal"
+    };
+    if !state.resolve_mode_switch(&request_id, payload.approved).await {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("Mode switch request '{}' is no longer pending", request_id),
+        )));
+    }
+    let applied_mode = if payload.approved { target } else { current.to_string() };
+    Ok(Json(serde_json::json!({
+        "status": "resolved",
+        "approved": payload.approved,
+        "applied_mode": applied_mode,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ModifyModeRequest {
+    pub enabled: bool,
+}
+
+/// `POST /api/sessions/:id/modify-mode` - the operator's direct toggle.
+///
+/// Unlike the agent request this applies immediately (there is no waiter), then
+/// emits the decided event so every surface repaints from one fact.
+pub async fn set_modify_mode(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<ModifyModeRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.ensure_session_loaded(&id).await {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("Session '{}' not found", id),
+        )));
+    }
+    if !state.set_session_modify_mode(&id, payload.enabled).await {
+        return Err(ApiError::from((
+            StatusCode::NOT_FOUND,
+            format!("Session '{}' not found", id),
+        )));
+    }
+    let applied_mode = if payload.enabled { "modify" } else { "normal" };
+    state
+        .emit_session_event(
+            &id,
+            HarnessEvent::ModeSwitchDecided {
+                request_id: String::new(),
+                approved: true,
+                applied_mode: applied_mode.to_string(),
+                reason: None,
+                via: Some("operator".to_string()),
+            },
+        )
+        .await;
+    Ok(Json(serde_json::json!({
+        "status": "updated",
+        "id": id,
+        "modify_mode": payload.enabled,
+        "applied_mode": applied_mode,
+    })))
 }
 
 static METRICS_SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
@@ -3903,6 +4010,136 @@ mod reference_token_tests {
 }
 
 #[cfg(test)]
+mod mode_switch_endpoint_tests {
+    use super::*;
+
+    async fn state_with_session(id: &str) -> AppState {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        state
+            .create_session_with_options(
+                id.to_string(),
+                "mode".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        state
+    }
+
+    #[tokio::test]
+    async fn an_unknown_request_is_404() {
+        let state = state_with_session("ses_mode_ep_404").await;
+        let err = decide_mode_switch(
+            State(state),
+            Path(("ses_mode_ep_404".to_string(), "mode_missing".to_string())),
+            Json(ModeSwitchDecisionRequest { approved: true }),
+        )
+        .await
+        .expect_err("an unknown request id has no waiter");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_request_from_another_session_is_409_and_stays_pending() {
+        let state = state_with_session("ses_mode_ep_a").await;
+        state
+            .create_session_with_options(
+                "ses_mode_ep_b".into(),
+                "other".into(),
+                "harness".into(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        state
+            .register_mode_switch("mode_ep_1".into(), "ses_mode_ep_a".into(), "modify".into(), tx)
+            .await
+            .expect("register");
+        let err = decide_mode_switch(
+            State(state.clone()),
+            Path(("ses_mode_ep_b".to_string(), "mode_ep_1".to_string())),
+            Json(ModeSwitchDecisionRequest { approved: true }),
+        )
+        .await
+        .expect_err("the request belongs to another session");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(
+            state.pending_mode_switch_for_session("ses_mode_ep_a").await.is_some(),
+            "a refused decision must leave the waiter alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_decision_resolves_the_waiter_and_reports_the_mode() {
+        let state = state_with_session("ses_mode_ep_ok").await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state
+            .register_mode_switch("mode_ep_ok".into(), "ses_mode_ep_ok".into(), "modify".into(), tx)
+            .await
+            .expect("register");
+        let resp = decide_mode_switch(
+            State(state.clone()),
+            Path(("ses_mode_ep_ok".to_string(), "mode_ep_ok".to_string())),
+            Json(ModeSwitchDecisionRequest { approved: true }),
+        )
+        .await
+        .expect("decision accepted");
+        assert_eq!(resp.0["approved"], true);
+        assert_eq!(resp.0["applied_mode"], "modify");
+        let answer = rx.await.expect("the waiter receives the answer");
+        assert!(answer.approved);
+        assert!(state.pending_mode_switch_for_session("ses_mode_ep_ok").await.is_none());
+        // The waiting tool applies the flag; the state write it uses is here.
+        assert!(state.set_session_modify_mode("ses_mode_ep_ok", true).await);
+        assert_eq!(state.session_modify_mode("ses_mode_ep_ok").await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn the_direct_toggle_writes_the_flag_and_emits_the_decided_event() {
+        let state = state_with_session("ses_mode_toggle").await;
+        let resp = set_modify_mode(
+            State(state.clone()),
+            Path("ses_mode_toggle".to_string()),
+            Json(ModifyModeRequest { enabled: true }),
+        )
+        .await
+        .expect("toggle accepted");
+        assert_eq!(resp.0["modify_mode"], true);
+        assert_eq!(resp.0["applied_mode"], "modify");
+        assert_eq!(state.session_modify_mode("ses_mode_toggle").await, Some(true));
+        let lock = state.sessions.read().await;
+        let history = &lock.get("ses_mode_toggle").expect("session").history;
+        assert!(
+            history.iter().any(|e| matches!(
+                e,
+                HarnessEvent::ModeSwitchDecided { approved: true, applied_mode, via: Some(v), .. }
+                    if applied_mode == "modify" && v == "operator"
+            )),
+            "every surface repaints from the emitted decided event"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_direct_toggle_is_404_for_an_unknown_session() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let err = set_modify_mode(
+            State(state),
+            Path("ses_absent".to_string()),
+            Json(ModifyModeRequest { enabled: true }),
+        )
+        .await
+        .expect_err("no such session");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
 mod ui_structure_tests {
     use super::{APP_JS, INDEX_HTML, STYLE_CSS, WGPU_SOURCE};
 
@@ -4345,6 +4582,58 @@ mod ui_structure_tests {
                 "#{id} must be a direct child of <body>; got {depth:?}. A parent modal hides it."
             );
         }
+    }
+
+    /// Modify mode's surfaces: the dock card is ONE line with both answers and
+    /// an escaped reason, one card per request id, replay never live; the
+    /// MODIFY chip starts hidden; and the palette row toggles the same mode.
+    #[test]
+    fn the_mode_switch_card_and_indicator_are_wired() {
+        let render_start = APP_JS
+            .find("function renderModeSwitchPrompt(")
+            .expect("renderModeSwitchPrompt is defined");
+        let render = &APP_JS[render_start..render_start + 3000];
+        assert!(
+            render.contains("Agent request mode switch"),
+            "the card must name the ask"
+        );
+        // The reason reaches the DOM escaped - as text AND as the title.
+        assert!(
+            render.contains("escapeHtml(bounded)"),
+            "the reason must be escaped"
+        );
+        // Both answers, in the same actions row, as data attributes (CSP).
+        assert!(render.contains("class=\"mode-switch-actions\""));
+        assert!(render.contains("data-mode-switch-approved=\"0\""));
+        assert!(render.contains("data-mode-switch-approved=\"1\""));
+        // One per request id.
+        assert!(render.contains("`mode-switch-${requestId}`"));
+        assert!(render.contains("if (existing) return existing;"));
+        // A replayed request has no buttons.
+        assert!(
+            render.contains("isReplay ? '' :"),
+            "replay must never render the live card"
+        );
+        // The delegated listener answers it.
+        assert!(APP_JS.contains("decideModeSwitch(requestId, approved)"));
+        assert!(APP_JS.contains("/mode-switch/"));
+        // The palette entry and the chip drive the same direct toggle.
+        assert!(APP_JS.contains("title: 'Modify mode'"));
+        assert!(APP_JS.contains("openModifyModeToggle()"));
+        // The chip ships hidden and is only shown by its state setter.
+        let chip_at = INDEX_HTML
+            .find("id=\"modify-mode-chip\"")
+            .expect("the MODIFY chip exists");
+        let tag_start = INDEX_HTML[..chip_at].rfind("<button").expect("inside a button");
+        assert!(
+            INDEX_HTML[tag_start..chip_at].contains("hidden"),
+            "the MODIFY indicator must start hidden"
+        );
+        assert!(APP_JS.contains("setModifyModeIndicator(false)"));
+        // The new styles are census-token rules, not raw colours.
+        assert!(STYLE_CSS.contains(".mode-switch-card {"));
+        assert!(STYLE_CSS.contains(".modify-mode-chip {"));
+        assert!(STYLE_CSS.contains(".mode-switch-actions {"));
     }
 }
 
@@ -7576,6 +7865,7 @@ pub async fn create_idle_conversation(
         reasoning_effort: s.reasoning_effort.clone(),
         server_id: s.server_id.clone(),
         orchestrator_mode: s.orchestrator_mode,
+        modify_mode: s.modify_mode,
         discord_webhook_url: redacted_webhook(&s.discord_webhook_url),
         knowledge_only: crate::config::is_knowledge_only_project(&s.project_id),
     }))
@@ -8112,7 +8402,15 @@ pub async fn start_server_run(
         .with_cancel_notify(cancel_notify)
         .with_prior_messages(payload.prior_messages)
         .with_task_attachments(payload.attachments)
-        .with_steer_inbox(steer_inbox);
+        .with_steer_inbox(steer_inbox)
+        // The session row (when this server has one for the id) is the mode
+        // truth; a run dispatched for an unknown session stays in normal mode.
+        .with_modify_mode(
+            state_bg
+                .session_modify_mode(&session_id)
+                .await
+                .unwrap_or(false),
+        );
 
         if let Some(ref ag_id) = payload.agent_id {
             runner = runner.with_subagent(

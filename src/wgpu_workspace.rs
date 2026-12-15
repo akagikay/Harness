@@ -300,6 +300,9 @@ pub enum WsHit {
     PermDeny(String),
     /// Open or close the full-argument disclosure on this ask.
     PermToggleArgs(String),
+    /// Answer an agent-requested mode switch from its dock card.
+    ModeSwitchApprove(String),
+    ModeSwitchDeny(String),
     ComposerBox,
     /// The queued-prompt tray. Selecting it jumps the stream to the notice
     /// explaining what a queued prompt does, rather than being a dead click.
@@ -424,6 +427,17 @@ pub enum TranscriptItem {
         is_error: bool,
         text: String,
     },
+    /// An agent-requested mode switch: live (buttons) until decided, then the
+    /// transcript's one-line record.
+    ModeSwitch {
+        request_id: String,
+        /// "modify" | "normal".
+        target_mode: String,
+        reason: String,
+        decided: Option<bool>,
+        /// The mode actually applied, filled by the decided event.
+        applied_mode: String,
+    },
 }
 
 /// One pending ask as the dock paints it: the compact line plus the state of
@@ -435,6 +449,14 @@ struct DockedPermission {
     args: String,
     expanded: bool,
     scroll: usize,
+}
+
+/// One pending mode-switch ask as the dock paints it: one row, two answers.
+#[derive(Debug, Clone)]
+struct DockedModeSwitch {
+    request_id: String,
+    target_mode: String,
+    reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -492,6 +514,12 @@ pub enum WorkspaceCmd {    LoadInitial,
         perm_id: String,
         approved: bool,
         always_allow: bool,
+    },
+    /// Answer an agent-requested mode switch (POST the decision endpoint).
+    DecideModeSwitch {
+        session_id: String,
+        request_id: String,
+        approved: bool,
     },
     SaveConfigField {
         key: &'static str,
@@ -885,6 +913,25 @@ fn permission_row_rects(card: Rect) -> (Rect, Rect, Rect, Rect) {
     (d, a, aa, toggle)
 }
 
+/// The two decisions on a mode-switch row: Deny then Approve, flush right.
+fn mode_switch_row_rects(card: Rect) -> (Rect, Rect) {
+    let by = card.y + (PERM_ROW_H - PERM_BTN_H) * 0.5;
+    let right = card.x + card.w - 8.0;
+    let a = Rect {
+        x: right - PERM_BTN_APPROVE_W,
+        y: by,
+        w: PERM_BTN_APPROVE_W,
+        h: PERM_BTN_H,
+    };
+    let d = Rect {
+        x: a.x - PERM_BTN_GAP - PERM_BTN_DENY_W,
+        y: by,
+        w: PERM_BTN_DENY_W,
+        h: PERM_BTN_H,
+    };
+    (d, a)
+}
+
 /// The payload chevron on the ask row: a small glyph and its hit on the exact
 /// rect it paints, so the target can never outlive what it opens. The shortcut
 /// is the whole disclosure - UI3 keeps the full payload reachable, this keeps
@@ -1007,6 +1054,36 @@ fn render_transcript_markdown(items: &[TranscriptItem]) -> String {
                 let verdict = permission_verdict(*decided, *always_allow, reason.as_deref());
                 let verdict = verdict[..1].to_lowercase() + &verdict[1..];
                 out.push_str(&format!("> Permission `{tool}` — {verdict}: {description}\n\n"));
+            }
+            TranscriptItem::ModeSwitch {
+                target_mode,
+                reason,
+                decided,
+                applied_mode,
+                ..
+            } => {
+                let target = if target_mode.eq_ignore_ascii_case("modify") { "Modify" } else { "Normal" };
+                match decided {
+                    Some(true) => {
+                        let applied = if applied_mode.is_empty() {
+                            target.to_string()
+                        } else if applied_mode.eq_ignore_ascii_case("modify") {
+                            "Modify".to_string()
+                        } else {
+                            "Normal".to_string()
+                        };
+                        out.push_str(&format!("> Mode switch approved - {applied}\n\n"));
+                    }
+                    Some(false) => out.push_str("> Mode switch denied\n\n"),
+                    None => out.push_str(&format!(
+                        "> Mode switch requested -> {target}{}\n\n",
+                        if reason.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", reason.trim())
+                        }
+                    )),
+                }
             }
             TranscriptItem::Notice { is_error, text } => {
                 let tag = if *is_error { "Error" } else { "Note" };
@@ -2119,6 +2196,38 @@ WorkspaceCmd::DeleteSession(session_id) => {
                     ))),
                 }
             }
+            WorkspaceCmd::DecideModeSwitch {
+                session_id,
+                request_id,
+                approved,
+            } => {
+                let url = format!(
+                    "{base}/api/sessions/{session_id}/mode-switch/{request_id}/decision"
+                );
+                match client
+                    .post(&url)
+                    .json(&serde_json::json!({ "approved": approved }))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        emit(WorkspaceUpdate::StatusNote(if approved {
+                            "Mode switch approved".to_string()
+                        } else {
+                            "Mode switch denied".to_string()
+                        }));
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        emit(WorkspaceUpdate::ErrorNote(format!(
+                            "Mode switch decision failed: {txt}"
+                        )));
+                    }
+                    Err(e) => emit(WorkspaceUpdate::ErrorNote(format!(
+                        "Mode switch decision error: {e}"
+                    ))),
+                }
+            }
             WorkspaceCmd::SaveConfigField { key, value } => {
                 // The permission mode does NOT go through `/api/config`.
                 //
@@ -3138,6 +3247,10 @@ pub struct WorkspaceApp {
     pub stats_follow: bool,
     pub session_running: bool,
     pub session_failed: bool,
+    /// The active session's Modify mode, from its decided mode-switch events.
+    /// Drives the MODIFY indicator in the top nav; the native direct toggle is
+    /// not offered (the web console and the palette are the operator's way in).
+    pub modify_mode: bool,
     pub composer: String,
     pub caret: usize,
     pub focus: WsFocus,
@@ -3300,6 +3413,7 @@ impl WorkspaceApp {
             stats_scroll: 0,
             stats_follow: true,
             session_running: false,
+            modify_mode: false,
             session_failed: false,
             composer: String::new(),
             caret: 0,
@@ -3579,6 +3693,9 @@ impl WorkspaceApp {
                     self.active_session_id = Some(session_id.clone());
                     self.items.clear();
                     self.seen_replay_perm_ids.clear();
+                    // The mode belongs to the session being opened; its
+                    // replayed decided events below set it again if it was on.
+                    self.modify_mode = false;
                     self.active_turn_id = None;
                     // The live surfaces are per-session too. A swarm, artifact,
                     // browser snapshot or in-flight row that belonged to the
@@ -4454,6 +4571,57 @@ impl WorkspaceApp {
                         }
                     }
                 }
+            }
+            HarnessEvent::ModeSwitchRequested {
+                request_id,
+                target_mode,
+                reason,
+                ..
+            } => {
+                // One item per request id: a replayed request must not stack a
+                // second card on the first.
+                if !self.items.iter().any(|i| matches!(
+                    i,
+                    TranscriptItem::ModeSwitch { request_id: id, .. } if id == &request_id
+                )) {
+                    self.items.push(TranscriptItem::ModeSwitch {
+                        request_id,
+                        target_mode,
+                        reason,
+                        decided: None,
+                        applied_mode: String::new(),
+                    });
+                }
+            }
+            HarnessEvent::ModeSwitchDecided {
+                request_id,
+                approved,
+                applied_mode,
+                ..
+            } => {
+                if !applied_mode.is_empty() {
+                    self.modify_mode = applied_mode.eq_ignore_ascii_case("modify");
+                }
+                for item in self.items.iter_mut().rev() {
+                    if let TranscriptItem::ModeSwitch {
+                        request_id: id,
+                        decided,
+                        applied_mode: applied,
+                        ..
+                    } = item
+                    {
+                        if id == &request_id {
+                            *decided = Some(approved);
+                            if !applied_mode.is_empty() {
+                                *applied = applied_mode.clone();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // A decision with no card (the operator toggled directly): the
+                // indicator above is the outcome, so no transcript line is
+                // invented for an action that had no request.
             }
             HarnessEvent::TokenUsageUpdate {
                 current_context_tokens,
@@ -6303,6 +6471,49 @@ WsHit::RenameSave => {
                     }
                 }
             }
+            WsHit::ModeSwitchApprove(request_id) => {
+                if let Some(session_id) = self.active_session_id.clone() {
+                    self.send_cmd(WorkspaceCmd::DecideModeSwitch {
+                        session_id,
+                        request_id: request_id.clone(),
+                        approved: true,
+                    });
+                }
+                for item in self.items.iter_mut().rev() {
+                    if let TranscriptItem::ModeSwitch {
+                        request_id: id,
+                        target_mode,
+                        decided,
+                        applied_mode,
+                        ..
+                    } = item
+                    {
+                        if id == &request_id {
+                            *decided = Some(true);
+                            *applied_mode = target_mode.clone();
+                            self.modify_mode = target_mode == "modify";
+                            break;
+                        }
+                    }
+                }
+            }
+            WsHit::ModeSwitchDeny(request_id) => {
+                if let Some(session_id) = self.active_session_id.clone() {
+                    self.send_cmd(WorkspaceCmd::DecideModeSwitch {
+                        session_id,
+                        request_id: request_id.clone(),
+                        approved: false,
+                    });
+                }
+                for item in self.items.iter_mut().rev() {
+                    if let TranscriptItem::ModeSwitch { request_id: id, decided, .. } = item {
+                        if id == &request_id {
+                            *decided = Some(false);
+                            break;
+                        }
+                    }
+                }
+            }
             WsHit::ComposerBox => self.focus = WsFocus::Composer,
             WsHit::QueueTray => {
                 // The row's own background: not a dead click, but not a mutator
@@ -7388,6 +7599,7 @@ WsHit::RenameSave => {
         // keeps any overflow - an ask must stay reachable even when the dock is
         // full.
         let docked_perms = self.docked_permissions(composer_y);
+        let docked_modes = self.docked_mode_switches();
         let stream_rect = Rect {
             x: shell_x,
             y: body_y,
@@ -7409,7 +7621,7 @@ WsHit::RenameSave => {
         if self.items.is_empty() {
             self.paint_welcome_canvas(painter, &mut texts, stream_rect, &is_hovered);
         } else {
-            self.paint_stream_canvas(painter, &mut texts, stream_rect, &is_hovered, &docked_perms);
+            self.paint_stream_canvas(painter, &mut texts, stream_rect, &is_hovered, &docked_perms, &docked_modes);
         }
 
         // The queued-prompt tray. The native window used to send `mode: "queue"` blind -
@@ -7444,6 +7656,7 @@ WsHit::RenameSave => {
             center_w,
             composer_y,
             &docked_perms,
+            &docked_modes,
             &is_hovered,
         );
         if !self.queue.is_empty() {
@@ -8135,6 +8348,40 @@ WsHit::RenameSave => {
             lx += 36.0;
         }
 
+        // Modify mode indicator: a session execution mode, so it sits beside
+        // the navigation rather than among the telemetry pills. No hit rect -
+        // the native direct toggle is not offered (the web console and the
+        // command palette own it), so the chip is a state readout only.
+        if self.modify_mode {
+            let chip = Rect { x: lx, y: 11.0, w: 74.0, h: 26.0 };
+            painter.fill_round_rect_rgba_pub(
+                chip,
+                13.0,
+                ThemeTokens::rgba(self.theme.accent_amber, 30),
+                None,
+            );
+            painter.stroke_round_rect_rgba_pub(
+                chip,
+                13.0,
+                ThemeTokens::rgba(self.theme.accent_amber, 140),
+                None,
+            );
+            texts.push(StyledTextDraw {
+                rect: chip,
+                text: "MODIFY".into(),
+                rgb: self.theme.accent_amber,
+                centred: true,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 10.5,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+        }
+
         // Right-side pill clusters matching index.html `.top-nav-right`
         let mut rx = shell_x + shell_w - 12.0;
         // The live worker count, read once: the pill and the inspector's dot
@@ -8611,6 +8858,7 @@ WsHit::RenameSave => {
         area: Rect,
         is_hovered: &impl Fn(&WsHit) -> bool,
         docked_perms: &[DockedPermission],
+        docked_modes: &[DockedModeSwitch],
     ) {
         let col_w = (area.w - 36.0).min(L.stream_max_w).max(240.0);
         let col_x = area.x + (area.w - col_w) * 0.5;
@@ -8637,6 +8885,13 @@ WsHit::RenameSave => {
             // request is ever unreachable.
             if let TranscriptItem::Permission { perm_id, decided: None, .. } = &item {
                 if docked_perms.iter().any(|d| &d.perm_id == perm_id) {
+                    continue;
+                }
+            }
+            // Same rule for a mode-switch ask: the dock paints it while it is
+            // pending; any overflow stays here so it is never unreachable.
+            if let TranscriptItem::ModeSwitch { request_id, decided: None, .. } = &item {
+                if docked_modes.iter().any(|d| &d.request_id == request_id) {
                     continue;
                 }
             }
@@ -8710,6 +8965,7 @@ WsHit::RenameSave => {
                     let args_h = permission_args_block_height(painter, args, *args_expanded, col_w - 44.0);
                     (PERM_ROW_H + args_h, Vec::new())
                 }
+                TranscriptItem::ModeSwitch { .. } => (PERM_ROW_H, Vec::new()),
                 TranscriptItem::Notice { text, .. } => {
                     let th = painter.measure_wrapped_height_pub(text, col_w - 28.0, FontKind::Sans, 12.5, false, false);
                     (th + 16.0, Vec::new())
@@ -9292,6 +9548,92 @@ WsHit::RenameSave => {
                         f32::INFINITY,
                     );
                 }
+                TranscriptItem::ModeSwitch {
+                    request_id,
+                    target_mode,
+                    reason,
+                    decided,
+                    applied_mode,
+                } => {
+                    let target = if target_mode.eq_ignore_ascii_case("modify") { "Modify" } else { "Normal" };
+                    if let Some(approved) = decided {
+                        // Decided: one compact line, no buttons. This is what a
+                        // replay shows too - a request that is over is never live.
+                        let c = if *approved { self.theme.accent_green } else { self.theme.accent_red };
+                        let label = if *approved {
+                            let applied = if applied_mode.is_empty() {
+                                target
+                            } else if applied_mode.eq_ignore_ascii_case("modify") {
+                                "Modify"
+                            } else {
+                                "Normal"
+                            };
+                            format!("Mode switch approved - {applied}")
+                        } else {
+                            "Mode switch denied".to_string()
+                        };
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: card_r.x + 8.0, y: card_r.y + 6.0, w: card_r.w - 16.0, h: 18.0 },
+                            text: label,
+                            rgb: c,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 12.0,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(area),
+                        });
+                    } else {
+                        painter.fill_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 20), Some(area));
+                        painter.stroke_round_rect_rgba_pub(card_r, L.radius_md, ThemeTokens::rgba(self.theme.accent_amber, 130), Some(area));
+                        let (d_r, a_r) = mode_switch_row_rects(card_r);
+                        let reason = reason.trim();
+                        let ask = if reason.is_empty() {
+                            format!("Agent request mode switch -> {target}")
+                        } else {
+                            format!("Agent request mode switch -> {target} · {reason}")
+                        };
+                        texts.push(StyledTextDraw {
+                            rect: Rect { x: card_r.x + 10.0, y: card_r.y + 9.0, w: (d_r.x - 6.0 - (card_r.x + 10.0)).max(24.0), h: 16.0 },
+                            text: ask,
+                            rgb: self.theme.text_primary,
+                            centred: false,
+                            left_pad: 0.0,
+                            caret_chars: None,
+                            font: FontKind::Sans,
+                            size_px: 12.0,
+                            bold: true,
+                            italic: false,
+                            wrap: false,
+                            clip: Some(area),
+                        });
+                        for (r, lbl, c, hit) in [
+                            (d_r, "Deny", self.theme.accent_red, WsHit::ModeSwitchDeny(request_id.clone())),
+                            (a_r, "Approve", self.theme.accent_green, WsHit::ModeSwitchApprove(request_id.clone())),
+                        ] {
+                            painter.fill_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 38), Some(area));
+                            painter.stroke_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 150), Some(area));
+                            texts.push(StyledTextDraw {
+                                rect: r,
+                                text: lbl.into(),
+                                rgb: c,
+                                centred: true,
+                                left_pad: 0.0,
+                                caret_chars: None,
+                                font: FontKind::Sans,
+                                size_px: 11.5,
+                                bold: true,
+                                italic: false,
+                                wrap: false,
+                                clip: Some(area),
+                            });
+                            self.hits.push((r, hit));
+                        }
+                    }
+                }
                 TranscriptItem::Notice { is_error, text } => {
                     let c = if *is_error { self.theme.accent_red } else { self.theme.accent_amber };
                     painter.fill_round_rect_rgba_pub(card_r, 8.0, ThemeTokens::rgba(c, 22), Some(area));
@@ -9402,6 +9744,30 @@ WsHit::RenameSave => {
         // reserve it or the line would sit on top of the input.
         let progress_h = if self.progress_line().is_some() { 20.0 } else { 0.0 };
         56.0 + (lines as f32) * 20.0 + slash_h + attach_h + progress_h
+    }
+
+    /// The pending mode switch the dock will paint this frame (at most one:
+    /// the server refuses a second request per session).
+    fn docked_mode_switches(&self) -> Vec<DockedModeSwitch> {
+        let mut out = Vec::new();
+        for item in self.items.iter().rev() {
+            if let TranscriptItem::ModeSwitch {
+                request_id,
+                target_mode,
+                reason,
+                decided: None,
+                ..
+            } = item
+            {
+                out.push(DockedModeSwitch {
+                    request_id: request_id.clone(),
+                    target_mode: target_mode.clone(),
+                    reason: reason.clone(),
+                });
+                break;
+            }
+        }
+        out
     }
 
     /// The pending approvals the dock will paint this frame, newest first: up
@@ -9534,9 +9900,10 @@ WsHit::RenameSave => {
         center_w: f32,
         composer_y: f32,
         pending: &[DockedPermission],
+        modes: &[DockedModeSwitch],
         is_hovered: &impl Fn(&WsHit) -> bool,
     ) -> f32 {
-        if pending.is_empty() {
+        if pending.is_empty() && modes.is_empty() {
             return composer_y;
         }
         let dock_w = (center_w - 32.0).min(L.composer_max_w).max(240.0);
@@ -9556,7 +9923,7 @@ WsHit::RenameSave => {
                 }
             })
             .collect();
-        let shown = pending.len();
+        let shown = pending.len() + modes.len();
         let gaps = (shown.saturating_sub(1)) as f32 * 6.0;
         // The dock cannot cover the composer it exists to unblock, so an open
         // payload is capped by the room above it - it scrolls anyway.
@@ -9593,7 +9960,7 @@ WsHit::RenameSave => {
         // here must stay readable.
         texts.push(StyledTextDraw {
             rect: Rect { x: dock_x + 10.0, y: dock_y + 2.0, w: 60.0, h: 14.0 },
-            text: pending.len().to_string(),
+            text: (pending.len() + modes.len()).to_string(),
             rgb: self.theme.accent_amber,
             centred: false,
             left_pad: 0.0,
@@ -9723,6 +10090,75 @@ WsHit::RenameSave => {
                 box_hs[i],
             );
             y += card_h + 6.0;
+        }
+
+        // Mode-switch asks: the same one-row card, two decisions, no payload.
+        for m in modes {
+            let card = Rect { x: dock_x + 6.0, y, w: dock_w - 12.0, h: PERM_ROW_H };
+            painter.fill_round_rect_rgba_pub(
+                card,
+                L.radius_sm,
+                ThemeTokens::rgba(self.theme.accent_amber, 20),
+                None,
+            );
+            painter.stroke_round_rect_rgba_pub(
+                card,
+                L.radius_sm,
+                ThemeTokens::rgba(self.theme.accent_amber, 110),
+                None,
+            );
+            let target = if m.target_mode.eq_ignore_ascii_case("modify") { "Modify" } else { "Normal" };
+            let reason = m.reason.trim();
+            let ask = if reason.is_empty() {
+                format!("Agent request mode switch -> {target}")
+            } else {
+                format!("Agent request mode switch -> {target} · {reason}")
+            };
+            let (d_r, a_r) = mode_switch_row_rects(card);
+            let text_x = card.x + 10.0;
+            texts.push(StyledTextDraw {
+                rect: Rect { x: text_x, y: card.y + 9.0, w: (d_r.x - 6.0 - text_x).max(24.0), h: 16.0 },
+                text: ask,
+                rgb: self.theme.text_primary,
+                centred: false,
+                left_pad: 0.0,
+                caret_chars: None,
+                font: FontKind::Sans,
+                size_px: 12.0,
+                bold: true,
+                italic: false,
+                wrap: false,
+                clip: None,
+            });
+            for (r, lbl, c, hit) in [
+                (d_r, "Deny", self.theme.accent_red, WsHit::ModeSwitchDeny(m.request_id.clone())),
+                (a_r, "Approve", self.theme.accent_green, WsHit::ModeSwitchApprove(m.request_id.clone())),
+            ] {
+                let hovered = is_hovered(&hit);
+                painter.fill_round_rect_rgba_pub(
+                    r,
+                    6.0,
+                    ThemeTokens::rgba(c, if hovered { 58 } else { 38 }),
+                    None,
+                );
+                painter.stroke_round_rect_rgba_pub(r, 6.0, ThemeTokens::rgba(c, 150), None);
+                texts.push(StyledTextDraw {
+                    rect: r,
+                    text: lbl.into(),
+                    rgb: c,
+                    centred: true,
+                    left_pad: 0.0,
+                    caret_chars: None,
+                    font: FontKind::Sans,
+                    size_px: 11.5,
+                    bold: true,
+                    italic: false,
+                    wrap: false,
+                    clip: None,
+                });
+                self.hits.push((r, hit));
+            }
+            y += PERM_ROW_H + 6.0;
         }
         dock_y
     }
@@ -13429,6 +13865,108 @@ mod tests {
                     "at {w}x{h} the permission dock overlaps the composer"
                 );
             }
+        }
+    }
+
+    /// A mode-switch ask docks like a permission: one card, one Approve and one
+    /// Deny on the row, inside the window and above the composer. Deciding it
+    /// retires the live controls, paints the compact record, and raises the
+    /// MODIFY indicator.
+    #[test]
+    fn a_pending_mode_switch_is_docked_and_answerable() {
+        for (w, h) in [(420u32, 320u32), (620, 420), (1280, 800)] {
+            let mut app = sample_app();
+            app.inspector_open = false;
+            app.items.clear();
+            app.items.push(TranscriptItem::ModeSwitch {
+                request_id: "mode_1".into(),
+                target_mode: "modify".into(),
+                reason: "need a helper tool".into(),
+                decided: None,
+                applied_mode: String::new(),
+            });
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+
+            assert!(
+                app.last_drawn_texts
+                    .iter()
+                    .any(|t| t.contains("Agent request mode switch -> Modify")),
+                "at {w}x{h} the ask does not name the target: {:?}",
+                app.last_drawn_texts
+            );
+            let hit_of = |app: &WorkspaceApp, want_approve: bool| -> Option<Rect> {
+                app.hits
+                    .iter()
+                    .find(|(_, hit)| match hit {
+                        WsHit::ModeSwitchApprove(id) if want_approve => id == "mode_1",
+                        WsHit::ModeSwitchDeny(id) if !want_approve => id == "mode_1",
+                        _ => false,
+                    })
+                    .map(|(r, _)| *r)
+            };
+            let approve = hit_of(&app, true).unwrap_or_else(|| panic!("at {w}x{h} no Approve"));
+            let deny = hit_of(&app, false).unwrap_or_else(|| panic!("at {w}x{h} no Deny"));
+            for r in [approve, deny] {
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w as f32 && r.y + r.h <= h as f32,
+                    "at {w}x{h} a mode-switch action escapes the window: {r:?}"
+                );
+            }
+            let composer = app
+                .hits
+                .iter()
+                .find(|(_, hit)| matches!(hit, WsHit::ComposerBox))
+                .map(|(r, _)| *r)
+                .expect("the composer is hit-testable");
+            assert!(
+                approve.y + approve.h <= composer.y + 0.5,
+                "at {w}x{h} the mode-switch dock overlaps the composer"
+            );
+            assert_eq!(
+                app.hits
+                    .iter()
+                    .filter(|(_, hit)| matches!(hit, WsHit::ModeSwitchApprove(_)))
+                    .count(),
+                1,
+                "at {w}x{h} the ask carries more than one Approve"
+            );
+
+            app.handle_click(approve.x + approve.w * 0.5, approve.y + approve.h * 0.5);
+            assert!(
+                app.pending_cmds.iter().any(|c| matches!(
+                    c,
+                    WorkspaceCmd::DecideModeSwitch { request_id, approved: true, .. }
+                        if request_id == "mode_1"
+                )),
+                "the Approve hit must dispatch the decision"
+            );
+
+            let mut painter = Painter::new(w, h, 1.0);
+            app.paint(&mut painter);
+            assert_eq!(
+                app.hits
+                    .iter()
+                    .filter(|(_, hit)| matches!(
+                        hit,
+                        WsHit::ModeSwitchApprove(_) | WsHit::ModeSwitchDeny(_)
+                    ))
+                    .count(),
+                0,
+                "at {w}x{h} a decided switch still paints live buttons"
+            );
+            assert!(
+                app.last_drawn_texts
+                    .iter()
+                    .any(|t| t.contains("Mode switch approved - Modify")),
+                "at {w}x{h} the decided switch has no compact record: {:?}",
+                app.last_drawn_texts
+            );
+            assert!(
+                app.last_drawn_texts.iter().any(|t| t == "MODIFY"),
+                "at {w}x{h} the MODIFY indicator did not appear: {:?}",
+                app.last_drawn_texts
+            );
         }
     }
 

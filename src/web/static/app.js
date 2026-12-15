@@ -178,6 +178,9 @@ const queuedPromptsTray = document.getElementById('queued-prompts-tray');
 const permissionDock = document.getElementById('permission-dock');
 const permissionDockCards = document.getElementById('permission-dock-cards');
 const permissionDockCount = document.getElementById('permission-dock-count');
+// The Modify-mode indicator beside the model pill. Hidden unless the active
+// session is in Modify mode; clicking it offers the direct toggle.
+const modifyModeChip = document.getElementById('modify-mode-chip');
 const settingsSendMode = document.getElementById('settings-send-mode');
 // The theme catalog is fetched from /api/themes (single source of truth for
 // both the picker and the live preview), so there is no hand-maintained list
@@ -3380,6 +3383,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 btnPermMode.setAttribute('aria-expanded', 'false');
             }
         });
+    }
+
+    // The Modify chip is the mode's own indicator and its toggle: it exists
+    // only while the mode is active, so a click is always "leave".
+    if (modifyModeChip) {
+        modifyModeChip.addEventListener('click', () => openModifyModeToggle());
     }
 
     if (modelSearchInput) {
@@ -9313,6 +9322,8 @@ function startNewConversation(knowledgeMode = false) {
     // with the transcript it belonged to (the machine-wide badge is refreshed
     // below).
     resetPermissionDock();
+    // No conversation: no Modify mode to indicate either.
+    setModifyModeIndicator(false);
     // No conversation: no ledger. Leaving the previous one's totals on the
     // panel is how one chat's numbers read as another's.
     resetTurnStats(null);
@@ -10093,6 +10104,18 @@ function buildPaletteCommands() {
             sub: `Now ${describePermissionMode(currentPermissionMode())} - press Enter to cycle safe, autonomous, read only`,
             icon: '🛡',
             action: () => cyclePermissionMode()
+        },
+        {
+            // Modify mode: a session-level execution mode, toggled through the
+            // same endpoint as the MODIFY chip. It is not a permission level -
+            // it decides which tools exist, not who may run them.
+            category: 'Configuration',
+            title: 'Modify mode',
+            sub: currentModifyMode
+                ? 'On - tool management only. Press Enter to leave'
+                : 'Off - press Enter to enter tool management mode',
+            icon: '🛠',
+            action: () => openModifyModeToggle()
         },
         {
             category: 'Configuration',
@@ -11972,6 +11995,19 @@ function handleHarnessEvent(event, isReplay = false) {
             // `false`, so a replayed "approve & always allow" read as a plain
             // "Approved" (round-10 UX P2-8).
             updatePermissionPromptDecision(data.perm_id, data.approved, !!data.always_allow, data.reason);
+            if (!isReplay && !refreshSwarmProgress(true)) setProgressState('working');
+            break;
+
+        case 'ModeSwitchRequested':
+            // A replay draws the ask as a passive record (never live buttons):
+            // the waiter lives in server memory, so a reload after the turn
+            // ended must not re-arm a card that would 404.
+            renderModeSwitchPrompt(data.request_id, data.target_mode, data.reason, isReplay);
+            if (!isReplay) setProgressState('approval');
+            break;
+
+        case 'ModeSwitchDecided':
+            updateModeSwitchDecision(data.request_id, !!data.approved, data.applied_mode, data.reason, data.via);
             if (!isReplay && !refreshSwarmProgress(true)) setProgressState('working');
             break;
 
@@ -14046,6 +14082,158 @@ function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, r
     recordPermissionOutcome(card, permId, approved, alwaysAllow, reason);
     card.remove();
     syncPermissionDock();
+}
+
+// --------------------------------------------------------------------------
+// Modify mode: the indicator, the direct toggle, and the agent's request card
+// --------------------------------------------------------------------------
+
+/// Whether the active session currently runs in Modify mode. Kept in one
+/// place so the chip, the palette row and the request card agree.
+let currentModifyMode = false;
+
+/// Paint the MODIFY chip from one boolean. Hidden unless active.
+function setModifyModeIndicator(active) {
+    currentModifyMode = !!active;
+    if (!modifyModeChip) return;
+    modifyModeChip.classList.toggle('hidden', !currentModifyMode);
+    modifyModeChip.setAttribute('aria-pressed', String(currentModifyMode));
+    modifyModeChip.title = currentModifyMode
+        ? 'Modify mode is active - tool management only. Click to leave.'
+        : 'Modify mode';
+}
+
+/// Confirm, then flip the mode for the session on screen.
+///
+/// A confirm because leaving Modify restores a much larger tool surface, and
+/// entering it takes tools away mid-task - both are worth one deliberate click.
+function openModifyModeToggle() {
+    if (!currentSessionId) {
+        showToast('Open a conversation first.', 'error', 4000);
+        return;
+    }
+    const next = !currentModifyMode;
+    const message = next
+        ? 'Enter Modify mode? Only manage_tools and request_mode_switch will be available to the agent.'
+        : 'Leave Modify mode and restore the full tool surface?';
+    if (!window.confirm(message)) return;
+    setModifyMode(next);
+}
+
+/// POST the direct toggle and repaint from the server's answer.
+async function setModifyMode(enabled) {
+    if (!currentSessionId) return;
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/modify-mode`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: !!enabled })
+        });
+        if (!res.ok) {
+            showToast('Could not change Modify mode (HTTP ' + res.status + ').', 'error', 7000);
+            return;
+        }
+        const body = await res.json();
+        setModifyModeIndicator(body.modify_mode === true);
+    } catch (e) {
+        showToast('Modify mode error: ' + e.message, 'error', 7000);
+    }
+}
+
+/// The target's display name, shared by the card and its record line.
+function modeSwitchLabel(mode) {
+    return String(mode || '').toLowerCase() === 'modify' ? 'Modify' : 'Normal';
+}
+
+/// The agent's pending request: ONE compact line - the ask, the bounded
+/// reason (escaped, also as the hover title), and the two answers in one row.
+/// One card per request id, and a REPLAYED request is never live: no buttons,
+/// just the record of what was asked.
+function renderModeSwitchPrompt(requestId, targetMode, reason, isReplay = false) {
+    if (!requestId) return null;
+    const existing = document.getElementById(`mode-switch-${requestId}`);
+    if (existing) return existing;
+    const card = document.createElement('div');
+    card.id = `mode-switch-${requestId}`;
+    card.className = 'mode-switch-card' + (isReplay ? ' is-replay' : '');
+    card.dataset.targetMode = String(targetMode || 'modify');
+    if (!isReplay) {
+        // The agent is BLOCKED until a human answers this.
+        card.setAttribute('role', 'alert');
+        card.setAttribute('data-pending', '1');
+    }
+    const reasonText = String(reason || '').trim();
+    const bounded = reasonText.length > 280 ? reasonText.slice(0, 280) + '…' : reasonText;
+    card.innerHTML = `
+        <span class="mode-switch-label">Agent request mode switch <span class="mode-switch-target">&#8594; ${escapeHtml(modeSwitchLabel(targetMode))}</span></span>
+        ${bounded ? `<span class="mode-switch-reason" title="${escapeHtml(bounded)}">${escapeHtml(bounded)}</span>` : ''}
+        ${isReplay ? '' : `<div class="mode-switch-actions">
+            <button class="btn-danger btn-small" data-mode-switch-id="${escapeHtml(requestId)}" data-mode-switch-approved="0" title="Deny this switch">Deny</button>
+            <button class="btn-primary btn-small" data-mode-switch-id="${escapeHtml(requestId)}" data-mode-switch-approved="1" title="Approve this switch">Approve</button>
+        </div>`}
+    `;
+    if (permissionDockCards) permissionDockCards.prepend(card);
+    if (permissionDock) permissionDock.scrollTop = 0;
+    syncPermissionDock();
+    return card;
+}
+
+/// The transcript's one-line record of a decided switch.
+function appendModeSwitchRecord(appliedMode, approved, reason) {
+    if (!streamContainer) return;
+    let label;
+    let tone;
+    if (approved) {
+        label = appliedMode
+            ? `Mode switch approved - ${modeSwitchLabel(appliedMode)}`
+            : 'Mode switch approved';
+        tone = 'is-approved';
+    } else if (reason === 'timeout') {
+        label = 'Mode switch not answered - timed out';
+        tone = 'is-neutral';
+    } else if (reason === 'cancelled') {
+        label = 'Mode switch cancelled';
+        tone = 'is-neutral';
+    } else {
+        label = 'Mode switch denied';
+        tone = 'is-denied';
+    }
+    streamContainer.appendChild(buildPermissionRecordLine(label, tone, 'request_mode_switch', ''));
+    scrollToBottom();
+}
+
+/// Collapse the card (if any) to its record line and repaint the indicator.
+/// `via === 'operator'` is the direct toggle: no agent request to record.
+function updateModeSwitchDecision(requestId, approved, appliedMode, reason, via = null) {
+    const card = requestId ? document.getElementById(`mode-switch-${requestId}`) : null;
+    if (appliedMode) setModifyModeIndicator(String(appliedMode).toLowerCase() === 'modify');
+    if (via === 'operator') return;
+    // No card: the SSE event may follow the POST response, or a replay may
+    // repeat it - the record is written once, from the card's removal.
+    if (!card) return;
+    card.remove();
+    syncPermissionDock();
+    appendModeSwitchRecord(appliedMode, approved, reason);
+}
+
+/// Answer a pending request. The server resolves the waiter; the reply is the
+/// same decision event the SSE stream carries, so the card is collapsed here.
+async function decideModeSwitch(requestId, approved) {
+    try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId || '')}/mode-switch/${encodeURIComponent(requestId)}/decision`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ approved: !!approved })
+        });
+        if (!res.ok) {
+            showToast('Could not record that mode-switch decision (HTTP ' + res.status + ').', 'error', 7000);
+            return;
+        }
+        const body = await res.json();
+        updateModeSwitchDecision(requestId, !!body.approved, body.applied_mode || '', null, null);
+    } catch (e) {
+        showToast('Mode-switch decision error: ' + e.message, 'error', 7000);
+    }
 }
 
 /// End-of-turn marker for a turn that FAILED.
@@ -17370,6 +17558,9 @@ function resetOrchestratorPrompt() {
 async function applyConversationConfig(sess) {
     if (!sess || !currentConfig) return;
     let changed = false;
+
+    // Modify mode is a session flag, not config: only the indicator reads it.
+    if (typeof sess.modify_mode === 'boolean') setModifyModeIndicator(sess.modify_mode);
 
     if (typeof sess.orchestrator_mode === 'boolean') {
         if (!currentConfig.orchestrator) currentConfig.orchestrator = {};
@@ -21404,6 +21595,13 @@ document.addEventListener('click', (ev) => {
         const approved = permBtn.getAttribute('data-perm-approved') === '1';
         const always = permBtn.getAttribute('data-perm-always') === '1';
         decidePermission(permId, approved, always);
+        return;
+    }
+    const modeSwitchBtn = ev.target.closest?.('[data-mode-switch-id]');
+    if (modeSwitchBtn) {
+        const requestId = modeSwitchBtn.getAttribute('data-mode-switch-id');
+        const approved = modeSwitchBtn.getAttribute('data-mode-switch-approved') === '1';
+        decideModeSwitch(requestId, approved);
         return;
     }
     const mcpBtn = ev.target.closest?.('[data-mcp-action]');

@@ -38,6 +38,21 @@ pub struct PermissionAnswer {
     pub always_allow: bool,
 }
 
+/// A human's answer to an agent-requested mode switch.
+#[derive(Debug, Clone, Copy)]
+pub struct ModeSwitchAnswer {
+    pub approved: bool,
+}
+
+/// One pending agent-requested mode switch, kept beside its waiter so a
+/// decision can name the session and target it is resolving.
+pub struct PendingModeSwitch {
+    pub session_id: String,
+    /// "modify" or "normal".
+    pub target_mode: String,
+    pub sender: oneshot::Sender<ModeSwitchAnswer>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedPrompt {
     pub id: String,
@@ -108,6 +123,7 @@ fn reserved_session_placeholder(id: &str) -> crate::state::SessionState {
         reasoning_effort: String::new(),
         server_id: String::new(),
         orchestrator_mode: false,
+        modify_mode: false,
         discord_webhook_url: String::new(),
         last_turn_command: None,
         event_tx: tx,
@@ -1157,6 +1173,9 @@ pub struct SessionState {
     pub reasoning_effort: String,
     pub server_id: String,
     pub orchestrator_mode: bool,
+    /// The session's "Modify" mode: when true the runner advertises only the
+    /// tool-management surface. Persisted beside `orchestrator_mode`.
+    pub modify_mode: bool,
     /// Per-conversation Discord webhook for RSI summaries - the smallest level
     /// of `resolve_discord_webhook`, so empty means "inherit project/global".
     /// A credential: API responses answer it as the redaction marker.
@@ -1929,6 +1948,10 @@ pub struct AppState {
     /// (tool, session) for each pending permission request, so an "always
     /// allow" decision can name the tool it applies to.
     pub pending_permission_meta: Arc<RwLock<HashMap<String, (String, String, Option<String>)>>>,
+    /// Agent-requested mode switches waiting for a human: request_id -> the
+    /// waiter plus the session and target it belongs to. Its own map (not the
+    /// permission one) because one pending switch per session is the rule.
+    pub pending_mode_switches: Arc<RwLock<HashMap<String, PendingModeSwitch>>>,
     /// Tools a user approved for the rest of a session ("always allow").
     pub session_tool_allowlist: Arc<RwLock<HashMap<String, HashSet<String>>>>,
     /// Folders a session was granted access to through an approved
@@ -2044,6 +2067,7 @@ impl AppState {
             swarm_boards: Arc::new(RwLock::new(HashMap::new())),
             pending_permissions: Arc::new(RwLock::new(HashMap::new())),
             pending_permission_meta: Arc::new(RwLock::new(HashMap::new())),
+            pending_mode_switches: Arc::new(RwLock::new(HashMap::new())),
             session_tool_allowlist: Arc::new(RwLock::new(HashMap::new())),
             session_path_grants: Arc::new(RwLock::new(HashMap::new())),
             swarm_inbox_cursors: Arc::new(RwLock::new(HashMap::new())),
@@ -2164,6 +2188,7 @@ if !saved_conf.onboarded {
                     reasoning_effort: c.reasoning_effort,
                     server_id: if c.server_id.is_empty() { "local".to_string() } else { c.server_id },
                     orchestrator_mode: c.orchestrator_mode,
+                    modify_mode: c.modify_mode,
                     discord_webhook_url: c.discord_webhook_url,
                     created_at: c.created_at,
                     updated_at: c.updated_at,
@@ -2195,6 +2220,7 @@ if !saved_conf.onboarded {
                         reasoning_effort: record.reasoning_effort,
                         server_id: record.server_id,
                         orchestrator_mode: record.orchestrator_mode,
+                        modify_mode: record.modify_mode,
                         discord_webhook_url: record.discord_webhook_url,
                         last_turn_command: None,
                         event_tx: tx,
@@ -2225,6 +2251,7 @@ if !saved_conf.onboarded {
             swarm_boards: Arc::new(RwLock::new(boards_map)),
             pending_permissions: Arc::new(RwLock::new(HashMap::new())),
             pending_permission_meta: Arc::new(RwLock::new(HashMap::new())),
+            pending_mode_switches: Arc::new(RwLock::new(HashMap::new())),
             session_tool_allowlist: Arc::new(RwLock::new(HashMap::new())),
             session_path_grants: Arc::new(RwLock::new(HashMap::new())),
             swarm_inbox_cursors: Arc::new(RwLock::new(HashMap::new())),
@@ -2442,6 +2469,7 @@ if !saved_conf.onboarded {
                 reasoning_effort: session.reasoning_effort.clone(),
                 server_id: session.server_id.clone(),
                 orchestrator_mode: session.orchestrator_mode,
+                modify_mode: session.modify_mode,
                 discord_webhook_url: session.discord_webhook_url.clone(),
                 created_at: session.created_at.clone(),
                 updated_at: session.updated_at.clone(),
@@ -2676,6 +2704,7 @@ if !saved_conf.onboarded {
                     reasoning_effort: recovered.reasoning_effort,
                     server_id: if recovered.server_id.is_empty() { "local".to_string() } else { recovered.server_id },
                     orchestrator_mode: recovered.orchestrator_mode,
+                    modify_mode: recovered.modify_mode,
                     discord_webhook_url: recovered.discord_webhook_url,
                     last_turn_command: None,
                     event_tx: tx,
@@ -2827,6 +2856,7 @@ if !saved_conf.onboarded {
             reasoning_effort: default_effort,
             server_id: resolved_server_id,
             orchestrator_mode: resolved_orch,
+            modify_mode: false,
             // Starts empty: the project and global levels are resolved at send
             // time, so a conversation only stores a webhook the operator set on
             // THIS conversation.
@@ -3365,6 +3395,112 @@ if !saved_conf.onboarded {
         }
     }
 
+    /// Set a session's Modify mode, persist it, and report whether the session
+    /// existed. The caller emits the event: state owns the flag, the surfaces
+    /// own what they show.
+    pub async fn set_session_modify_mode(&self, session_id: &str, enabled: bool) -> bool {
+        let updated = {
+            let mut lock = self.sessions.write().await;
+            if let Some(session) = lock.get_mut(session_id) {
+                session.modify_mode = enabled;
+                session.updated_at = chrono::Local::now().to_rfc3339();
+                session.touch();
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.persist_session_record(session_id).await;
+        }
+        updated
+    }
+
+    /// A session's Modify mode, or `None` for an unknown session.
+    pub async fn session_modify_mode(&self, session_id: &str) -> Option<bool> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|s| s.modify_mode)
+    }
+
+    /// Register an agent-requested mode switch and its waiter.
+    ///
+    /// Refused while the session already has one pending: the agent is blocked
+    /// on the first ask, so a second is either a retry of the same request or a
+    /// contradiction, and one card per session is what a human can answer.
+    pub async fn register_mode_switch(
+        &self,
+        request_id: String,
+        session_id: String,
+        target_mode: String,
+        tx: oneshot::Sender<ModeSwitchAnswer>,
+    ) -> Result<(), String> {
+        let mut lock = self.pending_mode_switches.write().await;
+        if let Some((existing, _)) = lock
+            .iter()
+            .find(|(_, p)| p.session_id == session_id)
+        {
+            return Err(format!(
+                "A mode switch request is already pending for this session ({existing}); wait for the operator's decision."
+            ));
+        }
+        lock.insert(
+            request_id,
+            PendingModeSwitch {
+                session_id,
+                target_mode,
+                sender: tx,
+            },
+        );
+        Ok(())
+    }
+
+    /// The session a pending mode switch belongs to (for the 409 mismatch check).
+    pub async fn mode_switch_session_for(&self, request_id: &str) -> Option<String> {
+        self.pending_mode_switches
+            .read()
+            .await
+            .get(request_id)
+            .map(|p| p.session_id.clone())
+    }
+
+    /// The request id of a session's pending mode switch, if one is waiting.
+    pub async fn pending_mode_switch_for_session(&self, session_id: &str) -> Option<String> {
+        self.pending_mode_switches
+            .read()
+            .await
+            .iter()
+            .find(|(_, p)| p.session_id == session_id)
+            .map(|(id, _)| id.clone())
+    }
+
+    /// The target mode ("modify" | "normal") of a pending switch.
+    pub async fn mode_switch_target_for(&self, request_id: &str) -> Option<String> {
+        self.pending_mode_switches
+            .read()
+            .await
+            .get(request_id)
+            .map(|p| p.target_mode.clone())
+    }
+
+    /// Answer a pending mode switch. The waiting tool applies the flag when the
+    /// answer is an approval - the decision path never writes session state.
+    pub async fn resolve_mode_switch(&self, request_id: &str, approved: bool) -> bool {
+        let pending = self.pending_mode_switches.write().await.remove(request_id);
+        match pending {
+            Some(p) => p.sender.send(ModeSwitchAnswer { approved }).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Drop a pending waiter without answering it (timeout, cancel) so a stale
+    /// entry cannot block the next request for the life of the process.
+    pub async fn cancel_mode_switch(&self, request_id: &str) {
+        self.pending_mode_switches.write().await.remove(request_id);
+    }
+
     /// The tool name a pending permission request belongs to, when still awake.
     ///
     /// Used by "Approve & always allow": the decision only names the tool once
@@ -3480,6 +3616,13 @@ if !saved_conf.onboarded {
         self.clear_tool_allowlist(session_id).await;
         self.clear_session_path_grants(session_id).await;
         self.clear_swarm_inbox_cursors(session_id).await;
+        // A pending mode switch dies with its session: dropping the waiter is
+        // what wakes the blocked tool, and leaving it would keep an entry that
+        // can never be answered.
+        self.pending_mode_switches
+            .write()
+            .await
+            .retain(|_, p| p.session_id != session_id);
         // The auto-continue budget is per-session too: left behind it is one
         // forever-growing map entry per session that ever failed.
         self.auto_continue_attempts.write().await.remove(session_id);
@@ -4475,7 +4618,7 @@ if !saved_conf.onboarded {
         source_id: &str,
         up_to_turn_id: Option<usize>,
     ) -> Option<(String, String, String)> {
-        let (project_id, new_title, forked_model, forked_provider, forked_effort, forked_server, forked_orch, forked_webhook, forked_history, forked_llm, forked_checkpoints) = {
+        let (project_id, new_title, forked_model, forked_provider, forked_effort, forked_server, forked_orch, forked_modify, forked_webhook, forked_history, forked_llm, forked_checkpoints) = {
             let lock = self.sessions.read().await;
             let source = lock.get(source_id)?;
             let new_title = format!("{} (Fork)", source.task);
@@ -4512,6 +4655,7 @@ if !saved_conf.onboarded {
                 source.reasoning_effort.clone(),
                 source.server_id.clone(),
                 source.orchestrator_mode,
+                source.modify_mode,
                 source.discord_webhook_url.clone(),
                 hist,
                 llm,
@@ -4564,6 +4708,7 @@ if !saved_conf.onboarded {
                 reasoning_effort: forked_effort,
                 server_id: forked_server,
                 orchestrator_mode: forked_orch,
+                modify_mode: forked_modify,
                 discord_webhook_url: forked_webhook,
                 last_turn_command: None,
                 event_tx: tx,
@@ -5267,6 +5412,94 @@ mod core_state_tests {
         assert_eq!(snap.phase, crate::updater::UpdatePhase::Downloading);
         assert_eq!(snap.percent, Some(50));
         assert!(snap.updated_at > 0);
+    }
+
+    // ---------- Modify mode: the session flag and its one waiter ----------
+
+    #[tokio::test]
+    async fn modify_mode_defaults_off_and_follows_a_set() {
+        let state = AppState::new(HarnessConfig::default());
+        state
+            .create_session_with_options("ses_modify_flag".into(), "m".into(), "project".into(), None, None, None, "idle")
+            .await;
+        assert_eq!(
+            state.session_modify_mode("ses_modify_flag").await,
+            Some(false),
+            "a new session starts in normal mode"
+        );
+        assert!(state.set_session_modify_mode("ses_modify_flag", true).await);
+        assert_eq!(state.session_modify_mode("ses_modify_flag").await, Some(true));
+        assert!(
+            !state.set_session_modify_mode("ses_missing", true).await,
+            "an unknown session is refused, not invented"
+        );
+        assert_eq!(state.session_modify_mode("ses_missing").await, None);
+    }
+
+    #[tokio::test]
+    async fn modify_mode_survives_a_reload_from_the_database() {
+        let db = HarnessDb::open_in_memory().expect("open in-memory db");
+        let state = AppState::with_db(HarnessConfig::default(), db.clone());
+        state
+            .create_session_with_options("ses_modify_persist".into(), "m".into(), "project".into(), None, None, None, "idle")
+            .await;
+        state.set_session_modify_mode("ses_modify_persist", true).await;
+        // A second AppState over the same DB is a restart: the flag comes back
+        // through the conversation row, not through memory.
+        let reloaded = AppState::with_db(HarnessConfig::default(), db);
+        assert_eq!(
+            reloaded.session_modify_mode("ses_modify_persist").await,
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_inherits_modify_mode() {
+        let state = AppState::new(HarnessConfig::default());
+        state
+            .create_session_with_options("ses_modify_src".into(), "m".into(), "project".into(), None, None, None, "completed")
+            .await;
+        state.set_session_modify_mode("ses_modify_src", true).await;
+        let (fork_id, _, _) = state
+            .fork_session("ses_modify_src", None)
+            .await
+            .expect("fork");
+        assert_eq!(
+            state.session_modify_mode(&fork_id).await,
+            Some(true),
+            "a fork inherits the mode it was forked from"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_mode_switch_waiter_per_session() {
+        let state = AppState::new(HarnessConfig::default());
+        let (tx1, _rx1) = oneshot::channel();
+        state
+            .register_mode_switch("mode_a".into(), "ses_switch".into(), "modify".into(), tx1)
+            .await
+            .expect("first registers");
+        assert_eq!(
+            state.pending_mode_switch_for_session("ses_switch").await.as_deref(),
+            Some("mode_a")
+        );
+        let (tx2, _rx2) = oneshot::channel();
+        let err = state
+            .register_mode_switch("mode_b".into(), "ses_switch".into(), "normal".into(), tx2)
+            .await
+            .expect_err("a second pending request is refused");
+        assert!(err.contains("already pending"), "{err}");
+        // Resolving frees the session for the next request.
+        assert!(state.resolve_mode_switch("mode_a", false).await);
+        assert!(state.pending_mode_switch_for_session("ses_switch").await.is_none());
+        let (tx3, _rx3) = oneshot::channel();
+        assert!(state
+            .register_mode_switch("mode_c".into(), "ses_switch".into(), "modify".into(), tx3)
+            .await
+            .is_ok());
+        // Cancel drops it without answering.
+        state.cancel_mode_switch("mode_c").await;
+        assert!(state.pending_mode_switch_for_session("ses_switch").await.is_none());
     }
 
     // ---------- Mid-turn checkpoint primitives (v1.1.5) ----------
@@ -6998,6 +7231,7 @@ async fn queued_prompts_also_block_an_update() {
             reasoning_effort: "high".to_string(),
             server_id: "local".to_string(),
             orchestrator_mode: false,
+            modify_mode: false,
             discord_webhook_url: String::new(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: "2026-01-01T00:00:00+00:00".to_string(),

@@ -217,6 +217,32 @@ pub enum HarnessEvent {
         delay_ms: u64,
         reason: String,
     },
+    /// The agent asked to change the session's mode; a human must decide.
+    /// The card names the target and the (bounded) reason, and the request id
+    /// is what a decision and later replay match on.
+    ModeSwitchRequested {
+        request_id: String,
+        session_id: String,
+        /// "modify" or "normal".
+        target_mode: String,
+        #[serde(default)]
+        reason: String,
+        /// The mode the session was in when the request was made.
+        current_mode: String,
+    },
+    /// A mode switch was answered - by a human, by the operator toggle, or by
+    /// a timeout/cancel. `applied_mode` is empty when nothing was applied.
+    ModeSwitchDecided {
+        request_id: String,
+        approved: bool,
+        #[serde(default)]
+        applied_mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// "operator" for the direct toggle, absent for an agent request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+    },
 }
 
 #[cfg(test)]
