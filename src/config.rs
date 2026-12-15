@@ -239,13 +239,19 @@ impl PermissionsConfig {
                             PermissionLevel::Allow
                         }
                     }
-                    ToolPermission::ShellOrNetwork => {
-                        if self.web_policy == PermissionLevel::Deny {
-                            PermissionLevel::Deny
-                        } else {
-                            PermissionLevel::Ask
-                        }
-                    }
+                    ToolPermission::ShellOrNetwork => match group {
+                        // A known shell/web tool is a configured operation:
+                        // Autonomous is hands-free for it, as `for_tool`
+                        // already answered, unless its own group is Deny
+                        // (handled above).
+                        Some(ToolGroup::Bash | ToolGroup::Web) => PermissionLevel::Allow,
+                        // An unknown shell/network tool cannot be told apart
+                        // from a web tool, so an explicit web Deny denies it
+                        // rather than downgrading to an approvable Ask.
+                        // Otherwise it fails closed: Ask, never pre-approved.
+                        None if self.web_policy == PermissionLevel::Deny => PermissionLevel::Deny,
+                        _ => PermissionLevel::Ask,
+                    },
                     ToolPermission::HighRisk => PermissionLevel::Ask,
                 }
             }
@@ -3149,7 +3155,9 @@ mod permission_policy_tests {
     }
 
     /// A workspace-write tool must still respect a `deny` file-write policy even
-    /// when it is not one of the four named tools.
+    /// when it is not one of the four named tools. An unknown shell/network
+    /// tool likewise honours a web deny: it cannot be told apart from a web
+    /// tool, and a denial downgraded to Ask could simply be approved.
     #[test]
     fn autonomous_still_honours_a_denied_group_policy_for_unknown_tools() {
         let perms = PermissionsConfig {
@@ -3370,6 +3378,102 @@ mod permission_policy_tests {
             perms.for_tool("mcp_brand_new__delete_everything"),
             PermissionLevel::Allow,
             "the operator can name an unknown tool explicitly"
+        );
+    }
+
+    /// The contract path and the no-contract fallback must agree for every
+    /// named tool under the shipped defaults. They drifted once: Autonomous
+    /// answered Ask on the contract path for known shell/network tools while
+    /// `for_tool` answered Allow, so the mode still prompted. Tiers are each
+    /// tool's real contract tier (`web_search`/`web_fetch` are ReadOnly).
+    #[test]
+    fn known_tools_agree_on_both_paths_under_default_policies() {
+        let tools = [
+            ("bash", ToolPermission::ShellOrNetwork),
+            ("write_file", ToolPermission::WorkspaceWrite),
+            ("edit_file", ToolPermission::WorkspaceWrite),
+            ("create_artifact", ToolPermission::WorkspaceWrite),
+            ("read_file", ToolPermission::ReadOnly),
+            ("list_dir", ToolPermission::ReadOnly),
+            ("grep_search", ToolPermission::ReadOnly),
+            ("sys_info", ToolPermission::ReadOnly),
+            ("web_search", ToolPermission::ReadOnly),
+            ("web_fetch", ToolPermission::ReadOnly),
+            ("browser_ui", ToolPermission::ShellOrNetwork),
+        ];
+        // Autonomous: hands-free for every named tool on both paths.
+        let autonomous = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            ..Default::default()
+        };
+        for &(tool, tier) in &tools {
+            assert_eq!(
+                autonomous.for_tool(tool),
+                PermissionLevel::Allow,
+                "Autonomous/for_tool/{tool}"
+            );
+            assert_eq!(
+                autonomous.policy_for_contract(tool, &tier),
+                autonomous.for_tool(tool),
+                "Autonomous paths disagree for {tool}"
+            );
+        }
+        // Safe: both paths answer from the group policy for a named tool.
+        let safe = PermissionsConfig {
+            mode: PermissionMode::Safe,
+            ..Default::default()
+        };
+        for &(tool, tier) in &tools {
+            assert_eq!(
+                safe.policy_for_contract(tool, &tier),
+                safe.for_tool(tool),
+                "Safe paths disagree for {tool}"
+            );
+        }
+        // Auto: agreement where the tier matches the group. The web readers
+        // are excluded: their real tier is ReadOnly (contract path Allow)
+        // while the no-contract fallback asks for the Web group - with no
+        // contract, a human decides.
+        let auto = PermissionsConfig {
+            mode: PermissionMode::Auto,
+            ..Default::default()
+        };
+        for &(tool, tier) in &tools {
+            if matches!(tool, "web_search" | "web_fetch") {
+                continue;
+            }
+            assert_eq!(
+                auto.policy_for_contract(tool, &tier),
+                auto.for_tool(tool),
+                "Auto paths disagree for {tool}"
+            );
+        }
+        // A denied group refuses on both paths, and a web deny does not
+        // block bash: its group is Bash, not Web.
+        let bash_denied = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            bash_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(bash_denied.for_tool("bash"), PermissionLevel::Deny);
+        assert_eq!(
+            bash_denied.policy_for_contract("bash", &ToolPermission::ShellOrNetwork),
+            PermissionLevel::Deny
+        );
+        let web_denied = PermissionsConfig {
+            mode: PermissionMode::Autonomous,
+            web_policy: PermissionLevel::Deny,
+            ..Default::default()
+        };
+        assert_eq!(web_denied.for_tool("browser_ui"), PermissionLevel::Deny);
+        assert_eq!(
+            web_denied.policy_for_contract("browser_ui", &ToolPermission::ShellOrNetwork),
+            PermissionLevel::Deny
+        );
+        assert_eq!(
+            web_denied.policy_for_contract("bash", &ToolPermission::ShellOrNetwork),
+            PermissionLevel::Allow,
+            "web deny must not block the Bash group"
         );
     }
 

@@ -356,14 +356,12 @@ harness run --prompt-file <PATH|-> [--project <DIR>] [--permissions <read_only|s
 
     /// Apply the `--permissions` choice to a config.
     ///
-    /// `PermissionMode::Autonomous` alone is not enough to make a run
-    /// hands-free: for a tool whose declared tier is `ShellOrNetwork`,
-    /// `policy_for_contract` falls back to the tier and answers `Ask` even
-    /// when `bash_policy` is `Allow` (config.rs). With no human attached that
-    /// `Ask` is the 120s permission timeout, and the turn dies. The config's
-    /// own `rules` map is consulted BEFORE the mode, so `autonomous` - an
-    /// explicit operator choice - rules the four builtin shell/network tools
-    /// to `Allow`. A `Deny` rule is left alone: autonomous answers "nobody is
+    /// `policy_for_contract` answers `Allow` in Autonomous for a
+    /// `ShellOrNetwork` tool in a known group (`bash`, the web tools) unless
+    /// that group is Deny, and `Ask` for an unknown one (config.rs) - so
+    /// Autonomous alone is hands-free for the builtins. These explicit rules
+    /// pin the same four names; the config's `rules` map is consulted BEFORE
+    /// the mode. A `Deny` rule is left alone: autonomous answers "nobody is
     /// here to answer", it does not overrule a deliberate refusal, and other
     /// (HighRisk MCP/custom) tools keep the mode's fail-closed fallback.
     /// `safe` and `read_only` leave everything exactly as configured.
