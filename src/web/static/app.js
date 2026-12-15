@@ -165,6 +165,9 @@ let rsiWaves = [];
 // DOM Elements
 const streamScrollArea = document.getElementById('stream-scroll-area');
 const streamContainer = document.getElementById('stream-container');
+// The way back down when auto-scroll is locked: appears only when content
+// arrives while the operator is reading up, never while pinned.
+const jumpToLatestBtn = document.getElementById('jump-to-latest');
 const welcomeCanvas = document.getElementById('welcome-canvas');
 const taskInput = document.getElementById('task-input');
 const btnSubmit = document.getElementById('btn-submit');
@@ -2642,6 +2645,14 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (e.touches && e.touches[0]) lastTouchY = e.touches[0].clientY;
         }, { passive: true });
+    }
+    if (jumpToLatestBtn) {
+        // The pill is the visible half of the lock: clicking it is the one
+        // deliberate re-pin, so it takes the forced path and then hides.
+        jumpToLatestBtn.addEventListener('click', () => {
+            scrollToBottom(true);
+            setJumpToLatestVisible(false);
+        });
     }
     if (streamContainer) {
         streamContainer.shouldAutoScroll = shouldAutoScroll;
@@ -11110,7 +11121,8 @@ function renderProgressRow() {
         ${workerMeta}
         <span class="msg-progress-elapsed">${formatProgressElapsed(Date.now() - progressState.startedAt)}</span>
     `;
-    scrollToBottom(true);
+    // No force: a progress repaint is not a reason to yank a reader back down.
+    scrollToBottom();
 }
 
 /// Move the row to a new rung. The clock belongs to the ROW, not the rung: a
@@ -11344,6 +11356,9 @@ function wireAssistantBubbleActions(bubble) {
 
     if (copyBtn) {
         copyBtn.addEventListener('click', async () => {
+            // Copy must hand over the final text: paint any coalesced frame
+            // first so the clipboard and the screen cannot disagree.
+            flushPendingMarkdown();
             const contentEl = bubble.querySelector('.assistant-msg-content');
             const raw = contentEl ? (contentEl.getAttribute('data-raw') || contentEl.textContent || '') : '';
             flashCopyResult(await copyTextToClipboard(raw), copyBtn);
@@ -12144,7 +12159,7 @@ function handleHarnessEvent(event, isReplay = false) {
             break;
     }
 
-    if (!isReplay) scrollToBottom();
+    if (!isReplay) scheduleScrollToBottom();
 }
 
 function getDistanceFromBottom() {
@@ -12155,18 +12170,50 @@ function getDistanceFromBottom() {
 function syncShouldAutoScrollFlag(val) {
     shouldAutoScroll = !!val;
     if (streamContainer) streamContainer.shouldAutoScroll = shouldAutoScroll;
+    // Pinning hides the way back. Unpinning alone does NOT show it: the pill
+    // appears only when content actually arrives (scrollToBottom), so a user
+    // who scrolled up to read is not handed a button that would move nothing.
+    if (shouldAutoScroll) setJumpToLatestVisible(false);
+}
+
+/// Show/hide the jump-to-latest pill. It sits above the composer's corner, so
+/// it is where the eye already returns when the operator decides to type.
+function setJumpToLatestVisible(visible) {
+    if (!jumpToLatestBtn) return;
+    jumpToLatestBtn.classList.toggle('hidden', !visible);
 }
 
 function scrollToBottom(force = false) {
     if (force === true) {
+        // A forced scroll must reach the REAL bottom: paint whatever the
+        // frame coalesced first, or scrollHeight is still the pre-render height.
+        flushPendingMarkdown();
         syncShouldAutoScrollFlag(true);
     }
-    if (force === false && !shouldAutoScroll) return;
+    if (force === false && !shouldAutoScroll) {
+        // New content under a reader who scrolled up: offer the way back
+        // instead of pulling the view down. The old force here was that bug.
+        setJumpToLatestVisible(true);
+        return;
+    }
     if (streamScrollArea) {
         isProgrammaticScroll = true;
         streamScrollArea.scrollTop = streamScrollArea.scrollHeight;
         requestAnimationFrame(() => { isProgrammaticScroll = false; });
     }
+}
+
+// The per-event scroll is one forced layout read (scrollHeight) per delta even
+// while pinned. It is coalesced to the same frame as the markdown paint: frame
+// callbacks run in registration order, and the render is scheduled first, so
+// the height read already sees the grown transcript.
+let pendingScrollFrame = 0;
+function scheduleScrollToBottom() {
+    if (pendingScrollFrame) return;
+    pendingScrollFrame = requestAnimationFrame(() => {
+        pendingScrollFrame = 0;
+        scrollToBottom();
+    });
 }
 
 function renderSystemCommandBanner(data) {
@@ -12467,8 +12514,41 @@ function refreshActivityGroupSummary(group) {
     }
 }
 
+// The summary is a full walk of a group (cards, live rows, swarm counts), and
+// a ThoughtDelta stream asked for it per chunk. Those refreshes coalesce to one
+// per frame; card lifecycle events still refresh immediately, and a seal
+// flushes so the final label is computed from the final children.
+const pendingSummaryGroups = new Set();
+let summaryRefreshFrame = 0;
+
+function renderPendingActivitySummaries() {
+    summaryRefreshFrame = 0;
+    const groups = [...pendingSummaryGroups];
+    pendingSummaryGroups.clear();
+    groups.forEach(group => refreshActivityGroupSummary(group));
+}
+
+function scheduleActivitySummaryRefresh(group) {
+    if (!group) return;
+    pendingSummaryGroups.add(group);
+    if (summaryRefreshFrame) return;
+    summaryRefreshFrame = requestAnimationFrame(renderPendingActivitySummaries);
+}
+
+function flushActivitySummaryRefresh() {
+    if (summaryRefreshFrame) {
+        cancelAnimationFrame(summaryRefreshFrame);
+        summaryRefreshFrame = 0;
+    }
+    renderPendingActivitySummaries();
+}
+
 function sealActivityGroup(isReplay = false) {
     if (!activeActivityGroup) return;
+    // The group closes here: paint the coalesced markdown and summary first so
+    // the sealed label and the collapse decision read the final contents.
+    flushPendingMarkdown();
+    flushActivitySummaryRefresh();
     const group = activeActivityGroup;
     group.classList.remove('is-running');
     group.querySelectorAll('.reasoning-accordion .pulse-dot').forEach(dot => dot.classList.add('idle'));
@@ -12515,10 +12595,21 @@ function buildReasoningAccordion(open) {
 
 /// Append one delta to a reasoning block and refresh its token-count title.
 function appendReasoningToAccordion(el, delta) {
-    const body = el.querySelector('.reasoning-body');
-    body.textContent += delta;
-    const count = Math.round(body.textContent.length / 4);
-    const titleText = el.querySelector('.reasoning-title-text');
+    // Cached on the drawer: this runs once per ThoughtDelta over a subtree
+    // that only grows, so two querySelectors per chunk are pure overhead.
+    const body = el._reasoningBody || (el._reasoningBody = el.querySelector('.reasoning-body'));
+    if (!body) return;
+    if (el._reasoningLen === undefined) el._reasoningLen = body.textContent.length;
+    // appendData grows the text node; `textContent +=` re-serialised the whole
+    // trace per chunk, the same O(n^2) the answer bubble had.
+    if (body.firstChild && body.firstChild.nodeType === Node.TEXT_NODE) {
+        body.firstChild.appendData(delta);
+    } else {
+        body.textContent += delta;
+    }
+    el._reasoningLen += delta.length;
+    const count = Math.round(el._reasoningLen / 4);
+    const titleText = el._reasoningTitle || (el._reasoningTitle = el.querySelector('.reasoning-title-text'));
     if (titleText) titleText.textContent = `Reasoning Trace (~${count} tokens)`;
 }
 
@@ -12549,7 +12640,9 @@ function appendReasoningDelta(delta, isReplay = false) {
         }
     }
     appendReasoningToAccordion(activeReasoningDrawer, delta);
-    refreshActivityGroupSummary(activeReasoningDrawer.closest('.ag-activity-group'));
+    // Per delta the summary would re-walk the group every chunk; the frame
+    // coalescer keeps the label correct without that walk.
+    scheduleActivitySummaryRefresh(activeReasoningDrawer.closest('.ag-activity-group'));
 }
 
 // Assistant Response Stream
@@ -12580,6 +12673,46 @@ function setAssistantBubbleRaw(box, raw) {
     content.innerHTML = renderMarkdown(raw);
 }
 
+// The live answer is a stream of deltas over ONE growing markdown document,
+// and a full parse + DOM rebuild per delta is O(n^2) over the answer. The
+// `data-raw` attribute is already the buffer every consumer reads (copy,
+// retry, export), so a delta writes it immediately and only the RENDER is
+// deferred: one per animation frame, however many deltas land in it.
+const pendingMarkdownBoxes = new Set();
+let markdownRenderFrame = 0;
+
+function renderPendingMarkdown() {
+    markdownRenderFrame = 0;
+    const boxes = [...pendingMarkdownBoxes];
+    pendingMarkdownBoxes.clear();
+    boxes.forEach(box => {
+        const content = box.querySelector('.assistant-msg-content');
+        if (!content) return;
+        const raw = content.getAttribute('data-raw') || '';
+        content.innerHTML = renderMarkdown(raw);
+        // The rsi ingest re-scans the whole message, so it rides the render
+        // rather than running per delta (and is gated on its fence marker).
+        ingestRsiReportBlocks(raw);
+    });
+}
+
+function scheduleMarkdownRender(box) {
+    if (!box) return;
+    pendingMarkdownBoxes.add(box);
+    if (markdownRenderFrame) return;
+    markdownRenderFrame = requestAnimationFrame(renderPendingMarkdown);
+}
+
+/// Paint whatever the last frame coalesced, now. Anything that reads the
+/// bubble's final HTML or must land after it in DOM order calls this first.
+function flushPendingMarkdown() {
+    if (markdownRenderFrame) {
+        cancelAnimationFrame(markdownRenderFrame);
+        markdownRenderFrame = 0;
+    }
+    renderPendingMarkdown();
+}
+
 function appendMessageDelta(delta, isReplay = false) {
     sealActivityGroup(isReplay);
     // A replayed delta must never mint a second bubble for a turn whose answer
@@ -12605,12 +12738,11 @@ function appendMessageDelta(delta, isReplay = false) {
     }
     const content = activeMessageBox.querySelector('.assistant-msg-content');
     const raw = (content.getAttribute('data-raw') || '') + delta;
-    setAssistantBubbleRaw(activeMessageBox, raw);
-    // A `/rsi` wave ends with an `rsi-report` block, and the transcript is the
-    // only place it can come from, so the panel is fed from here - live and on
-    // replay alike. A message with no block is a no-op, which is what keeps the
-    // panel from clearing when the next ordinary turn streams.
-    ingestRsiReportBlocks(raw);
+    // Buffer now, paint once this frame. data-raw stays current so copy and
+    // retry read the final text even before the frame runs. A `/rsi` wave ends
+    // with an `rsi-report` block and the panel is fed from the same render.
+    content.setAttribute('data-raw', raw);
+    scheduleMarkdownRender(activeMessageBox);
 }
 
 // ==========================================================================
@@ -12650,6 +12782,9 @@ function swarmArgRoles(args) {
 }
 
 function appendToolCall(callId, tool, args) {
+    // The card lands after the answer bubble and the group summary counts it:
+    // the bubble's markdown must be final before anything is ordered on it.
+    flushPendingMarkdown();
     const safeArgs = args && typeof args === 'object' ? args : {};
     toolCallsMap.set(callId, { tool, args: safeArgs, success: null, output: '', copyPayload: '' });
 
@@ -13554,7 +13689,8 @@ function handleArtifactCreated(data, isReplay) {
         card.appendChild(meta);
         streamContainer.appendChild(card);
         if (!isReplay) openInspector('workspace', true);
-        scrollToBottom(true);
+        // No force: an image landing is content, not a command to re-pin.
+        scrollToBottom();
         return;
     }
 
@@ -13888,6 +14024,8 @@ function updatePermissionPromptDecision(permId, approved, alwaysAllow = false, r
 /// stopped with no "this run is over" marker (round-10 UX P2-5). The pill state is
 /// finalised first so the footer sits under a settled stream.
 function finishSessionWithError(message, isReplay = false) {
+    // Turn end: no later delta will flush the coalesced markdown for us.
+    flushPendingMarkdown();
     finalizeOrphanedStreamStates('failed');
     if (!isReplay) clearProgressIndicator(); // the turn is over
     const footerBar = document.createElement('div');
@@ -13911,6 +14049,9 @@ function finishSessionWithError(message, isReplay = false) {
 }
 
 function finishSession(finalAnswer, steps, durationSecs, isReplay = false) {
+    // Turn end: paint the coalesced markdown before the footer is ordered
+    // under it (the seal below covers the group, not a bare bubble).
+    flushPendingMarkdown();
     sealActivityGroup(isReplay);
     if (!isReplay) clearProgressIndicator();
     // A completed turn is a real boundary: its attachment names are done.
@@ -20028,6 +20169,9 @@ function renderRsiReportPanel() {
 /// A message with NO block never touches the accumulator, which is what stops a
 /// later non-RSI turn from wiping the panel clean.
 function ingestRsiReportBlocks(text) {
+    // Cheap gate first: the extractor walks the whole message and almost none
+    // carry a report. The opener is the exact marker it looks for.
+    if (!String(text == null ? '' : text).includes('```rsi-report')) return;
     let blocks;
     try {
         blocks = extractRsiReportBlocks(text);

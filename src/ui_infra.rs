@@ -5812,4 +5812,227 @@ mod tests {
             );
         }
     }
+
+    /// A streamed answer used to be re-parsed and rebuilt per token chunk
+    /// (O(n^2)). The delta path now only buffers into `data-raw` and schedules
+    /// one render per frame; the frame renderer is the one place that parses,
+    /// and everything that needs final HTML or DOM order flushes first.
+    #[test]
+    fn streamed_markdown_renders_once_per_frame_and_flushes_before_order_sensitive_appends() {
+        let js = include_str!("web/static/app.js");
+
+        let delta = js_function(js, "appendMessageDelta");
+        assert!(!delta.contains("renderMarkdown("), "the delta path still re-renders the whole bubble");
+        assert!(
+            delta.contains("content.setAttribute('data-raw', raw)"),
+            "the raw buffer is no longer written eagerly, so copy would read stale text"
+        );
+        assert!(
+            delta.contains("scheduleMarkdownRender(activeMessageBox)"),
+            "the delta does not schedule the frame render"
+        );
+
+        let schedule = js_function(js, "scheduleMarkdownRender");
+        assert!(
+            schedule.contains("requestAnimationFrame(renderPendingMarkdown)"),
+            "the render is not coalesced to a frame"
+        );
+        assert!(
+            schedule.contains("if (markdownRenderFrame) return"),
+            "a second delta in the same frame is not coalesced"
+        );
+
+        let render = js_function(js, "renderPendingMarkdown");
+        assert!(render.contains("renderMarkdown(raw)"), "the frame renderer never renders");
+        assert!(render.contains("ingestRsiReportBlocks(raw)"), "the rsi ingest does not ride the render");
+
+        let flush = js_function(js, "flushPendingMarkdown");
+        assert!(
+            flush.contains("cancelAnimationFrame(markdownRenderFrame)"),
+            "a flush leaves the frame queued"
+        );
+        assert!(flush.contains("renderPendingMarkdown()"), "a flush does not paint");
+
+        // Call sites that must not run ahead of the bubble's final HTML.
+        for (name, why) in [
+            ("sealActivityGroup", "a seal reads the group's final contents"),
+            ("appendToolCall", "the card is ordered after the bubble"),
+            ("finishSession", "the footer is ordered after the bubble"),
+            ("finishSessionWithError", "the error footer is ordered after the bubble"),
+            ("wireAssistantBubbleActions", "copy reads the final text"),
+            ("scrollToBottom", "a forced scroll must reach the real bottom"),
+        ] {
+            assert!(
+                js_function(js, name).contains("flushPendingMarkdown()"),
+                "{name} does not flush the pending markdown ({why})"
+            );
+        }
+    }
+
+    /// The rsi ingest walks the whole message; it must bail on a cheap fence
+    /// check before that walk, so an ordinary answer pays one `includes`.
+    #[test]
+    fn rsi_report_ingest_is_gated_on_the_fence_marker() {
+        let js = include_str!("web/static/app.js");
+        let ingest = js_function(js, "ingestRsiReportBlocks");
+        let gate = ingest
+            .find(".includes('```rsi-report')")
+            .expect("no cheap fence gate before the extract");
+        let extract = ingest
+            .find("extractRsiReportBlocks(")
+            .expect("the ingest never extracts");
+        assert!(gate < extract, "the gate runs after the extract");
+    }
+
+    /// The pull-down bug: a progress repaint or an arriving image re-pinned
+    /// auto-scroll with force. Force now belongs to explicit navigation only -
+    /// submit, session load / replay, and the jump-to-latest click.
+    #[test]
+    fn scroll_force_survives_only_at_user_navigation_and_session_load() {
+        let js = include_str!("web/static/app.js");
+        assert_eq!(
+            js.matches("scrollToBottom(true)").count(),
+            4,
+            "a force caller appeared or disappeared"
+        );
+
+        let progress = js_function(js, "renderProgressRow");
+        assert!(!progress.contains("scrollToBottom(true)"), "a progress repaint still re-pins");
+        assert!(progress.contains("scrollToBottom()"), "the progress row no longer follows the flag");
+
+        let artifact = js_function(js, "handleArtifactCreated");
+        assert!(!artifact.contains("scrollToBottom(true)"), "an arriving image still re-pins");
+        assert!(artifact.contains("scrollToBottom()"), "the image card no longer follows the flag");
+
+        assert!(
+            js_function(js, "submitPromptText").contains("scrollToBottom(true)"),
+            "submit lost its force"
+        );
+        assert!(
+            js_function(js, "replayHistoryEvents").contains("scrollToBottom(true)"),
+            "replay lost its force"
+        );
+        assert!(
+            js_function(js, "loadHistoricalSession").contains("scrollToBottom(true)"),
+            "session load lost its force"
+        );
+    }
+
+    /// The auto-scroll comment promised a jump-to-bottom pill that never
+    /// existed. The pill is markup + binding + the flag that shows it only
+    /// when content arrives under a scrolled-up reader.
+    #[test]
+    fn the_jump_to_latest_pill_exists_and_follows_the_auto_scroll_flag() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+
+        assert!(html.contains("id=\"jump-to-latest\""), "index.html has no pill");
+        assert!(
+            html.contains("aria-label=\"Jump to the latest message\""),
+            "the pill has no accessible name"
+        );
+        assert!(
+            html.find("id=\"jump-to-latest\"").unwrap() < html.find("id=\"prompt-card\"").unwrap(),
+            "the pill does not sit above the composer"
+        );
+        assert!(js.contains("getElementById('jump-to-latest')"), "the pill is never bound");
+
+        let scroll = js_function(js, "scrollToBottom");
+        let away = scroll
+            .find("if (force === false && !shouldAutoScroll)")
+            .expect("no scrolled-away branch");
+        assert!(
+            scroll[away..].contains("setJumpToLatestVisible(true)"),
+            "content under a scrolled-up reader does not offer the way back"
+        );
+        assert!(scroll.contains("flushPendingMarkdown()"), "a forced scroll does not paint first");
+
+        let flag = js_function(js, "syncShouldAutoScrollFlag");
+        assert!(flag.contains("setJumpToLatestVisible(false)"), "re-pinning does not hide the pill");
+
+        let at = js
+            .find("jumpToLatestBtn.addEventListener('click'")
+            .expect("the pill is not clickable");
+        let click = &js[at..(at + 260).min(js.len())];
+        assert!(click.contains("scrollToBottom(true)"), "clicking the pill does not pin");
+        assert!(click.contains("setJumpToLatestVisible(false)"), "clicking the pill leaves it up");
+
+        let pill = rule_block(css, ".jump-to-latest {");
+        assert!(pill.contains("var(--"), "the pill paints without theme tokens");
+        assert!(pill.contains("position: absolute"), "the pill does not ride above the dock");
+    }
+
+    /// Off-screen transcript weight is skipped only for COMPLETED items: a
+    /// running group or an unfinished card is what the operator is watching,
+    /// so it must never be skipped.
+    #[test]
+    fn content_visibility_skips_only_completed_transcript_items() {
+        let css = include_str!("web/static/style.css");
+
+        let card = rule_block(css, ".tool-card[data-success] {");
+        assert!(
+            card.contains("content-visibility: auto"),
+            "a finished tool card is still painted off-screen"
+        );
+        assert!(
+            card.contains("contain-intrinsic-size: auto"),
+            "no remembered/fallback size, so the scrollbar jumps"
+        );
+
+        let group = rule_block(css, ".ag-activity-group:not(.is-running) {");
+        assert!(
+            group.contains("content-visibility: auto"),
+            "a sealed activity group is still painted off-screen"
+        );
+        assert!(
+            group.contains("contain-intrinsic-size: auto"),
+            "no remembered/fallback size, so the scrollbar jumps"
+        );
+
+        assert!(
+            !rule_block(css, ".tool-card {").contains("content-visibility"),
+            "the base card skips, so a running one would too"
+        );
+        assert!(
+            !rule_block(css, ".ag-activity-group {").contains("content-visibility"),
+            "the base group skips, so a running one would too"
+        );
+        assert_eq!(
+            css.matches("content-visibility: auto").count(),
+            2,
+            "content-visibility leaked onto a third selector"
+        );
+    }
+
+    /// The blur audit: only small fixed surfaces keep frosted glass. `.card`
+    /// is the generic panel primitive and loses its blur; the dock, popover,
+    /// modal and drawer keep theirs.
+    #[test]
+    fn backdrop_blur_stays_on_small_fixed_surfaces_only() {
+        let css = include_str!("web/static/style.css");
+        assert!(
+            !rule_block(css, ".card {").contains("backdrop-filter"),
+            "the generic card primitive still blurs"
+        );
+        for selector in [
+            ".sidebar {",
+            ".prompt-card {",
+            ".popover-menu {",
+            ".modal-card {",
+            ".queued-prompts-tray {",
+        ] {
+            assert!(
+                rule_block(css, selector).contains("backdrop-filter"),
+                "{selector} lost its frosted surface"
+            );
+        }
+        // The drawer's first `.update-drawer {` is a narrow-width override;
+        // the frosted base rule is the one after the section comment.
+        let drawer_at = css.find("/* Automatic update drawer").expect("no drawer section");
+        assert!(
+            rule_block(&css[drawer_at..], ".update-drawer {").contains("backdrop-filter"),
+            "the update drawer lost its frosted surface"
+        );
+    }
 }

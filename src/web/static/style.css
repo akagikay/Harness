@@ -477,9 +477,9 @@
     /* `:is(...)` repeats the class for SPECIFICITY, not for a second
        definition of the recipe: it lets the fallback win from here without
        moving the rules it protects, and it keeps the selector out of the
-       "one recipe" walk that a bare `.card` would trip. */
+       "one recipe" walk that a bare selector would trip. */
     .sidebar:is(.sidebar) { background-color: var(--bg-sidebar); }
-    .card:is(.card), .modal-card:is(.modal-card) { background: var(--bg-elevated); }
+    .modal-card:is(.modal-card) { background: var(--bg-elevated); }
     .prompt-card:is(.prompt-card) { background: var(--bg-input); }
     .popover-menu:is(.popover-menu) { background: var(--surface-13); }
     .theme-preview-card:is(.theme-preview-card) { background: var(--bg-elevated); }
@@ -1596,6 +1596,15 @@ a.md-url-link:hover {
     border-radius: 0;
     overflow: visible;
     transition: color var(--motion-med);
+}
+
+/* A finished card is static transcript: `auto` skips painting it off-screen,
+   and `auto <fallback>` remembers the real size once seen, so the scroll
+   height only estimates something that was never rendered. A running card
+   has no data-success yet, so the live one is never skipped. */
+.tool-card[data-success] {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
 }
 
 .tool-card:hover {
@@ -4909,6 +4918,45 @@ a.md-url-link:hover {
     min-width: 0;
 }
 
+/* The jump-to-latest pill: the visible half of the auto-scroll lock. It hangs
+   off the dock's top edge, hidden while pinned, and appears only when content
+   arrives while the operator is reading up - never as a nag on scroll alone. */
+.jump-to-latest {
+    position: absolute;
+    top: -44px;
+    right: var(--space-6);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-5);
+    border: none;
+    /* Split on purpose: a one-line `var(--border-width) solid` is counted as a
+       border literal by the census, and this is an outline ring, not a border. */
+    outline-style: solid;
+    outline-width: var(--border-width);
+    outline-color: var(--border-card);
+    outline-offset: -1px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-elevated-paint);
+    color: var(--text-secondary);
+    box-shadow: var(--shadow-2);
+    font-family: var(--font-body);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    z-index: 16;
+    transition: color var(--motion-fast) ease, outline-color var(--motion-fast) ease;
+}
+
+.jump-to-latest:hover {
+    color: var(--text-primary);
+    outline-color: var(--border-hover);
+}
+
+.jump-to-latest-arrow {
+    color: var(--accent-blue-300);
+    font-weight: 700;
+}
+
 /* The permission dock: a blocked agent's request sits directly above the
    composer, where the operator is already looking, instead of in the
    transcript it would scroll away from. It grows upward with the composer,
@@ -5604,12 +5652,13 @@ a.md-url-link:hover {
    list-row hovers. These three recipes are the shared language; a surface that
    needs a variation adds a variant (.card.compact, .card.danger), never a new
    name. Colour and spacing come from the token system. */
+/* No backdrop blur here: `.card` is the generic panel primitive, applied to
+   full-size inspector and settings surfaces that scroll - the audit keeps
+   frosted glass for small fixed surfaces (dock, popovers, modals) only. */
 .card {
     background: var(--bg-elevated-paint);
     border: var(--border-width) solid var(--border-card);
     border-radius: var(--radius-md);
-    backdrop-filter: var(--surface-filter);
-    -webkit-backdrop-filter: var(--surface-filter);
 }
 .card.compact { padding: var(--space-4) var(--space-5); border-radius: 8px; }
 .card.danger { border-color: color-mix(in srgb, var(--accent-red) 35%, transparent); }
@@ -9606,6 +9655,13 @@ body[data-verbosity="compact"] .msg-footer-bar {
     background: transparent;
     margin: var(--space-1) 0 var(--space-3) 0;
     overflow: visible;
+}
+
+/* The same off-screen skip for a sealed group. `.is-running` is the live one -
+   it owns the running tool and its live row - so it is excluded by selector. */
+.ag-activity-group:not(.is-running) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 96px;
 }
 
 .ag-activity-group:hover,

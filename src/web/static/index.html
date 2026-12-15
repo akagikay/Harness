@@ -258,6 +258,14 @@
 
                     <!-- FLOATING PROMPT DOCK -->
                     <div class="prompt-dock-container">
+                        <!-- The way back down. Auto-scroll pins only while the operator is
+                             at the bottom; once they scroll up this appears when new
+                             content lands, and clicking it re-pins. It rides above the
+                             dock's top edge, so the composer's corner is where it sits. -->
+                        <button type="button" class="jump-to-latest hidden" id="jump-to-latest" aria-label="Jump to the latest message">
+                            <span class="jump-to-latest-arrow" aria-hidden="true">↓</span>
+                            <span>Jump to latest</span>
+                        </button>
                         <div id="queued-prompts-tray" class="queued-prompts-tray hidden" aria-label="Queued Prompts"></div>
                         <!-- Approval requests dock HERE, directly above the composer: the
                              agent is paused until one is answered, so the ask must sit where
