@@ -9374,13 +9374,23 @@ async fn test_append_system_error_creates_its_element() {
         .find("function appendSystemError(msg)")
         .expect("appendSystemError must exist");
     let body = &js[start..(start + 400).min(js.len())];
-    let create_idx = body
+    // appendSystemError now delegates to the shared notice-card builder, so
+    // the create-before-use invariant is checked where the element is made.
+    assert!(
+        body.contains("buildSystemNoticeCard('error'"),
+        "appendSystemError must render through the error notice builder: {body}"
+    );
+    let build = js
+        .find("function buildSystemNoticeCard(kind, msg)")
+        .expect("buildSystemNoticeCard must exist");
+    let builder = &js[build..(build + 600).min(js.len())];
+    let create_idx = builder
         .find("const el = document.createElement('div')")
-        .unwrap_or_else(|| panic!("appendSystemError must create its element: {body}"));
-    let use_idx = body.find("el.className").expect("appendSystemError uses el");
+        .unwrap_or_else(|| panic!("the notice builder must create its element: {builder}"));
+    let use_idx = builder.find("el.className").expect("the notice builder uses el");
     assert!(
         create_idx < use_idx,
-        "appendSystemError must create el before using it"
+        "the notice builder must create el before using it"
     );
 
     srv.abort();
@@ -9778,10 +9788,15 @@ async fn test_reasoning_drawer_gets_the_same_replay_guard_as_the_answer() {
     }
 
     // 4. `IterationStep` starts a new block, so the index advances there and
-    //    nowhere else.
-    let iter = js
-        .find("case 'IterationStep':")
-        .expect("IterationStep must exist");
+    //    nowhere else. Scoped to the live handler: the worker-panel timeline
+    //    has its own, earlier IterationStep arm that only seals rows.
+    let handler_start = js
+        .find("function handleHarnessEvent(")
+        .expect("the live handler must exist");
+    let iter = handler_start
+        + js[handler_start..]
+            .find("case 'IterationStep':")
+            .expect("IterationStep must exist");
     let iter_body = snippet(&js, iter, 400);
     assert!(
         iter_body.contains("activeReasoningBlockIndex += 1"),

@@ -3915,10 +3915,18 @@ mod ui_structure_tests {
     /// approval used to leave the agent blocked with nothing on screen.
     #[test]
     fn permission_prompt_replay_re_arms_the_pending_badge() {
+        // Scoped to the LIVE handler: the replay path reuses it
+        // (`handleHarnessEvent(ev, true)`), while the worker-panel timeline has
+        // its own, earlier `PermissionRequested` arm that renders a passive
+        // record line - a whole-file search would match that one first.
+        let handler_start = APP_JS
+            .find("function handleHarnessEvent(")
+            .expect("the live handler must exist");
         // The replay switch must not be gated on live-only behaviour.
         let case = "case 'PermissionRequested':";
-        let start = APP_JS
+        let start = APP_JS[handler_start..]
             .find(case)
+            .map(|i| handler_start + i)
             .unwrap_or_else(|| panic!("app.js must handle PermissionRequested during replay"));
         let window = &APP_JS[start..start + 260];
         assert!(
@@ -4122,12 +4130,20 @@ mod ui_structure_tests {
     /// 404'd. Both terminal cases must clear the pending set.
     #[test]
     fn terminal_events_clear_a_stale_approval_badge() {
-        let error_arm = APP_JS
-            .find("case 'Error':")
-            .expect("the Error case is missing from handleHarnessEvent");
-        let completed_arm = APP_JS
-            .find("case 'SessionCompleted':")
-            .expect("the SessionCompleted case is missing from handleHarnessEvent");
+        // Scoped to the LIVE handler: the worker-panel timeline has its own,
+        // earlier Error arm, and that view has no approval badge to clear.
+        let handler_start = APP_JS
+            .find("function handleHarnessEvent(")
+            .expect("the live handler must exist");
+        let handler = &APP_JS[handler_start..];
+        let arm_at = |arm: &str| {
+            handler
+                .find(arm)
+                .map(|i| handler_start + i)
+                .unwrap_or_else(|| panic!("{arm} is missing from handleHarnessEvent"))
+        };
+        let error_arm = arm_at("case 'Error':");
+        let completed_arm = arm_at("case 'SessionCompleted':");
         for (name, at) in [("Error", error_arm), ("SessionCompleted", completed_arm)] {
             // The clear must be inside the case, before the next case starts.
             let end = APP_JS[at..]
@@ -9046,7 +9062,8 @@ pub struct WorkerConversationInfo {
     /// True for a worker that finished and was moved out of the live
     /// registry: its record is read-only history now.
     pub retired: bool,
-    /// True when the timeline was trimmed to its newest entries.
+    /// True when the timeline was trimmed to its newest entries, or the
+    /// recorded event log dropped its oldest events at its bound.
     pub truncated: bool,
 }
 
@@ -9054,6 +9071,11 @@ pub struct WorkerConversationInfo {
 pub struct WorkerConversationResponse {
     pub info: WorkerConversationInfo,
     pub messages: Vec<WorkerConversationEntry>,
+    /// The worker's recorded child-event log, serialized as the same
+    /// `HarnessEvent`s the main transcript renders. Additive: `messages`
+    /// keeps its shape for existing consumers, and an empty `events`
+    /// means no log was recorded (the digest timeline is all there is).
+    pub events: Vec<HarnessEvent>,
     /// The structured result of the task the worker owns, when S7 recorded
     /// one. `None` for a worker that never claimed a task, or one still open.
     pub result: Option<TaskResult>,
@@ -9216,6 +9238,7 @@ pub async fn get_subagent_conversation(
     };
     let (messages, truncated) =
         worker_conversation_entries(&board, &history, &info.id, MAX_WORKER_TIMELINE);
+    let (events, events_truncated) = swarm.subagent_events(&info.id).await;
 
     let result = task.as_ref().and_then(|t| t.result.clone());
     Ok(Json(WorkerConversationResponse {
@@ -9237,9 +9260,12 @@ pub async fn get_subagent_conversation(
             blocked_reason: task.as_ref().and_then(|t| t.blocked_reason.clone()),
             verified_by: task.as_ref().and_then(|t| t.verified_by.clone()),
             retired,
-            truncated,
+            // The timeline trim and the event-log bound are both "older
+            // lines were trimmed"; either one sets the flag.
+            truncated: truncated || events_truncated,
         },
         messages,
+        events,
         result,
     }))
 }
@@ -14237,6 +14263,127 @@ mod worker_conversation_tests {
         let pos = |needle: &str| contents.iter().position(|c| c.contains(needle)).unwrap();
         assert!(pos("found it") < pos("Running grep"), "the update came after the first post");
         assert!(pos("Running grep") < pos("good, continue"), "the answer came after the update");
+    }
+
+    /// The recorded event log rides along additively: `events` carries the
+    /// real child events (task, tool args, tool output) while `messages`
+    /// keeps the digest shape existing consumers read.
+    #[tokio::test]
+    async fn the_sub_conversation_carries_the_recorded_event_log() {
+        let (state, sid) = seeded_state().await;
+        let swarm = state.get_session_swarm(&sid).await.expect("swarm");
+        swarm
+            .record_subagent_event(
+                "sub_a",
+                HarnessEvent::UserMessage {
+                    turn_id: 0,
+                    content: "read the docs".into(),
+                    attachments: Vec::new(),
+                    timestamp: "2026-12-15T00:00:00+01:00".into(),
+                },
+            )
+            .await;
+        swarm
+            .record_subagent_event(
+                "sub_a",
+                HarnessEvent::ToolCallStarted {
+                    call_id: "c9".into(),
+                    tool: "bash".into(),
+                    args: serde_json::json!({ "command": "echo recorded" }),
+                },
+            )
+            .await;
+        swarm
+            .record_subagent_event(
+                "sub_a",
+                HarnessEvent::ToolCallFinished {
+                    call_id: "c9".into(),
+                    tool: "bash".into(),
+                    success: true,
+                    output: "recorded\n".into(),
+                    duration_ms: 7,
+                    truncated: false,
+                },
+            )
+            .await;
+
+        let body = get_subagent_conversation(
+            axum::extract::State(state),
+            axum::extract::Path((sid, "sub_a".to_string())),
+        )
+        .await
+        .expect("the live worker resolves")
+        .0;
+
+        assert_eq!(body.events.len(), 3);
+        match &body.events[0] {
+            HarnessEvent::UserMessage { content, .. } => assert_eq!(content, "read the docs"),
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+        match &body.events[1] {
+            HarnessEvent::ToolCallStarted { args, .. } => {
+                assert_eq!(args["command"], "echo recorded")
+            }
+            other => panic!("expected ToolCallStarted, got {other:?}"),
+        }
+        match &body.events[2] {
+            HarnessEvent::ToolCallFinished { output, .. } => assert_eq!(output, "recorded\n"),
+            other => panic!("expected ToolCallFinished, got {other:?}"),
+        }
+        assert!(!body.info.truncated);
+        // The digest shape is unchanged for old consumers.
+        assert!(
+            body.messages
+                .iter()
+                .any(|m| m.kind == "update" && m.content.contains("Running grep")),
+            "messages keep the digest timeline"
+        );
+        // And the wire shape really carries the additive key.
+        let wire = serde_json::to_value(&body).expect("serializes");
+        let events = wire["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "UserMessage");
+        assert!(wire["messages"].is_array());
+        assert!(wire["info"].is_object());
+    }
+
+    /// A saturated log flips `info.truncated`, and a retired worker's log
+    /// is still served from its finished record.
+    #[tokio::test]
+    async fn a_retired_workers_events_survive_and_truncation_is_reported() {
+        let (state, sid) = seeded_state().await;
+        let swarm = state.get_session_swarm(&sid).await.expect("swarm");
+        // Past the 500-event cap, so the log must report the drop.
+        for i in 0..505 {
+            swarm
+                .record_subagent_event(
+                    "sub_a",
+                    HarnessEvent::ThoughtDelta {
+                        delta: format!("d{i}"),
+                    },
+                )
+                .await;
+        }
+        swarm
+            .update_subagent_status("sub_a", "completed", None)
+            .await;
+        swarm.retire_subagent("sub_a").await.expect("retires");
+
+        let body = get_subagent_conversation(
+            axum::extract::State(state),
+            axum::extract::Path((sid, "sub_a".to_string())),
+        )
+        .await
+        .expect("the retired worker resolves")
+        .0;
+
+        assert!(body.info.retired);
+        assert!(body.info.truncated, "the log bound is reported");
+        assert_eq!(body.events.len(), 500);
+        match &body.events[0] {
+            HarnessEvent::ThoughtDelta { delta } => assert_eq!(delta, "d5"),
+            other => panic!("expected ThoughtDelta, got {other:?}"),
+        }
     }
 
     #[tokio::test]

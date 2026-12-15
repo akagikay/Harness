@@ -4286,7 +4286,8 @@ a.md-url-link:hover {
     color: var(--text-primary);
 }
 
-.worker-panel-truncated {
+.worker-panel-truncated,
+.worker-panel-mode {
     text-align: center;
     font-size: var(--text-xs);
     color: var(--text-muted);
@@ -7053,8 +7054,6 @@ select.form-input {
     line-height: 1.4;
     animation: fadeIn var(--motion-med) var(--motion-ease-out);
 }
-.msg-progress .pulse-dot:nth-child(2) { animation-delay: 0.18s; }
-.msg-progress .pulse-dot:nth-child(3) { animation-delay: 0.36s; }
 .msg-progress-label b {
     color: var(--text-secondary);
     font-weight: 600;

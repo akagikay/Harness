@@ -125,6 +125,14 @@ let workerPanelState = {
     subId: null,
     info: null,
     messages: [],
+    // The recorded event log and the timeline merged from it (events plus
+    // board posts in arrival order). `eventsMode` picks the transcript
+    // rendering over the digest fallback; live updates merge into the
+    // timeline rather than appending rows.
+    events: [],
+    eventsMode: false,
+    timeline: [],
+    liveSeq: 0,
     result: null,
     retired: false,
     loading: false,
@@ -6103,6 +6111,395 @@ function trimWorkerPanelMessages() {
     if (workerPanelState.info) workerPanelState.info.truncated = true;
 }
 
+/// One digest/board row as a DOM element. Used by the fallback timeline
+/// and for board posts inside the event timeline, so both escape worker
+/// and peer text exactly as the panel always has.
+function buildWorkerMsgElement(entry) {
+    const isBoard = entry.kind === 'board';
+    const el = document.createElement('div');
+    el.className = `worker-msg ${isBoard ? 'board' : 'update'}`;
+    el.innerHTML = `
+        <div class="worker-msg-meta">
+            <span class="worker-msg-kind">${escapeHtml(workerEntryLabel(entry))}</span>
+            ${entry.status ? `<span class="worker-msg-status">${escapeHtml(entry.status)}</span>` : ''}
+            ${entry.timestamp ? `<span class="worker-msg-time">${escapeHtml(formatBoardTimestamp(entry.timestamp))}</span>` : ''}
+        </div>
+        <div class="worker-msg-body">${isBoard ? formatSwarmBoardHtml(entry.content || '') : escapeHtml(entry.content || '')}</div>
+    `;
+    return el;
+}
+
+/// Merge a recorded event log with the worker's board posts into one
+/// arrival-ordered timeline. Board posts the child announced through its
+/// own channel anchor at their `SwarmBoardMessage` event (and render from
+/// the board entry, not a second copy); posts addressed TO the worker
+/// slot after the last smaller-seq anchor, or right after the
+/// synthesized task when none precedes them - the assignment arrived
+/// before the worker's first thought.
+function mergeWorkerEventTimeline(events, boardEntries) {
+    const boardBySeq = new Map();
+    (boardEntries || []).filter(e => e.kind === 'board' && e.seq != null)
+        .forEach(e => boardBySeq.set(e.seq, e));
+    const consumed = new Set();
+    const anchors = [];
+    const items = [];
+    (events || []).forEach(ev => {
+        const data = (ev && ev.data) || {};
+        if (ev && ev.type === 'SwarmBoardMessage') {
+            anchors.push({ index: items.length, seq: data.seq });
+            const entry = boardBySeq.get(data.seq);
+            if (entry) consumed.add(data.seq);
+            items.push({
+                kind: 'board',
+                entry: entry || {
+                    kind: 'board', seq: data.seq, sender: data.sender || null,
+                    target: data.target || null, delta_kind: null, status: null,
+                    content: data.content || '', timestamp: data.timestamp || ''
+                }
+            });
+        } else {
+            items.push({ kind: 'event', event: ev });
+        }
+    });
+
+    const insertAt = new Map();
+    (boardEntries || []).filter(e => e.kind === 'board').forEach(entry => {
+        if (entry.seq != null && consumed.has(entry.seq)) return;
+        let at;
+        if (entry.seq == null) {
+            at = items.length;
+        } else {
+            let prev = null;
+            anchors.forEach(a => { if (a.seq < entry.seq) prev = a; });
+            if (prev) {
+                at = prev.index + 1;
+            } else {
+                const firstIsTask = items.length > 0 && items[0].kind === 'event'
+                    && items[0].event && items[0].event.type === 'UserMessage';
+                at = firstIsTask ? 1 : 0;
+            }
+        }
+        if (!insertAt.has(at)) insertAt.set(at, []);
+        insertAt.get(at).push(entry);
+    });
+
+    const merged = [];
+    items.forEach((item, i) => {
+        const ins = insertAt.get(i);
+        if (ins) ins.forEach(entry => merged.push({ kind: 'board', entry }));
+        merged.push(item);
+    });
+    const tail = insertAt.get(items.length);
+    if (tail) tail.forEach(entry => merged.push({ kind: 'board', entry }));
+    return merged;
+}
+
+/// Draw the merged worker timeline with the main viewer's components:
+/// the task as a user bubble, reasoning as collapsed accordions and tool
+/// cards inside an activity group, assistant text as markdown, and
+/// warnings/errors as their cards. Consecutive deltas accumulate into
+/// the open block exactly as the live stream accumulates them; a tool
+/// finish completes the card its start opened, by call id.
+function renderWorkerEventTimeline(container) {
+    let group = null;
+    let stepsEl = null;
+    let reasoningEl = null;
+    let messageBox = null;
+    let rawMessage = '';
+    let appended = 0;
+    const cardsByCallId = new Map();
+
+    const sealMessage = () => {
+        messageBox = null;
+        rawMessage = '';
+    };
+    const sealGroup = () => {
+        if (!group) return;
+        // The main group refresher reads main-session globals (its record
+        // map, the live swarm), so a recorded group labels itself from
+        // its own steps: counts and errors only.
+        const cards = Array.from(stepsEl.querySelectorAll('.tool-card'));
+        const failed = cards.filter(c => c.dataset.success === 'false').length;
+        group.dataset.hasError = failed > 0 ? 'true' : 'false';
+        const labelEl = group.querySelector('.ag-activity-label');
+        if (labelEl) {
+            if (cards.length > 0) {
+                labelEl.textContent = cards.length === 1
+                    ? `Used 1 ${cards[0].querySelector('.tool-kind-badge')?.textContent || 'action'}`
+                    : `Used ${cards.length} actions`;
+            } else if (stepsEl.querySelector('.reasoning-accordion')) {
+                labelEl.textContent = 'Thought';
+            } else {
+                labelEl.textContent = 'Agent activity';
+            }
+        }
+        const metaEl = group.querySelector('.ag-activity-meta');
+        if (metaEl) metaEl.textContent = failed > 0 ? `${failed} failed` : '';
+        if (group.dataset.userToggled !== '1') {
+            group.open = activeDisplayVerbosity === 'verbose'
+                || (activeDisplayVerbosity === 'balanced' && failed > 0);
+        }
+        group.classList.remove('is-running');
+        group.querySelectorAll('.reasoning-accordion .pulse-dot').forEach(dot => dot.classList.add('idle'));
+        group = null;
+        stepsEl = null;
+        reasoningEl = null;
+    };
+    const ensureGroup = () => {
+        if (group) return;
+        group = buildActivityGroupElement(true);
+        stepsEl = group.querySelector('.ag-activity-steps');
+        container.appendChild(group);
+    };
+    const appendEl = (el) => {
+        container.appendChild(el);
+        appended += 1;
+    };
+
+    (workerPanelState.timeline || []).forEach(item => {
+        if (item.kind === 'board' || item.kind === 'entry') {
+            sealGroup();
+            sealMessage();
+            appendEl(buildWorkerMsgElement(item.entry));
+            return;
+        }
+        if (item.kind === 'live-tool') {
+            sealMessage();
+            ensureGroup();
+            const wid = `worker-${item.callId}`;
+            const card = buildToolCardElement(wid, item.tool, {});
+            const summaryEl = card.querySelector('.tool-arg-summary');
+            if (summaryEl && item.summary) {
+                summaryEl.textContent = item.summary;
+                summaryEl.title = item.summary;
+            }
+            stepsEl.appendChild(card);
+            if (item.done) {
+                applyToolCallResultToCard(card, wid, item.tool, !!item.success, '', item.durationMs, false, {});
+            }
+            return;
+        }
+
+        const ev = item.event || {};
+        const data = ev.data || {};
+        switch (ev.type) {
+            case 'UserMessage':
+                sealGroup();
+                sealMessage();
+                appendEl(buildUserMessageBubble(data.content || '', {
+                    withActions: false,
+                    attachments: Array.isArray(data.attachments) ? data.attachments : []
+                }));
+                break;
+            case 'IterationStep':
+                sealGroup();
+                sealMessage();
+                break;
+            case 'ThoughtDelta':
+                sealMessage();
+                ensureGroup();
+                if (!reasoningEl) {
+                    reasoningEl = buildReasoningAccordion(activeDisplayVerbosity === 'verbose');
+                    stepsEl.appendChild(reasoningEl);
+                }
+                appendReasoningToAccordion(reasoningEl, data.delta || '');
+                break;
+            case 'MessageDelta':
+                sealGroup();
+                if (!messageBox) {
+                    messageBox = buildAssistantMessageBubble(false);
+                    appendEl(messageBox);
+                }
+                rawMessage += data.delta || '';
+                setAssistantBubbleRaw(messageBox, rawMessage);
+                break;
+            case 'ToolCallStarted': {
+                sealMessage();
+                ensureGroup();
+                const wid = `worker-${data.call_id}`;
+                if (!cardsByCallId.has(wid)) {
+                    const card = buildToolCardElement(wid, data.tool || 'tool', data.args || {});
+                    stepsEl.appendChild(card);
+                    cardsByCallId.set(wid, card);
+                }
+                break;
+            }
+            case 'ToolCallFinished': {
+                sealMessage();
+                ensureGroup();
+                const wid = `worker-${data.call_id}`;
+                let card = cardsByCallId.get(wid);
+                if (!card) {
+                    // Its start fell off the log's bound; the finish still
+                    // earns a card with what the finish knows.
+                    card = buildToolCardElement(wid, data.tool || 'tool', {});
+                    stepsEl.appendChild(card);
+                    cardsByCallId.set(wid, card);
+                }
+                applyToolCallResultToCard(card, wid, data.tool || 'tool', !!data.success, data.output || '', data.duration_ms, !!data.truncated, {});
+                break;
+            }
+            case 'ToolCallWriting':
+                // The main viewer shows this only as a live progress verb;
+                // a recorded log has no live verb to show.
+                break;
+            case 'ToolRetryScheduled': {
+                const card = cardsByCallId.get(`worker-${data.call_id}`);
+                const pill = card ? card.querySelector('.tool-status-pill') : null;
+                if (pill) {
+                    pill.className = 'tool-status-pill retrying';
+                    pill.textContent = `↻ Retrying ${data.tool || 'tool'} (attempt ${data.attempt || 1}/${data.max_attempts || 1})`;
+                    if (data.reason) pill.title = String(data.reason);
+                }
+                break;
+            }
+            case 'PermissionRequested':
+                sealGroup();
+                sealMessage();
+                appendEl(buildPermissionRecordLine('Permission requested', 'is-neutral', data.tool || 'tool', data.description || ''));
+                break;
+            case 'PermissionDecided': {
+                sealGroup();
+                sealMessage();
+                const outcome = permissionOutcomeLabel(!!data.approved, !!data.always_allow, data.reason);
+                appendEl(buildPermissionRecordLine(outcome.label, outcome.tone, data.tool || 'tool', ''));
+                break;
+            }
+            case 'Warning':
+                sealGroup();
+                sealMessage();
+                appendEl(buildSystemNoticeCard('warning', data.message || ''));
+                break;
+            case 'Error':
+                sealGroup();
+                sealMessage();
+                appendEl(buildSystemNoticeCard('error', data.message || ''));
+                break;
+            case 'SwarmBoardMessage':
+                sealGroup();
+                sealMessage();
+                appendEl(buildWorkerMsgElement({
+                    kind: 'board', seq: data.seq, sender: data.sender || null,
+                    target: data.target || null, delta_kind: null, status: null,
+                    content: data.content || '', timestamp: data.timestamp || ''
+                }));
+                break;
+            default:
+                // Session/metrics/completion noise, and events whose home
+                // is the main transcript (artifacts, snapshots, nested
+                // subagents), render nothing here: the panel shows this
+                // worker's own work, in arrival order.
+                break;
+        }
+    });
+    sealGroup();
+    return appended;
+}
+
+/// Parse a live digest tool-start line ("Running bash (echo hi)") back
+/// into a tool name and its summarized args. The digest already spent
+/// the full args; the recorded log replaces this on the next load.
+function parseLiveToolStart(content) {
+    let text = String(content || '').trim();
+    if (text.startsWith('Running ')) text = text.slice('Running '.length);
+    let summary = '';
+    const cut = text.search(/[\s(]/);
+    let tool = text;
+    if (cut >= 0) {
+        tool = text.slice(0, cut);
+        summary = text.slice(cut).trim();
+        if (summary.startsWith('(')) summary = summary.slice(1);
+        if (summary.endsWith(')')) summary = summary.slice(0, -1);
+        summary = summary.trim();
+    }
+    return { tool: tool || 'tool', summary };
+}
+
+/// Parse a live digest tool-done line ("bash finished (12ms, ok)").
+function parseLiveToolDone(content) {
+    const match = String(content || '').match(/^(\S+) finished \((\d+)ms, (ok|error)\)/);
+    if (!match) return { tool: 'tool', durationMs: null, success: false };
+    return { tool: match[1], durationMs: Number(match[2]), success: match[3] === 'ok' };
+}
+
+/// Merge one live `SubagentUpdate` into the open panel's timeline.
+/// Thought/message chunks extend the open block of the same kind - the
+/// forwarder's 180-char flush is not a new thought - and tool start/done
+/// open and complete one card by order, since digest lines carry no id.
+function appendWorkerLiveUpdate(data, content) {
+    const timeline = workerPanelState.timeline;
+    const last = timeline.length ? timeline[timeline.length - 1] : null;
+    const lastEvent = last && last.kind === 'event' ? last.event : null;
+    switch (data.delta_kind) {
+        case 'thought':
+            if (lastEvent && lastEvent.type === 'ThoughtDelta') lastEvent.data.delta += content;
+            else timeline.push({ kind: 'event', event: { type: 'ThoughtDelta', data: { delta: content } } });
+            break;
+        case 'message':
+            if (lastEvent && lastEvent.type === 'MessageDelta') lastEvent.data.delta += content;
+            else timeline.push({ kind: 'event', event: { type: 'MessageDelta', data: { delta: content } } });
+            break;
+        case 'tool_start': {
+            const parsed = parseLiveToolStart(content);
+            workerPanelState.liveSeq = (workerPanelState.liveSeq || 0) + 1;
+            timeline.push({
+                kind: 'live-tool', callId: `live-${workerPanelState.liveSeq}`,
+                tool: parsed.tool, summary: parsed.summary,
+                done: false, success: null, durationMs: null
+            });
+            break;
+        }
+        case 'tool_done': {
+            const parsed = parseLiveToolDone(content);
+            let open = null;
+            for (let i = timeline.length - 1; i >= 0; i--) {
+                const item = timeline[i];
+                if (item.kind === 'live-tool' && !item.done) { open = item; break; }
+            }
+            if (open) {
+                open.done = true;
+                open.success = parsed.success;
+                open.durationMs = parsed.durationMs;
+                if (parsed.tool && parsed.tool !== 'tool') open.tool = parsed.tool;
+            } else {
+                workerPanelState.liveSeq = (workerPanelState.liveSeq || 0) + 1;
+                timeline.push({
+                    kind: 'live-tool', callId: `live-${workerPanelState.liveSeq}`,
+                    tool: parsed.tool, summary: '',
+                    done: true, success: parsed.success, durationMs: parsed.durationMs
+                });
+            }
+            break;
+        }
+        case 'warning':
+            timeline.push({ kind: 'event', event: { type: 'Warning', data: { message: content } } });
+            break;
+        case 'error':
+            timeline.push({ kind: 'event', event: { type: 'Error', data: { message: content, fatal: false } } });
+            break;
+        default:
+            timeline.push({
+                kind: 'entry',
+                entry: {
+                    kind: 'update', seq: null, sender: null, target: null,
+                    delta_kind: data.delta_kind || 'update', status: data.status || '',
+                    content, timestamp: ''
+                }
+            });
+            break;
+    }
+}
+
+function trimWorkerPanelTimeline() {
+    const timeline = workerPanelState.timeline;
+    const cap = 400;
+    if (!timeline || timeline.length <= cap) return;
+    const firstIsTask = timeline[0] && timeline[0].kind === 'event'
+        && timeline[0].event && timeline[0].event.type === 'UserMessage';
+    timeline.splice(firstIsTask ? 1 : 0, timeline.length - cap);
+    if (workerPanelState.info) workerPanelState.info.truncated = true;
+}
+
 function renderWorkerPanel() {
     if (!workerPanelModal) return;
     const info = workerPanelState.info || {};
@@ -6146,33 +6543,44 @@ function renderWorkerPanel() {
         }
     }
 
-    // The timeline: board posts and update lines in arrival order.
+    // The timeline: with a recorded event log it renders like the main
+    // viewer; without one it is the digest timeline, and says so - the
+    // two are never mixed silently.
     if (workerPanelTimeline) {
         const msgs = workerPanelState.messages || [];
+        const hasTimeline = workerPanelState.eventsMode && (workerPanelState.timeline || []).length > 0;
         if (workerPanelState.error) {
             workerPanelTimeline.innerHTML = `<div class="empty-state worker-panel-error">${escapeHtml(workerPanelState.error)}</div>`;
-        } else if (workerPanelState.loading && msgs.length === 0) {
+        } else if (workerPanelState.loading && msgs.length === 0 && !hasTimeline) {
             workerPanelTimeline.innerHTML = '<div class="empty-state">Loading this worker\'s conversation…</div>';
-        } else if (msgs.length === 0) {
+        } else if (msgs.length === 0 && !hasTimeline) {
             workerPanelTimeline.innerHTML = '<div class="empty-state">No messages yet. The worker has not posted or received anything.</div>';
-        } else {
-            const html = [];
-            if (workerPanelState.info && workerPanelState.info.truncated) {
-                html.push('<div class="worker-panel-truncated">Older lines were trimmed; the newest 200 are shown.</div>');
+        } else if (hasTimeline) {
+            workerPanelTimeline.innerHTML = '';
+            const modeLine = document.createElement('div');
+            modeLine.className = 'worker-panel-mode';
+            modeLine.textContent = workerPanelState.info && workerPanelState.info.truncated
+                ? 'Showing the recorded event log. Older events were trimmed; the newest are shown.'
+                : 'Showing the recorded event log.';
+            workerPanelTimeline.appendChild(modeLine);
+            const drawn = renderWorkerEventTimeline(workerPanelTimeline);
+            if (drawn === 0) {
+                workerPanelTimeline.insertAdjacentHTML('beforeend', '<div class="empty-state">No messages yet. The worker has not posted or received anything.</div>');
             }
-            msgs.forEach(entry => {
-                const isBoard = entry.kind === 'board';
-                html.push(`
-                    <div class="worker-msg ${isBoard ? 'board' : 'update'}">
-                        <div class="worker-msg-meta">
-                            <span class="worker-msg-kind">${escapeHtml(workerEntryLabel(entry))}</span>
-                            ${entry.status ? `<span class="worker-msg-status">${escapeHtml(entry.status)}</span>` : ''}
-                            ${entry.timestamp ? `<span class="worker-msg-time">${escapeHtml(formatBoardTimestamp(entry.timestamp))}</span>` : ''}
-                        </div>
-                        <div class="worker-msg-body">${isBoard ? formatSwarmBoardHtml(entry.content || '') : escapeHtml(entry.content || '')}</div>
-                    </div>`);
-            });
-            workerPanelTimeline.innerHTML = html.join('');
+            workerPanelTimeline.scrollTop = workerPanelTimeline.scrollHeight;
+        } else {
+            workerPanelTimeline.innerHTML = '';
+            const modeLine = document.createElement('div');
+            modeLine.className = 'worker-panel-mode';
+            modeLine.textContent = 'Showing the activity digest - no recorded event log for this worker.';
+            workerPanelTimeline.appendChild(modeLine);
+            if (workerPanelState.info && workerPanelState.info.truncated) {
+                const note = document.createElement('div');
+                note.className = 'worker-panel-truncated';
+                note.textContent = 'Older lines were trimmed; the newest 200 are shown.';
+                workerPanelTimeline.appendChild(note);
+            }
+            msgs.forEach(entry => workerPanelTimeline.appendChild(buildWorkerMsgElement(entry)));
             workerPanelTimeline.scrollTop = workerPanelTimeline.scrollHeight;
         }
     }
@@ -6197,10 +6605,24 @@ function renderWorkerPanel() {
                 chunks.push(`<div class="worker-result-row"><span>Acceptance</span>${escapeHtml(result.acceptance_notes)}</div>`);
             }
         } else if (panelState.cls === 'failed') {
-            const last = [...(workerPanelState.messages || [])].reverse()
-                .find(m => m.kind === 'update' && (m.delta_kind === 'error' || m.status === 'failed'));
+            let lastText = '';
+            if (workerPanelState.eventsMode) {
+                const tl = workerPanelState.timeline || [];
+                for (let i = tl.length - 1; i >= 0; i--) {
+                    const item = tl[i];
+                    if (item.kind === 'event' && item.event && item.event.type === 'Error') {
+                        lastText = (item.event.data && item.event.data.message) || '';
+                        break;
+                    }
+                }
+            }
+            if (!lastText) {
+                const last = [...(workerPanelState.messages || [])].reverse()
+                    .find(m => m.kind === 'update' && (m.delta_kind === 'error' || m.status === 'failed'));
+                lastText = (last && last.content) || '';
+            }
             chunks.push(`<div class="worker-panel-section-head"><span class="worker-panel-section-label">Error</span></div>
-                <div class="worker-result-row blockers">${escapeHtml((last && last.content) || info.summary || 'The worker failed without a recorded error.')}</div>`);
+                <div class="worker-result-row blockers">${escapeHtml(lastText || info.summary || 'The worker failed without a recorded error.')}</div>`);
         } else if (panelState.cls === 'done' && info.summary) {
             chunks.push(`<div class="worker-panel-section-head"><span class="worker-panel-section-label">Summary</span></div>
                 <div class="worker-result-row">${escapeHtml(info.summary)}</div>`);
@@ -6236,6 +6658,11 @@ async function loadWorkerConversation(sessionId, subId) {
         if (workerPanelState.sessionId !== sessionId || workerPanelState.subId !== subId) return;
         workerPanelState.info = Object.assign({}, workerPanelState.info, data.info || {});
         workerPanelState.messages = Array.isArray(data.messages) ? data.messages : [];
+        workerPanelState.events = Array.isArray(data.events) ? data.events : [];
+        workerPanelState.eventsMode = workerPanelState.events.length > 0;
+        workerPanelState.timeline = workerPanelState.eventsMode
+            ? mergeWorkerEventTimeline(workerPanelState.events, workerPanelState.messages)
+            : [];
         workerPanelState.result = data.result || null;
         workerPanelState.retired = !!(data.info && data.info.retired);
         workerPanelState.loading = false;
@@ -6267,6 +6694,10 @@ function openWorkerConversation(subId, member) {
             server_id: member.server_id
         } : null,
         messages: [],
+        events: [],
+        eventsMode: false,
+        timeline: [],
+        liveSeq: 0,
         result: null,
         retired: false,
         loading: true,
@@ -6288,6 +6719,10 @@ function closeWorkerConversation(restoreFocus = true) {
         subId: null,
         info: null,
         messages: [],
+        events: [],
+        eventsMode: false,
+        timeline: [],
+        liveSeq: 0,
         result: null,
         retired: false,
         loading: false,
@@ -6333,7 +6768,9 @@ async function sendWorkerPanelMessage() {
     }
 }
 
-/// A live `SubagentUpdate` line for the open worker.
+/// A live `SubagentUpdate` line for the open worker. With a recorded
+/// log it merges into the open timeline block (see
+/// `appendWorkerLiveUpdate`); without one it is a digest row, as before.
 function appendWorkerPanelUpdate(data) {
     if (!workerPanelOpen() || !data || data.subagent_id !== workerPanelState.subId) return;
     if (workerPanelState.info && data.status) workerPanelState.info.status = data.status;
@@ -6342,29 +6779,35 @@ function appendWorkerPanelUpdate(data) {
         renderWorkerPanel();
         return;
     }
-    workerPanelState.messages.push({
-        kind: 'update',
-        seq: null,
-        sender: null,
-        target: null,
-        delta_kind: data.delta_kind || 'update',
-        status: data.status || '',
-        content,
-        timestamp: ''
-    });
-    trimWorkerPanelMessages();
+    if (workerPanelState.eventsMode) {
+        appendWorkerLiveUpdate(data, content);
+        trimWorkerPanelTimeline();
+    } else {
+        workerPanelState.messages.push({
+            kind: 'update',
+            seq: null,
+            sender: null,
+            target: null,
+            delta_kind: data.delta_kind || 'update',
+            status: data.status || '',
+            content,
+            timestamp: ''
+        });
+        trimWorkerPanelMessages();
+    }
     renderWorkerPanel();
 }
 
-/// A live board post to or from the open worker.
+/// A live board post to or from the open worker. In events mode it also
+/// lands in the timeline at its arrival position, between the blocks it
+/// arrived between.
 function appendWorkerPanelBoardMessage(msg) {
     if (!workerPanelOpen() || !msg || !workerPanelState.subId) return;
     const sub = workerPanelState.subId.toLowerCase();
     const from = String(msg.sender || '').toLowerCase();
     const to = String(msg.target || '').toLowerCase();
     if (from !== sub && to !== sub) return;
-    if (workerPanelState.messages.some(m => m.kind === 'board' && m.seq === msg.seq)) return;
-    workerPanelState.messages.push({
+    const entry = {
         kind: 'board',
         seq: msg.seq,
         sender: msg.sender,
@@ -6373,7 +6816,15 @@ function appendWorkerPanelBoardMessage(msg) {
         status: null,
         content: msg.content || '',
         timestamp: msg.timestamp || ''
-    });
+    };
+    const known = workerPanelState.messages.some(m => m.kind === 'board' && m.seq === msg.seq)
+        || (workerPanelState.timeline || []).some(it => it.kind === 'board' && it.entry && it.entry.seq === msg.seq);
+    if (known) return;
+    workerPanelState.messages.push(entry);
+    if (workerPanelState.eventsMode) {
+        workerPanelState.timeline.push({ kind: 'board', entry });
+        trimWorkerPanelTimeline();
+    }
     trimWorkerPanelMessages();
     renderWorkerPanel();
 }
@@ -10369,28 +10820,40 @@ function flashCopiedState(btn, restoredHtml) {
     }, 1400);
 }
 
-function appendUserMessage(text, turnId = null, isOptimistic = false, attachments = []) {
+/// The user bubble as a pure builder - content, and optionally the action
+/// bar, with no transcript globals touched. The main transcript wires its
+/// actions and appends; the worker panel shows a worker's task in the
+/// same bubble without offering main-session actions on it.
+function buildUserMessageBubble(text, opts = {}) {
+    const attachments = Array.isArray(opts.attachments) ? opts.attachments : [];
     const bubble = document.createElement('div');
     bubble.className = 'message-bubble user-msg user-msg-bubble';
     bubble.dataset.rawText = text || '';
-    if (turnId) bubble.dataset.turnId = String(turnId);
-    if (isOptimistic) bubble.dataset.optimistic = '1';
+    if (opts.turnId) bubble.dataset.turnId = String(opts.turnId);
+    if (opts.isOptimistic) bubble.dataset.optimistic = '1';
 
     const attHtml = renderAttachmentListHtml(attachments);
     const textHtml = (text || '').trim()
         ? `<div class="user-msg-content">${escapeHtml(text)}</div>`
         : '';
-
-    bubble.innerHTML = `
-        ${attHtml}
-        ${textHtml}
+    const actionsHtml = opts.withActions === false ? '' : `
         <div class="msg-action-bar user-msg-actions">
             <button type="button" class="btn-ghost btn-small" data-action="copy" title="Copy message">${getCopySvgIcon()} Copy</button>
             <button type="button" class="btn-ghost btn-small" data-action="edit" title="Edit &amp; resend from here">✎ Edit</button>
             <button type="button" class="btn-ghost btn-small" data-action="undo" title="Undo conversation up to this message">↩ Undo</button>
             <button type="button" class="btn-ghost btn-small" data-action="fork" title="Fork conversation from here">⑂ Fork</button>
-        </div>
+        </div>`;
+
+    bubble.innerHTML = `
+        ${attHtml}
+        ${textHtml}
+        ${actionsHtml}
     `;
+    return bubble;
+}
+
+function appendUserMessage(text, turnId = null, isOptimistic = false, attachments = []) {
+    const bubble = buildUserMessageBubble(text, { turnId, isOptimistic, attachments });
     bubble.querySelectorAll('.user-att-img-card').forEach(btn => {
         btn.addEventListener('click', () => {
             const src = btn.getAttribute('data-lightbox-src');
@@ -10642,8 +11105,6 @@ function renderProgressRow() {
         : '';
     row.dataset.swarm = isSwarm ? '1' : '0';
     row.innerHTML = `
-        <span class="pulse-dot"></span>
-        <span class="pulse-dot"></span>
         <span class="pulse-dot"></span>
         <span class="msg-progress-label">${progressRowLabel()}${attachmentMeta}</span>
         ${workerMeta}
@@ -11374,7 +11835,7 @@ function handleHarnessEvent(event, isReplay = false) {
                 renderOrUpgradeUserMessage(turnId || null, data.content || '', atts);
             }
             // A turn has no output yet, so the row where the answer will be says
-            // so: three pulsing dots and "Prefilling your request". Cleared by
+            // so: one pulsing dot and "Prefilling your request". Cleared by
             // the first output event, or by the turn ending - never left on
             // screen over a finished turn. A swarm that is still working keeps
             // its state instead: a new turn does not make the workers vanish.
@@ -11846,25 +12307,12 @@ function formatToolFocusVerb(tool, args) {
     return `Running ${tool}…`;
 }
 
-function ensureActivityGroup(isReplay = false) {
-    if (activeActivityGroup && activeActivityGroup.isConnected) {
-        return activeActivityGroup;
-    }
-    if (isReplay && streamContainer) {
-        // A reconnect replays the stored history into the DOM that is already
-        // on screen. Appending a fresh group per replayed call stacked
-        // duplicates under the transcript, so a replay reuses the group its
-        // turn already has. It is deliberately NOT adopted as the live group:
-        // replay must not steer what the next live event appends to.
-        const turnKey = String(activeTurnId ?? '');
-        const groups = streamContainer.querySelectorAll('.ag-activity-group');
-        for (let i = groups.length - 1; i >= 0; i--) {
-            if (groups[i].dataset.turnId === turnKey) return groups[i];
-        }
-    }
+/// An activity-group shell as a pure builder. The main transcript stamps
+/// its turn id on it and tracks it live; the worker panel builds the same
+/// shell around a run's recorded steps.
+function buildActivityGroupElement(isReplay = false) {
     const group = document.createElement('details');
     group.className = isReplay ? 'ag-activity-group' : 'ag-activity-group is-running';
-    group.dataset.turnId = String(activeTurnId ?? '');
     group.dataset.hasError = 'false';
     group.open = (activeDisplayVerbosity === 'verbose') || (!isReplay && activeDisplayVerbosity === 'balanced');
     group.innerHTML = `
@@ -11884,6 +12332,27 @@ function ensureActivityGroup(isReplay = false) {
             group.dataset.userToggled = '1';
         });
     }
+    return group;
+}
+
+function ensureActivityGroup(isReplay = false) {
+    if (activeActivityGroup && activeActivityGroup.isConnected) {
+        return activeActivityGroup;
+    }
+    if (isReplay && streamContainer) {
+        // A reconnect replays the stored history into the DOM that is already
+        // on screen. Appending a fresh group per replayed call stacked
+        // duplicates under the transcript, so a replay reuses the group its
+        // turn already has. It is deliberately NOT adopted as the live group:
+        // replay must not steer what the next live event appends to.
+        const turnKey = String(activeTurnId ?? '');
+        const groups = streamContainer.querySelectorAll('.ag-activity-group');
+        for (let i = groups.length - 1; i >= 0; i--) {
+            if (groups[i].dataset.turnId === turnKey) return groups[i];
+        }
+    }
+    const group = buildActivityGroupElement(isReplay);
+    group.dataset.turnId = String(activeTurnId ?? '');
     streamContainer.appendChild(group);
     activeActivityGroup = group;
     return group;
@@ -12017,34 +12486,51 @@ function sealActivityGroup(isReplay = false) {
     activeActivityGroup = null;
 }
 
+/// A collapsed reasoning block as a pure builder. Callers stamp their own
+/// turn/block identity on it and append their own deltas: the main
+/// transcript's replay guard keys on those stamps, a worker log has no
+/// turns to stamp.
+function buildReasoningAccordion(open) {
+    const el = document.createElement('details');
+    el.className = 'reasoning-accordion';
+    el.open = !!open;
+    el.innerHTML = `
+        <summary class="reasoning-summary">
+            <div class="reasoning-summary-left">
+                <span class="pulse-dot"></span>
+                <span class="reasoning-title-text">Reasoning Trace</span>
+            </div>
+            <span class="reasoning-toggle-hint">collapse / expand</span>
+        </summary>
+        <div class="reasoning-body"></div>
+    `;
+    const summaryEl = el.querySelector('.reasoning-summary');
+    if (summaryEl) {
+        summaryEl.addEventListener('click', () => {
+            el.dataset.userToggled = '1';
+        });
+    }
+    return el;
+}
+
+/// Append one delta to a reasoning block and refresh its token-count title.
+function appendReasoningToAccordion(el, delta) {
+    const body = el.querySelector('.reasoning-body');
+    body.textContent += delta;
+    const count = Math.round(body.textContent.length / 4);
+    const titleText = el.querySelector('.reasoning-title-text');
+    if (titleText) titleText.textContent = `Reasoning Trace (~${count} tokens)`;
+}
+
 function appendReasoningDelta(delta, isReplay = false) {
     if (isReplay && activeTurnId) {
         const drawn = reasoningBlocksDrawn.get(String(activeTurnId)) ?? -1;
         if (activeReasoningBlockIndex <= drawn) return; // already on screen
     }
     if (!activeReasoningDrawer) {
-        activeReasoningDrawer = document.createElement('details');
-        activeReasoningDrawer.className = 'reasoning-accordion';
+        activeReasoningDrawer = buildReasoningAccordion(activeDisplayVerbosity === 'verbose');
         activeReasoningDrawer.dataset.turnId = String(activeTurnId ?? '');
         activeReasoningDrawer.dataset.blockIndex = String(activeReasoningBlockIndex);
-        activeReasoningDrawer.open = (activeDisplayVerbosity === 'verbose');
-        activeReasoningDrawer.innerHTML = `
-            <summary class="reasoning-summary">
-                <div class="reasoning-summary-left">
-                    <span class="pulse-dot"></span>
-                    <span class="reasoning-title-text">Reasoning Trace</span>
-                </div>
-                <span class="reasoning-toggle-hint">collapse / expand</span>
-            </summary>
-            <div class="reasoning-body"></div>
-        `;
-        const summaryEl = activeReasoningDrawer.querySelector('.reasoning-summary');
-        const drawerRef = activeReasoningDrawer;
-        if (summaryEl) {
-            summaryEl.addEventListener('click', () => {
-                drawerRef.dataset.userToggled = '1';
-            });
-        }
         const _ag = ensureActivityGroup(isReplay);
         const _stepsContainer = _ag.querySelector('.ag-activity-steps') || streamContainer;
         _stepsContainer.appendChild(activeReasoningDrawer);
@@ -12062,16 +12548,38 @@ function appendReasoningDelta(delta, isReplay = false) {
             }
         }
     }
-    const body = activeReasoningDrawer.querySelector('.reasoning-body');
-    body.textContent += delta;
-
-    const count = Math.round(body.textContent.length / 4);
-    const titleText = activeReasoningDrawer.querySelector('.reasoning-title-text');
-    if (titleText) titleText.textContent = `Reasoning Trace (~${count} tokens)`;
+    appendReasoningToAccordion(activeReasoningDrawer, delta);
     refreshActivityGroupSummary(activeReasoningDrawer.closest('.ag-activity-group'));
 }
 
 // Assistant Response Stream
+/// An assistant bubble as a pure builder. The main transcript wires its
+/// action bar and appends it; a worker log shows the same markdown
+/// bubble with no actions to wire.
+function buildAssistantMessageBubble(withActions) {
+    const el = document.createElement('div');
+    el.className = 'message-bubble assistant-msg-bubble';
+    el.innerHTML = `
+        <div class="assistant-msg-content" data-raw=""></div>
+        ${withActions ? `
+        <div class="msg-action-bar assistant-msg-actions">
+            <button type="button" class="btn-ghost btn-small" data-action="copy" title="Copy markdown">${getCopySvgIcon()} Copy</button>
+            <button type="button" class="btn-ghost btn-small" data-action="retry" title="Undo turn and regenerate response">🔄 Retry</button>
+            <button type="button" class="btn-ghost btn-small" data-action="fork" title="Fork conversation after this response">⑂ Fork</button>
+            <button type="button" class="btn-ghost btn-small" data-action="undo" title="Undo this turn">↩ Undo</button>
+        </div>` : ''}
+    `;
+    return el;
+}
+
+/// Replace a bubble's content with the full raw text so far, rendered as
+/// markdown. Shared by the live stream and the worker log's replay.
+function setAssistantBubbleRaw(box, raw) {
+    const content = box.querySelector('.assistant-msg-content');
+    content.setAttribute('data-raw', raw);
+    content.innerHTML = renderMarkdown(raw);
+}
+
 function appendMessageDelta(delta, isReplay = false) {
     sealActivityGroup(isReplay);
     // A replayed delta must never mint a second bubble for a turn whose answer
@@ -12090,25 +12598,14 @@ function appendMessageDelta(delta, isReplay = false) {
         if (alreadyDrawn) return;
     }
     if (!activeMessageBox) {
-        activeMessageBox = document.createElement('div');
-        activeMessageBox.className = 'message-bubble assistant-msg-bubble';
+        activeMessageBox = buildAssistantMessageBubble(true);
         if (activeTurnId) activeMessageBox.dataset.turnId = String(activeTurnId);
-        activeMessageBox.innerHTML = `
-            <div class="assistant-msg-content" data-raw=""></div>
-            <div class="msg-action-bar assistant-msg-actions">
-                <button type="button" class="btn-ghost btn-small" data-action="copy" title="Copy markdown">${getCopySvgIcon()} Copy</button>
-                <button type="button" class="btn-ghost btn-small" data-action="retry" title="Undo turn and regenerate response">🔄 Retry</button>
-                <button type="button" class="btn-ghost btn-small" data-action="fork" title="Fork conversation after this response">⑂ Fork</button>
-                <button type="button" class="btn-ghost btn-small" data-action="undo" title="Undo this turn">↩ Undo</button>
-            </div>
-        `;
         wireAssistantBubbleActions(activeMessageBox);
         streamContainer.appendChild(activeMessageBox);
     }
     const content = activeMessageBox.querySelector('.assistant-msg-content');
     const raw = (content.getAttribute('data-raw') || '') + delta;
-    content.setAttribute('data-raw', raw);
-    content.innerHTML = renderMarkdown(raw);
+    setAssistantBubbleRaw(activeMessageBox, raw);
     // A `/rsi` wave ends with an `rsi-report` block, and the transcript is the
     // only place it can come from, so the panel is fed from here - live and on
     // replay alike. A message with no block is a no-op, which is what keeps the
@@ -12161,6 +12658,17 @@ function appendToolCall(callId, tool, args) {
         return existingCard;
     }
 
+    const card = buildToolCardElement(callId, tool, safeArgs);
+    streamContainer.appendChild(card);
+    return card;
+}
+
+/// A tool card as a pure builder: header, parameters and an empty result
+/// slot, wired for toggling and input-copying, appended nowhere. The main
+/// transcript appends it and completes it by call id; the worker panel
+/// builds the same card under a prefixed id and completes it in place.
+function buildToolCardElement(callId, tool, args) {
+    const safeArgs = args && typeof args === 'object' ? args : {};
     const card = document.createElement('div');
     card.id = `tool-${callId}`;
     card.className = `tool-card${isSwarmTool(tool) ? ' tool-card-swarm' : ''}${activeDisplayVerbosity === 'verbose' ? ' expanded' : ''}`;
@@ -12272,7 +12780,6 @@ function appendToolCall(callId, tool, args) {
         });
     }
 
-    streamContainer.appendChild(card);
     return card;
 }
 
@@ -12734,55 +13241,56 @@ function buildStructuredToolOutputHtml(callId, tool, success, output, truncated,
     return manageToolsBadgeHtml || '';
 }
 
-function updateToolCallResult(callId, tool, success, output, durationMs, truncated, isReplay = false) {
-    const existingRecord = toolCallsMap.get(callId) || { tool, args: {}, success: null };
-    existingRecord.success = !!success;
-    existingRecord.output = output || '';
-    existingRecord.durationMs = durationMs;
-    existingRecord.truncated = !!truncated;
+/// Wire a structured-output copy button to a fixed payload. The main
+/// stream copies a record's payload and a worker card copies the recorded
+/// output directly - same button and feedback, different source.
+function wireToolOutputCopyButton(containerEl, payload) {
+    const copyOutBtn = containerEl.querySelector('[data-copy-tool-output]');
+    if (!copyOutBtn) return;
+    copyOutBtn.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (copyOutBtn.dataset.copying === '1') return;
+        if (await copyTextToClipboard(payload || '')) {
+            copyOutBtn.dataset.copying = '1';
+            const orig = copyOutBtn.innerHTML;
+            copyOutBtn.textContent = '✓ Copied';
+            setTimeout(() => {
+                copyOutBtn.innerHTML = orig;
+                delete copyOutBtn.dataset.copying;
+            }, 1400);
+        } else {
+            showToast('Copy failed - the browser would not allow clipboard access.', 'error');
+        }
+    });
+}
 
-    const parsedMeta = { args: existingRecord.args };
+/// Complete a tool card in place from its result: status pill, inline
+/// summary, metric, browser preview and structured output. Pure DOM on
+/// the card handed in (scoped queries, no transcript globals), so the
+/// main stream and the worker panel finish cards identically.
+function applyToolCallResultToCard(card, callId, tool, success, output, durationMs, truncated, opts = {}) {
+    const parsedMeta = { args: opts.args || {} };
     if (tool === 'bash') parsedMeta.bash = parseBashResult(output, success);
     else if (tool === 'list_dir') parsedMeta.listDir = parseListDirResult(output);
     else if (tool === 'grep_search') parsedMeta.grep = parseGrepResult(output);
-    else if (tool === 'read_file') {
-        parsedMeta.readFile = parseReadFileResult(output);
-        if (parsedMeta.readFile && parsedMeta.readFile.codeText) {
-            existingRecord.copyPayload = parsedMeta.readFile.codeText;
-        }
-    } else if (tool === 'browser_ui') {
-        parsedMeta.browser = parseBrowserUiOutput(output);
-        // The snapshot event has no failed-request list or session id; the
-        // tool's result JSON does, so the mirror reads both.
-        if (parsedMeta.browser) ingestBrowserToolSummary(parsedMeta.browser);
-    }
-    if (!existingRecord.copyPayload) existingRecord.copyPayload = output || '';
-    toolCallsMap.set(callId, existingRecord);
+    else if (tool === 'read_file') parsedMeta.readFile = parseReadFileResult(output);
+    else if (tool === 'browser_ui') parsedMeta.browser = parseBrowserUiOutput(output);
 
-    const card = document.getElementById(`tool-${callId}`);
-    if (card) {
-        card.dataset.success = success ? 'true' : 'false';
-        if (card.dataset.userToggled !== '1') {
-            // A swarm call is a receipt, not a failure surface: balanced keeps
-            // it collapsed and only verbose opens it, exactly as it arrived.
-            const shouldExpand = isSwarmTool(tool)
-                ? activeDisplayVerbosity === 'verbose'
-                : (activeDisplayVerbosity === 'verbose'
-                    || (activeDisplayVerbosity === 'balanced' && !success));
-            card.classList.toggle('expanded', shouldExpand);
-            const hdr = card.querySelector('.tool-card-header');
-            if (hdr) hdr.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
-        }
-        const parentGroup = card.closest('.ag-activity-group');
-        if (parentGroup) {
-            if (!isSwarmTool(tool) && !success && parentGroup.dataset.userToggled !== '1' && activeDisplayVerbosity === 'balanced') {
-                parentGroup.open = true;
-            }
-            refreshActivityGroupSummary(parentGroup);
-        }
+    card.dataset.success = success ? 'true' : 'false';
+    if (card.dataset.userToggled !== '1') {
+        // A swarm call is a receipt, not a failure surface: balanced keeps
+        // it collapsed and only verbose opens it, exactly as it arrived.
+        const shouldExpand = isSwarmTool(tool)
+            ? activeDisplayVerbosity === 'verbose'
+            : (activeDisplayVerbosity === 'verbose'
+                || (activeDisplayVerbosity === 'balanced' && !success));
+        card.classList.toggle('expanded', shouldExpand);
+        const hdr = card.querySelector('.tool-card-header');
+        if (hdr) hdr.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
     }
 
-    const statusPill = document.getElementById(`tool-status-${callId}`);
+    const statusPill = card.querySelector('.tool-status-pill');
     if (statusPill) {
         statusPill.className = `tool-status-pill ${success ? 'success' : 'error'}`;
         if (tool === 'bash' && parsedMeta.bash && !success && Number.isFinite(parsedMeta.bash.exitCode)) {
@@ -12792,7 +13300,7 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
         }
     }
 
-    const inlineEl = document.getElementById(`tool-inline-${callId}`);
+    const inlineEl = card.querySelector('.tool-result-inline');
     if (inlineEl) {
         const inlineText = summarizeToolResultInline(tool, success, output, parsedMeta);
         if (inlineText) {
@@ -12802,7 +13310,7 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
         }
     }
 
-    const metricBadge = document.getElementById(`tool-metric-${callId}`);
+    const metricBadge = card.querySelector('.tool-metric-badge');
     if (metricBadge) {
         const parts = [];
         if (typeof durationMs === 'number') parts.push(`${durationMs}ms`);
@@ -12810,12 +13318,12 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
         if (parts.length > 0) metricBadge.textContent = parts.join(' · ');
     }
 
-    const resultSlot = document.getElementById(`tool-result-${callId}`);
-    if (!resultSlot) return;
+    const resultSlot = card.querySelector('.tool-result-slot');
+    if (!resultSlot) return parsedMeta;
 
     if (tool === 'browser_ui') {
         const parsed = parsedMeta.browser;
-        const previewContainer = document.getElementById(`tool-browser-${callId}`);
+        const previewContainer = card.querySelector('.tool-browser-preview');
         if (parsed && previewContainer) {
             const errCount = Array.isArray(parsed.console_errors) ? parsed.console_errors.length : 0;
             const shotUrl = parsed.screenshot_url ? appendSessionQuery(parsed.screenshot_url) : null;
@@ -12840,6 +13348,47 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
         }
     }
 
+    const structuredHtml = buildStructuredToolOutputHtml(
+        callId,
+        tool,
+        success,
+        output,
+        truncated,
+        opts.manageToolsBadgeHtml || '',
+        parsedMeta
+    );
+    if (structuredHtml) {
+        resultSlot.innerHTML = structuredHtml;
+        wireToolOutputCopyButton(
+            resultSlot,
+            opts.copyPayload !== undefined ? opts.copyPayload : (output || '')
+        );
+    }
+    return parsedMeta;
+}
+
+function updateToolCallResult(callId, tool, success, output, durationMs, truncated, isReplay = false) {
+    const existingRecord = toolCallsMap.get(callId) || { tool, args: {}, success: null };
+    existingRecord.success = !!success;
+    existingRecord.output = output || '';
+    existingRecord.durationMs = durationMs;
+    existingRecord.truncated = !!truncated;
+
+    if (tool === 'read_file' && !existingRecord.copyPayload) {
+        const readParsed = parseReadFileResult(output);
+        if (readParsed && readParsed.codeText) {
+            existingRecord.copyPayload = readParsed.codeText;
+        }
+    }
+    if (tool === 'browser_ui') {
+        // The snapshot event has no failed-request list or session id; the
+        // tool's result JSON does, so the mirror reads both.
+        const browserParsed = parseBrowserUiOutput(output);
+        if (browserParsed) ingestBrowserToolSummary(browserParsed);
+    }
+    if (!existingRecord.copyPayload) existingRecord.copyPayload = output || '';
+    toolCallsMap.set(callId, existingRecord);
+
     let manageToolsBadgeHtml = '';
     if (tool === 'manage_tools' && success && output) {
         let parsedManage = null;
@@ -12860,38 +13409,20 @@ function updateToolCallResult(callId, tool, success, output, durationMs, truncat
         }
     }
 
-    const structuredHtml = buildStructuredToolOutputHtml(
-        callId,
-        tool,
-        success,
-        output,
-        truncated,
+    const card = document.getElementById(`tool-${callId}`);
+    if (!card) return;
+    applyToolCallResultToCard(card, callId, tool, success, output, durationMs, truncated, {
+        args: existingRecord.args,
+        copyPayload: existingRecord.copyPayload,
         manageToolsBadgeHtml,
-        parsedMeta
-    );
-    if (structuredHtml) {
-        resultSlot.innerHTML = structuredHtml;
-        const copyOutBtn = resultSlot.querySelector('[data-copy-tool-output]');
-        if (copyOutBtn) {
-            copyOutBtn.addEventListener('click', async (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (copyOutBtn.dataset.copying === '1') return;
-                const rec = toolCallsMap.get(callId);
-                const payload = rec ? (rec.copyPayload || rec.output || '') : (output || '');
-                if (await copyTextToClipboard(payload)) {
-                    copyOutBtn.dataset.copying = '1';
-                    const orig = copyOutBtn.innerHTML;
-                    copyOutBtn.textContent = '✓ Copied';
-                    setTimeout(() => {
-                        copyOutBtn.innerHTML = orig;
-                        delete copyOutBtn.dataset.copying;
-                    }, 1400);
-                } else {
-                    showToast('Copy failed - the browser would not allow clipboard access.', 'error');
-                }
-            });
+    });
+
+    const parentGroup = card.closest('.ag-activity-group');
+    if (parentGroup) {
+        if (!isSwarmTool(tool) && !success && parentGroup.dataset.userToggled !== '1' && activeDisplayVerbosity === 'balanced') {
+            parentGroup.open = true;
         }
+        refreshActivityGroupSummary(parentGroup);
     }
 }
 
@@ -13180,9 +13711,9 @@ async function reconcileReplayedPermission(card, permId, tool) {
 /// leaves the dock, but the conversation keeps the decision - in order, and
 /// exactly once: the line is written only while the card still exists, so the
 /// SSE event and the POST response cannot both print it.
-function recordPermissionOutcome(card, permId, approved, alwaysAllow, reason) {
-    if (!streamContainer || !card) return;
-    const tool = card.dataset.tool || 'tool';
+/// The verdict words for one permission decision, shared by the
+/// transcript record and a worker log's replay of the same decision.
+function permissionOutcomeLabel(approved, alwaysAllow, reason) {
     const label = approved
         ? (alwaysAllow ? 'Approved - always allowed' : 'Approved')
         : (reason === 'timeout'
@@ -13193,14 +13724,29 @@ function recordPermissionOutcome(card, permId, approved, alwaysAllow, reason) {
     const tone = approved
         ? 'is-approved'
         : (reason === 'timeout' || reason === 'stopped' || reason === 'reconciled' ? 'is-neutral' : 'is-denied');
+    return { label, tone };
+}
+
+/// One permission record line as a pure builder - the transcript keeps a
+/// decision as this line, and a worker log replays its decisions as the
+/// same lines rather than a second wording.
+function buildPermissionRecordLine(label, tone, tool, title) {
     const line = document.createElement('div');
     line.className = `permission-record ${tone}`;
-    line.dataset.permId = permId;
-    if (card.dataset.description) line.title = card.dataset.description;
+    if (title) line.title = title;
     line.innerHTML = `
         <span class="permission-record-verdict">${escapeHtml(label)}</span>
         <span class="permission-record-tool">${escapeHtml(tool)}</span>
     `;
+    return line;
+}
+
+function recordPermissionOutcome(card, permId, approved, alwaysAllow, reason) {
+    if (!streamContainer || !card) return;
+    const tool = card.dataset.tool || 'tool';
+    const outcome = permissionOutcomeLabel(approved, alwaysAllow, reason);
+    const line = buildPermissionRecordLine(outcome.label, outcome.tone, tool, card.dataset.description || '');
+    line.dataset.permId = permId;
     streamContainer.appendChild(line);
     scrollToBottom();
 }
@@ -13465,26 +14011,33 @@ async function continueFailedTurn(btn) {
     }
 }
 
-function appendSystemError(msg) {
+/// An error/notice card as a pure builder, so the worker panel shows a
+/// child's warnings and errors in the same cards the main viewer does.
+function buildSystemNoticeCard(kind, msg) {
     const el = document.createElement('div');
     el.className = 'code-block-card';
-    el.classList.add('code-block-error');
-    el.innerHTML = `
-        <div class="code-block-header"><span>Error</span></div>
-        <div class="code-block-body">${escapeHtml(msg)}</div>
-    `;
-    streamContainer.appendChild(el);
+    if (kind === 'error') {
+        el.classList.add('code-block-error');
+        el.innerHTML = `
+            <div class="code-block-header"><span>Error</span></div>
+            <div class="code-block-body">${escapeHtml(msg)}</div>
+        `;
+    } else {
+        el.style.borderColor = 'var(--accent-amber)';
+        el.innerHTML = `
+            <div class="code-block-header" style="color: var(--accent-amber);"><span>Notice</span></div>
+            <div class="code-block-body" style="color: var(--accent-amber-200);">${escapeHtml(msg)}</div>
+        `;
+    }
+    return el;
+}
+
+function appendSystemError(msg) {
+    streamContainer.appendChild(buildSystemNoticeCard('error', msg));
 }
 
 function appendSystemWarning(msg) {
-    const el = document.createElement('div');
-    el.className = 'code-block-card';
-    el.style.borderColor = 'var(--accent-amber)';
-    el.innerHTML = `
-        <div class="code-block-header" style="color: var(--accent-amber);"><span>Notice</span></div>
-        <div class="code-block-body" style="color: var(--accent-amber-200);">${escapeHtml(msg)}</div>
-    `;
-    streamContainer.appendChild(el);
+    streamContainer.appendChild(buildSystemNoticeCard('warning', msg));
 }
 
 // Historical Session Viewer

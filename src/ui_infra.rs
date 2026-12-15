@@ -3922,9 +3922,13 @@ mod tests {
         assert!(!js.contains("isInvisibleSwarmTool"), "the erase predicate is back");
 
         let append = js_function(js, "appendToolCall");
-        assert!(append.contains("isSwarmTool(tool)"), "appendToolCall does not classify swarm calls");
         assert!(!append.contains("return null"), "appendToolCall still erases something");
-        assert!(append.contains("summarizeSwarmToolArgs("), "no swarm arg summary on the card");
+        assert!(append.contains("buildToolCardElement("), "appendToolCall does not build through the shared builder");
+        assert!(append.contains("streamContainer.appendChild(card)"), "the main transcript no longer appends the card");
+        let build = js_function(js, "buildToolCardElement");
+        assert!(build.contains("isSwarmTool(tool)"), "the card builder does not classify swarm calls");
+        assert!(!build.contains("return null"), "the card builder erases something");
+        assert!(build.contains("summarizeSwarmToolArgs("), "no swarm arg summary on the card");
 
         let update = js_function(js, "updateToolCallResult");
         assert!(update.contains("isSwarmTool(tool)"), "updateToolCallResult has no swarm branch");
@@ -4564,7 +4568,16 @@ mod tests {
         );
         let record = js_function(js, "recordPermissionOutcome");
         assert!(
-            record.contains("permissionTimeoutSecs"),
+            record.contains("permissionOutcomeLabel("),
+            "the outcome no longer comes from the shared label helper"
+        );
+        assert!(
+            record.contains("buildPermissionRecordLine("),
+            "the transcript record no longer uses the shared record builder"
+        );
+        let outcome_label = js_function(js, "permissionOutcomeLabel");
+        assert!(
+            outcome_label.contains("permissionTimeoutSecs"),
             "the timeout label must name the engine's wait, not a hardcoded number"
         );
 
@@ -4785,6 +4798,129 @@ mod tests {
         // The panel is styled from the token scale, and its timeline scrolls.
         assert!(rule_block(css, ".swarm-member-open {").contains("background: none"));
         assert!(rule_block(css, ".worker-panel-timeline {").contains("overflow-y: auto"));
+    }
+
+    /// The progress row pulses with ONE dot - the same single dot the
+    /// reasoning accordion and status pill already used - not a row of
+    /// three that read as an oversized ellipsis box.
+    #[test]
+    fn the_progress_row_pulses_with_one_dot() {
+        let js = include_str!("web/static/app.js");
+        let row = js_function(js, "renderProgressRow");
+        assert_eq!(
+            row.matches("pulse-dot").count(),
+            1,
+            "the progress row must emit exactly one pulse dot: {row}"
+        );
+        let css = include_str!("web/static/style.css");
+        assert!(
+            !css.contains(".msg-progress .pulse-dot:nth-child"),
+            "the row still staggers dots that no longer exist"
+        );
+        assert!(
+            rule_block(css, ".pulse-dot {").contains("width: 6px"),
+            "the single dot is not the standard pulse dot"
+        );
+    }
+
+    /// The worker panel renders its recorded event log with the main
+    /// viewer's components - the SAME builders, factored out of the main
+    /// renderers - and falls back to the labeled digest timeline when a
+    /// worker has no log.
+    #[test]
+    fn the_worker_panel_renders_the_recorded_event_log_like_the_main_viewer() {
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+
+        // Loading keeps the additive log beside the digest messages.
+        let load = js_function(js, "loadWorkerConversation");
+        assert!(load.contains("data.events"), "the panel never reads the recorded log");
+        assert!(load.contains("mergeWorkerEventTimeline("), "the log is never merged with board posts");
+        assert!(load.contains("eventsMode"), "the panel never records which timeline it shows");
+
+        // Board posts interleave by their seq anchors, consumed once.
+        let merge = js_function(js, "mergeWorkerEventTimeline");
+        assert!(merge.contains("SwarmBoardMessage"), "board anchors are not found in the log");
+        assert!(merge.contains("consumed"), "anchored board posts would render twice");
+
+        // The event timeline is built from the shared main-viewer builders.
+        let render = js_function(js, "renderWorkerEventTimeline");
+        for builder in [
+            "buildUserMessageBubble(",
+            "buildReasoningAccordion(",
+            "buildToolCardElement(",
+            "applyToolCallResultToCard(",
+            "buildAssistantMessageBubble(",
+            "setAssistantBubbleRaw(",
+            "buildSystemNoticeCard(",
+            "buildPermissionRecordLine(",
+            "buildWorkerMsgElement(",
+        ] {
+            assert!(render.contains(builder), "the worker timeline does not use {builder}");
+        }
+        for event_type in [
+            "'UserMessage'",
+            "'ThoughtDelta'",
+            "'MessageDelta'",
+            "'ToolCallStarted'",
+            "'ToolCallFinished'",
+            "'Warning'",
+            "'Error'",
+        ] {
+            assert!(render.contains(event_type), "the worker timeline never renders {event_type}");
+        }
+
+        // And the main renderers really use those same builders: one
+        // renderer, factored - not a drifting second copy.
+        assert!(js_function(js, "appendUserMessage").contains("buildUserMessageBubble("));
+        assert!(js_function(js, "appendReasoningDelta").contains("buildReasoningAccordion("));
+        assert!(js_function(js, "appendMessageDelta").contains("buildAssistantMessageBubble("));
+        assert!(js_function(js, "appendToolCall").contains("buildToolCardElement("));
+        assert!(js_function(js, "updateToolCallResult").contains("applyToolCallResultToCard("));
+        assert!(js_function(js, "appendSystemError").contains("buildSystemNoticeCard("));
+        assert!(js_function(js, "recordPermissionOutcome").contains("buildPermissionRecordLine("));
+
+        // Escaping follows the main viewer everywhere worker/peer text lands.
+        assert!(js_function(js, "buildUserMessageBubble").contains("escapeHtml(text)"));
+        assert!(js_function(js, "buildSystemNoticeCard").contains("escapeHtml(msg)"));
+        assert!(
+            js_function(js, "buildWorkerMsgElement").contains("formatSwarmBoardHtml("),
+            "board posts are not escaped/formatted as board HTML"
+        );
+        assert!(js_function(js, "setAssistantBubbleRaw").contains("renderMarkdown("));
+
+        // Fallback honesty: no log means the digest timeline, labeled.
+        let panel = js_function(js, "renderWorkerPanel");
+        assert!(panel.contains("eventsMode"), "the panel has no events branch");
+        assert!(panel.contains("activity digest"), "the fallback is not labeled");
+        assert!(panel.contains("recorded event log"), "the events mode is not labeled");
+        assert!(panel.contains("buildWorkerMsgElement("), "the digest fallback lost its rows");
+        assert!(css.contains(".worker-panel-mode"), "the mode label has no style");
+    }
+
+    /// Live digest chunks merge into the open thought/message block -
+    /// the forwarder's 180-char flush is not a new row - and tool
+    /// start/done open and complete one card by order.
+    #[test]
+    fn live_worker_chunks_merge_into_the_open_block() {
+        let js = include_str!("web/static/app.js");
+        let append = js_function(js, "appendWorkerPanelUpdate");
+        assert!(append.contains("eventsMode"), "live updates ignore the events timeline");
+        assert!(append.contains("appendWorkerLiveUpdate("), "live updates do not merge into the timeline");
+
+        let live = js_function(js, "appendWorkerLiveUpdate");
+        assert!(
+            live.contains("lastEvent.data.delta += content"),
+            "chunks still mint a row per flush"
+        );
+        assert!(live.contains("'thought'") && live.contains("'message'"), "a chunk kind lost its merge");
+        assert!(live.contains("kind: 'live-tool'"), "tool starts open no live card");
+        assert!(live.contains("!item.done"), "tool_done does not find the open card");
+        assert!(live.contains("open.done = true"), "tool_done does not complete the card");
+        assert!(
+            live.contains("parseLiveToolStart(") && live.contains("parseLiveToolDone("),
+            "digest lines are not parsed"
+        );
     }
 
     /// One composer button, and its glyph is the state: a square while a turn

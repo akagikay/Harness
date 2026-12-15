@@ -13,6 +13,12 @@ pub const MAX_ARTIFACTS: usize = 200;
 /// history; this is only the bounded record behind the wait report.
 pub const MAX_FINISHED_SUBAGENTS: usize = 32;
 
+/// Bounds for one worker's recorded event log, mirroring the server-run
+/// replay buffer (500 events / 4 MB): the same ceiling a reconnecting
+/// client already tolerates, oldest dropped first.
+pub const MAX_SUBAGENT_EVENTS: usize = 500;
+pub const MAX_SUBAGENT_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
 /// How many `(job)` tags one board keeps. A spawn auto-creates a tag from a
 /// model-chosen id, so without a ceiling a board action could grow this list
 /// forever; a finished job stays listed until a new tag needs its slot.
@@ -104,10 +110,83 @@ pub struct SubagentInfo {
     pub last_seq: Option<usize>,
 }
 
+/// One worker's bounded record of its own child events - the log behind
+/// the subagent viewer's transcript. Recording is infallible by design:
+/// past the caps the oldest events drop (and `truncated` says so) rather
+/// than the forwarder ever failing to forward because a log filled up.
+#[derive(Debug)]
+pub struct SubagentEventLog {
+    inner: RwLock<SubagentEventLogInner>,
+}
+
+#[derive(Debug)]
+struct SubagentEventLogInner {
+    /// `(serialized bytes, event)`, oldest first.
+    events: VecDeque<(usize, HarnessEvent)>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl SubagentEventLog {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(SubagentEventLogInner {
+                events: VecDeque::new(),
+                bytes: 0,
+                truncated: false,
+            }),
+        }
+    }
+
+    /// Append one event, dropping the oldest until count and bytes fit.
+    /// A single event larger than the whole byte cap is skipped (and
+    /// marked truncated) rather than evicting everything else for it.
+    pub async fn record(&self, event: HarnessEvent) {
+        let len = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
+        let mut inner = self.inner.write().await;
+        if len > MAX_SUBAGENT_EVENT_BYTES {
+            inner.truncated = true;
+            return;
+        }
+        while inner.events.len() >= MAX_SUBAGENT_EVENTS
+            || inner.bytes + len > MAX_SUBAGENT_EVENT_BYTES
+        {
+            match inner.events.pop_front() {
+                Some((old_len, _)) => {
+                    inner.bytes = inner.bytes.saturating_sub(old_len);
+                }
+                None => break,
+            }
+            inner.truncated = true;
+        }
+        inner.bytes += len;
+        inner.events.push_back((len, event));
+    }
+
+    /// The recorded events, oldest first, plus whether anything dropped.
+    pub async fn snapshot(&self) -> (Vec<HarnessEvent>, bool) {
+        let inner = self.inner.read().await;
+        (
+            inner.events.iter().map(|(_, e)| e.clone()).collect(),
+            inner.truncated,
+        )
+    }
+}
+
+impl Default for SubagentEventLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone)]
 pub struct SubagentHandle {
     pub info: SubagentInfo,
     pub cancel_notify: Arc<Notify>,
+    /// The worker's recorded child events. Shared by `Arc` so the
+    /// forwarder, the live handle and the retired record all read the
+    /// one log.
+    pub event_log: Arc<SubagentEventLog>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +379,11 @@ struct SwarmBoardInner {
     subagents: RwLock<HashMap<String, SubagentHandle>>,
     /// Bounded record of retired (finished) subagents, oldest first.
     finished_subagents: RwLock<VecDeque<SubagentInfo>>,
+    /// Event logs of retired subagents, keyed by id, oldest first. The
+    /// handle leaves the live map at retirement; without this its log
+    /// would die with it and the viewer would lose a finished worker's
+    /// transcript exactly when it becomes history.
+    finished_event_logs: RwLock<VecDeque<(String, Arc<SubagentEventLog>)>>,
     artifacts: RwLock<Vec<ArtifactRecord>>,
     jobs: RwLock<Vec<JobTag>>,
     specialists: RwLock<Vec<SpecialistTag>>,
@@ -611,6 +695,7 @@ impl SwarmBoard {
                 notify: Notify::new(),
                 subagents: RwLock::new(HashMap::new()),
                 finished_subagents: RwLock::new(VecDeque::new()),
+                finished_event_logs: RwLock::new(VecDeque::new()),
                 artifacts: RwLock::new(Vec::new()),
                 jobs: RwLock::new(Vec::new()),
                 specialists: RwLock::new(Vec::new()),
@@ -1013,6 +1098,7 @@ impl SwarmBoard {
                 last_seq: None,
             },
             cancel_notify: Arc::new(Notify::new()),
+            event_log: Arc::new(SubagentEventLog::new()),
         };
 
         let mut lock = self.inner.subagents.write().await;
@@ -1282,6 +1368,39 @@ impl SwarmBoard {
         lock.get(id).cloned()
     }
 
+    /// The event log for a worker, live or retired. `None` when this board
+    /// has never seen the id.
+    pub async fn subagent_event_log(&self, id: &str) -> Option<Arc<SubagentEventLog>> {
+        {
+            let lock = self.inner.subagents.read().await;
+            if let Some(handle) = lock.get(id) {
+                return Some(handle.event_log.clone());
+            }
+        }
+        let logs = self.inner.finished_event_logs.read().await;
+        logs.iter()
+            .find(|(existing_id, _)| existing_id == id)
+            .map(|(_, log)| log.clone())
+    }
+
+    /// Record one child event into a worker's log. Unknown ids are a
+    /// no-op: recording must never become a failure the forwarder has to
+    /// handle, so there is deliberately no error to propagate.
+    pub async fn record_subagent_event(&self, id: &str, event: HarnessEvent) {
+        if let Some(log) = self.subagent_event_log(id).await {
+            log.record(event).await;
+        }
+    }
+
+    /// A worker's recorded events, oldest first, plus whether the log
+    /// dropped any. Empty (and not truncated) for an unknown id.
+    pub async fn subagent_events(&self, id: &str) -> (Vec<HarnessEvent>, bool) {
+        match self.subagent_event_log(id).await {
+            Some(log) => log.snapshot().await,
+            None => (Vec::new(), false),
+        }
+    }
+
     /// List all subagents registered on this board, ordered by creation timestamp.
     pub async fn list_subagents(&self) -> Vec<SubagentInfo> {
         let lock = self.inner.subagents.read().await;
@@ -1306,10 +1425,12 @@ impl SwarmBoard {
     /// the durable history. Returns the archived record, or `None` for an
     /// unknown id or one that is still active.
     pub async fn retire_subagent(&self, id: &str) -> Option<SubagentInfo> {
-        let info = {
+        let (info, event_log) = {
             let mut lock = self.inner.subagents.write().await;
             match lock.get(id).map(|h| is_active_status(&h.info.status)) {
-                Some(false) => lock.remove(id).map(|h| h.info),
+                Some(false) => lock
+                    .remove(id)
+                    .map(|h| (h.info, h.event_log)),
                 _ => None,
             }
         }?;
@@ -1319,6 +1440,19 @@ impl SwarmBoard {
         }
         record.push_back(info.clone());
         drop(record);
+        // The log retires with the record, same bound: a finished worker's
+        // transcript stays readable for exactly as long as its record does.
+        {
+            let mut logs = self.inner.finished_event_logs.write().await;
+            if let Some(slot) = logs.iter_mut().find(|(existing_id, _)| existing_id == &info.id) {
+                slot.1 = event_log;
+            } else {
+                if logs.len() >= MAX_FINISHED_SUBAGENTS {
+                    logs.pop_front();
+                }
+                logs.push_back((info.id.clone(), event_log));
+            }
+        }
         // A retired worker is not coming back, so its claim must not outlive
         // it. Runs after the subagent locks are dropped: the task lock is
         // never held while another board lock is awaited.
@@ -3321,5 +3455,161 @@ mod tests {
         let mut draft = task_draft("T3", "On top", &["src/c.rs"]);
         draft.depends_on = vec!["T1".to_string()];
         board.create_task(draft).await.unwrap();
+    }
+
+    /// The recorded log keeps a tool call whole - args on the way in,
+    /// output on the way out - which is exactly what the digest threw away.
+    #[tokio::test]
+    async fn a_subagent_event_log_records_tool_args_and_output() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_log", "worker", "t", None).await;
+        board
+            .record_subagent_event(
+                "sub_log",
+                HarnessEvent::UserMessage {
+                    turn_id: 0,
+                    content: "summarize the repo".into(),
+                    attachments: Vec::new(),
+                    timestamp: "2026-12-15T00:00:00+01:00".into(),
+                },
+            )
+            .await;
+        board
+            .record_subagent_event(
+                "sub_log",
+                HarnessEvent::ToolCallStarted {
+                    call_id: "c1".into(),
+                    tool: "bash".into(),
+                    args: serde_json::json!({ "command": "echo hi" }),
+                },
+            )
+            .await;
+        board
+            .record_subagent_event(
+                "sub_log",
+                HarnessEvent::ToolCallFinished {
+                    call_id: "c1".into(),
+                    tool: "bash".into(),
+                    success: true,
+                    output: "hi\n".into(),
+                    duration_ms: 12,
+                    truncated: false,
+                },
+            )
+            .await;
+
+        let (events, truncated) = board.subagent_events("sub_log").await;
+        assert!(!truncated);
+        assert_eq!(events.len(), 3);
+        match &events[1] {
+            HarnessEvent::ToolCallStarted { args, .. } => {
+                assert_eq!(args["command"], "echo hi");
+            }
+            other => panic!("expected ToolCallStarted, got {other:?}"),
+        }
+        match &events[2] {
+            HarnessEvent::ToolCallFinished { output, .. } => assert_eq!(output, "hi\n"),
+            other => panic!("expected ToolCallFinished, got {other:?}"),
+        }
+
+        // Unknown ids record nowhere and read back empty, never an error.
+        board
+            .record_subagent_event(
+                "sub_nope",
+                HarnessEvent::ThoughtDelta { delta: "x".into() },
+            )
+            .await;
+        let (events, truncated) = board.subagent_events("sub_nope").await;
+        assert!(events.is_empty() && !truncated);
+    }
+
+    /// Past the count cap the oldest events drop and the log says so; the
+    /// newest survive in order.
+    #[tokio::test]
+    async fn a_subagent_event_log_drops_oldest_past_the_count_cap() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_cap", "worker", "t", None).await;
+        for i in 0..(MAX_SUBAGENT_EVENTS + 5) {
+            board
+                .record_subagent_event(
+                    "sub_cap",
+                    HarnessEvent::ThoughtDelta {
+                        delta: format!("d{i}"),
+                    },
+                )
+                .await;
+        }
+        let (events, truncated) = board.subagent_events("sub_cap").await;
+        assert!(truncated, "dropping must be reported, not silent");
+        assert_eq!(events.len(), MAX_SUBAGENT_EVENTS);
+        match &events[0] {
+            HarnessEvent::ThoughtDelta { delta } => assert_eq!(delta, "d5"),
+            other => panic!("expected ThoughtDelta, got {other:?}"),
+        }
+    }
+
+    /// The byte cap binds the same way: many large events cannot push the
+    /// log past it, and one event bigger than the cap is skipped whole
+    /// (flagged) instead of evicting every smaller event for it.
+    #[tokio::test]
+    async fn a_subagent_event_log_drops_oldest_past_the_byte_cap() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_bytes", "worker", "t", None).await;
+        let chunk = "x".repeat(100 * 1024);
+        for _ in 0..50 {
+            board
+                .record_subagent_event(
+                    "sub_bytes",
+                    HarnessEvent::MessageDelta {
+                        delta: chunk.clone(),
+                    },
+                )
+                .await;
+        }
+        let (events, truncated) = board.subagent_events("sub_bytes").await;
+        assert!(truncated);
+        assert!(!events.is_empty() && events.len() < 50);
+        let bytes: usize = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap().len())
+            .sum();
+        assert!(bytes <= MAX_SUBAGENT_EVENT_BYTES, "{bytes}");
+
+        board
+            .record_subagent_event(
+                "sub_bytes",
+                HarnessEvent::MessageDelta {
+                    delta: "y".repeat(MAX_SUBAGENT_EVENT_BYTES + 1),
+                },
+            )
+            .await;
+        let (after, truncated) = board.subagent_events("sub_bytes").await;
+        assert!(truncated);
+        assert_eq!(after.len(), events.len(), "the oversize event stored nothing");
+    }
+
+    /// Retirement moves the handle out of the live map, not its log: a
+    /// finished worker's transcript stays readable with its record.
+    #[tokio::test]
+    async fn a_retired_subagents_event_log_survives_retirement() {
+        let board = SwarmBoard::new();
+        board.register_subagent("sub_done", "worker", "t", None).await;
+        board
+            .record_subagent_event(
+                "sub_done",
+                HarnessEvent::MessageDelta {
+                    delta: "final answer".into(),
+                },
+            )
+            .await;
+        board
+            .update_subagent_status("sub_done", "completed", None)
+            .await;
+        board.retire_subagent("sub_done").await.expect("retires");
+
+        assert!(board.get_subagent("sub_done").await.is_none());
+        let (events, truncated) = board.subagent_events("sub_done").await;
+        assert!(!truncated);
+        assert_eq!(events.len(), 1);
     }
 }

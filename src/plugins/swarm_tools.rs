@@ -615,6 +615,26 @@ async fn run_subagent_task(
         }
     };
 
+    // The worker's recorded event log, fetched once from its handle. Both
+    // run paths below (local child, remote execution server) feed the one
+    // forwarder loop, so recording there covers local and remote alike.
+    // The task is synthesized as the opening user message: the child
+    // runner never emits one for its own prompt, and without it the log
+    // would start mid-thought with nothing saying what was asked.
+    let event_log = match &swarm {
+        Some(sw) => sw.get_subagent(&subagent_id).await.map(|h| h.event_log),
+        None => None,
+    };
+    if let Some(ref log) = event_log {
+        log.record(HarnessEvent::UserMessage {
+            turn_id: 0,
+            content: spec.prompt.clone(),
+            attachments: Vec::new(),
+            timestamp: chrono::Local::now().to_rfc3339(),
+        })
+        .await;
+    }
+
     // Propagate parent cancellation to this child subagent until completion.
     let done_notify = Arc::new(Notify::new());
     {
@@ -738,6 +758,13 @@ async fn run_subagent_task(
     let mut had_error = false;
 
     while let Some(evt) = child_rx.recv().await {
+        // Record before the digest match consumes the event. Recording is
+        // infallible (a full log drops its oldest events), so this can
+        // never block or fail the forward below - the digest path runs
+        // exactly as before whether or not a log is attached.
+        if let Some(ref log) = event_log {
+            log.record(evt.clone()).await;
+        }
         match evt {
             HarnessEvent::ThoughtDelta { delta } => {
                 thought_buf.push_str(&delta);
@@ -3931,6 +3958,153 @@ mod tests {
             .await
             .expect("read_file reads the scratch path");
         assert!(out.contains("readable scratch body"), "{out}");
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    fn event_log_spec(prompt: &str) -> SubagentSpec {
+        SubagentSpec {
+            role: "worker".into(),
+            prompt: prompt.into(),
+            task_digest: prompt.into(),
+            read_only: false,
+            model: None,
+            provider_id: None,
+            thinking_effort: None,
+            server_id: None,
+            job_tag: None,
+            specialist: None,
+            files: Vec::new(),
+        }
+    }
+
+    /// A fake child run (mock model) leaves its whole event log behind:
+    /// the synthesized task first, then the real thought/tool/message
+    /// events with args and output intact - the material the old digest
+    /// threw away. The run also retires the worker, so this reads the
+    /// retired record's log, not a live handle.
+    #[tokio::test]
+    async fn the_forwarder_records_the_childs_full_event_log_for_a_fake_run() {
+        let sandbox = scratch_sandbox("eventlog");
+        let board = SwarmBoard::new();
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut ctx = tool_ctx(Some(board.clone()));
+        ctx.event_tx = Some(tx);
+        ctx.config.mock_mode = true;
+
+        let outcome = run_subagent_task(
+            ctx,
+            sandbox.clone(),
+            event_log_spec("summarize this repo"),
+            true,
+            None,
+        )
+        .await;
+        assert!(outcome.success, "the fake run itself must succeed");
+
+        // Forwarding kept working alongside recording.
+        let mut forwarded = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            forwarded.push(evt);
+        }
+        assert!(
+            forwarded.iter().any(|e| matches!(
+                e,
+                HarnessEvent::SubagentCompleted { .. }
+            )),
+            "no completion reached the parent stream"
+        );
+
+        let (events, truncated) = board.subagent_events(&outcome.subagent_id).await;
+        assert!(!truncated, "a short fake run must not truncate: {events:?}");
+        match &events[0] {
+            HarnessEvent::UserMessage { content, .. } => {
+                assert_eq!(content, "summarize this repo", "the task opens the log")
+            }
+            other => panic!("expected the synthesized task first, got {other:?}"),
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::ThoughtDelta { .. })),
+            "thoughts are recorded: {events:?}"
+        );
+        let started = events.iter().find_map(|e| match e {
+            HarnessEvent::ToolCallStarted { tool, args, .. } => Some((tool, args)),
+            _ => None,
+        });
+        let (tool, args) = started.expect("the tool call start is recorded");
+        assert!(
+            args.to_string().contains("echo mock"),
+            "the {tool} call keeps its full args: {args}"
+        );
+        let finished = events.iter().find_map(|e| match e {
+            HarnessEvent::ToolCallFinished { output, .. } => Some(output),
+            _ => None,
+        });
+        let output = finished.expect("the tool call finish is recorded");
+        assert!(
+            !output.trim().is_empty(),
+            "the {tool} call keeps its output, not just its duration"
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// A log already at its cap drops its oldest events and keeps going:
+    /// the run completes and the completion still reaches the parent.
+    /// Recording is a passenger on the forward path, never its driver.
+    #[tokio::test]
+    async fn a_full_event_log_never_breaks_forwarding() {
+        let sandbox = scratch_sandbox("eventlog-full");
+        let board = SwarmBoard::new();
+        let handle = board.register_subagent("sub_full", "worker", "t", None).await;
+        // The cap mirrors server_runs: 500 events.
+        for i in 0..500 {
+            board
+                .record_subagent_event(
+                    "sub_full",
+                    HarnessEvent::ThoughtDelta {
+                        delta: format!("prefill{i}"),
+                    },
+                )
+                .await;
+        }
+        let cancel = handle.cancel_notify.clone();
+
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut ctx = tool_ctx(Some(board.clone()));
+        ctx.event_tx = Some(tx);
+        ctx.config.mock_mode = true;
+
+        let outcome = run_subagent_task(
+            ctx,
+            sandbox.clone(),
+            event_log_spec("still finishes"),
+            true,
+            Some(("sub_full".into(), cancel)),
+        )
+        .await;
+        assert!(outcome.success, "a saturated log must not fail the run");
+
+        let mut forwarded = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            forwarded.push(evt);
+        }
+        assert!(
+            forwarded.iter().any(|e| matches!(
+                e,
+                HarnessEvent::SubagentCompleted {
+                    subagent_id,
+                    ..
+                } if subagent_id == "sub_full"
+            )),
+            "the completion still forwarded: {forwarded:?}"
+        );
+
+        let (events, truncated) = board.subagent_events("sub_full").await;
+        assert!(truncated, "overflow is reported, not silent");
+        assert_eq!(events.len(), 500, "the log stays at its cap");
 
         let _ = std::fs::remove_dir_all(&sandbox);
     }
