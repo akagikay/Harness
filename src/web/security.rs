@@ -786,23 +786,6 @@ pub fn route_capability(method: &axum::http::Method, path: &str) -> Option<Capab
     if path.starts_with("/api/providers/") {
         return Some(if read { View } else { ManageSettings });
     }
-    // Subagent DEFINITIONS (wave 8F). `ManageTools`, not `View`: defining a
-    // subagent is creating a standing configuration that an agent will run
-    // under, which is the same class of act as registering a custom tool -
-    // and a Viewer may not create tools, so a Viewer may not create the
-    // standing agent configuration either.
-    //
-    // NOTE what is NOT here and cannot be: there is no `tools` field on a
-    // definition. A definition narrows a child's toolset with `read_only`; it
-    // can never widen one beyond the toolset of the session that spawns it.
-    // That intersection is the bound, and it is why this route can sit at
-    // `ManageTools` rather than at an admin capability.
-    if path == "/api/subagents" {
-        return Some(if read { View } else { ManageTools });
-    }
-    if path.starts_with("/api/subagents/") {
-        return Some(ManageTools);
-    }
     // Managing your OWN API keys is not account administration: every role does
     // it. Gating revoke at `ManageAccounts` would make a scoped key revocable
     // only by an admin, which defeats the purpose of minting one. The account
@@ -1472,20 +1455,11 @@ mod capability_tests {
         // Unchanged by this wave, and asserted so a refactor cannot move it.
         assert_eq!(post("/api/providers/active"), Some(Capability::ManageSettings));
 
-        // Subagent definitions are a standing agent configuration, so they sit
-        // with tool creation rather than with running an agent.
-        assert_eq!(get("/api/subagents"), Some(Capability::View));
-        assert_eq!(post("/api/subagents"), Some(Capability::ManageTools));
-
         // The standing objective (wave 12): reading is a View - it is one sentence
         // about what this install is for - and writing is ManageSettings, because
         // it changes what the AGENT does on every turn.
         assert_eq!(get("/api/goal"), Some(Capability::View));
         assert_eq!(post("/api/goal"), Some(Capability::ManageSettings));
-        assert_eq!(
-            route_capability(&axum::http::Method::DELETE, "/api/subagents/research"),
-            Some(Capability::ManageTools)
-        );
         // The live-subagent routes under a session are UNCHANGED: they belong to
         // the session, not to the install.
         assert_eq!(
@@ -1524,7 +1498,7 @@ mod capability_tests {
         );
         assert!(
             !AccountRole::Viewer.has(Capability::ManageTools),
-            "a viewer must not be able to define a subagent"
+            "a viewer must not be able to register a custom tool"
         );
         assert_eq!(AccountRole::Viewer.capabilities().len(), 1);
         // An admin may, and that is the whole of the grant.

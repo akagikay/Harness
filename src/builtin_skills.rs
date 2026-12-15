@@ -133,15 +133,15 @@ Verify rendered UI behavior against a live server using Chromium `browser_ui` (n
     },
     BuiltinSkill {
         name: "swarm-orchestrator",
-        description: "Delegate multi-part work to background specialists, keep file ownership disjoint, and integrate verified results as the sole orchestrator.",
+        description: "Delegate multi-part work to background workers by role, keep file ownership disjoint, and integrate verified results as the sole orchestrator.",
         triggers: &[
-            "swarm", "multi-agent", "parallel", "delegate", "subagent", "specialists",
+            "swarm", "multi-agent", "parallel", "delegate", "subagent", "roles",
             "orchestrate", "decompose", "parallelize", "split", "coordinate", "assign",
             "big task", "second opinion", "cross-check", "consensus", "verify independently",
             "multiple perspectives",
         ],
         content: r#"# Swarm Orchestrator
-Run multi-part work as a swarm of background workers while you stay the SOLE ORCHESTRATOR: plan, decompose, assign and integrate - do not implement while the swarm runs. Read-only audit of a result is `/reviewer`; the read-only `verifier` specialist is the acceptance check on a finished slice, not a peer worker.
+Run multi-part work as a swarm of background workers while you stay the SOLE ORCHESTRATOR: plan, decompose, assign and integrate - do not implement while the swarm runs. Read-only audit of a result is `/reviewer`; a read-only subagent spawned with role `verifier` is the acceptance check on a finished slice, not a peer worker.
 
 ## When to use / when not
 Swarm pays off when the task splits into >=2 disjoint slices that can run in parallel AND each slice is independently verifiable (its own files, its own tests). Do NOT swarm a single-file edit, a one-step fix, or a question - do those directly; spawn/board/wait overhead costs more than the work.
@@ -156,7 +156,7 @@ Rule of thumb: one worker = one coherent change it can verify alone (with its te
 Do NOT split a single-file fix, a one-step change, or a question - a slice too small to verify is overhead.
 
 ## Dispatch
-Every worker prompt carries: owned files, the contract, acceptance criteria, what to read first, what NOT to touch, and the result schema. Batch at most 8 workers; use a wave of 2-4 when slices are tightly coupled. Pick the role/specialist per slice and the model per difficulty: cheap/fast for read-only scouts, strongest for the hard core. When the map is unknown, run read-only scouts first and decompose from their findings.
+Every worker prompt carries: owned files, the contract, acceptance criteria, what to read first, what NOT to touch, and the result schema. Batch at most 8 workers; use a wave of 2-4 when slices are tightly coupled. Pick each spawn's role and model per slice: cheap/fast for read-only scouts, strongest for the hard core. When the map is unknown, run read-only scouts first and decompose from their findings.
 
 ## Ownership rule
 Every worker prompt names the files it owns. No two workers own one path: record each claim on the board (`swarm_board{action:"create_job", job_tag:"...", title:"..."}` per slice) and arbitrate overlaps before spawning. A worker that needs an unowned path messages the coordinator BEFORE touching it: `swarm_board{action:"send_message", target:"coordinator", content:"need <path>: <reason>"}`.
@@ -165,11 +165,11 @@ Every worker prompt names the files it owns. No two workers own one path: record
 1. **Survey:** map the task - files, tests, seams; scouts when the ground is unknown.
 2. **Decompose:** cut slices by the rules above; state each contract and acceptance.
 3. **Board:** `swarm_board{action:"set_title", title:"..."}`, then one job per slice with deliverable, contract, constraints and owned files.
-4. **Spawn:** `invoke_subagent{tasks:[{role, prompt, files, job_tag, specialist, read_only}], wait:false}` - at most 8 per batch.
+4. **Spawn:** `invoke_subagent{tasks:[{role, prompt, files, job_tag, read_only, model}], wait:false}` - at most 8 per batch.
 5. **Wait zero-CPU:** `swarm_board{action:"wait", since:<seq>, wait_all:true}`. Never busy-poll the board with repeated status reads.
 6. **Triage:** each finished worker is done / blocked / failed. Retry once with a tighter prompt (the failing test and the exact file), reassign the slice, or finish it yourself. Do not respawn an ambiguous prompt blindly.
 7. **Integrate:** read the real diffs and run the suite yourself.
-8. **Verify:** the verifier specialist accepts against the contract.
+8. **Verify:** a read-only `verifier` spawn accepts against the contract.
 9. **Report:** accepted slices, evidence, open blockers; `swarm_board{action:"complete_job", job_tag:"..."}` only when the slice is accepted.
 
 ## Coordination
@@ -179,7 +179,7 @@ A worker that needs another's change messages the peer or the coordinator and ma
 End every worker prompt with the result schema: `status`, `files_changed`, `tests_run` (exact commands), `blockers`, `acceptance_notes`. A blocked worker messages the coordinator immediately instead of waiting silently.
 
 ## Integration + acceptance
-Read the real diffs (`read_file`, `bash{command:"git diff"}`), run the suite yourself (`bash{command:"cargo test"}`), then route the acceptance check to the read-only `verifier` specialist (`specialist:"verifier"`). Trust a worker summary only after that evidence exists. When a worker blocks: retry with a tighter prompt, reassign, or do it yourself. Abandon the swarm when slices keep colliding or overhead exceeds the work - finish serially and keep the board as the record.
+Read the real diffs (`read_file`, `bash{command:"git diff"}`), run the suite yourself (`bash{command:"cargo test"}`), then route the acceptance check to a read-only `verifier` spawn (`invoke_subagent{role:"verifier", read_only:true, prompt:"<acceptance criteria>"}`). Trust a worker summary only after that evidence exists. When a worker blocks: retry with a tighter prompt, reassign, or do it yourself. Abandon the swarm when slices keep colliding or overhead exceeds the work - finish serially and keep the board as the record.
 
 ## Restart caveat
 Workers do not survive a restart. Keep waves short and checkpoint the plan (jobs, owners, acceptance criteria) as an artifact: `create_artifact{title:"...", content:"..."}`.
@@ -204,16 +204,16 @@ State the goal first. Argument goal wins over the standing goal (fallback, stays
 `rsi-tasks.jsonl` is the fixed yardstick: it does not change within a comparison. `harness-cli eval manifest` records the harness version - quote beside every baseline. `harness-cli eval baseline --name rsi-wave-<n>` records a baseline; `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` measures a wave and prints quality/time/tokens/cost/verdict (`--repeats 3` required - below three, one flaky task can fail a wave); `harness-cli eval compare <before> <after>` reads stored pairs.
 
 ## Wave Discipline (goal-driven)
-Five phases, in order:
+Five phases:
 1. **Measure baseline.** Cite the baseline; if none exists, record `harness-cli eval manifest`, run the yardstick once, then `harness-cli eval baseline --name rsi-wave-<n>` - the baseline file is the before number. Harness cannot run (compile error, eval error)? Fixing is first: nothing measures with a broken yardstick.
-2. **Profile in detail.** Before any edit, decompose the baseline - where time/tokens/quality go: eval ledger sections (per-task pass/time/tokens), TTFT vs decode split, context-token breakdown, tool-call counts/durations - largest measured hotspots. Fan out `read_only:true` scouts across disjoint subsystems (`swarm_board{action:"set_title"|"create_job"|"create_specialist"}`, `invoke_subagent` wait:false, zero-CPU `swarm_board{action:"wait", wait_all:true}`); scouts report profile numbers + exact `file:line` defects, not defects alone. Cut disjoint slices (role, file ownership, acceptance criteria), spawn. Rank candidates BY those numbers; a fix whose target hotspot has no measured number is a guess - say so, deprioritize it.
+2. **Profile in detail.** Before any edit, decompose the baseline - where time/tokens/quality go: eval ledger sections (per-task pass/time/tokens), TTFT vs decode split, context-token breakdown, tool-call counts/durations - largest measured hotspots. Fan out `read_only:true` scouts across disjoint subsystems (`swarm_board{action:"set_title"|"create_job"}`, `invoke_subagent` wait:false, zero-CPU `swarm_board{action:"wait", wait_all:true}`); scouts report profile numbers + exact `file:line` defects, not defects alone. Cut disjoint slices (role, file ownership, acceptance criteria), spawn. Rank candidates BY those numbers; a fix whose target hotspot has no measured number is a guess - say so, deprioritize it.
 3. **Optimize.** One candidate at a time (or disjoint per worker), each tied to a profile hotspot with an acceptance number stated BEFORE the edit ("this should cut X by Y"). Blockers via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`.
-4. **Verify - apply or remove.** Measure each candidate against the yardstick (targeted rerun where allowed; full `--baseline` run for the wave verdict), prove live + `cargo test` via `bash`. Route the acceptance check to read-only `verifier` (`specialist:"verifier"`), confirming the goal. SUCCESS: quality not down, target metric moved as predicted -> keep/apply. FAILURE: quality down, no movement, or slower at equal quality without paying quality delta -> REVERT that candidate completely (`git checkout`/inverse edits by the orchestrator; workers never leave a failed candidate in the tree), record removed with its numbers. No candidate kept on "looks right". Gate: "quality down" is REVERTED; "faster at equal quality" is adopted; "mixed"/"slower" only if quality delta pays - report why. A "refused" comparison (exit 2: too few repeats or changed task set) measures NOTHING: fix yardstick (re-record `--force` only if harness changed), rerun - never treat it as a pass; a missing baseline is an error, not a verdict.
+4. **Verify - apply or remove.** Measure each candidate against the yardstick (targeted rerun where allowed; full `--baseline` run for the wave verdict), prove live + `cargo test` via `bash`. Route the acceptance check to a read-only `verifier` (`invoke_subagent{role:"verifier", read_only:true, prompt:"<criteria>"}`), confirming the goal. SUCCESS: quality not down, target metric moved as predicted -> keep/apply. FAILURE: quality down, no movement, or slower at equal quality without paying quality delta -> REVERT that candidate completely (`git checkout`/inverse edits by the orchestrator; workers never leave a failed candidate in the tree), record removed with its numbers. No candidate kept on "looks right". Gate: "quality down" is REVERTED; "faster at equal quality" is adopted; "mixed"/"slower" only if quality delta pays - report why. A "refused" comparison (exit 2: too few repeats or changed task set) measures NOTHING: fix yardstick (re-record `--force` only if harness changed), rerun - never treat it as a pass; a missing baseline is an error, not a verdict.
 5. **Merge & report, then continue.** Kept candidates land as the wave's commits. CLEAN UP scratch (`git status` clean outside intentional changes); mark jobs done via `swarm_board{action:"complete_job", job_tag}`. Advance the baseline ONLY on an adopted wave (`harness-cli eval baseline --name rsi-wave-<n+1>` - refused without `--force`, so never overwrite the evidence). End EVERY wave in the rsi-report block - exact measured numbers (never fabricated), eval verdict/deltas, each candidate kept/removed with before/after:
 ```rsi-report
 {"wave":<n>,"lens":"<lens>","goal":"met|partial|cap|ambiguous","metric":{"name":"<measured>","before":<num|null>,"after":<num|null>,"unit":"<unit>"},"candidates":[{"name":"<candidate>","hotspot":"<profile number>","before":<num>,"after":<num>,"unit":"<unit>","kept":true|false}],"eval":{"baseline":"rsi-wave-<n>","verdict":"<line>","pass_delta":<n>,"seconds_delta":<n>,"tokens_delta":<n>,"cost_delta_usd":<n>},"fixes":<n>,"tests_green":<n>,"verified_live":true|false}
 ```
-Then CONTINUE while goal unmet (cap = safety stop, PARTIAL reporting unchanged).
+Then CONTINUE while goal unmet (cap = safety stop, PARTIAL unchanged).
 
 ## Tools
 `invoke_subagent`, `swarm_board`, `read_file`, `edit_file`, `write_file`, `undo_read`, `bash`, `create_artifact`."#,
@@ -852,7 +852,7 @@ mod tests {
             .iter()
             .find(|s| s.name == "swarm-orchestrator")
             .expect("skill present");
-        for trigger in ["swarm", "multi-agent", "parallel", "delegate", "subagent", "specialists"] {
+        for trigger in ["swarm", "multi-agent", "parallel", "delegate", "subagent", "roles"] {
             assert!(
                 skill.triggers.contains(&trigger),
                 "swarm-orchestrator must own {trigger:?} or the word routes elsewhere"
@@ -870,7 +870,7 @@ mod tests {
             "tests_run",
             "blockers",
             "acceptance_notes",
-            "specialist:\"verifier\"",
+            "role:\"verifier\"",
             "Workers do not survive a restart",
             "checkpoint the plan",
         ] {
@@ -968,7 +968,7 @@ mod tests {
         assert!(by_name("benchmark-loop").content.contains("Keep or revert"));
         assert!(by_name("permissions-audit").content.contains("default"));
         assert!(by_name("web-ui-perf").content.contains("gate on quality") || by_name("web-ui-perf").content.contains("regression"));
-        assert!(by_name("swarm-orchestrator").content.contains("specialist:\"verifier\""));
+        assert!(by_name("swarm-orchestrator").content.contains("role:\"verifier\""));
     }
 
     /// Words that must never appear as an expanded trigger, because they are
@@ -1005,7 +1005,7 @@ mod tests {
     /// a research skill into an ordinary build instruction.
     ///
     /// Unlike `GENERIC_TRIGGER_WORDS` above - which are the verbs any coding turn
-    /// is made of, so no specialist may claim them - these words are demoted for
+    /// is made of, so no skill may claim them - these words are demoted for
     /// the generalists too, because the ambiguity is theirs. They stay in the
     /// description, where they are only a hint, and a hint alone can never reach
     /// the gate. That asymmetry is the fix.
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn no_specialist_trigger_is_a_generic_word() {
+    fn no_skill_trigger_is_a_generic_word() {
         // A phrase is graded as a phrase and never split into its words
         // (`expand_keywords` keeps it whole), so only a single-word trigger can
         // compete with a generalist word-for-word - which is exactly the
@@ -1087,7 +1087,7 @@ mod tests {
                     !crate::skill_router::GENERIC_TRIGGER_WORDS
                         .iter()
                         .any(|g| same_word(*g, *trigger)),
-                    "skill '{}' trigger {:?} is an ordinary engineering word. A specialist skill \
+                    "skill '{}' trigger {:?} is an ordinary engineering word. A skill \
                      claiming one competes with the generalist on every message - `sql-tuning` \
                      stole `read`/`write` this way and displaced the `code` skill on a turn that \
                      had no database in it. Use a more specific phrase.",
@@ -1451,7 +1451,6 @@ mod tests {
             for action in [
                 "complete_job",
                 "create_job",
-                "create_specialist",
                 "assign_job",
                 "send_message",
                 "set_title",
@@ -1519,14 +1518,14 @@ mod tests {
         }
     }
 
-    /// Tightening a trigger must not leave ordinary prose routing a specialist.
+    /// Tightening a trigger must not leave ordinary prose routing a skill.
     ///
     /// `layout`, `render`, `page` and `responsive` were each claimed by
     /// `browser-ui-audit` alone, so one ordinary word plus the corpus-uniqueness
     /// bonus cleared the gate ("layout the quarterly report" injected a browser
     /// skill). `template` did the same for `skill-authoring`.
     #[test]
-    fn ordinary_prose_does_not_route_a_specialist() {
+    fn ordinary_prose_does_not_route_a_skill() {
         use crate::skill_router::{route_skills, RoutableSkill, RouterSettings};
         let skills: Vec<RoutableSkill> = super::BUILTIN_SKILLS
             .iter()

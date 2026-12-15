@@ -246,16 +246,6 @@ pub fn build_router(state: AppState) -> Router {
         // it gets its own resource rather than hiding in a whole-config snapshot -
         // the same reasoning the provider routes follow.
         .route("/api/goal", get(handlers::get_goal).post(handlers::set_goal))
-        // Subagent DEFINITIONS (wave 8F) - not the live subagents of a session,
-        // which live under `/api/sessions/:id/subagents/...`. Persisted in
-        // `HarnessConfig.orchestrator.subagent_profiles`, which is the store
-        // the spawn path already reads, so a definition is spawnable by name
-        // on the next turn.
-        .route(
-            "/api/subagents",
-            get(handlers::list_subagents).post(handlers::save_subagent),
-        )
-        .route("/api/subagents/:id", delete(handlers::delete_subagent))
         .route("/api/projects", get(handlers::list_projects).post(handlers::save_project))
         .route("/api/projects/:id/active", post(handlers::set_active_project))
         .route("/api/projects/:id/defaults", patch(handlers::update_project_defaults))

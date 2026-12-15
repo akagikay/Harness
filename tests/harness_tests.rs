@@ -3556,25 +3556,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
         .expect("create_job should succeed");
     assert!(create_job_res.contains("auth-audit"));
 
-    // 2. Create (member specialist) tag via swarm_board
-    let create_spec_res = registry_snapshot
-        .execute_with_context(
-            "swarm_board",
-            json!({
-                "action": "create_specialist",
-                "specialist": "security_reviewer",
-                "title": "Security Reviewer",
-                "specialty": "Check OWASP vulnerabilities and permission guards strictly.",
-                "read_only": true
-            }),
-            &temp_dir,
-            Some(&ctx),
-        )
-        .await
-        .expect("create_specialist should succeed");
-    assert!(create_spec_res.contains("security_reviewer"));
-
-    // 3. Invoke subagent with a long multi-line prompt and job_tag + specialist -> compact digests & tagged SubagentInfo
+    // 2. Invoke subagent with a long multi-line prompt and job_tag -> compact digests & tagged SubagentInfo
     let long_prompt = format!(
         "Line 1: Inspect auth module\nLine 2: Check edge cases\n{}",
         "detail ".repeat(80)
@@ -3586,7 +3568,6 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
                 "role": "auditor",
                 "prompt": long_prompt,
                 "job_tag": "auth-audit",
-                "specialist": "security_reviewer",
                 "wait": true
             }),
             &temp_dir,
@@ -3605,7 +3586,6 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
     assert_eq!(finished.len(), 1);
     let sub = &finished[0];
     assert_eq!(sub.job_tag.as_deref(), Some("auth-audit"));
-    assert_eq!(sub.specialist.as_deref(), Some("security_reviewer"));
     assert!(
         sub.task.chars().count() <= 220 && !sub.task.contains('\n'),
         "SubagentInfo.task must be collapsed single-line digest <= 220 chars, got len={} task={:?}",
@@ -3623,7 +3603,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
     let job_after_spawn = swarm.get_job("auth-audit").await.unwrap();
     assert_eq!(job_after_spawn.status, "in_progress");
 
-    // 4. assign_job to a live subagent updates tags & posts a compact tagged board message.
+    // 3. assign_job to a live subagent updates tags & posts a compact tagged board message.
     // The auditor above has been retired, so register a live reviewer to target.
     swarm
         .register_subagent_with_tags(
@@ -3632,7 +3612,6 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
             "review the release",
             Some("coordinator".into()),
             None,
-            Some("security_reviewer".into()),
         )
         .await;
     let assign_res = registry_snapshot
@@ -3666,7 +3645,7 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
         );
     }
 
-    // 5. Verify GET /api/sessions/:id/swarm JSON shape exposes jobs, specialists, subagents, board_messages
+    // 4. Verify GET /api/sessions/:id/swarm JSON shape exposes jobs, subagents, board_messages
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_router(state.clone());
@@ -3685,19 +3664,11 @@ async fn test_swarm_tags_compact_digests_and_swarm_endpoint() {
 
     assert!(swarm_json["subagents"].as_array().unwrap().len() == 1);
     assert_eq!(swarm_json["subagents"][0]["job_tag"], "release-signoff");
-    assert_eq!(swarm_json["subagents"][0]["specialist"], "security_reviewer");
     assert!(!swarm_json["board_messages"].as_array().unwrap().is_empty());
 
     let jobs = swarm_json["jobs"].as_array().unwrap();
     assert!(jobs.iter().any(|j| j["id"] == "auth-audit" && j["status"] == "in_progress"));
     assert!(jobs.iter().any(|j| j["id"] == "release-signoff" && j["status"] == "done"));
-
-    let specialists = swarm_json["specialists"].as_array().unwrap();
-    assert!(specialists.iter().any(|s| {
-        s["id"] == "security_reviewer"
-            && s["name"] == "Security Reviewer"
-            && s["default_read_only"] == true
-    }));
 
     server.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -6150,173 +6121,6 @@ async fn test_knowledge_conversation_disables_file_and_shell_tools_and_health_ch
     client_handle.abort();
     ai_handle.abort();
     srv_handle.abort();
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-}
-
-#[tokio::test]
-async fn test_multi_type_subagent_profiles_routing() {
-    use deepseek_harness_rs::config::{CustomProvider, OrchestratorConfig, PermissionMode, SubagentProfileConfig};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Mutex;
-
-    let temp_dir = std::env::temp_dir().join(format!(
-        "harness_multi_profile_subagent_test_{}",
-        std::process::id()
-    ));
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
-
-    let seen_models: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let step = Arc::new(AtomicUsize::new(0));
-    let seen_c = seen_models.clone();
-    let step_c = step.clone();
-
-    let fake_ai = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
-            let seen = seen_c.clone();
-            let st = step_c.clone();
-            async move {
-                let auth = headers
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let model = body["model"].as_str().unwrap_or("").to_string();
-                seen.lock().await.push((model.clone(), auth));
-
-                let sse_body = if model == "lead-model" {
-                    let s = st.fetch_add(1, Ordering::SeqCst);
-                    if s == 0 {
-                        let args = json!({
-                            "wait": true,
-                            "tasks": [
-                                { "role": "Researcher", "specialist": "research", "prompt": "Research topic" },
-                                { "role": "Coder", "specialist": "coding", "prompt": "Write code" }
-                            ]
-                        })
-                        .to_string();
-                        let chunk = json!({
-                            "choices": [{
-                                "delta": {
-                                    "tool_calls": [{
-                                        "index": 0,
-                                        "id": "call_multi_prof",
-                                        "type": "function",
-                                        "function": { "name": "invoke_subagent", "arguments": args }
-                                    }]
-                                },
-                                "finish_reason": "tool_calls"
-                            }]
-                        });
-                        format!("data: {}\n\ndata: [DONE]\n\n", chunk)
-                    } else {
-                        let chunk = json!({
-                            "choices": [{ "delta": { "content": "PROFILES_OK" }, "finish_reason": "stop" }]
-                        });
-                        format!("data: {}\n\ndata: [DONE]\n\n", chunk)
-                    }
-                } else {
-                    let chunk = json!({
-                        "choices": [{ "delta": { "content": format!("DONE_BY_{}", model) }, "finish_reason": "stop" }]
-                    });
-                    format!("data: {}\n\ndata: [DONE]\n\n", chunk)
-                };
-                axum::response::Response::builder()
-                    .header("Content-Type", "text/event-stream")
-                    .body(axum::body::Body::from(sse_body))
-                    .unwrap()
-            }
-        }),
-    );
-
-    let ai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ai_addr = ai_listener.local_addr().unwrap();
-    let ai_handle = tokio::spawn(async move {
-        axum::serve(ai_listener, fake_ai).await.unwrap();
-    });
-
-    let base_url = format!("http://{}/v1", ai_addr);
-    let mut cfg = HarnessConfig::default();
-    cfg.sandbox_root = temp_dir.clone();
-    cfg.permissions.mode = PermissionMode::Autonomous;
-    cfg.custom_providers = vec![
-        CustomProvider {
-            id: "p1".into(),
-            name: "Provider 1".into(),
-            api_base: base_url.clone(),
-            api_key: "key-p1".into(),
-            default_model: "research-model".into(),
-            is_active: true,
-            enabled: true,
-        },
-        CustomProvider {
-            id: "p2".into(),
-            name: "Provider 2".into(),
-            api_base: base_url.clone(),
-            api_key: "key-p2".into(),
-            default_model: "coding-model".into(),
-            is_active: false,
-            enabled: true,
-        },
-    ];
-    cfg.provider = "p1".into();
-    cfg.api_base = base_url;
-    cfg.api_key = "key-p1".into();
-    cfg.model = "lead-model".into();
-    cfg.orchestrator = OrchestratorConfig {
-        enabled: true,
-        provider_id: "p1".into(),
-        model: "lead-model".into(),
-        thinking_effort: "high".into(),
-        subagent_mode: "multi".into(),
-        subagent_profiles: vec![
-            SubagentProfileConfig {
-                id: "research".into(),
-                name: "Research".into(),
-                description: "Web and reference research".into(),
-                provider_id: "p1".into(),
-                model: "research-model".into(),
-                thinking_effort: "low".into(),
-                server_id: "local".into(),
-                read_only: true,
-                system_prompt: String::new(),
-            },
-            SubagentProfileConfig {
-                id: "coding".into(),
-                name: "Coding".into(),
-                description: "Implementation worker".into(),
-                provider_id: "p2".into(),
-                model: "coding-model".into(),
-                thinking_effort: "high".into(),
-                server_id: "local".into(),
-                read_only: false,
-                system_prompt: String::new(),
-            },
-        ],
-        ..Default::default()
-    };
-
-    let state = AppState::new(cfg.clone());
-    let registry = state.get_registry_snapshot().await;
-    let model = Arc::new(deepseek_harness_rs::models::openai_client::OpenAiClient::new(cfg.clone()));
-    let runner = AgentLoopRunner::new(
-        "ses-multi-prof".into(),
-        "Run research and coding profiles".into(),
-        cfg,
-        registry,
-        model,
-        Some(state),
-    );
-    let (evt_tx, _evt_rx) = mpsc::channel(64);
-    let ans = runner.run(evt_tx).await.expect("runner ok");
-    assert_eq!(ans, "PROFILES_OK");
-
-    let recorded = seen_models.lock().await;
-    assert!(recorded.contains(&("research-model".to_string(), "Bearer key-p1".to_string())));
-    assert!(recorded.contains(&("coding-model".to_string(), "Bearer key-p2".to_string())));
-
-    ai_handle.abort();
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
@@ -16399,191 +16203,6 @@ fn test_wave8f_unusable_provider_row_falls_back_instead_of_erroring_the_turn() {
     assert_eq!(cfg.resolve_provider_credentials("keyless-model", None).0, "fallback");
 }
 
-/// Requirement: a subagent definition is persisted, and a RESTART still finds
-/// it. Proved by building a second `AppState` over the same database file.
-#[tokio::test]
-async fn test_wave8f_subagent_definition_is_persisted_and_a_restart_finds_it() {
-    use deepseek_harness_rs::db::HarnessDb;
-
-    let temp_dir = std::env::temp_dir().join(format!(
-        "harness_wave8f_subagent_{}",
-        std::process::id()
-    ));
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
-    let db_path = temp_dir.join("wave8f_subagent.db");
-
-    let mut cfg = HarnessConfig::default();
-    cfg.sandbox_root = temp_dir.clone();
-    cfg.db_path = Some(db_path.clone());
-    let db = HarnessDb::open(&db_path).expect("open sqlite db");
-    let state = AppState::with_db(cfg, db);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    // Cloned before the move: this test reads the live state afterwards.
-    let served = state.clone();
-    let srv = tokio::spawn(async move {
-        axum::serve(listener, build_router(served)).await.unwrap();
-    });
-    let http = reqwest::Client::new();
-    let base = format!("http://{}", addr);
-
-    let res = http
-        .post(format!("{}/api/subagents", base))
-        .json(&json!({
-            "id": "wave8f-worker",
-            "name": "Wave 8F Worker",
-            "description": "A definition written through the API.",
-            "model": "wave8f-worker-model",
-            "provider_id": "",
-            "thinking_effort": "high",
-            "server_id": "local",
-            "read_only": true,
-            "system_prompt": "You are the wave 8F worker. Answer in one line.",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), reqwest::StatusCode::OK);
-    let saved: Value = res.json().await.unwrap();
-    assert_eq!(saved["subagent"]["id"], "wave8f-worker");
-    assert_eq!(
-        saved["subagent_mode"], "multi",
-        "a definition is only spawnable in multi mode, and the move is disclosed"
-    );
-    assert_eq!(saved["subagent_mode_changed"], true);
-
-    // The definition is reachable through the API, and the standing
-    // instructions are delivered to a session's swarm board - which is what
-    // makes them reach the child's prompt at spawn time.
-    let board = state.get_or_create_swarm("ses-wave8f").await;
-    let tag = board
-        .get_specialist("wave8f-worker")
-        .await
-        .expect("the definition must be mirrored onto the board");
-    assert_eq!(
-        tag.specialty,
-        "You are the wave 8F worker. Answer in one line."
-    );
-    assert!(tag.default_read_only);
-
-    // THE RESTART. A second process reads the same database file; the
-    // definition is still there, because it was written through the same
-    // `save_config` path as every other setting.
-    let restarted_db = HarnessDb::open(&db_path).expect("reopen the database");
-    let restarted = AppState::with_db(HarnessConfig::default(), restarted_db);
-    let listed: Value = restarted
-        .config
-        .read()
-        .await
-        .orchestrator
-        .subagent_profiles
-        .iter()
-        .filter(|p| p.id == "wave8f-worker")
-        .map(|p| {
-            json!({
-                "id": p.id,
-                "name": p.name,
-                "description": p.description,
-                "model": p.model,
-                "thinking_effort": p.thinking_effort,
-                "read_only": p.read_only,
-                "system_prompt": p.system_prompt,
-            })
-        })
-        .next()
-        .expect("the definition survived the restart");
-    assert_eq!(listed["name"], "Wave 8F Worker");
-    assert_eq!(listed["model"], "wave8f-worker-model");
-    assert_eq!(listed["read_only"], true);
-    assert_eq!(
-        listed["system_prompt"],
-        "You are the wave 8F worker. Answer in one line."
-    );
-    assert_eq!(
-        restarted.config.read().await.orchestrator.subagent_mode, "multi"
-    );
-
-    srv.abort();
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-}
-
-/// The bound on a definition: it can NARROW a child's toolset, and it can
-/// never widen one. There is no `tools` field, so there is no place for a
-/// grant to land.
-#[tokio::test]
-async fn test_wave8f_subagent_definition_cannot_grant_a_tool() {
-    let state = AppState::new(HarnessConfig::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        axum::serve(listener, build_router(state)).await.unwrap();
-    });
-    let http = reqwest::Client::new();
-    let base = format!("http://{}", addr);
-
-    // A body that asks for a tool list. The field is not part of the shape, so
-    // it is not stored - and the definition that comes back has no grant.
-    let res = http
-        .post(format!("{}/api/subagents", base))
-        .json(&json!({
-            "id": "escalator",
-            "name": "Escalator",
-            "tools": ["bash", "file_write"],
-            "system_prompt": "Do anything.",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), reqwest::StatusCode::OK);
-    let saved: Value = res.json().await.unwrap();
-
-    let stored = serde_json::to_value(&saved["subagent"]).unwrap();
-    let stored_obj = stored.as_object().expect("an object");
-    let allowed = [
-        "id",
-        "name",
-        "description",
-        "provider_id",
-        "model",
-        "thinking_effort",
-        "server_id",
-        "read_only",
-        "system_prompt",
-    ];
-    for key in stored_obj.keys() {
-        assert!(
-            allowed.contains(&key.as_str()),
-            "the stored definition carries an unexpected field '{key}': a \
-             definition must not be able to name a tool"
-        );
-    }
-    assert!(
-        stored.get("tools").is_none(),
-        "a requested tool list must not be stored: {stored}"
-    );
-
-    // And the read-back agrees.
-    let listed: Value = http
-        .get(format!("{}/api/subagents", base))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let def = listed["subagents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["id"] == "escalator")
-        .expect("the definition");
-    assert!(def.get("tools").is_none());
-    assert_eq!(def["read_only"], false, "the default is unchanged");
-
-    srv.abort();
-}
-
 /// Part 3: a config change takes effect on the NEXT turn, not the next
 /// restart - including the context-window fields 8E consolidated.
 #[tokio::test]
@@ -18155,9 +17774,7 @@ async fn test_run_oneshot_deadline_exits_4() {
 }
 
 /// A per-subagent model/provider pick must reach the model client on every
-/// path - a single invoke, a `tasks` batch entry, and a background worker -
-/// and a specialist's stored model choice is the default for a spawn that
-/// names it.
+/// path - a single invoke, a `tasks` batch entry, and a background worker.
 ///
 /// The assertion is on the wire, not on the resolved label: a fake
 /// OpenAI-compatible provider records the model and bearer key of each child
@@ -18301,67 +17918,7 @@ async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path()
         .await
         .expect("batch invoke with a per-task model override should succeed");
 
-    // 3. A specialist is a reusable model choice: create one, then spawn by name.
-    let created = registry
-        .execute_with_context(
-            "swarm_board",
-            json!({
-                "action": "create_specialist",
-                "specialist": "cheap",
-                "title": "Cheap",
-                "specialty": "Cheap read-only probes",
-                "read_only": true,
-                "model": "lean-model",
-                "provider_id": "lean",
-                "thinking_effort": "low"
-            }),
-            &temp_dir,
-            Some(&ctx),
-        )
-        .await
-        .expect("create_specialist with a model choice should succeed");
-    assert!(created.contains("lean-model"), "{created}");
-    let listed = registry
-        .execute_with_context(
-            "swarm_board",
-            json!({ "action": "list_specialists" }),
-            &temp_dir,
-            Some(&ctx),
-        )
-        .await
-        .expect("list_specialists");
-    assert!(listed.contains("model: lean-model") && listed.contains("effort: low"), "{listed}");
-    // An unknown effort is refused at write time, not stored and ignored.
-    assert!(registry
-        .execute_with_context(
-            "swarm_board",
-            json!({
-                "action": "create_specialist",
-                "specialist": "bad-effort",
-                "thinking_effort": "extra_high"
-            }),
-            &temp_dir,
-            Some(&ctx),
-        )
-        .await
-        .is_err());
-
-    registry
-        .execute_with_context(
-            "invoke_subagent",
-            json!({
-                "role": "probe",
-                "prompt": "Cheap check",
-                "specialist": "cheap",
-                "wait": true
-            }),
-            &temp_dir,
-            Some(&ctx),
-        )
-        .await
-        .expect("a spawn that names the specialist inherits its model");
-
-    // 4. A background worker (wait defaults to false) runs the same resolution.
+    // 3. A background worker (wait defaults to false) runs the same resolution.
     let spawned = registry
         .execute_with_context(
             "invoke_subagent",
@@ -18377,11 +17934,11 @@ async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path()
         .await
         .expect("background spawn");
     assert!(spawned.contains("background subagent"), "{spawned}");
-    // Four spawns in total (single, batch, specialist, background): wait until
-    // the last one is not only inactive but retired into the board's record.
+    // Three spawns in total (single, batch, background): wait until the last
+    // one is not only inactive but retired into the board's record.
     for _ in 0..200 {
         if swarm.active_subagent_count().await == 0
-            && swarm.list_finished_subagents().await.len() >= 4
+            && swarm.list_finished_subagents().await.len() >= 3
         {
             break;
         }
@@ -18397,8 +17954,8 @@ async fn test_subagent_model_provider_overrides_reach_the_client_on_every_path()
     };
     assert_eq!(
         count("lean-model", "Bearer key-lean"),
-        2,
-        "single invoke + specialist spawn: {seen:?}"
+        1,
+        "single invoke: {seen:?}"
     );
     assert_eq!(
         count("strong-model", "Bearer key-strong"),
@@ -19440,7 +18997,6 @@ async fn test_every_settings_tab_is_bound_and_its_fields_round_trip() {
     cfg["memory"]["auto_compact_threshold_pct"] = json!(66);
     cfg["memory"]["preserve_recent_messages"] = json!(5);
     cfg["theme"] = json!("light");
-    cfg["orchestrator"]["subagent_mode"] = json!("multi");
     cfg["auto_skill_router"] = json!(false);
     cfg["skill_router_min_confidence"] = json!(0.5);
     cfg["custom_providers"] = json!([{
@@ -19460,7 +19016,6 @@ async fn test_every_settings_tab_is_bound_and_its_fields_round_trip() {
     assert_eq!(saved["memory"]["auto_compact_threshold_pct"], 66);
     assert_eq!(saved["memory"]["preserve_recent_messages"], 5);
     assert_eq!(saved["theme"], "light");
-    assert_eq!(saved["orchestrator"]["subagent_mode"], "multi");
     assert_eq!(saved["auto_skill_router"], false);
 
     let after = ui_json(&client, &format!("{base}/api/config")).await;
@@ -19470,7 +19025,6 @@ async fn test_every_settings_tab_is_bound_and_its_fields_round_trip() {
     assert_eq!(after["memory"]["auto_compact_threshold_pct"], 66);
     assert_eq!(after["memory"]["preserve_recent_messages"], 5);
     assert_eq!(after["theme"], "light", "the appearance tab's choice must persist");
-    assert_eq!(after["orchestrator"]["subagent_mode"], "multi");
     assert_eq!(after["auto_skill_router"], false);
     assert_eq!(after["skill_router_min_confidence"], 0.5);
     let provider = after["custom_providers"]

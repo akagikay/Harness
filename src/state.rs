@@ -737,8 +737,8 @@ pub fn build_slash_command_directive(
                 "[SYSTEM COMMAND DIRECTIVE /swarm] Activate multi-agent Background Swarm Orchestration mode. \
                  You are the SOLE ORCHESTRATOR: you plan, decompose, assign and integrate - you do NOT implement while the swarm runs. \
                  1) Call `swarm_board{{action:\"set_title\", title:\"...\"}}` with a concise title for this swarm. \
-                 2) Create `(job)` tags (`swarm_board{{action:\"create_job\"}}`) and `(member specialist)` tags (`swarm_board{{action:\"create_specialist\"}}`). \
-                 3) Split the work into disjoint slices and assign each one to a worker with `invoke_subagent` (workers execute asynchronously in the background by default with `wait: false`; pass `job_tag`, `specialist`, explicit file ownership and acceptance criteria). Workers implement or investigate; the read-only `verifier` specialist (`specialist:\"verifier\"`) is the acceptance check on a finished slice, not a peer worker. \
+                 2) Create `(job)` tags (`swarm_board{{action:\"create_job\"}}`). \
+                 3) Split the work into disjoint slices and assign each one to a worker with `invoke_subagent` (workers execute asynchronously in the background by default with `wait: false`; pass `job_tag`, explicit file ownership and acceptance criteria). Workers implement or investigate; a read-only subagent spawned with role `verifier` (`invoke_subagent{{role:\"verifier\", read_only:true, prompt:<acceptance criteria>}}`) is the acceptance check on a finished slice, not a peer worker. \
                  4) Monitor progress by sleeping zero-CPU with `swarm_board{{action:\"wait\", since:<seq>}}` — NEVER busy-poll with repeated `status`/`read`. Workers report through `swarm_board{{action:\"send_message\", target:\"coordinator\"|<peer_id>}}`; you integrate their results (inspect the actual changes), update finished jobs to `done`, and write your final summary only after all background workers finish.{}",
                 args_suffix
             ),
@@ -963,7 +963,7 @@ pub fn build_slash_command_directive(
                      - If no goal is stated, choose the ONE highest-leverage lens yourself and state why in 1 sentence: UI / UX | red team & security | new features & capability gaps | architecture | end-to-end QA | code quality | speed & performance | resource usage (memory, CPU, disk) | database & I/O | test coverage.\n\
                      - A goal can be unbounded: keep running waves until it is SATISFIED (verified), or the operator stops you. {max_waves} waves is the SAFETY STOP for this turn, not the target - it is prompt-enforced (the engine counts no waves), and the operator's Stop is the hard stop. At the cap with the goal unmet, stop and report it as PARTIAL with exactly what remains - never report the goal as done at the cap.{wave_line}\n\
                      - Ownership: `goal_control` belongs to the conversation that set the standing goal. If the standing goal came from another conversation, report the result instead of chasing it - you cannot complete it.\n\n\
-                     SWARM: you plan, decompose, assign and integrate; workers execute the slices. Do NOT implement while a swarm runs. Give every worker a clear role and disjoint file ownership. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the goal against the acceptance criteria. Coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, `send_message`, `wait` with `wait_all:true`, `complete_job`) and `invoke_subagent` with `wait:false`.\n\n\
+                     SWARM: you plan, decompose, assign and integrate; workers execute the slices. Do NOT implement while a swarm runs. Give every worker a clear role and disjoint file ownership. Route the acceptance check to a read-only `verifier` subagent (`invoke_subagent{{role:\"verifier\", read_only:true, prompt:<acceptance criteria>}}`): it confirms the goal against the acceptance criteria. Coordinate via `swarm_board` (`set_title`, `create_job`, `send_message`, `wait` with `wait_all:true`, `complete_job`) and `invoke_subagent` with `wait:false`.\n\n\
                      Per wave, five phases in order: \
                      1. Measure baseline (`harness-cli eval baseline --name rsi-wave-<n>`, `--repeats 3`, manifest quoted beside the numbers) -> \
                      2. Profile in detail (parallel `read_only:true` scouts report `file:line` + profile numbers: per-task pass/time/tokens, TTFT vs decode, context-token breakdown, tool counts/durations; rank candidates by measured hotspot numbers - no measured number = guess, deprioritize) -> \
@@ -3066,116 +3066,15 @@ if !saved_conf.onboarded {
     }
 
     /// Get or lazily create a `SwarmBoard` for `session_id`.
-    ///
-    /// A board that is created HERE is mirrored with the persisted subagent
-    /// definitions before it is handed back, so a board that did not exist
-    /// when the definition was saved still carries them. The mirror runs after
-    /// the map lock is released: the helper takes board locks of its own, and
-    /// holding this one across them is how a lock order gets invented.
     pub async fn get_or_create_swarm(&self, session_id: &str) -> SwarmBoard {
         if let Some(board) = self.get_session_swarm(session_id).await {
             return board;
         }
-        let (board, created) = {
-            let mut boards = self.swarm_boards.write().await;
-            let created = !boards.contains_key(session_id);
-            let board = boards
-                .entry(session_id.to_string())
-                .or_insert_with(SwarmBoard::new)
-                .clone();
-            (board, created)
-        };
-        if created {
-            self.mirror_subagent_definitions(&board).await;
-        }
-        board
-    }
-
-    /// Copy the persisted subagent definitions that carry standing
-    /// instructions into one board. Returns how many were mirrored.
-    ///
-    /// The two halves of [`Self::sync_subagent_definitions_into_board`], split
-    /// so that board CREATION can mirror without routing back through the
-    /// public method - which would recurse.
-    async fn mirror_subagent_definitions(&self, board: &SwarmBoard) -> usize {
-        let definitions = {
-            let conf = match self.config.try_read() {
-                Ok(c) => c,
-                // A writer holds the lock. Skipping ONE mirror is harmless:
-                // the next turn re-reads, and a stale board is a missing
-                // prefix, never a wrong one.
-                Err(_) => return 0,
-            };
-            conf.orchestrator
-                .subagent_profiles
-                .iter()
-                .filter(|p| !p.system_prompt.trim().is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let mut synced = 0usize;
-        for def in definitions {
-            board
-                .create_or_update_specialist(
-                    def.id.clone(),
-                    def.name.clone(),
-                    def.system_prompt.clone(),
-                    def.read_only,
-                )
-                .await;
-            synced += 1;
-        }
-        synced
-    }
-
-    /// Materialise the persisted subagent DEFINITIONS into a session's swarm
-    /// board, and return how many were mirrored.
-    ///
-    /// WHY THIS EXISTS, because it is the one non-obvious join in the feature.
-    /// A definition lives in `HarnessConfig.orchestrator.subagent_profiles`,
-    /// and that is the store the spawn path reads for its MODEL, PROVIDER,
-    /// effort, server and `read_only` (`resolve_subagent_profile` in
-    /// `swarm_tools`). It does NOT read them for the standing instructions:
-    /// `invoke_subagent` builds a child's prompt from the `(member specialist)`
-    /// tag of the same id on the SESSION'S swarm board - `sw.get_specialist(&sp)`
-    /// - and that board is per-session and lives in memory only.
-    ///
-    /// So the definition is mirrored into the board here. That is what makes a
-    /// `system_prompt` survive a restart: the config row is the system of
-    /// record, the board is the delivery mechanism, and mirroring once per turn
-    /// means a definition written by ANY session (or before a restart) is live
-    /// for the next turn of this one.
-    ///
-    /// Only definitions that actually carry instructions are mirrored. A
-    /// definition with an empty `system_prompt` has nothing to deliver, and
-    /// writing an empty tag would clobber one an operator or the model set up
-    /// through `swarm_board{create_specialist}`.
-    pub async fn sync_subagent_definitions_into_board(&self, session_id: &str) -> usize {
-        let board = self.get_or_create_swarm(session_id).await;
-        self.mirror_subagent_definitions(&board).await
-    }
-
-    /// Mirror the persisted subagent definitions into EVERY live swarm board.
-    ///
-    /// Called by the definition routes so a change is live for a turn that is
-    /// already running, not only for the next one to start.
-    pub async fn sync_subagent_definitions_everywhere(&self) {
-        let mut ids: Vec<String> = Vec::new();
-        {
-            let boards = self.swarm_boards.read().await;
-            ids.extend(boards.keys().cloned());
-        }
-        {
-            let sessions = self.sessions.read().await;
-            for id in sessions.keys() {
-                if !ids.iter().any(|existing| existing == id) {
-                    ids.push(id.clone());
-                }
-            }
-        }
-        for id in ids {
-            self.sync_subagent_definitions_into_board(&id).await;
-        }
+        let mut boards = self.swarm_boards.write().await;
+        boards
+            .entry(session_id.to_string())
+            .or_insert_with(SwarmBoard::new)
+            .clone()
     }
 
     /// Cancel the session loop and all active subagents belonging to `session_id`.
@@ -8491,18 +8390,20 @@ mod auto_skill_router_tests {
         }
     }
 
-    /// Both swarm directives must name the verifier PROFILE, not just the idea
-    /// of verification: a specialist is chosen by id, so "the verifier" without
-    /// the id is a role the model invents instead.
+    /// Both swarm directives must spell out the verifier SPAWN, not just the
+    /// idea of verification: role "verifier" plus read_only is what makes the
+    /// acceptance check a child that inspects and reruns without editing.
     #[test]
-    fn the_swarm_and_rsi_directives_name_the_verifier_profile() {
+    fn the_swarm_and_rsi_directives_spawn_a_read_only_verifier() {
         let conf = default_conf();
         for cmd in ["swarm", "rsi"] {
             let (_kind, _label, directive) =
                 build_slash_command_directive(&conf, std::path::Path::new("."), cmd, "");
             assert!(
-                directive.contains("`verifier`") && directive.contains("specialist:\"verifier\""),
-                "/{cmd} must name the actual verifier profile: {directive}"
+                directive.contains("`verifier`")
+                    && directive.contains("role:\"verifier\"")
+                    && directive.contains("read_only:true"),
+                "/{cmd} must name the read-only verifier spawn: {directive}"
             );
         }
     }
@@ -9082,121 +8983,6 @@ mod auto_skill_router_tests {
             .as_deref()
             .map(|c| !c.contains("Auto-routed skill"))
             .unwrap_or(true)));
-    }
-}
-
-#[cfg(test)]
-mod subagent_definition_sync_tests {
-    use super::*;
-
-    fn profile(id: &str, system_prompt: &str) -> crate::config::SubagentProfileConfig {
-        crate::config::SubagentProfileConfig {
-            id: id.to_string(),
-            name: format!("{} name", id),
-            description: format!("{} description", id),
-            system_prompt: system_prompt.to_string(),
-            ..Default::default()
-        }
-    }
-
-    /// Wave 8H, item 4: `sync_subagent_definitions_into_board` runs on EVERY
-    /// turn, including queued-prompt drains. When nothing changed it must be
-    /// a true no-op on the board: same tags, same values, and `created_at`
-    /// unmoved. Wave 14 proved `create_or_update_specialist` skips unchanged
-    /// rows; this proves it at the sync level, against the board the turn
-    /// path actually reads.
-    #[tokio::test]
-    async fn syncing_unchanged_definitions_changes_nothing_on_the_board() {
-        let mut cfg = HarnessConfig::default();
-        cfg.orchestrator.subagent_profiles.clear();
-        cfg.orchestrator
-            .subagent_profiles
-            .push(profile("scout", "Report what you see."));
-        let state = crate::state::AppState::new(cfg);
-        let session_id = "ses_sync_noop".to_string();
-        state
-            .create_session_with_options(
-                session_id.clone(),
-                "sync".to_string(),
-                "harness".to_string(),
-                None,
-                None,
-                None,
-                "idle",
-            )
-            .await;
-
-        let first = state
-            .sync_subagent_definitions_into_board(&session_id)
-            .await;
-        let board = state
-            .get_session_swarm(&session_id)
-            .await
-            .expect("board exists after the first sync");
-        let before = board.list_specialists().await;
-        let second = state
-            .sync_subagent_definitions_into_board(&session_id)
-            .await;
-        let after = board.list_specialists().await;
-
-        assert_eq!(first, 1, "one definition with instructions was mirrored");
-        assert_eq!(second, 1, "the second sync mirrors the same one");
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before.len(), 1);
-        let (b, a) = (&before[0], &after[0]);
-        assert_eq!(b.id, a.id);
-        assert_eq!(b.name, a.name);
-        assert_eq!(b.specialty, a.specialty);
-        assert_eq!(b.default_read_only, a.default_read_only);
-        assert_eq!(
-            b.created_at, a.created_at,
-            "an unchanged sync must not move created_at"
-        );
-    }
-
-    /// The positive control: the no-op above is not "the sync does nothing,
-    /// ever". A definition whose instructions changed must be mirrored on
-    /// the next sync.
-    #[tokio::test]
-    async fn a_changed_definition_is_mirrored_on_the_next_sync() {
-        let mut cfg = HarnessConfig::default();
-        cfg.orchestrator.subagent_profiles.clear();
-        cfg.orchestrator
-            .subagent_profiles
-            .push(profile("scout", "Report what you see."));
-        let state = crate::state::AppState::new(cfg.clone());
-        let session_id = "ses_sync_change".to_string();
-        state
-            .create_session_with_options(
-                session_id.clone(),
-                "sync".to_string(),
-                "harness".to_string(),
-                None,
-                None,
-                None,
-                "idle",
-            )
-            .await;
-        state
-            .sync_subagent_definitions_into_board(&session_id)
-            .await;
-        {
-            let mut live = state.config.write().await;
-            live.orchestrator.subagent_profiles[0].system_prompt =
-                "Report what you see, and cite paths.".to_string();
-        }
-        state
-            .sync_subagent_definitions_into_board(&session_id)
-            .await;
-        let board = state
-            .get_session_swarm(&session_id)
-            .await
-            .expect("board exists");
-        let spec = board
-            .get_specialist("scout")
-            .await
-            .expect("specialist mirrored");
-        assert_eq!(spec.specialty, "Report what you see, and cite paths.");
     }
 }
 

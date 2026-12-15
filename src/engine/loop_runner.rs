@@ -447,10 +447,7 @@ fn is_concurrent_safe_tool_call(
     }
     if tool_name == "swarm_board" {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        return matches!(
-            action,
-            "read" | "status" | "list_agents" | "list_jobs" | "list_specialists"
-        );
+        return matches!(action, "read" | "status" | "list_agents" | "list_jobs");
     }
     contract.is_some_and(|c| c.permission_level == ToolPermission::ReadOnly)
 }
@@ -1161,31 +1158,7 @@ impl AgentLoopRunner {
                     remote_servers.join(", ")
                 )
             };
-            let profiles_note = if self.config.orchestrator.subagent_mode.eq_ignore_ascii_case("multi")
-                && !self.config.orchestrator.subagent_profiles.is_empty()
-            {
-                let lines: Vec<String> = self
-                    .config
-                    .orchestrator
-                    .subagent_profiles
-                    .iter()
-                    .map(|p| {
-                        let m = if p.model.trim().is_empty() { "default" } else { p.model.trim() };
-                        let srv = if p.server_id.trim().is_empty() { "local" } else { p.server_id.trim() };
-                        format!(
-                            "  - `{}` ({}): {} [model: {}, effort: {}, server: {}, read_only: {}]",
-                            p.id, p.name, p.description, m, p.thinking_effort, srv, p.read_only
-                        )
-                    })
-                    .collect();
-                format!(
-                    "\nConfigured Subagent Types (pass `specialist: \"<id>\"` or matching `role` to `invoke_subagent`):\n{}",
-                    lines.join("\n")
-                )
-            } else {
-                String::new()
-            };
-            format!("\n\n{}\n{}{}", prompt_body, servers_note, profiles_note)
+            format!("\n\n{}\n{}", prompt_body, servers_note)
         } else {
             String::new()
         };
@@ -1215,7 +1188,7 @@ impl AgentLoopRunner {
              - Save Context Tokens (`undo_read`): After extracting key lines/facts from large reads or searches, call `undo_read{{mode:\"stale\"|\"paths\"}}` to evict unneeded reads.\n\
              - Standing Goal Lifecycle (`goal_control`): With a `[STANDING GOAL]` active, work toward it; call `goal_control{{action:\"pause\"}}` if strictly blocked on the user, or `goal_control{{action:\"complete\"}}` once verified done.\n\
              3. Collaboration & Orchestration:\n\
-             {}- Swarm Message Board (`swarm_board`): Coordinate background agents - `set_title`, `create_job`, `create_specialist`, `assign_job`, `send_message` (target `coordinator`, a peer id from `list_agents`, or `all`), `post`, `wait` (zero-CPU: `{{action:\"wait\", since:<seq>}}` or `wait_all: true`), `read`, `list_agents`, `status`, `cancel` - with `@mentions` and `#seq` references. A wave is: title, job/specialist tags, assign, wait, `complete_job`.\n\
+             {}- Swarm Message Board (`swarm_board`): Coordinate background agents - `set_title`, `create_job`, `assign_job`, `send_message` (target `coordinator`, a peer id from `list_agents`, or `all`), `post`, `wait` (zero-CPU: `{{action:\"wait\", since:<seq>}}` or `wait_all: true`), `read`, `list_agents`, `status`, `cancel` - with `@mentions` and `#seq` references. A wave is: title, job tags, assign, wait, `complete_job`.\n\
              - Artifacts (`create_artifact`): Save plans, walkthroughs, specs, and reports into `.harness_artifacts/` for the UI Artifact Inspector; subagent artifacts: silent `.harness/scratch/{{session}}/{{subagent}}/`, read there.\n\
              4. Autonomous Browser & Web Verification:\n\
              {}- Whenever you build or modify a web app, page, game, UI, or HTTP server, you MUST verify it interactively in a real browser with `browser_ui` (`navigate`, `snapshot`, `interact`, `debug_audit`, `screenshot`; `storage`/`inspect_dom`/`http_check` when relevant) and zero console/runtime errors BEFORE finishing - NEVER substitute `node -e` or regex checks for browser verification.\n\

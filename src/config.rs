@@ -778,187 +778,24 @@ pub fn is_knowledge_only_project(project_id: &str) -> bool {
     trimmed.is_empty() || trimmed == CONVERSATIONS_PROJECT_ID
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SubagentProfileConfig {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub provider_id: String,
-    pub model: String,
-    pub thinking_effort: String,
-    pub server_id: String,
-    pub read_only: bool,
-    /// The standing instructions this subagent type carries. Empty for the
-    /// shipped profiles, which are described by `description` alone.
-    ///
-    /// This is applied to the SPAWN, not stored for its own sake: a definition
-    /// is materialised into the session's swarm board as a `(member specialist)`
-    /// tag whose `specialty` is this text, and `invoke_subagent` prepends
-    /// `Specialty Instructions: ...` from that tag to the child's prompt. See
-    /// `AppState::sync_subagent_definitions_into_board`.
-    #[serde(default)]
-    pub system_prompt: String,
-}
-
-impl Default for SubagentProfileConfig {
-    fn default() -> Self {
-        Self {
-            id: "worker".to_string(),
-            name: "General Worker".to_string(),
-            description: "General subagent task execution".to_string(),
-            provider_id: String::new(),
-            model: String::new(),
-            thinking_effort: "medium".to_string(),
-            server_id: "local".to_string(),
-            read_only: false,
-            system_prompt: String::new(),
-        }
-    }
-}
-
-/// Validate a subagent definition before it is stored.
-///
-/// The id is the name a spawn uses (`invoke_subagent{specialist:"<id>"}` and
-/// the role match), so it must be present and must not collide with a reserved
-/// id. There is deliberately NO `tools` field: a definition may narrow a
-/// subagent's toolset with `read_only`, and it may never widen one beyond the
-/// toolset of the session that spawns it. A definition that could grant a tool
-/// would be a privilege escalation by configuration file, and the file is
-/// writable by anything that can reach the API.
-pub fn validate_subagent_definition_input(id: &str, name: &str) -> Result<(), String> {
-    let id = id.trim();
-    let name = name.trim();
-    if id.is_empty() {
-        return Err("id (the name a spawn uses) is required for a subagent definition.".to_string());
-    }
-    if id.chars().count() > 64 {
-        return Err("id is too long (64 characters is the maximum).".to_string());
-    }
-    if id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':' || c == '.')) {
-        return Err(
-            "id may contain only letters, digits, '-', '_', ':' and '.'. It is \
-             matched case-insensitively against `specialist` and `role` at spawn \
-             time, so two definitions whose ids differ only in case are the same \
-             definition."
-                .to_string(),
-        );
-    }
-    if name.is_empty() {
-        return Err("name is required for a subagent definition.".to_string());
-    }
-    Ok(())
-}
-
-/// Validate the model-choice fields a subagent definition or specialist tag
-/// may carry.
-///
-/// Effort is the one field with a closed vocabulary: it must be empty
-/// (inherit), a reasoning level, or one of the inherit/step-down sentinels the
-/// spawn path understands - anything else would be stored and then silently
-/// treated as a fixed unknown level. Model and provider are free-form ids, so
-/// they are only bounded: a control character is a paste accident, and a
-/// provider id with whitespace in it can never match a configured provider.
-pub fn validate_subagent_model_choice(
-    model: &str,
-    provider_id: &str,
-    thinking_effort: &str,
-) -> Result<(), String> {
-    let model = model.trim();
-    if model.chars().count() > 128 {
-        return Err("model is too long (128 characters is the maximum).".to_string());
-    }
-    if model.chars().any(char::is_control) {
-        return Err("model must not contain control characters.".to_string());
-    }
-    let provider = provider_id.trim();
-    if provider.chars().count() > 128 {
-        return Err("provider_id is too long (128 characters is the maximum).".to_string());
-    }
-    if provider.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("provider_id must be a single id without whitespace.".to_string());
-    }
-    let effort = thinking_effort.trim().to_ascii_lowercase();
-    if !effort.is_empty()
-        && !REASONING_LEVELS.contains(&effort.as_str())
-        && !is_inherit_sentinel(&effort)
-        && !is_step_down_sentinel(&effort)
-    {
-        return Err(format!(
-            "thinking_effort must be one of {:?} (or 'inherit'/'step_down'), got '{}'.",
-            REASONING_LEVELS, thinking_effort
-        ));
-    }
-    Ok(())
-}
-
-pub fn default_subagent_mode() -> String {
-    "single".to_string()
-}
-
-pub fn default_subagent_profiles() -> Vec<SubagentProfileConfig> {
-    vec![
-        SubagentProfileConfig {
-            id: "research".to_string(),
-            name: "Research".to_string(),
-            description: "Web & knowledge research, reading/synthesizing facts and references".to_string(),
-            provider_id: String::new(),
-            model: String::new(),
-            thinking_effort: "medium".to_string(),
-            server_id: "local".to_string(),
-            read_only: true,
-            system_prompt: String::new(),
-        },
-        SubagentProfileConfig {
-            id: "coding".to_string(),
-            name: "Coding".to_string(),
-            description: "Code implementation, refactoring, and build/test verification".to_string(),
-            provider_id: String::new(),
-            model: String::new(),
-            thinking_effort: "high".to_string(),
-            server_id: "local".to_string(),
-            read_only: false,
-            system_prompt: String::new(),
-        },
-        SubagentProfileConfig {
-            id: "reviewer".to_string(),
-            name: "Reviewer".to_string(),
-            description: "Independent read-only verification, bug hunting, and diff review".to_string(),
-            provider_id: String::new(),
-            model: String::new(),
-            thinking_effort: "high".to_string(),
-            server_id: "local".to_string(),
-            read_only: true,
-            system_prompt: String::new(),
-        },
-        // The specialist an RSI or swarm wave sends its acceptance check to:
-        // when to use it is the whole definition, because the orchestrator
-        // chooses a type by reading these descriptions.
-        SubagentProfileConfig {
-            id: "verifier".to_string(),
-            name: "Verifier".to_string(),
-            description: "Independent acceptance check: confirm claims, rerun the commands, and check artifacts against the acceptance criteria".to_string(),
-            provider_id: String::new(),
-            model: String::new(),
-            thinking_effort: "high".to_string(),
-            server_id: "local".to_string(),
-            read_only: true,
-            system_prompt: String::new(),
-        },
-    ]
-}
-
 pub fn default_orchestrator_system_prompt() -> String {
     "You are operating in **Orchestrator Mode**. Your primary responsibility is to decompose the user's goal into clear, well-scoped subtasks, delegate execution to specialized subagents, coordinate their results, and verify correctness before answering.\n\
     Guidelines:\n\
     1. For multi-file, research+implementation, or parallelizable tasks, delegate via `invoke_subagent` and track the wave on `swarm_board` (see Collaboration). You are the sole orchestrator: plan, decompose, assign and integrate - do not implement while the swarm runs.\n\
     2. When multiple execution servers are configured, route specialized or independent subagents across them with `server_id`, and give each subagent clear file ownership and acceptance criteria.\n\
-    3. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the work against the acceptance criteria before you finalize.\n\
-    4. Pick each worker's model by cost/fit: the cheapest capable model for read-only verification and simple probes (give the verifier the cheapest configured model), the strongest for the hard core; never pick a model the operator has not configured.\n\
+    3. Route the acceptance check to a read-only `verifier` subagent (`invoke_subagent{role:\"verifier\", read_only:true, prompt:<acceptance criteria>}`): it confirms the work against the acceptance criteria before you finalize.\n\
+    4. Pick each spawn's model by cost/fit with its per-spawn `model`/`provider_id`/`thinking_effort`: the cheapest capable model for read-only verification and simple probes (give the verifier the cheapest configured model), the strongest for the hard core; never pick a model the operator has not configured.\n\
     5. Synthesize verified outcomes concisely without inventing unverified claims."
         .to_string()
 }
 
+/// Orchestrator defaults.
+///
+/// A saved config may still carry the removed `subagent_mode` and
+/// `subagent_profiles` keys: serde ignores unknown fields, so they are
+/// silently dropped on load. The specialist layer they fed is gone; a spawn
+/// carries its model/provider/effort/server/read_only as direct
+/// `invoke_subagent` parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrchestratorConfig {
@@ -970,10 +807,6 @@ pub struct OrchestratorConfig {
     pub subagent_provider_id: String,
     pub subagent_thinking_effort: String,
     pub subagent_server_id: String,
-    #[serde(default = "default_subagent_mode")]
-    pub subagent_mode: String, // "single" | "multi"
-    #[serde(default = "default_subagent_profiles")]
-    pub subagent_profiles: Vec<SubagentProfileConfig>,
     pub system_prompt: String,
 }
 
@@ -1124,8 +957,6 @@ impl Default for OrchestratorConfig {
             // Default: workers reason one level below the orchestrator.
             subagent_thinking_effort: "step_down".to_string(),
             subagent_server_id: String::new(),
-            subagent_mode: default_subagent_mode(),
-            subagent_profiles: default_subagent_profiles(),
             system_prompt: default_orchestrator_system_prompt(),
         }
     }
@@ -3960,48 +3791,11 @@ mod local_host_tests {
     }
 }
 
-/// The verifier profile and the RSI swarm toggle, pinned where they are decided:
-/// the shipped defaults and the serde contract for saved configs.
+/// The RSI swarm toggle, pinned where it is decided: the shipped default and
+/// the serde contract for saved configs.
 #[cfg(test)]
 mod verifier_and_rsi_swarm_tests {
     use super::*;
-
-    #[test]
-    fn fresh_configs_carry_a_read_only_verifier() {
-        let profiles = default_subagent_profiles();
-        let verifier = profiles
-            .iter()
-            .find(|p| p.id == "verifier")
-            .expect("the verifier ships with a fresh config");
-        assert_eq!(verifier.name, "Verifier");
-        assert_eq!(verifier.thinking_effort, "high");
-        assert_eq!(verifier.server_id, "local");
-        assert!(verifier.read_only, "a verifier inspects and reruns; it does not edit");
-        assert!(verifier.model.is_empty() && verifier.provider_id.is_empty());
-        // WHEN to use it lives in the description - the orchestrator picks a
-        // type by reading these, so one that does not say when is never picked.
-        for when in ["confirm claims", "rerun the commands", "acceptance criteria"] {
-            assert!(
-                verifier.description.contains(when),
-                "description must say when: missing '{when}'"
-            );
-        }
-    }
-
-    /// A saved profile list is the operator's. The serde field default applies
-    /// only when the KEY is absent, so an install that already has profiles must
-    /// not silently gain the new one on load.
-    #[test]
-    fn saved_profiles_are_not_augmented_with_new_defaults() {
-        let mut cfg = HarnessConfig::default();
-        cfg.orchestrator.subagent_profiles.retain(|p| p.id != "verifier");
-        let json = serde_json::to_string(&cfg).expect("serializes");
-        let back: HarnessConfig = serde_json::from_str(&json).expect("parses");
-        assert!(
-            !back.orchestrator.subagent_profiles.iter().any(|p| p.id == "verifier"),
-            "loading a saved list must not insert a default into it"
-        );
-    }
 
     #[test]
     fn rsi_auto_swarm_defaults_true_for_a_config_that_predates_it() {
@@ -4091,29 +3885,6 @@ mod verifier_and_rsi_swarm_tests {
         ] {
             assert!(line.contains(expected), "missing '{expected}' in: {line}");
         }
-    }
-
-    #[test]
-    fn subagent_model_choice_validation() {
-        // Empty means inherit on every field.
-        assert!(validate_subagent_model_choice("", "", "").is_ok());
-        // A model, a provider id and a real level.
-        assert!(validate_subagent_model_choice("deepseek-chat", "deepseek", "high").is_ok());
-        // The spawn path's sentinels are values too, not mistakes.
-        for effort in ["inherit", "step-down", "none", "minimal", "low", "medium"] {
-            assert!(
-                validate_subagent_model_choice("", "", effort).is_ok(),
-                "{effort} should be accepted"
-            );
-        }
-        // A level that does not exist would be stored and then never matched.
-        let err = validate_subagent_model_choice("m", "p", "extra_high").unwrap_err();
-        assert!(err.contains("thinking_effort"), "{err}");
-        // A provider id with whitespace can never match a configured provider.
-        assert!(validate_subagent_model_choice("", "my provider", "").is_err());
-        assert!(validate_subagent_model_choice("", "p", "").is_ok());
-        // Control characters are a paste accident, not an id.
-        assert!(validate_subagent_model_choice("bad\nmodel", "", "").is_err());
     }
 }
 

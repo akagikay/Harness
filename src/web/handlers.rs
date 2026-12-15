@@ -29,7 +29,7 @@ use crate::engine::context::{
 use crate::engine::events::HarnessEvent;
 use crate::engine::loop_runner::AgentLoopRunner;
 use crate::engine::swarm::{
-    ArtifactRecord, JobTag, SpecialistTag, SubagentInfo, SwarmMessage, Task, TaskResult,
+    ArtifactRecord, JobTag, SubagentInfo, SwarmMessage, Task, TaskResult,
 };
 use crate::models::{
     capabilities::{
@@ -1011,14 +1011,6 @@ pub fn spawn_session_turn(
             // auto-title. A `continue` for a queued prompt cannot resurrect it.
             let turn_is_first = is_first_turn;
             is_first_turn = false;
-            // THE DEFINITIONS, mirrored before the turn reads them. A subagent
-            // definition's model/provider/effort/`read_only` come from the
-            // config row, but its standing instructions come from the session's
-            // swarm board - so the board has to carry them by the time
-            // `invoke_subagent` runs. Mirroring here (once per turn, including
-            // for a queued prompt that drains later) is what makes a definition
-            // survive a restart: see `AppState::sync_subagent_definitions_into_board`.
-            state.sync_subagent_definitions_into_board(&session_id).await;
             let config = { state.config.read().await.clone() };
             let (session_server_id, session_orch_mode, session_modify_mode, sess_model, sess_provider, sess_effort, turn_command) = {
                 let lock = state.sessions.read().await;
@@ -5561,260 +5553,6 @@ pub async fn test_provider_connection(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Subagent definitions (wave 8F)
-// ---------------------------------------------------------------------------
-//
-// THE STORE IS `HarnessConfig.orchestrator.subagent_profiles`, and that is a
-// decision, not a default. Two stores were on the table: the config, or a new
-// database table. The config wins on one property that decides it - the spawn
-// path (`resolve_subagent_profile`, and the "Configured Subagent Types" block
-// of the orchestrator prompt) reads EXACTLY that list and nothing else. A
-// definition written there is spawnable by name the moment it is stored, with
-// no loader and no second store to reconcile; a definition in a table would
-// need something to copy it into the config before anything could use it, and
-// a definition that is spawnable only after that copy runs is a definition
-// that is silently unspawnable whenever the copy is skipped.
-//
-// The cost - a whole-config write for a list - is the cost every settings
-// change already pays, and definitions are a handful of rows.
-//
-// WHAT A DEFINITION MAY AND MAY NOT CARRY, and why:
-//
-// * `read_only` narrows the child's toolset. It is the ONLY toolset control
-//   there is, on purpose: there is deliberately no `tools` field, because a
-//   definition that could name a tool would be a privilege escalation written
-//   as configuration, and the file it lands in is writable by anything that
-//   can reach this API. A child's effective toolset is the intersection of
-//   the spawning session's toolset and this flag - never wider than the
-//   session that spawned it.
-// * `system_prompt` is delivered through the session's swarm board, not
-//   stored for its own sake (see `AppState::sync_subagent_definitions_into_board`).
-
-/// `POST /api/subagents` - define (or replace) a subagent definition.
-#[derive(Deserialize)]
-pub struct SaveSubagentRequest {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub provider_id: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub thinking_effort: String,
-    #[serde(default)]
-    pub server_id: String,
-    #[serde(default)]
-    pub read_only: Option<bool>,
-    #[serde(default)]
-    pub system_prompt: String,
-}
-
-/// `GET /api/subagents` - the definitions, as they are stored.
-pub async fn list_subagents(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let conf = state.config.read().await;
-    let definitions: Vec<serde_json::Value> = conf
-        .orchestrator
-        .subagent_profiles
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "id": p.id,
-                "name": p.name,
-                "description": p.description,
-                "provider_id": p.provider_id,
-                "model": p.model,
-                "thinking_effort": p.thinking_effort,
-                "server_id": p.server_id,
-                "read_only": p.read_only,
-                "system_prompt": p.system_prompt,
-            })
-        })
-        .collect();
-    Json(serde_json::json!({
-        "subagents": definitions,
-        "mode": conf.orchestrator.subagent_mode,
-    }))
-}
-
-/// `POST /api/subagents` - define one, persisted.
-pub async fn save_subagent(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    attached: Option<axum::Extension<crate::accounts::Principal>>,
-    Json(payload): Json<SaveSubagentRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let id = payload.id.trim().to_string();
-    let name = payload.name.trim().to_string();
-    crate::config::validate_subagent_definition_input(&id, &name)
-        .map_err(|e| ApiError::from((StatusCode::BAD_REQUEST, e)))?;
-
-    let effort = {
-        let e = payload.thinking_effort.trim().to_ascii_lowercase();
-        if e.is_empty() {
-            "medium".to_string()
-        } else if crate::config::REASONING_LEVELS.contains(&e.as_str()) {
-            e
-        } else {
-            return Err(ApiError::from((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "thinking_effort must be one of {:?}, got '{}'.",
-                    crate::config::REASONING_LEVELS, e
-                ),
-            )));
-        }
-    };
-
-    // Where a subagent spawned from this definition would run. The payload wins,
-    // then the orchestrator's standing default, then the built-in local server -
-    // the same order `resolve_target_server` uses. A definition is a standing
-    // route, so the account that writes it must be scoped to the server it names;
-    // `auto`/`round_robin` name no single server and are refused to a scoped
-    // account, because "any server" is exactly what a scope forbids.
-    let effective_server = {
-        let requested = payload.server_id.trim().to_string();
-        if !requested.is_empty() {
-            requested
-        } else {
-            let conf = state.config.read().await;
-            let default = conf.orchestrator.subagent_server_id.trim().to_string();
-            if default.is_empty() {
-                "local".to_string()
-            } else {
-                default
-            }
-        }
-    };
-    require_server_scope(
-        &current_principal(&state, &headers, attached.as_ref().map(|e| &e.0)),
-        &effective_server,
-    )?;
-
-    let stored = {
-        let mut conf = state.config.write().await;
-        let profiles = &mut conf.orchestrator.subagent_profiles;
-        match profiles.iter_mut().find(|p| p.id.eq_ignore_ascii_case(&id)) {
-            Some(p) => {
-                p.name = name.clone();
-                p.description = payload.description.trim().to_string();
-                p.provider_id = payload.provider_id.trim().to_string();
-                p.model = payload.model.trim().to_string();
-                p.thinking_effort = effort.clone();
-                p.server_id = payload.server_id.trim().to_string();
-                p.read_only = payload.read_only.unwrap_or(p.read_only);
-                p.system_prompt = payload.system_prompt.trim().to_string();
-            }
-            None => profiles.push(crate::config::SubagentProfileConfig {
-                id: id.clone(),
-                name: name.clone(),
-                description: payload.description.trim().to_string(),
-                provider_id: payload.provider_id.trim().to_string(),
-                model: payload.model.trim().to_string(),
-                thinking_effort: effort.clone(),
-                server_id: payload.server_id.trim().to_string(),
-                read_only: payload.read_only.unwrap_or(false),
-                system_prompt: payload.system_prompt.trim().to_string(),
-            }),
-        }
-        // A definition is only spawnable while the orchestrator is in MULTI
-        // mode: `resolve_subagent_profile` returns `None` in single mode, so a
-        // profile written there would be stored and never used. Rather than
-        // store a definition that cannot fire, the mode is set and the
-        // response says so.
-        let mut mode_changed = false;
-        if !conf
-            .orchestrator
-            .subagent_mode
-            .eq_ignore_ascii_case("multi")
-        {
-            conf.orchestrator.subagent_mode = "multi".to_string();
-            mode_changed = true;
-        }
-        let stored = conf
-            .orchestrator
-            .subagent_profiles
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(&id))
-            .cloned();
-        (stored, mode_changed)
-    };
-
-    state.bump_config_revision().await;
-    state.persist_config().await;
-    // Live for a turn that is already running, not only for the next one.
-    state.sync_subagent_definitions_everywhere().await;
-
-    audit(
-        &state,
-        &audit_actor(&state, &headers),
-        "subagent_defined",
-        &id,
-        &format!(
-            "model={}, provider={}, read_only={}",
-            stored.0.as_ref().map(|p| p.model.as_str()).unwrap_or(""),
-            stored.0.as_ref().map(|p| p.provider_id.as_str()).unwrap_or(""),
-            stored.0.as_ref().map(|p| p.read_only).unwrap_or(false),
-        ),
-    );
-
-    let p = stored.0.as_ref();
-    Ok(Json(serde_json::json!({
-        "status": "saved",
-        "subagent": {
-            "id": p.map(|p| p.id.clone()).unwrap_or_default(),
-            "name": p.map(|p| p.name.clone()).unwrap_or_default(),
-            "description": p.map(|p| p.description.clone()).unwrap_or_default(),
-            "provider_id": p.map(|p| p.provider_id.clone()).unwrap_or_default(),
-            "model": p.map(|p| p.model.clone()).unwrap_or_default(),
-            "thinking_effort": p.map(|p| p.thinking_effort.clone()).unwrap_or_default(),
-            "server_id": p.map(|p| p.server_id.clone()).unwrap_or_default(),
-            "read_only": p.map(|p| p.read_only).unwrap_or(false),
-            "system_prompt": p.map(|p| p.system_prompt.clone()).unwrap_or_default(),
-        },
-        // Disclosed rather than buried: the mode is what makes the definition
-        // spawnable, and a caller deserves to know it moved.
-        "subagent_mode": "multi",
-        "subagent_mode_changed": stored.1,
-    })))
-}
-
-/// `DELETE /api/subagents/:id` - forget a definition.
-pub async fn delete_subagent(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let wanted = id.trim().to_string();
-    let removed = {
-        let mut conf = state.config.write().await;
-        let before = conf.orchestrator.subagent_profiles.len();
-        conf.orchestrator
-            .subagent_profiles
-            .retain(|p| !p.id.eq_ignore_ascii_case(&wanted));
-        conf.orchestrator.subagent_profiles.len() != before
-    };
-    if !removed {
-        return Err(ApiError::from((
-            StatusCode::NOT_FOUND,
-            format!("No such subagent definition '{}'.", wanted),
-        )));
-    }
-    state.bump_config_revision().await;
-    state.persist_config().await;
-    audit(
-        &state,
-        &audit_actor(&state, &headers),
-        "subagent_deleted",
-        &wanted,
-        "",
-    );
-    Ok(Json(serde_json::json!({ "status": "deleted", "id": wanted })))
-}
-
 #[derive(Serialize)]
 pub struct ToolContractApiItem {
     pub name: String,
@@ -9158,7 +8896,6 @@ pub struct SwarmStateResponse {
     pub board_messages: Vec<SwarmMessage>,
     pub artifacts: Vec<ArtifactRecord>,
     pub jobs: Vec<JobTag>,
-    pub specialists: Vec<SpecialistTag>,
     /// The structured task board. The member rows chip each worker with the
     /// task it owns, and the worker panel reads one back in full - so the
     /// list the operator sees and the task they open are the same record.
@@ -9174,13 +8911,12 @@ pub async fn get_session_swarm(
         .await
         .ok_or((StatusCode::NOT_FOUND, "Session not found".to_string()))?;
 
-    let (swarm_title_raw, subagents, board_messages, artifacts, jobs, specialists, tasks) = tokio::join!(
+    let (swarm_title_raw, subagents, board_messages, artifacts, jobs, tasks) = tokio::join!(
         swarm.get_title(),
         swarm.list_subagents(),
         swarm.all_messages(),
         swarm.list_artifacts(),
         swarm.list_jobs(),
-        swarm.list_specialists(),
         swarm.list_tasks()
     );
 
@@ -9224,7 +8960,6 @@ pub async fn get_session_swarm(
         board_messages,
         artifacts,
         jobs,
-        specialists,
         tasks,
     }))
 }
@@ -9350,7 +9085,6 @@ pub struct WorkerConversationInfo {
     pub summary: String,
     pub parent_id: Option<String>,
     pub job_tag: Option<String>,
-    pub specialist: Option<String>,
     pub server_id: Option<String>,
     pub task_id: Option<String>,
     pub task_title: Option<String>,
@@ -9550,7 +9284,6 @@ pub async fn get_subagent_conversation(
             summary: info.summary,
             parent_id: info.parent_id,
             job_tag: info.job_tag,
-            specialist: info.specialist,
             server_id: info.server_id,
             task_id: task.as_ref().map(|t| t.id.clone()),
             task_title: task.as_ref().map(|t| t.title.clone()),

@@ -295,7 +295,6 @@ struct SubagentSpec {
     thinking_effort: Option<String>,
     server_id: Option<String>,
     job_tag: Option<String>,
-    specialist: Option<String>,
     /// Workspace paths this worker was given. A write-capable spawn is checked
     /// against the files active tasks own before it starts.
     files: Vec<String>,
@@ -307,35 +306,6 @@ struct SubagentOutcome {
     success: bool,
     summary: String,
     duration_secs: f64,
-}
-
-fn resolve_subagent_profile<'a>(
-    ctx: &'a SessionToolContext,
-    role: &str,
-    specialist: Option<&str>,
-) -> Option<&'a crate::config::SubagentProfileConfig> {
-    if !ctx.config.orchestrator.subagent_mode.eq_ignore_ascii_case("multi") {
-        return None;
-    }
-    let profiles = &ctx.config.orchestrator.subagent_profiles;
-    if profiles.is_empty() {
-        return None;
-    }
-    if let Some(sp) = specialist.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(hit) = profiles
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(sp) || p.name.eq_ignore_ascii_case(sp))
-        {
-            return Some(hit);
-        }
-    }
-    let role_trim = role.trim().to_ascii_lowercase();
-    profiles.iter().find(|p| {
-        p.id.eq_ignore_ascii_case(&role_trim)
-            || p.name.eq_ignore_ascii_case(&role_trim)
-            || (!p.id.is_empty() && role_trim.contains(&p.id.to_ascii_lowercase()))
-            || (!p.name.is_empty() && role_trim.contains(&p.name.to_ascii_lowercase()))
-    })
 }
 
 fn allocate_subagent_id(role: &str) -> String {
@@ -504,7 +474,6 @@ async fn register_and_announce_subagent(
                 spec.task_digest.clone(),
                 Some(ctx.agent_id.clone()),
                 spec.job_tag.clone(),
-                spec.specialist.clone(),
             )
             .await;
         sw.set_subagent_model(subagent_id, Some(model_name)).await;
@@ -515,9 +484,6 @@ async fn register_and_announce_subagent(
         let mut tag_parts = Vec::new();
         if let Some(ref jt) = spec.job_tag {
             tag_parts.push(format!("job:{}", jt));
-        }
-        if let Some(ref sp) = spec.specialist {
-            tag_parts.push(format!("specialist:{}", sp));
         }
         let tag_label = if tag_parts.is_empty() {
             String::new()
@@ -537,7 +503,6 @@ async fn register_and_announce_subagent(
                 Some(subagent_id.to_string()),
                 assign_content,
                 spec.job_tag.clone(),
-                spec.specialist.clone(),
             )
             .await;
         emit_parent_event(ctx, assign_msg.to_event()).await;
@@ -1059,7 +1024,6 @@ async fn run_subagent_task(
                     Some(ctx.agent_id.clone()),
                     board_content,
                     spec.job_tag.clone(),
-                    spec.specialist.clone(),
                 )
                 .await;
             emit_parent_event(&ctx, msg.to_event()).await;
@@ -1294,17 +1258,11 @@ fn format_task_detail(task: &Task) -> String {
     out
 }
 
-/// Everything a `(job)`/`(member specialist)` tag contributes to one spawn,
-/// resolved once. `model`/`provider_id`/`thinking_effort` are the specialist's
-/// stored choice: a specialist is a reusable model pick, not only a prompt.
+/// Everything a `(job)` tag contributes to one spawn, resolved once.
 struct ResolvedTags {
     prompt: String,
     read_only: bool,
     job_tag: Option<String>,
-    specialist: Option<String>,
-    model: Option<String>,
-    provider_id: Option<String>,
-    thinking_effort: Option<String>,
 }
 
 async fn resolve_subagent_tags(
@@ -1313,17 +1271,13 @@ async fn resolve_subagent_tags(
     raw_prompt: &str,
     explicit_read_only: Option<bool>,
     raw_job_tag: Option<String>,
-    raw_specialist: Option<String>,
 ) -> ResolvedTags {
+    let read_only = explicit_read_only.unwrap_or(false);
     let Some(sw) = swarm else {
         return ResolvedTags {
             prompt: raw_prompt.to_string(),
-            read_only: explicit_read_only.unwrap_or(false),
+            read_only,
             job_tag: raw_job_tag,
-            specialist: raw_specialist,
-            model: None,
-            provider_id: None,
-            thinking_effort: None,
         };
     };
 
@@ -1357,62 +1311,10 @@ async fn resolve_subagent_tags(
         None
     };
 
-    let non_empty = |s: &str| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    };
-
-    let (effective_prompt, effective_read_only, resolved_specialist, model, provider_id, thinking_effort) =
-        if let Some(sp) = raw_specialist {
-            let spec_tag = if let Some(existing) = sw.get_specialist(&sp).await {
-                existing
-            } else {
-                sw.create_or_update_specialist(
-                    sp.clone(),
-                    sp.clone(),
-                    format!("Specialist focus: {}", sp),
-                    explicit_read_only.unwrap_or(false),
-                )
-                .await
-            };
-            let ro = explicit_read_only.unwrap_or(spec_tag.default_read_only);
-            let prompt_with_specialty = if spec_tag.specialty.trim().is_empty() {
-                format!("[Specialist: {}]\n\n{}", spec_tag.name, raw_prompt)
-            } else {
-                format!(
-                    "[Specialist: {}]\nSpecialty Instructions: {}\n\n{}",
-                    spec_tag.name,
-                    spec_tag.specialty.trim(),
-                    raw_prompt
-                )
-            };
-            (
-                prompt_with_specialty,
-                ro,
-                Some(spec_tag.id.clone()),
-                non_empty(&spec_tag.model),
-                non_empty(&spec_tag.provider_id),
-                non_empty(&spec_tag.thinking_effort),
-            )
-        } else {
-            (
-                raw_prompt.to_string(),
-                explicit_read_only.unwrap_or(false),
-                None,
-                None,
-                None,
-                None,
-            )
-        };
-
     ResolvedTags {
-        prompt: effective_prompt,
-        read_only: effective_read_only,
+        prompt: raw_prompt.to_string(),
+        read_only,
         job_tag: resolved_job,
-        specialist: resolved_specialist,
-        model,
-        provider_id,
-        thinking_effort,
     }
 }
 
@@ -1431,7 +1333,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 "prompt": { "type": "string", "description": "Task prompt and acceptance criteria." },
                 "tasks": {
                     "type": "array",
-                    "description": "Parallel batch (1-8) of {role, prompt, read_only?, files?} objects.",
+                    "description": "Parallel batch (1-8) of {role, prompt, read_only?, model?, provider_id?, thinking_effort?, job_tag?, files?} objects.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1447,7 +1349,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 "wait": { "type": "boolean", "description": "Default false (runs in background). Set true to wait synchronously." },
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace paths to highlight." }
             },
-            "description": "Optional overrides (model, provider_id, thinking_effort, server_id, job_tag, specialist, include_board) are also accepted; inspect via manage_tools{\"action\":\"inspect\",\"name\":\"invoke_subagent\"}."
+            "description": "Optional overrides (model, provider_id, thinking_effort, server_id, job_tag, include_board) are also accepted; inspect via manage_tools{\"action\":\"inspect\",\"name\":\"invoke_subagent\"}."
         }))
     }
     fn name(&self) -> &'static str {
@@ -1455,7 +1357,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Spawn one or more autonomous child subagents (single or parallel batch via `tasks`) with specialized roles, optional `(job)` and `(specialist)` tags, optional read-only mode, and optional model override. Use for parallel multi-file implementation, independent research, or verification."
+        "Spawn one or more autonomous child subagents (single or parallel batch via `tasks`) with free-form roles, an optional `(job)` tag, optional read-only mode, and per-spawn model, provider, effort and server overrides. Use for parallel multi-file implementation, independent research, or verification."
     }
 
     fn contract(&self) -> ToolContract {
@@ -1477,7 +1379,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 .with_error_hint("Provide a non-empty 'prompt' alongside 'role' for a single subagent, or pass 'tasks'."),
                 ToolFieldSpec::optional_bool(
                     "read_only",
-                    "If true, restricts the subagent to read-only inspection (no bash or file edits). If omitted and a specialist is set, honors the specialist's default_read_only.",
+                    "If true, restricts the subagent to read-only inspection (no bash or file edits).",
                 )
                 .with_error_hint("Pass a boolean true or false for read_only."),
                 ToolFieldSpec::optional_string(
@@ -1505,11 +1407,6 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     "Optional (job) tag ID to associate this subagent or batch with (auto-created if missing).",
                 )
                 .with_error_hint("Provide a non-empty job tag identifier string."),
-                ToolFieldSpec::optional_string(
-                    "specialist",
-                    "Optional (member specialist) tag ID or name to apply specialty instructions and default read-only mode (auto-created if missing).",
-                )
-                .with_error_hint("Provide a non-empty specialist tag ID or name."),
                 ToolFieldSpec::optional_bool(
                     "wait",
                     "Whether to block waiting for completion (default false — background swarm workers execute asynchronously). Pass true only if you strictly need a synchronous call.",
@@ -1531,7 +1428,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     "tasks",
                     "Optional batch of subagents to execute concurrently in parallel.",
                 )
-                .with_error_hint("Provide a non-empty array of {role, prompt, read_only?, model?, provider_id?, thinking_effort?, job_tag?, specialist?, files?} objects (maximum 8)."),
+                .with_error_hint("Provide a non-empty array of {role, prompt, read_only?, model?, provider_id?, thinking_effort?, job_tag?, files?} objects (maximum 8)."),
             ],
             expected_output: OutputContract::new(
                 "markdown",
@@ -1590,7 +1487,6 @@ impl ToolPlugin for InvokeSubagentPlugin {
                         "thinking_effort": { "type": "string" },
                         "server_id": { "type": "string" },
                         "job_tag": { "type": "string" },
-                        "specialist": { "type": "string" },
                         "files": { "type": "array", "items": { "type": "string" } },
                         "include_board": { "type": "boolean" }
                     },
@@ -1627,7 +1523,6 @@ impl ToolPlugin for InvokeSubagentPlugin {
             .or_else(|| extract_opt_str(&args, "reasoning_effort"));
         let default_server = extract_opt_str(&args, "server_id");
         let top_job_tag = extract_job_tag(&args);
-        let top_specialist = extract_opt_str(&args, "specialist");
         let top_files = extract_string_array(&args, "files");
         let top_include_board = args
             .get("include_board")
@@ -1651,42 +1546,27 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Each item in 'tasks' must include a non-empty 'prompt'.".to_string())?;
-                let explicit_sp = extract_opt_str(item, "specialist")
-                    .or_else(|| extract_opt_str(item, "subagent_type"))
-                    .or_else(|| top_specialist.clone());
-                let matched_profile = resolve_subagent_profile(ctx, role, explicit_sp.as_deref());
                 let explicit_ro = item
                     .get("read_only")
                     .and_then(|v| v.as_bool())
-                    .or(top_read_only)
-                    .or_else(|| matched_profile.map(|p| p.read_only));
+                    .or(top_read_only);
                 let raw_job_tag = extract_job_tag(item).or_else(|| top_job_tag.clone());
-                let raw_specialist = explicit_sp;
                 let tags = resolve_subagent_tags(
                     swarm.as_ref(),
                     role,
                     raw_prompt,
                     explicit_ro,
                     raw_job_tag,
-                    raw_specialist,
                 )
                 .await;
-                let model = extract_opt_str(item, "model")
-                    .or_else(|| default_model.clone())
-                    .or_else(|| matched_profile.map(|p| p.model.trim().to_string()).filter(|s| !s.is_empty()))
-                    .or_else(|| tags.model.clone());
-                let provider_id = extract_opt_str(item, "provider_id")
-                    .or_else(|| default_provider.clone())
-                    .or_else(|| matched_profile.map(|p| p.provider_id.trim().to_string()).filter(|s| !s.is_empty()))
-                    .or_else(|| tags.provider_id.clone());
+                let model = extract_opt_str(item, "model").or_else(|| default_model.clone());
+                let provider_id =
+                    extract_opt_str(item, "provider_id").or_else(|| default_provider.clone());
                 let thinking_effort = extract_opt_str(item, "thinking_effort")
                     .or_else(|| extract_opt_str(item, "reasoning_effort"))
-                    .or_else(|| default_effort.clone())
-                    .or_else(|| matched_profile.map(|p| p.thinking_effort.trim().to_string()).filter(|s| !s.is_empty()))
-                    .or_else(|| tags.thinking_effort.clone());
-                let server_id = extract_opt_str(item, "server_id")
-                    .or_else(|| default_server.clone())
-                    .or_else(|| matched_profile.map(|p| p.server_id.trim().to_string()).filter(|s| !s.is_empty()));
+                    .or_else(|| default_effort.clone());
+                let server_id =
+                    extract_opt_str(item, "server_id").or_else(|| default_server.clone());
                 let item_files = {
                     let specific = extract_string_array(item, "files");
                     if specific.is_empty() { top_files.clone() } else { specific }
@@ -1714,7 +1594,6 @@ impl ToolPlugin for InvokeSubagentPlugin {
                     thinking_effort,
                     server_id,
                     job_tag: tags.job_tag,
-                    specialist: tags.specialist,
                     files: item_files,
                 });
             }
@@ -1732,15 +1611,12 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing required 'prompt' (or 'tasks' array).".to_string())?;
 
-            let matched_profile = resolve_subagent_profile(ctx, role, top_specialist.as_deref());
-            let effective_ro = top_read_only.or_else(|| matched_profile.map(|p| p.read_only));
             let tags = resolve_subagent_tags(
                 swarm.as_ref(),
                 role,
                 raw_prompt,
-                effective_ro,
+                top_read_only,
                 top_job_tag,
-                top_specialist,
             )
             .await;
             let prompt = enrich_subagent_prompt(
@@ -1756,18 +1632,11 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 prompt,
                 task_digest: compact_digest(raw_prompt, MAX_SWARM_DIGEST_CHARS),
                 read_only: tags.read_only,
-                model: default_model
-                    .or_else(|| matched_profile.map(|p| p.model.trim().to_string()).filter(|s| !s.is_empty()))
-                    .or_else(|| tags.model.clone()),
-                provider_id: default_provider
-                    .or_else(|| matched_profile.map(|p| p.provider_id.trim().to_string()).filter(|s| !s.is_empty()))
-                    .or_else(|| tags.provider_id.clone()),
-                thinking_effort: default_effort
-                    .or_else(|| matched_profile.map(|p| p.thinking_effort.trim().to_string()).filter(|s| !s.is_empty()))
-                    .or_else(|| tags.thinking_effort.clone()),
-                server_id: default_server.or_else(|| matched_profile.map(|p| p.server_id.trim().to_string()).filter(|s| !s.is_empty())),
+                model: default_model,
+                provider_id: default_provider,
+                thinking_effort: default_effort,
+                server_id: default_server,
                 job_tag: tags.job_tag,
-                specialist: tags.specialist,
                 files: top_files,
             });
         }
@@ -1830,7 +1699,7 @@ impl ToolPlugin for InvokeSubagentPlugin {
                 let sub_id = allocate_subagent_id(&spec.role);
                 let cancel = register_and_announce_subagent(&ctx, swarm.as_ref(), &sub_id, &spec).await;
                 let model_label = resolve_effective_model_name(&spec, ctx);
-                let tags_label = format_tag_suffix(spec.job_tag.as_deref(), spec.specialist.as_deref());
+                let tags_label = format_tag_suffix(spec.job_tag.as_deref());
                 spawned_lines.push(format!(
                     "- @{} (role: {}, model: {}){}",
                     sub_id, spec.role, model_label, tags_label
@@ -1928,51 +1797,11 @@ fn spawn_takes_ownership(read_only: bool, files: &[String]) -> bool {
     !read_only && !files.is_empty()
 }
 
-fn format_tag_suffix(job_tag: Option<&str>, specialist: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    if let Some(j) = job_tag.filter(|s| !s.is_empty()) {
-        parts.push(format!("job:{}", j));
+fn format_tag_suffix(job_tag: Option<&str>) -> String {
+    match job_tag.filter(|s| !s.is_empty()) {
+        Some(j) => format!(" [job:{}]", j),
+        None => String::new(),
     }
-    if let Some(s) = specialist.filter(|s| !s.is_empty()) {
-        parts.push(format!("specialist:{}", s));
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", parts.join(", "))
-    }
-}
-
-/// The model choice stored on a specialist tag, as one compact display suffix.
-fn format_specialist_choice(sp: &crate::engine::swarm::SpecialistTag) -> String {
-    let mut parts = Vec::new();
-    if !sp.model.trim().is_empty() {
-        parts.push(format!("model: {}", sp.model.trim()));
-    }
-    if !sp.provider_id.trim().is_empty() {
-        parts.push(format!("provider: {}", sp.provider_id.trim()));
-    }
-    if !sp.thinking_effort.trim().is_empty() {
-        parts.push(format!("effort: {}", sp.thinking_effort.trim()));
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", parts.join(", "))
-    }
-}
-
-/// Read and validate the model-choice fields from a `swarm_board` call that
-/// writes a specialist tag.
-fn specialist_model_choice_from_args(args: &Value) -> Result<(String, String, String), String> {
-    let model = extract_opt_str(args, "model").unwrap_or_default();
-    let provider_id = extract_opt_str(args, "provider_id").unwrap_or_default();
-    let thinking_effort = extract_opt_str(args, "thinking_effort")
-        .or_else(|| extract_opt_str(args, "reasoning_effort"))
-        .unwrap_or_default();
-    crate::config::validate_subagent_model_choice(&model, &provider_id, &thinking_effort)
-        .map_err(|e| format!("Invalid specialist model choice: {}", e))?;
-    Ok((model, provider_id, thinking_effort))
 }
 
 #[async_trait]
@@ -1984,7 +1813,7 @@ impl ToolPlugin for SwarmBoardPlugin {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["post", "send_message", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "create_specialist", "list_specialists", "assign_job", "create_task", "claim_task", "update_task", "delete_task", "list_tasks", "request_help"]
+                    "enum": ["post", "send_message", "read", "wait", "list_agents", "status", "set_title", "cancel", "clear", "create_job", "complete_job", "list_jobs", "assign_job", "create_task", "claim_task", "update_task", "delete_task", "list_tasks", "request_help"]
                 },
                 "target": { "type": "string", "description": "Agent role/id, 'all', subagent id for 'cancel', or the peer to wake for 'request_help'." },
                 "content": { "type": "string", "description": "Message body for 'post' (supports @mentions and #seq), or the reason for 'request_help'." },
@@ -1992,10 +1821,10 @@ impl ToolPlugin for SwarmBoardPlugin {
                 "wait_all": { "type": "boolean", "description": "For 'wait': block until all active subagents finish." },
                 "timeout_secs": { "type": "integer", "description": "For 'wait': max sleep seconds (1-120)." },
                 "job_tag": { "type": "string", "description": "Job tag ID for job actions." },
-                "title": { "type": "string", "description": "Title for 'set_title', 'create_job', 'create_specialist' or 'create_task'." },
+                "title": { "type": "string", "description": "Title for 'set_title', 'create_job' or 'create_task'." },
                 "task_id": { "type": "string", "description": "Task id for 'claim_task', 'update_task', 'request_help', 'list_tasks' (detail) or 'create_task' (optional explicit id)." }
             },
-            "description": "Additional fields (mentions_only, job_id, description, status, task_status, specialist, specialty, read_only, model, provider_id, thinking_effort, deliverable, contract, constraints, owned_files, depends_on, result, files_changed, tests_run, blockers, acceptance_notes, result_status, verified_by, blocked_reason, reason) are inspectable via manage_tools{\"action\":\"inspect\",\"name\":\"swarm_board\"}."
+            "description": "Additional fields (mentions_only, job_id, description, status, task_status, deliverable, contract, constraints, owned_files, depends_on, result, files_changed, tests_run, blockers, acceptance_notes, result_status, verified_by, blocked_reason, reason) are inspectable via manage_tools{\"action\":\"inspect\",\"name\":\"swarm_board\"}."
         }))
     }
     fn name(&self) -> &'static str {
@@ -2003,7 +1832,7 @@ impl ToolPlugin for SwarmBoardPlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Collaborate with background subagents and peers, send direct messages to peers or 'coordinator', wait zero-CPU for updates, set swarm title, cancel workers, manage `(job)` & `(member specialist)` tags, and run the structured task board via the shared session Swarm Message Board (`post`, `send_message`, `read`, `wait`, `status`, `list_agents`, `set_title`, `cancel`, `clear`, `create_job`, `complete_job`, `list_jobs`, `create_specialist`, `list_specialists`, `assign_job`, `create_task`, `claim_task`, `update_task`, `delete_task`, `list_tasks`, `request_help`)."
+        "Collaborate with background subagents and peers, send direct messages to peers or 'coordinator', wait zero-CPU for updates, set swarm title, cancel workers, manage `(job)` tags, and run the structured task board via the shared session Swarm Message Board (`post`, `send_message`, `read`, `wait`, `status`, `list_agents`, `set_title`, `cancel`, `clear`, `create_job`, `complete_job`, `list_jobs`, `assign_job`, `create_task`, `claim_task`, `update_task`, `delete_task`, `list_tasks`, `request_help`)."
     }
 
     fn contract(&self) -> ToolContract {
@@ -2016,7 +1845,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 ToolFieldSpec::required_string(
                     "action",
                     "Operation to perform on the session swarm board.",
-                    "Choose one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
+                    "Choose one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
                 )
                 .with_enum([
                     "post",
@@ -2031,8 +1860,6 @@ impl ToolPlugin for SwarmBoardPlugin {
                     "create_job",
                     "complete_job",
                     "list_jobs",
-                    "create_specialist",
-                    "list_specialists",
                     "assign_job",
                     "create_task",
                     "claim_task",
@@ -2090,12 +1917,12 @@ impl ToolPlugin for SwarmBoardPlugin {
                 .with_error_hint("Provide a non-empty job ID."),
                 ToolFieldSpec::optional_string(
                     "title",
-                    "Swarm title for 'set_title', or human-readable title for 'create_job' / 'create_specialist'.",
+                    "Swarm title for 'set_title', or human-readable title for 'create_job'.",
                 )
                 .with_error_hint("Provide a title string."),
                 ToolFieldSpec::optional_string(
                     "description",
-                    "Description for 'create_job' (or specialty fallback for 'create_specialist').",
+                    "Description for 'create_job'.",
                 )
                 .with_error_hint("Provide a description string."),
                 ToolFieldSpec::optional_string(
@@ -2112,36 +1939,6 @@ impl ToolPlugin for SwarmBoardPlugin {
                     "failed",
                 ])
                 .with_error_hint("Job actions: open, in_progress, done. Task actions: open, claimed, blocked, review, done, failed."),
-                ToolFieldSpec::optional_string(
-                    "specialist",
-                    "Specialist tag ID or name for 'create_specialist', 'assign_job', or optional tag on 'post'.",
-                )
-                .with_error_hint("Provide a non-empty specialist ID or name."),
-                ToolFieldSpec::optional_string(
-                    "specialty",
-                    "Specialty instructions and domain focus for 'create_specialist'.",
-                )
-                .with_error_hint("Provide specialty instructions for the specialist."),
-                ToolFieldSpec::optional_bool(
-                    "read_only",
-                    "Default read-only mode for 'create_specialist' (default false).",
-                )
-                .with_error_hint("Pass a boolean true or false for read_only."),
-                ToolFieldSpec::optional_string(
-                    "model",
-                    "Model this 'create_specialist' tag carries into every spawn that names it.",
-                )
-                .with_error_hint("Provide a configured model id, or omit to inherit."),
-                ToolFieldSpec::optional_string(
-                    "provider_id",
-                    "Provider for the specialist's model (must be one the operator configured).",
-                )
-                .with_error_hint("Provide a configured provider ID string."),
-                ToolFieldSpec::optional_string(
-                    "thinking_effort",
-                    "Reasoning effort for the specialist: a level, 'inherit', or 'step_down'.",
-                )
-                .with_error_hint("Provide a valid thinking effort string."),
                 ToolFieldSpec::optional_string(
                     "task_id",
                     "Task id for 'claim_task', 'update_task', 'delete_task', 'request_help', 'list_tasks' (detail view), or an explicit id for 'create_task'.",
@@ -2210,7 +2007,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 .with_error_hint("Say how the contract was checked - a done task requires it."),
                 ToolFieldSpec::optional_string(
                     "verified_by",
-                    "For 'update_task'/'complete_job': id of the verifier that checked the task's contract. Required before a task can be done; must differ from the owner and name a registered specialist or subagent (or 'coordinator').",
+                    "For 'update_task'/'complete_job': id of the verifier that checked the task's contract. Required before a task can be done; must differ from the owner and name a registered subagent (or 'coordinator').",
                 )
                 .with_error_hint("Name the verifier (e.g. the read-only verifier subagent id)."),
                 ToolFieldSpec::optional_string(
@@ -2226,7 +2023,7 @@ impl ToolPlugin for SwarmBoardPlugin {
             ],
             expected_output: OutputContract::new(
                 "text",
-                "Confirmation of posted #seq message, woken messages from 'wait', job/specialist tag creation/assignment, task board changes and digests, formatted list of board messages/agents/tags/tasks, or full swarm status snapshot.",
+                "Confirmation of posted #seq message, woken messages from 'wait', job tag creation/assignment, task board changes and digests, formatted list of board messages/agents/tags/tasks, or full swarm status snapshot.",
                 "Posted #2 from 'coordinator' (target: verifier)",
             ),
             failure_modes: vec![
@@ -2246,7 +2043,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                     "invalid_action",
                     "action is not one of the allowed swarm_board actions",
                     "Invalid value '<action>' for field 'action' on tool 'swarm_board'",
-                    "Pass one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
+                    "Pass one of: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
                 ),
                 ToolFailureMode::new(
                     "file_ownership_conflict",
@@ -2294,7 +2091,6 @@ impl ToolPlugin for SwarmBoardPlugin {
                     .map(|s| s.trim().trim_start_matches('@').to_string())
                     .filter(|s| !s.is_empty());
                 let job_tag = extract_job_tag(&args);
-                let specialist = extract_opt_str(&args, "specialist");
 
                 let msg = swarm
                     .post_message_with_tags(
@@ -2302,7 +2098,6 @@ impl ToolPlugin for SwarmBoardPlugin {
                         target.clone(),
                         content.to_string(),
                         job_tag.clone(),
-                        specialist.clone(),
                     )
                     .await;
                 emit_parent_event(ctx, msg.to_event()).await;
@@ -2312,7 +2107,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                     msg.seq,
                     msg.sender,
                     target.as_deref().unwrap_or("none"),
-                    format_tag_suffix(msg.job_tag.as_deref(), msg.specialist.as_deref())
+                    format_tag_suffix(msg.job_tag.as_deref())
                 ))
             }
             "read" => {
@@ -2328,7 +2123,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                         .as_deref()
                         .map(|t| format!(" -> @{}", t))
                         .unwrap_or_default();
-                    let tags = format_tag_suffix(m.job_tag.as_deref(), m.specialist.as_deref());
+                    let tags = format_tag_suffix(m.job_tag.as_deref());
                     out.push_str(&format!("#{} [{}{}]{}: {}\n", m.seq, m.sender, tgt, tags, m.content));
                 }
                 Ok(out.trim_end().to_string())
@@ -2337,7 +2132,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 let agents = swarm.list_subagents().await;
                 let mut out = String::from("- coordinator (role: orchestrator, status: running, target alias for main orchestrator)\n");
                 for a in agents {
-                    let tags = format_tag_suffix(a.job_tag.as_deref(), a.specialist.as_deref());
+                    let tags = format_tag_suffix(a.job_tag.as_deref());
                     let summary_text = if a.summary.is_empty() {
                         compact_digest(&a.task, MAX_SWARM_DIGEST_CHARS)
                     } else {
@@ -2361,15 +2156,13 @@ impl ToolPlugin for SwarmBoardPlugin {
                 let msgs = swarm.all_messages().await;
                 let artifacts = swarm.list_artifacts().await;
                 let jobs = swarm.list_jobs().await;
-                let specialists = swarm.list_specialists().await;
                 let tasks = swarm.list_tasks().await;
 
                 let mut out = format!(
-                    "Swarm Status: {} active / {} total subagent(s), {} job(s), {} specialist(s), {} task(s), {} board message(s), {} artifact(s)\n",
+                    "Swarm Status: {} active / {} total subagent(s), {} job(s), {} task(s), {} board message(s), {} artifact(s)\n",
                     active,
                     agents.len(),
                     jobs.len(),
-                    specialists.len(),
                     tasks.len(),
                     msgs.len(),
                     artifacts.len()
@@ -2385,22 +2178,10 @@ impl ToolPlugin for SwarmBoardPlugin {
                         out.push_str(&format!("  - {} [{}]: {}\n", j.id, j.status, j.title));
                     }
                 }
-                if !specialists.is_empty() {
-                    out.push_str("\nSpecialists:\n");
-                    for s in &specialists {
-                        out.push_str(&format!(
-                            "  - {} ({}{}): {}\n",
-                            s.id,
-                            s.name,
-                            if s.default_read_only { ", read_only" } else { "" },
-                            compact_digest(&s.specialty, 120)
-                        ));
-                    }
-                }
                 if !agents.is_empty() {
                     out.push_str("\nAgents:\n");
                     for a in &agents {
-                        let tags = format_tag_suffix(a.job_tag.as_deref(), a.specialist.as_deref());
+                        let tags = format_tag_suffix(a.job_tag.as_deref());
                         out.push_str(&format!("  - {} [{}] ({}){}\n", a.id, a.role, a.status, tags));
                     }
                 }
@@ -2413,7 +2194,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                             .as_deref()
                             .map(|t| format!(" -> @{}", t))
                             .unwrap_or_default();
-                        let tags = format_tag_suffix(m.job_tag.as_deref(), m.specialist.as_deref());
+                        let tags = format_tag_suffix(m.job_tag.as_deref());
                         out.push_str(&format!(
                             "  #{} [{}{}]{}: {}\n",
                             m.seq,
@@ -2487,7 +2268,6 @@ impl ToolPlugin for SwarmBoardPlugin {
                             None,
                             compact_digest(&note, MAX_SWARM_DIGEST_CHARS),
                             Some(job.id.clone()),
-                            None,
                         )
                         .await;
                     emit_parent_event(ctx, msg.to_event()).await;
@@ -2510,66 +2290,6 @@ impl ToolPlugin for SwarmBoardPlugin {
                 }
                 Ok(out.trim_end().to_string())
             }
-            "create_specialist" => {
-                let title_opt = extract_opt_str(&args, "title");
-                let spec_opt = extract_opt_str(&args, "specialist");
-                let id_or_name = spec_opt
-                    .clone()
-                    .or_else(|| title_opt.clone())
-                    .ok_or_else(|| "Missing 'specialist' (or 'title') for action='create_specialist'.".to_string())?;
-                let id = sanitize_slug(&id_or_name, "specialist");
-                let name = title_opt.unwrap_or(id_or_name);
-                let specialty = extract_opt_str(&args, "specialty")
-                    .or_else(|| extract_opt_str(&args, "description"))
-                    .unwrap_or_default();
-                let read_only = args
-                    .get("read_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let (model, provider_id, thinking_effort) = specialist_model_choice_from_args(&args)?;
-
-                let sp = swarm
-                    .create_or_update_specialist_with_choice(
-                        id,
-                        name,
-                        specialty,
-                        read_only,
-                        model,
-                        provider_id,
-                        thinking_effort,
-                    )
-                    .await;
-                Ok(format!(
-                    "Specialist tag '{}' ready (name: '{}', default_read_only: {}){}",
-                    sp.id,
-                    sp.name,
-                    sp.default_read_only,
-                    format_specialist_choice(&sp)
-                ))
-            }
-            "list_specialists" => {
-                let specialists = swarm.list_specialists().await;
-                if specialists.is_empty() {
-                    return Ok("No specialist tags defined in this session yet.".to_string());
-                }
-                let mut out = String::new();
-                for s in specialists {
-                    let focus = if s.specialty.is_empty() {
-                        "(no specialty instructions)".to_string()
-                    } else {
-                        compact_digest(&s.specialty, 140)
-                    };
-                    out.push_str(&format!(
-                        "- {} (name: '{}', read_only: {}{}): {}\n",
-                        s.id,
-                        s.name,
-                        s.default_read_only,
-                        format_specialist_choice(&s),
-                        focus
-                    ));
-                }
-                Ok(out.trim_end().to_string())
-            }
             "assign_job" => {
                 let job_id = extract_job_tag(&args)
                     .ok_or_else(|| "Missing 'job_tag' (or 'job_id') for action='assign_job'.".to_string())?;
@@ -2587,33 +2307,8 @@ impl ToolPlugin for SwarmBoardPlugin {
                     .map(|s| s.trim().trim_start_matches('@').to_string())
                     .filter(|s| !s.is_empty());
 
-                let resolved_specialist = if let Some(sp_ref) = extract_opt_str(&args, "specialist") {
-                    if let Some(existing) = swarm.get_specialist(&sp_ref).await {
-                        Some(existing.id)
-                    } else {
-                        let (model, provider_id, thinking_effort) =
-                            specialist_model_choice_from_args(&args)?;
-                        let created = swarm
-                            .create_or_update_specialist_with_choice(
-                                sanitize_slug(&sp_ref, "specialist"),
-                                sp_ref.clone(),
-                                extract_opt_str(&args, "specialty").unwrap_or_default(),
-                                args.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false),
-                                model,
-                                provider_id,
-                                thinking_effort,
-                            )
-                            .await;
-                        Some(created.id)
-                    }
-                } else {
-                    None
-                };
-
                 if let Some(ref tgt) = target {
-                    let _ = swarm
-                        .assign_subagent_tags(tgt, Some(job.id.clone()), resolved_specialist.clone())
-                        .await;
+                    let _ = swarm.assign_subagent_tags(tgt, Some(job.id.clone())).await;
                 }
 
                 let note = extract_opt_str(&args, "content")
@@ -2624,20 +2319,15 @@ impl ToolPlugin for SwarmBoardPlugin {
                         target.clone(),
                         compact_digest(&note, MAX_SWARM_DIGEST_CHARS),
                         Some(job.id.clone()),
-                        resolved_specialist.clone(),
                     )
                     .await;
                 emit_parent_event(ctx, msg.to_event()).await;
 
                 Ok(format!(
-                    "Assigned job '{}' (status: {}, target: {}{}) -> posted #{}",
+                    "Assigned job '{}' (status: {}, target: {}) -> posted #{}",
                     job.id,
                     job.status,
                     target.as_deref().unwrap_or("none"),
-                    resolved_specialist
-                        .as_deref()
-                        .map(|s| format!(", specialist: {}", s))
-                        .unwrap_or_default(),
                     msg.seq
                 ))
             }
@@ -2728,7 +2418,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                                 .as_deref()
                                 .map(|t| format!(" -> @{}", t))
                                 .unwrap_or_default();
-                            let tags = format_tag_suffix(m.job_tag.as_deref(), m.specialist.as_deref());
+                            let tags = format_tag_suffix(m.job_tag.as_deref());
                             out.push_str(&format!("#{} [{}{}]{}: {}\n", m.seq, m.sender, tgt, tags, m.content));
                         }
                         Ok(out.trim_end().to_string())
@@ -2880,7 +2570,7 @@ impl ToolPlugin for SwarmBoardPlugin {
                 ))
             }
             other => Err(format!(
-                "Unknown swarm_board action '{}'. Valid actions: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, create_specialist, list_specialists, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
+                "Unknown swarm_board action '{}'. Valid actions: post, send_message, read, wait, list_agents, status, set_title, cancel, clear, create_job, complete_job, list_jobs, assign_job, create_task, claim_task, update_task, delete_task, list_tasks, request_help.",
                 other
             )),
         }
@@ -3238,7 +2928,6 @@ mod tests {
             thinking_effort: None,
             server_id: None,
             job_tag: None,
-            specialist: None,
             files: Vec::new(),
         };
         let runner = build_local_child_runner(
@@ -3973,7 +3662,6 @@ mod tests {
             thinking_effort: None,
             server_id: None,
             job_tag: None,
-            specialist: None,
             files: Vec::new(),
         }
     }

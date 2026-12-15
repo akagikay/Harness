@@ -85,7 +85,6 @@ fn body(config: &HarnessConfig) -> Value {
             "provider_id": config.orchestrator.provider_id,
             "model": config.orchestrator.model,
             "thinking_effort": config.orchestrator.thinking_effort,
-            "subagent_mode": config.orchestrator.subagent_mode,
         },
         "skills": {
             "enabled": skills.enabled,
@@ -176,8 +175,6 @@ fn prompt_sections(config: &HarnessConfig, skills_snippet: &str, tools: &Value) 
     } else {
         config.orchestrator.system_prompt.trim().to_string()
     };
-    let profiles = serde_json::to_value(&config.orchestrator.subagent_profiles)
-        .unwrap_or(Value::Array(Vec::new()));
     // `modify_mode` is deliberately absent: it is per-session runner state
     // (`Session.modify_mode`), not a config flag, so a config manifest has
     // nothing to record for it.
@@ -205,7 +202,6 @@ fn prompt_sections(config: &HarnessConfig, skills_snippet: &str, tools: &Value) 
                 config.orchestrator.enabled, orchestrator_body
             ),
         ),
-        section("subagent_profiles", &canonical_json(&profiles)),
         section("skills_snippet", skills_snippet),
         section("tool_catalogue", &canonical_json(tools)),
         section("mode", &canonical_json(&mode)),

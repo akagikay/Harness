@@ -24,9 +24,9 @@ pub const MAX_SUBAGENT_EVENT_BYTES: usize = 4 * 1024 * 1024;
 /// forever; a finished job stays listed until a new tag needs its slot.
 pub const MAX_JOB_TAGS: usize = 128;
 
-/// How many `(member specialist)` tags one board keeps, oldest evicted.
-pub const MAX_SPECIALIST_TAGS: usize = 128;
-
+/// A board message. Persisted board JSON that still carries the removed
+/// `specialist` key (here or on `SubagentInfo`) loads fine: serde ignores
+/// unknown fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmMessage {
     pub seq: usize,
@@ -36,8 +36,6 @@ pub struct SwarmMessage {
     pub timestamp: String,
     #[serde(default)]
     pub job_tag: Option<String>,
-    #[serde(default)]
-    pub specialist: Option<String>,
 }
 
 impl SwarmMessage {
@@ -63,26 +61,6 @@ pub struct JobTag {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpecialistTag {
-    pub id: String,
-    pub name: String,
-    pub specialty: String,
-    #[serde(default)]
-    pub default_read_only: bool,
-    /// The model choice this specialist carries into every spawn that names
-    /// it. Empty means "inherit", exactly like the same field on a subagent
-    /// profile - the two are the same idea, one stored in config and one on
-    /// the session board.
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub provider_id: String,
-    #[serde(default)]
-    pub thinking_effort: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentInfo {
     pub id: String,
     pub role: String,
@@ -100,8 +78,6 @@ pub struct SubagentInfo {
     pub summary: String,
     #[serde(default)]
     pub job_tag: Option<String>,
-    #[serde(default)]
-    pub specialist: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -386,7 +362,6 @@ struct SwarmBoardInner {
     finished_event_logs: RwLock<VecDeque<(String, Arc<SubagentEventLog>)>>,
     artifacts: RwLock<Vec<ArtifactRecord>>,
     jobs: RwLock<Vec<JobTag>>,
-    specialists: RwLock<Vec<SpecialistTag>>,
     /// Structured tasks on this board, oldest first.
     tasks: RwLock<Vec<Task>>,
     /// Source of generated task ids (`task_1`, `task_2`, ...).
@@ -698,7 +673,6 @@ impl SwarmBoard {
                 finished_event_logs: RwLock::new(VecDeque::new()),
                 artifacts: RwLock::new(Vec::new()),
                 jobs: RwLock::new(Vec::new()),
-                specialists: RwLock::new(Vec::new()),
                 tasks: RwLock::new(Vec::new()),
                 next_task_seq: AtomicUsize::new(1),
             }),
@@ -747,18 +721,17 @@ impl SwarmBoard {
         target: Option<String>,
         content: impl Into<String>,
     ) -> SwarmMessage {
-        self.post_message_with_tags(sender, target, content, None, None)
+        self.post_message_with_tags(sender, target, content, None)
             .await
     }
 
-    /// Post a message to the board with optional `(job)` and `(specialist)` tags.
+    /// Post a message to the board with an optional `(job)` tag.
     pub async fn post_message_with_tags(
         &self,
         sender: impl Into<String>,
         target: Option<String>,
         content: impl Into<String>,
         job_tag: Option<String>,
-        specialist: Option<String>,
     ) -> SwarmMessage {
         let seq = self.inner.next_seq.fetch_add(1, Ordering::SeqCst);
         let msg = SwarmMessage {
@@ -768,7 +741,6 @@ impl SwarmBoard {
             content: content.into(),
             timestamp: chrono::Local::now().to_rfc3339(),
             job_tag: normalize_opt_tag(job_tag),
-            specialist: normalize_opt_tag(specialist),
         };
 
         {
@@ -1065,11 +1037,11 @@ impl SwarmBoard {
         task: impl Into<String>,
         parent_id: Option<String>,
     ) -> SubagentHandle {
-        self.register_subagent_with_tags(id, role, task, parent_id, None, None)
+        self.register_subagent_with_tags(id, role, task, parent_id, None)
             .await
     }
 
-    /// Register a newly spawned subagent with optional `(job)` and `(specialist)` tags.
+    /// Register a newly spawned subagent with an optional `(job)` tag.
     pub async fn register_subagent_with_tags(
         &self,
         id: impl Into<String>,
@@ -1077,7 +1049,6 @@ impl SwarmBoard {
         task: impl Into<String>,
         parent_id: Option<String>,
         job_tag: Option<String>,
-        specialist: Option<String>,
     ) -> SubagentHandle {
         let id_str = id.into();
         let now = chrono::Local::now().to_rfc3339();
@@ -1092,7 +1063,6 @@ impl SwarmBoard {
                 updated_at: now,
                 summary: String::new(),
                 job_tag: normalize_opt_tag(job_tag),
-                specialist: normalize_opt_tag(specialist),
                 model: None,
                 server_id: None,
                 last_seq: None,
@@ -1132,20 +1102,12 @@ impl SwarmBoard {
         }
     }
 
-    /// Assign or update `(job)` and/or `(specialist)` tags on an existing subagent.
-    pub async fn assign_subagent_tags(
-        &self,
-        id: &str,
-        job_tag: Option<String>,
-        specialist: Option<String>,
-    ) -> bool {
+    /// Assign or update a `(job)` tag on an existing subagent.
+    pub async fn assign_subagent_tags(&self, id: &str, job_tag: Option<String>) -> bool {
         let mut lock = self.inner.subagents.write().await;
         if let Some(handle) = lock.get_mut(id) {
             if let Some(jt) = normalize_opt_tag(job_tag) {
                 handle.info.job_tag = Some(jt);
-            }
-            if let Some(sp) = normalize_opt_tag(specialist) {
-                handle.info.specialist = Some(sp);
             }
             true
         } else {
@@ -1221,118 +1183,6 @@ impl SwarmBoard {
     pub async fn list_jobs(&self) -> Vec<JobTag> {
         let lock = self.inner.jobs.read().await;
         lock.clone()
-    }
-
-    /// Create or update a `(member specialist)` tag tracked on this swarm board.
-    pub async fn create_or_update_specialist(
-        &self,
-        id: String,
-        name: String,
-        specialty: String,
-        default_read_only: bool,
-    ) -> SpecialistTag {
-        self.create_or_update_specialist_with_choice(
-            id,
-            name,
-            specialty,
-            default_read_only,
-            String::new(),
-            String::new(),
-            String::new(),
-        )
-        .await
-    }
-
-    /// Create or update a `(member specialist)` tag, including the model
-    /// choice it carries into spawns.
-    ///
-    /// Empty `model`/`provider_id`/`thinking_effort` keep what the tag already
-    /// has, matching how `name` and `specialty` update; `default_read_only`
-    /// is always overwritten because it is a mode, not a default. A tag is
-    /// matched by id or display name, case-insensitively, so writing the same
-    /// specialist from two spawns updates one row instead of growing a pile.
-    pub async fn create_or_update_specialist_with_choice(
-        &self,
-        id: String,
-        name: String,
-        specialty: String,
-        default_read_only: bool,
-        model: String,
-        provider_id: String,
-        thinking_effort: String,
-    ) -> SpecialistTag {
-        let clean_id = {
-            let trimmed = id.trim();
-            if trimmed.is_empty() {
-                "specialist".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
-        let clean_name = name.trim().to_string();
-        let clean_specialty = specialty.trim().to_string();
-        let clean_model = model.trim().to_string();
-        let clean_provider = provider_id.trim().to_string();
-        let clean_effort = thinking_effort.trim().to_ascii_lowercase();
-
-        let mut lock = self.inner.specialists.write().await;
-        if let Some(existing) = lock
-            .iter_mut()
-            .find(|s| s.id.eq_ignore_ascii_case(&clean_id) || (!clean_name.is_empty() && s.name.eq_ignore_ascii_case(&clean_name)))
-        {
-            if !clean_name.is_empty() {
-                existing.name = clean_name;
-            }
-            if !clean_specialty.is_empty() {
-                existing.specialty = clean_specialty;
-            }
-            if !clean_model.is_empty() {
-                existing.model = clean_model;
-            }
-            if !clean_provider.is_empty() {
-                existing.provider_id = clean_provider;
-            }
-            if !clean_effort.is_empty() {
-                existing.thinking_effort = clean_effort;
-            }
-            existing.default_read_only = default_read_only;
-            return existing.clone();
-        }
-
-        let spec = SpecialistTag {
-            id: clean_id.clone(),
-            name: if clean_name.is_empty() {
-                clean_id
-            } else {
-                clean_name
-            },
-            specialty: clean_specialty,
-            default_read_only,
-            model: clean_model,
-            provider_id: clean_provider,
-            thinking_effort: clean_effort,
-            created_at: chrono::Local::now().to_rfc3339(),
-        };
-        push_capped(&mut lock, spec.clone(), MAX_SPECIALIST_TAGS, |_| false);
-        spec
-    }
-
-    /// List all `(member specialist)` tags defined on this swarm board.
-    pub async fn list_specialists(&self) -> Vec<SpecialistTag> {
-        let lock = self.inner.specialists.read().await;
-        lock.clone()
-    }
-
-    /// Look up a `(member specialist)` tag by ID or display name (case-insensitive).
-    pub async fn get_specialist(&self, id_or_name: &str) -> Option<SpecialistTag> {
-        let needle = id_or_name.trim();
-        if needle.is_empty() {
-            return None;
-        }
-        let lock = self.inner.specialists.read().await;
-        lock.iter()
-            .find(|s| s.id.eq_ignore_ascii_case(needle) || s.name.eq_ignore_ascii_case(needle))
-            .cloned()
     }
 
     /// Update an existing subagent's status and optional summary.
@@ -1868,7 +1718,6 @@ impl SwarmBoard {
                     reason
                 ),
                 None,
-                None,
             )
             .await;
         }
@@ -1977,7 +1826,7 @@ impl SwarmBoard {
             // A verifier is a claim about independence, so it is checked
             // against the board, not trusted as prose: the owner cannot sign
             // off its own work, a worker cannot verify itself, and the name
-            // must be a real specialist or subagent (or the orchestrator).
+            // must be a real subagent (or the orchestrator).
             let owner = lock[idx].claimed_by.as_deref().unwrap_or("").trim();
             if !owner.is_empty() && verified.eq_ignore_ascii_case(owner) {
                 return Err(format!(
@@ -1993,7 +1842,7 @@ impl SwarmBoard {
             }
             if !verifier_pool.iter().any(|v| v.eq_ignore_ascii_case(verified)) {
                 return Err(format!(
-                    "Task '{}': verifier '{}' is not a known specialist or subagent on this board; register one, or name the orchestrator ('coordinator').",
+                    "Task '{}': verifier '{}' is not a known subagent on this board; spawn one, or name the orchestrator ('coordinator').",
                     lock[idx].id, verified
                 ));
             }
@@ -2055,8 +1904,8 @@ impl SwarmBoard {
     }
 
     /// Every name that may stand as a verifier on the done-gate: live and
-    /// finished subagents, specialist tags (id or display name), and the
-    /// orchestrator's own aliases. A snapshot, read before the task lock.
+    /// finished subagents, and the orchestrator's own aliases. A snapshot,
+    /// read before the task lock.
     async fn verifier_pool(&self) -> Vec<String> {
         let mut pool = vec![
             "coordinator".to_string(),
@@ -2071,13 +1920,6 @@ impl SwarmBoard {
         {
             let finished = self.inner.finished_subagents.read().await;
             pool.extend(finished.iter().map(|s| s.id.clone()));
-        }
-        {
-            let specialists = self.inner.specialists.read().await;
-            for sp in specialists.iter() {
-                pool.push(sp.id.clone());
-                pool.push(sp.name.clone());
-            }
         }
         pool
     }
@@ -2175,7 +2017,6 @@ impl SwarmBoard {
                         task.id, target, task.status, reason
                     )
                 },
-                None,
                 None,
             )
             .await;
@@ -2349,65 +2190,11 @@ mod tests {
         assert!(empty_msgs.is_empty());
     }
 
-    /// A specialist is a reusable model choice, not only instructions: the
-    /// choice is stored on the tag, an update with empty fields keeps it (so a
-    /// later prompt-only write cannot silently wipe it), and a new value wins.
+    /// Job tags are capped like messages and artifacts: a model-chosen tag id
+    /// must not grow the board without limit, and a done job stays listed
+    /// until its slot is needed.
     #[tokio::test]
-    async fn specialist_tags_carry_a_model_choice() {
-        let board = SwarmBoard::new();
-        let created = board
-            .create_or_update_specialist_with_choice(
-                "cheap".into(),
-                "Cheap".into(),
-                "Fast probes".into(),
-                true,
-                "small-model".into(),
-                "prov-a".into(),
-                "Low".into(),
-            )
-            .await;
-        assert_eq!(created.model, "small-model");
-        assert_eq!(created.provider_id, "prov-a");
-        assert_eq!(created.thinking_effort, "low", "effort is normalized");
-
-        // The old prompt-only entry point must not erase the choice.
-        let kept = board
-            .create_or_update_specialist(
-                "cheap".into(),
-                "Cheap".into(),
-                "Fast probes, revised".into(),
-                true,
-            )
-            .await;
-        assert_eq!(kept.model, "small-model");
-        assert_eq!(kept.provider_id, "prov-a");
-        assert_eq!(kept.thinking_effort, "low");
-        assert_eq!(kept.specialty, "Fast probes, revised");
-
-        // A new choice replaces the old one, and the id is still one row.
-        let replaced = board
-            .create_or_update_specialist_with_choice(
-                "cheap".into(),
-                "Cheap".into(),
-                String::new(),
-                false,
-                "strong-model".into(),
-                String::new(),
-                "high".into(),
-            )
-            .await;
-        assert_eq!(replaced.model, "strong-model");
-        assert_eq!(replaced.provider_id, "prov-a", "empty keeps the stored provider");
-        assert_eq!(replaced.thinking_effort, "high");
-        assert!(!replaced.default_read_only);
-        assert_eq!(board.list_specialists().await.len(), 1);
-    }
-
-    /// Job and specialist tags are capped like messages and artifacts: a
-    /// model-chosen tag id must not grow the board without limit, and a done
-    /// job stays listed until its slot is needed.
-    #[tokio::test]
-    async fn job_and_specialist_tags_are_bounded() {
+    async fn job_tags_are_bounded() {
         let board = SwarmBoard::new();
         board
             .create_or_update_job(
@@ -2446,27 +2233,6 @@ mod tests {
             "a live job outlives a finished one"
         );
         assert!(board.get_job("fresh").await.is_some());
-
-        for i in 0..MAX_SPECIALIST_TAGS {
-            board
-                .create_or_update_specialist(
-                    format!("sp-{i}"),
-                    format!("Sp {i}"),
-                    String::new(),
-                    false,
-                )
-                .await;
-        }
-        assert_eq!(board.list_specialists().await.len(), MAX_SPECIALIST_TAGS);
-        board
-            .create_or_update_specialist("sp-fresh".into(), "Fresh".into(), String::new(), false)
-            .await;
-        assert_eq!(board.list_specialists().await.len(), MAX_SPECIALIST_TAGS);
-        assert!(
-            board.get_specialist("sp-0").await.is_none(),
-            "the oldest specialist is evicted"
-        );
-        assert!(board.get_specialist("sp-fresh").await.is_some());
     }
 
     /// A Stop that lands inside a wait must not be consumed by it: `notify_one`
@@ -3098,29 +2864,21 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("owner") && err.contains("independent"), "{err}");
 
-        // A name that is not a specialist or subagent is not a verifier.
+        // A name that is not a subagent is not a verifier.
         let err = board
             .update_task("T1", "sub_a", false, done_update("somebody_else"))
             .await
             .unwrap_err();
-        assert!(err.contains("not a known specialist or subagent"), "{err}");
+        assert!(err.contains("not a known subagent"), "{err}");
         assert_eq!(board.get_task("T1").await.unwrap().status, "claimed");
 
-        // A specialist tag may verify.
-        board
-            .create_or_update_specialist(
-                "qa".into(),
-                "QA".into(),
-                "checks contracts".into(),
-                true,
-            )
-            .await;
+        // A registered subagent may verify.
         let done = board
-            .update_task("T1", "sub_a", false, done_update("QA"))
+            .update_task("T1", "sub_a", false, done_update("sub_verifier"))
             .await
             .unwrap();
         assert_eq!(done.status, "done");
-        assert_eq!(done.verified_by.as_deref(), Some("QA"));
+        assert_eq!(done.verified_by.as_deref(), Some("sub_verifier"));
     }
 
     /// F4: a retiring or cancelled worker gives its claim back.
