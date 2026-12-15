@@ -1240,6 +1240,14 @@ pub fn spawn_session_turn(
                 .with_task_attachments(current_attachments)
                 .with_steer_inbox(current_steer)
                 .with_modify_mode(session_modify_mode)
+                // The slash command that opened this turn decides whether the
+                // RSI round-report protocol is enforced; queued turns are
+                // re-snapshotted per iteration above.
+                .with_rsi_turn(
+                    turn_command
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("rsi")),
+                )
                 .with_context_checkpoint(move |snapshot| {
                     // `try_send` never blocks inside the runner: if the queue is
                     // full the snapshot is dropped rather than stalling a turn.

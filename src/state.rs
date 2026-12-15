@@ -969,7 +969,7 @@ pub fn build_slash_command_directive(
                      2. Profile in detail (parallel `read_only:true` scouts report `file:line` + profile numbers: per-task pass/time/tokens, TTFT vs decode, context-token breakdown, tool counts/durations; rank candidates by measured hotspot numbers - no measured number = guess, deprioritize) -> \
                      3. Optimize one candidate at a time (or disjoint candidates per worker, disjoint files; `undo_read` stale reads), acceptance number stated BEFORE the edit -> \
                      4. Verify - apply or remove (targeted rerun where allowed, full `--baseline` run for the wave verdict, live + `cargo test`): SUCCESS keep/apply; FAILURE REVERT that candidate completely (`git checkout`/inverse edits by you, the orchestrator), record removed with numbers -> \
-                     5. Merge & report, then continue: kept candidates land as the wave's commits, CLEAN UP scratch (`git status` clean), baseline advances ONLY on adoption (`harness-cli eval baseline --name rsi-wave-<n+1>`, never overwrite), then CONTINUE to the next wave while the goal is unmet. REPORT the wave number and exact measured numbers in:\n\n\
+                     5. Merge & report, then continue: kept candidates land as the wave's commits, CLEAN UP scratch (`git status` clean), baseline advances ONLY on adoption (`harness-cli eval baseline --name rsi-wave-<n+1>`, never overwrite), then CONTINUE to the next wave while the goal is unmet. The rsi-report is the round's EXIT CONDITION. After EVERY round, BEFORE any other tool call or the next round, emit exactly one `rsi-report` block with that round's measured statistics (metric before/after, candidates kept/removed with numbers, eval verdict deltas, tests). A round without its report is NOT finished - continuing without it is a protocol violation, and the harness will stop you and ask for the report. REPORT the wave number and exact measured numbers in:\n\n\
                      ```rsi-report\n\
                      {{\"wave\":<number>,\"lens\":\"<lens>\",\"goal\":\"met|partial|cap|ambiguous\",\"metric\":{{\"name\":\"<measured>\",\"before\":<num|null>,\"after\":<num|null>,\"unit\":\"<unit>\"}},\"candidates\":[{{\"name\":\"<candidate>\",\"hotspot\":\"<profile number>\",\"before\":<num>,\"after\":<num>,\"unit\":\"<unit>\",\"kept\":true|false}}],\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
                      ```",
@@ -8146,6 +8146,17 @@ mod auto_skill_router_tests {
         assert!(
             directive.contains("wave number"),
             "each report must be numbered"
+        );
+        // The report is the round's exit condition, not a request: the
+        // directive says a round without it is unfinished and the harness
+        // will stop and ask (the loop enforces this with `with_rsi_turn`).
+        assert!(
+            directive.contains("EXIT CONDITION"),
+            "the report must be named the round's exit condition"
+        );
+        assert!(
+            directive.contains("A round without its report is NOT finished"),
+            "an unreported round must be stated as unfinished"
         );
     }
 

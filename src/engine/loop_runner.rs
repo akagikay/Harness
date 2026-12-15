@@ -21,6 +21,17 @@ use crate::state::AppState;
 
 static PERM_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// The RSI protocol nudge, injected as a system message when a finished round
+/// has no `rsi-report` yet. It names the block and the order (report first,
+/// then the next round) because the model can otherwise keep working and never
+/// close the round.
+const RSI_REPORT_NUDGE: &str = "[RSI PROTOCOL] Round report missing. Emit the `rsi-report` block for the finished round with its measured statistics NOW, before any other tool call. Do not start the next round without it.";
+
+/// How many nudges one round boundary may earn. A model that never reports
+/// must not keep the turn alive forever: after this many the turn completes
+/// with a warning naming the missing report (the empty-reply precedent).
+const RSI_MAX_ROUND_NUDGES: usize = 3;
+
 /// How many times a TRANSIENT model failure is retried before it becomes fatal.
 ///
 /// This was 1 - one retry on top of the client's own one, at a fixed 1.5 s. The
@@ -753,6 +764,10 @@ pub struct AgentLoopRunner {
     /// A RUNNER flag (not config) because it is per-session and set at turn
     /// setup from the session row.
     pub modify_mode: bool,
+    /// RSI report enforcement: true only for a `/rsi` turn. A RUNNER flag
+    /// (not config) because it is per-turn, set at turn setup from the
+    /// per-iteration `turn_command` snapshot.
+    pub rsi_turn: bool,
     /// Optional sink that receives a snapshot of the conversation after every
     /// model round-trip. A turn that dies mid-way (stream error, cancellation,
     /// a bad model reply) still keeps the work it already did: without this the
@@ -793,6 +808,7 @@ impl AgentLoopRunner {
             task_attachments: Vec::new(),
             steer_inbox: None,
             modify_mode: false,
+            rsi_turn: false,
             context_checkpoint: None,
             usage_samples: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -949,6 +965,14 @@ impl AgentLoopRunner {
     /// Enter Modify mode for this run: the tool surface is the allowlist.
     pub fn with_modify_mode(mut self, modify: bool) -> Self {
         self.modify_mode = modify;
+        self
+    }
+
+    /// Enforce the RSI round-report protocol for this run: a round that waited
+    /// on or collected swarm workers is not finished until its `rsi-report`
+    /// block appears. Depth-0 only - a subagent never reports to the operator.
+    pub fn with_rsi_turn(mut self, rsi: bool) -> Self {
+        self.rsi_turn = rsi;
         self
     }
 
@@ -1271,6 +1295,10 @@ impl AgentLoopRunner {
         let mut total_tool_calls = 0;
         let mut total_tokens = 0;
         let mut swarm_exit_nudges = 0usize;
+        // RSI enforcement is for the operator-facing turn only: a subagent
+        // runs with the parent's runner shape but its own depth, and its
+        // rounds are reported by the orchestrator that spawned it.
+        let rsi_enforced = self.rsi_turn && self.depth == 0;
         // Wall clock for the current Swarm Guard wait sequence: every 25 s slice
         // reports the elapsed total so the UI shows 42s, not 17s again. Reset
         // when the last worker finishes.
@@ -1366,6 +1394,12 @@ impl AgentLoopRunner {
         let mut repeated_readonly_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut empty_answer_nudged = false;
+        // RSI report enforcement. A round boundary (a completed tool batch
+        // that waited on or collected swarm workers) opens a round that is
+        // not finished until its report appears; `rsi_round_nudges` is the
+        // nudge budget for that boundary, refreshed by a report or a new one.
+        let mut rsi_rounds_pending = 0usize;
+        let mut rsi_round_nudges = 0usize;
         // Denied/timed-out permission requests across the WHOLE turn. This used
         // to live inside the per-step loop below, so the fail-fast cap reset on
         // every model round-trip and a run could ask forever.
@@ -1736,6 +1770,19 @@ impl AgentLoopRunner {
             if let Some(ref c) = turn_result.content {
                 final_answer = c.clone();
             }
+            // A ```rsi-report block in the assistant text is the round's exit
+            // condition: it closes the pending round and refreshes the nudge
+            // budget for the next boundary. Cheap `contains` on this step's
+            // final text - the wire format is the opener, not parsed JSON.
+            if rsi_enforced
+                && turn_result
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("```rsi-report"))
+            {
+                rsi_rounds_pending = 0;
+                rsi_round_nudges = 0;
+            }
             // Emptiness belongs to THIS reply, not to the run. `final_answer`
             // keeps the last thing the model said - which is what the
             // completion event should carry - but a later step that says
@@ -1986,7 +2033,27 @@ impl AgentLoopRunner {
                         }
                     }
                 }
-                if turn_empty && !empty_answer_nudged {
+                // RSI completion gate: a round with a pending report cannot
+                // be the end of the turn. Nudge a bounded number of times,
+                // then complete with an honest warning instead of looping.
+                let mut rsi_gave_up = false;
+                if rsi_enforced && rsi_rounds_pending > 0 {
+                    if rsi_round_nudges < RSI_MAX_ROUND_NUDGES {
+                        rsi_round_nudges += 1;
+                        context.messages.push(ChatMessage::system(RSI_REPORT_NUDGE));
+                        continue;
+                    }
+                    rsi_gave_up = true;
+                    let _ = event_tx
+                        .send(HarnessEvent::Warning {
+                            message: format!(
+                                "The finished RSI round never produced its `rsi-report` block after {} nudges; completing without it.",
+                                RSI_MAX_ROUND_NUDGES
+                            ),
+                        })
+                        .await;
+                }
+                if turn_empty && !empty_answer_nudged && !rsi_gave_up {
                     // An empty reply is not an answer, tools or no tools. The
                     // tool-call condition this used to carry meant a reply that
                     // was empty AND ran no tools completed the turn silently:
@@ -2041,6 +2108,9 @@ impl AgentLoopRunner {
 
             // Execute requested tool calls (concurrent batching for contiguous auto-allowed read-only calls)
             let mut pending_circuit_breaker_alert: Option<String> = None;
+            // Whether this batch waited on or collected swarm workers - the
+            // round boundary the RSI protocol wants reported (see below).
+            let mut round_collected_swarm = false;
             let max_tool_retries = self.config.memory.max_tool_retries.min(10);
             let max_tool_attempts = 1 + max_tool_retries;
 
@@ -2229,6 +2299,9 @@ impl AgentLoopRunner {
                                 )
                             }
                         };
+                        if success && is_swarm_collection_call(tool_name, &parsed) {
+                            round_collected_swarm = true;
+                        }
 
                         let (truncated_output, was_truncated) =
                             context.truncate_tool_output(&raw_output);
@@ -2647,6 +2720,9 @@ impl AgentLoopRunner {
                         )
                     }
                 };
+                if success && is_swarm_collection_call(tool_name, &parsed_args) {
+                    round_collected_swarm = true;
+                }
 
                 if success && tool_name == "browser_ui" {
                     if let Some(snapshot_evt) = extract_browser_snapshot(&raw_output, &parsed_args) {
@@ -2668,6 +2744,25 @@ impl AgentLoopRunner {
                 // Feed tool result back into context for next turn
                 context.messages.push(ChatMessage::tool(tool_call.id.clone(), truncated_output));
                 tc_idx += 1;
+            }
+
+            // RSI round boundary: a completed tool batch that waited on or
+            // collected swarm workers closes a round. The round now owes a
+            // report, so it becomes pending with a fresh nudge budget.
+            if rsi_enforced && round_collected_swarm {
+                rsi_rounds_pending += 1;
+                rsi_round_nudges = 0;
+            } else if rsi_enforced
+                && rsi_rounds_pending > 0
+                && rsi_round_nudges < RSI_MAX_ROUND_NUDGES
+            {
+                // Pre-tool gate: the model chose another tool round while a
+                // report is still owed. The nudge goes in AFTER the tool
+                // replies - never between an assistant tool_calls message and
+                // its answers, which strict providers reject - and before the
+                // next model call, so the next dispatch decision sees it.
+                rsi_round_nudges += 1;
+                context.messages.push(ChatMessage::system(RSI_REPORT_NUDGE));
             }
 
             if let Some(alert) = pending_circuit_breaker_alert {
@@ -2705,6 +2800,21 @@ impl AgentLoopRunner {
             // read for a context that never survived anywhere.
             self.checkpoint_context(&context, checkpoint_generation);
         }
+    }
+}
+
+/// A tool call that waits on or collects swarm workers: the round it belongs
+/// to is a round the RSI protocol requires a report for. `invoke_subagent`
+/// returns workers (spawned in the background or awaited) by definition;
+/// `swarm_board` only when it waits.
+fn is_swarm_collection_call(name: &str, args: &serde_json::Value) -> bool {
+    match name {
+        "invoke_subagent" => true,
+        "swarm_board" => matches!(
+            args.get("action").and_then(|a| a.as_str()),
+            Some("wait") | Some("wait_all")
+        ),
+        _ => false,
     }
 }
 
@@ -5324,5 +5434,261 @@ mod usage_sample_tests {
             "the second call carries the first reply and the tool result: {:?}",
             samples.iter().map(|s| s.prompt_tokens).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod rsi_report_tests {
+    use super::*;
+    use crate::models::ModelTurnResult;
+    use async_trait::async_trait;
+
+    /// One scripted model step: a tool call or a text reply.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// A zero-CPU swarm collection call - the round boundary.
+        SwarmWait,
+        /// A tool call that is NOT a swarm collection.
+        PlainTool,
+        /// Assistant text (may or may not carry a ```rsi-report block).
+        Say(&'static str),
+    }
+
+    /// Plays a fixed script, one step per model call, and records every
+    /// request it was handed so the test can see what the loop injected.
+    struct ScriptedModel {
+        steps: Vec<Step>,
+        calls: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    fn tool(id: &str, name: &str, args: serde_json::Value) -> crate::engine::context::ToolCall {
+        crate::engine::context::ToolCall {
+            id: id.to_string(),
+            r#type: "function".to_string(),
+            function: crate::engine::context::ToolFunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    #[async_trait]
+    impl ModelAdapter for ScriptedModel {
+        async fn stream_completion(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            _event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let step = {
+                let mut calls = self.calls.lock().unwrap();
+                let idx = calls.len();
+                calls.push(messages.to_vec());
+                self.steps.get(idx).copied().unwrap_or(Step::Say("done"))
+            };
+            Ok(match step {
+                Step::SwarmWait => ModelTurnResult {
+                    content: Some("waiting on the swarm".to_string()),
+                    tool_calls: vec![tool(
+                        "call_wait",
+                        "swarm_board",
+                        serde_json::json!({ "action": "wait", "wait_all": true }),
+                    )],
+                    finish_reason: Some("tool_calls".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                },
+                Step::PlainTool => ModelTurnResult {
+                    content: Some("checking the host".to_string()),
+                    tool_calls: vec![tool("call_info", "sys_info", serde_json::json!({}))],
+                    finish_reason: Some("tool_calls".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                },
+                Step::Say(text) => ModelTurnResult {
+                    content: Some(text.to_string()),
+                    finish_reason: Some("stop".to_string()),
+                    estimated_tokens: 1,
+                    ..Default::default()
+                },
+            })
+        }
+    }
+
+    const REPORT: &str = "```rsi-report\n{\"wave\":1}\n```";
+
+    /// Drive one turn through the real state + runner path with the RSI flag
+    /// the handler sets, and return the answer and the events.
+    async fn drive_rsi_turn(
+        session_id: &str,
+        model: Arc<ScriptedModel>,
+        rsi: bool,
+    ) -> (String, Vec<HarnessEvent>) {
+        let mut cfg = HarnessConfig::default();
+        cfg.auto_skill_router = false;
+        let state = crate::state::AppState::new(cfg.clone());
+        state
+            .create_session_with_options(
+                session_id.to_string(),
+                "rsi".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "idle",
+            )
+            .await;
+        let registry = state.get_registry_snapshot().await;
+        let prompt = "improve something";
+        let (_turn, prior, steer) = state
+            .begin_turn_with_command(session_id, prompt, None, None)
+            .await
+            .expect("turn starts");
+        let (tx, mut rx) = mpsc::channel(256);
+        let runner = AgentLoopRunner::new(
+            session_id.to_string(),
+            prompt.to_string(),
+            cfg,
+            registry,
+            model,
+            Some(state.clone()),
+        )
+        .with_prior_messages(prior)
+        .with_steer_inbox(steer)
+        .with_rsi_turn(rsi);
+        let (answer, _msgs) = runner.run_with_messages(tx).await.expect("the turn completes");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (answer, events)
+    }
+
+    /// How many protocol nudges one recorded request carries.
+    fn nudges_in(req: &[ChatMessage]) -> usize {
+        req.iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("[RSI PROTOCOL] Round report missing"))
+            })
+            .count()
+    }
+
+    /// A swarm-wait round with no report earns exactly one nudge; the report
+    /// then closes the round and the turn completes.
+    #[tokio::test]
+    async fn a_reportless_round_is_nudged_once_then_the_report_completes() {
+        let model = Arc::new(ScriptedModel {
+            steps: vec![
+                Step::SwarmWait,
+                Step::Say("wave done, on to the next"),
+                Step::Say(REPORT),
+            ],
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _events) = drive_rsi_turn("ses_rsi_nudge_once", model.clone(), true).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "one tool round, one nudge, one report");
+        assert_eq!(
+            nudges_in(&calls[1]),
+            0,
+            "the first follow-up must not be nudged before the model had a chance to report"
+        );
+        assert_eq!(nudges_in(&calls[2]), 1, "exactly one nudge for one boundary");
+        assert!(
+            answer.contains("```rsi-report"),
+            "the report is the final answer: {answer:?}"
+        );
+    }
+
+    /// A report emitted on the first chance is the exit condition already -
+    /// no nudge is ever injected.
+    #[tokio::test]
+    async fn a_voluntary_report_is_never_nudged() {
+        let model = Arc::new(ScriptedModel {
+            steps: vec![Step::SwarmWait, Step::Say(REPORT)],
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _events) = drive_rsi_turn("ses_rsi_voluntary", model.clone(), true).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "the report ends the turn on the first chance");
+        assert_eq!(nudges_in(&calls[1]), 0, "a voluntary report earns no nudge");
+        assert!(answer.contains("```rsi-report"));
+    }
+
+    /// A model that never reports is nudged three times and then the turn
+    /// completes with a warning - bounded, never a loop.
+    #[tokio::test]
+    async fn a_persistent_reportless_round_gives_up_after_three_nudges() {
+        let model = Arc::new(ScriptedModel {
+            steps: vec![
+                Step::SwarmWait,
+                Step::Say("still working"),
+                Step::Say("still working"),
+                Step::Say("still working"),
+                Step::Say("final words"),
+            ],
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, events) = drive_rsi_turn("ses_rsi_give_up", model.clone(), true).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5, "wait + first answer + exactly 3 nudged answers");
+        assert_eq!(nudges_in(&calls[2]), 1);
+        assert_eq!(nudges_in(&calls[3]), 2);
+        assert_eq!(nudges_in(&calls[4]), 3, "the budget is exactly three nudges");
+        assert_eq!(answer, "final words", "the last answer completes the turn");
+        let warned = events.iter().any(|e| match e {
+            HarnessEvent::Warning { message } => message.contains("rsi-report"),
+            _ => false,
+        });
+        assert!(warned, "the give-up must be announced: {events:?}");
+    }
+
+    /// A non-RSI turn runs the identical script and never sees the protocol:
+    /// the flag off means the paths are skipped entirely.
+    #[tokio::test]
+    async fn a_non_rsi_turn_ignores_the_report_protocol() {
+        let model = Arc::new(ScriptedModel {
+            steps: vec![
+                Step::SwarmWait,
+                Step::Say("plain answer"),
+                Step::Say(REPORT),
+            ],
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _events) = drive_rsi_turn("ses_rsi_off", model.clone(), false).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "the plain answer completes the turn");
+        assert_eq!(nudges_in(&calls[1]), 0, "no protocol on a non-RSI turn");
+        assert_eq!(answer, "plain answer");
+    }
+
+    /// A tool round after the boundary (not another wait) earns the pre-tool
+    /// nudge, injected after its tool replies and before the next model call.
+    #[tokio::test]
+    async fn another_tool_round_after_the_boundary_is_nudged() {
+        let model = Arc::new(ScriptedModel {
+            steps: vec![Step::SwarmWait, Step::PlainTool, Step::Say(REPORT)],
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let (answer, _events) = drive_rsi_turn("ses_rsi_pre_tool", model.clone(), true).await;
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "wait, the extra tool round, then the report");
+        assert_eq!(nudges_in(&calls[2]), 1, "one pre-tool nudge for the boundary");
+        // The nudge sits after the tool reply, never between the assistant
+        // tool_calls message and its answers.
+        let req = &calls[2];
+        let nudge_at = req
+            .iter()
+            .position(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("[RSI PROTOCOL]"))
+            })
+            .expect("nudge in the third request");
+        let last_tool_at = req.iter().rposition(|m| m.role == "tool").expect("tool reply present");
+        assert!(nudge_at > last_tool_at, "the nudge must follow the tool replies");
+        assert!(answer.contains("```rsi-report"));
     }
 }
