@@ -10135,9 +10135,13 @@ WsHit::RenameSave => {
         // add-and-activate - you could not see the catalogue or pick from it.
         self.hits.push((model_pill, WsHit::OpenModelPicker));
 
-        // Right toolbar: circular Send/Stop button + Permission Mode pill
+        // Right toolbar: circular Send/Stop button + Permission Mode pill.
+        // Same morph as the web: Stop only while running with an empty
+        // composer; a draft (words or a staged file) replaces it with the
+        // send arrow, and the SendPrompt path decides steer vs queue.
         let send_r = Rect { x: dock_x + dock_w - 42.0, y: tb_y - 2.0, w: 30.0, h: 30.0 };
-        if self.session_running {
+        let has_draft = !self.composer.trim().is_empty() || !self.staged_attachments.is_empty();
+        if self.session_running && !has_draft {
             painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(self.theme.accent_red, 255));
             texts.push(StyledTextDraw {
                 rect: send_r,
@@ -10155,7 +10159,7 @@ WsHit::RenameSave => {
             });
             self.hits.push((send_r, WsHit::StopOrContinue));
         } else {
-            let can_send = !self.composer.trim().is_empty();
+            let can_send = has_draft;
             let circle_c = if can_send { self.theme.text_primary } else { self.theme.bg_elevated };
             painter.fill_circle_aa_pub(send_r.x + 15.0, send_r.y + 15.0, 14.0, ThemeTokens::rgba(circle_c, 255));
             painter.draw_icon_send_arrow_pub(send_r, if can_send { self.theme.text_dark } else { self.theme.text_muted });
@@ -16116,6 +16120,68 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The composer circle follows the web morph: Stop only while the turn
+    /// runs AND the composer is empty. A draft - typed words or a staged
+    /// file - replaces it with the send arrow, and the existing SendPrompt
+    /// path decides steer vs queue. Idle keeps the send arrow it always
+    /// had. The header pill keeps its own Stop hit throughout, so only the
+    /// 30x30 composer circle is asserted here.
+    #[test]
+    fn the_composer_circle_morphs_from_stop_to_send_with_a_draft() {
+        let mut app = sample_app();
+        app.inspector_open = false;
+        let composer_action = |app: &mut WorkspaceApp| {
+            let mut painter = Painter::new(WORKSPACE_WIDTH as u32, WORKSPACE_HEIGHT as u32, 1.0);
+            app.paint(&mut painter);
+            app.hits
+                .iter()
+                .filter(|(r, hit)| {
+                    r.w == 30.0 && r.h == 30.0 && matches!(hit, WsHit::SendPrompt | WsHit::StopOrContinue)
+                })
+                .map(|(_, hit)| format!("{hit:?}"))
+                .collect::<Vec<_>>()
+        };
+
+        app.session_running = true;
+        app.composer = String::new();
+        assert_eq!(
+            composer_action(&mut app),
+            vec!["StopOrContinue".to_string()],
+            "running with an empty composer must paint Stop"
+        );
+
+        app.composer = "steer this".into();
+        assert_eq!(
+            composer_action(&mut app),
+            vec!["SendPrompt".to_string()],
+            "running with a draft must paint Send, not Stop"
+        );
+
+        app.composer = String::new();
+        app.staged_attachments.push(crate::engine::context::ChatAttachment {
+            kind: "file".into(),
+            name: "ctx.rs".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 10,
+            data_url: None,
+            text_content: Some("fn main() {}".into()),
+        });
+        assert_eq!(
+            composer_action(&mut app),
+            vec!["SendPrompt".to_string()],
+            "a staged file alone must count as a draft"
+        );
+        app.staged_attachments.clear();
+
+        app.session_running = false;
+        assert_eq!(
+            composer_action(&mut app),
+            vec!["SendPrompt".to_string()],
+            "idle must stay Send"
+        );
+    }
+
     ///
     /// A click on the fork glyph must fork THAT row's conversation.
     ///

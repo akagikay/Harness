@@ -5017,9 +5017,9 @@ function setJsonStatus(message, isError) {
     themeJsonStatus.classList.toggle('is-error', !!isError);
 }
 
-// The one composer button carries both actions, so its glyph, fill and
-// accessible name are painted from one state instead of two buttons racing to
-// hide each other. The arrow is the markup's initial glyph.
+// The one composer button carries every mid-turn action, so its glyph, fill
+// and accessible name are painted from one state instead of two buttons
+// racing to hide each other. The arrow is the markup's initial glyph.
 const COMPOSER_SEND_GLYPH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
     <line x1="12" y1="19" x2="12" y2="5"></line>
     <polyline points="5 12 12 5 19 12"></polyline>
@@ -5035,13 +5035,22 @@ function composerHasDraft() {
 }
 
 /// The square only while a turn runs AND the composer is empty. Once the
-/// operator types, the same button becomes the send for that draft - that is
-/// what keeps a queued or steered message reachable mid-turn.
+/// operator types, the same button stops being the stop: it becomes the
+/// Steer/Queue pill for that draft - that is what keeps a queued or steered
+/// message reachable mid-turn. Esc still stops (see the key handler).
 function composerActionIsStop() {
     return isMainSessionRunning && !composerHasDraft();
 }
 
-/// The single click path: the state decides which of the two old handlers runs.
+/// Running with a draft: the button replaces Stop with the mode's word, so
+/// what a mid-turn submit does is readable off the button itself.
+function composerActionIsSteerQueue() {
+    return isMainSessionRunning && composerHasDraft();
+}
+
+/// The single click path: the state decides which of the two old handlers
+/// runs. Steer/Queue and idle Send share handlePromptSubmit - the send mode
+/// decides what a mid-turn submit means, the button only has to say so.
 function handleComposerActionClick() {
     if (composerActionIsStop()) {
         stopActiveSession();
@@ -5053,34 +5062,51 @@ function handleComposerActionClick() {
 function paintComposerActionButton() {
     if (!btnSubmit) return;
     const stop = composerActionIsStop();
+    const steerQueue = composerActionIsSteerQueue();
     const ready = isComposerReady();
     btnSubmit.classList.remove('hidden');
     btnSubmit.classList.toggle('btn-danger', stop);
     btnSubmit.classList.toggle('btn-primary', !stop);
-    btnSubmit.dataset.composerAction = stop ? 'stop' : 'send';
-    if (composerPaintedAction !== btnSubmit.dataset.composerAction) {
-        composerPaintedAction = btnSubmit.dataset.composerAction;
-        btnSubmit.innerHTML = stop ? COMPOSER_STOP_GLYPH : COMPOSER_SEND_GLYPH;
+    btnSubmit.classList.toggle('composer-steerqueue', steerQueue);
+    btnSubmit.classList.toggle('btn-pill', steerQueue);
+    const action = stop ? 'stop' : steerQueue ? 'steerqueue' : 'send';
+    btnSubmit.dataset.composerAction = action;
+    // Steer and Queue share one action but different words, so the painted
+    // key carries the mode: toggling it mid-draft must repaint the label,
+    // while an unchanged state never rebuilds the glyph per keystroke.
+    const paintedKey = steerQueue ? `${action}:${activeSendMode}` : action;
+    if (composerPaintedAction !== paintedKey) {
+        composerPaintedAction = paintedKey;
+        btnSubmit.innerHTML = stop
+            ? COMPOSER_STOP_GLYPH
+            : steerQueue
+                ? `${COMPOSER_SEND_GLYPH}<span class="composer-action-label">${activeSendMode === 'steer' ? 'Steer' : 'Queue'}</span>`
+                : COMPOSER_SEND_GLYPH;
     }
     // Stop is never disabled: a turn that cannot be sent can still be stopped.
     btnSubmit.disabled = !stop && !ready;
-    btnSubmit.setAttribute(
-        'aria-label',
-        stop ? 'Stop the turn' : (ready ? 'Send' : 'Send (unavailable: configure a provider in Settings)'),
-    );
-    // Readiness wins: a composer that cannot send must say why, whatever mode the
-    // running session is in.
     if (stop) {
+        btnSubmit.setAttribute('aria-label', 'Stop the turn');
         btnSubmit.title = 'Stop the turn';
         return;
     }
+    // Readiness wins below Stop: a composer that cannot send must say why,
+    // whatever mode the running session is in.
     if (!ready) {
+        btnSubmit.setAttribute('aria-label', steerQueue
+            ? `${activeSendMode === 'steer' ? 'Steer running agent' : 'Queue prompt for next turn'} (unavailable: configure a provider in Settings)`
+            : 'Send (unavailable: configure a provider in Settings)');
         btnSubmit.title = 'Configure a provider (Settings → AI Providers) before sending prompts.';
         return;
     }
-    btnSubmit.title = isMainSessionRunning
-        ? `${activeSendMode === 'steer' ? 'Steer running agent (Enter)' : 'Queue prompt for next turn (Enter)'} · Esc stops the turn`
-        : 'Send (Enter)';
+    if (steerQueue) {
+        const cue = activeSendMode === 'steer' ? 'Steer running agent' : 'Queue prompt for next turn';
+        btnSubmit.setAttribute('aria-label', cue);
+        btnSubmit.title = `${cue} (Enter) · Esc stops the turn`;
+        return;
+    }
+    btnSubmit.setAttribute('aria-label', 'Send');
+    btnSubmit.title = 'Send (Enter)';
 }
 
 function updateSubmitButtonState() {

@@ -5551,6 +5551,18 @@ a.md-url-link:hover {
 }
 .btn-pill { border-radius: 999px; }
 
+/* The mid-turn draft state replaces the stop square with a labelled pill:
+   the same 30px height as the circle, auto width so the word fits. The
+   pill radius itself is .btn-pill's, toggled with this class. */
+#btn-submit.composer-steerqueue {
+    width: auto;
+    min-width: 30px;
+    height: 30px;
+    padding: 0 var(--space-5);
+    gap: var(--space-3);
+}
+#btn-submit .composer-action-label { font-size: var(--text-md); line-height: 1; }
+
 /* ==========================================================================
    CARDS, SECTION HEADS AND LIST ROWS - one recipe each
    ==========================================================================

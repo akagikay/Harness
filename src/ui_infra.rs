@@ -4780,11 +4780,12 @@ mod tests {
         assert!(paint.contains("'btn-danger'"), "the square is not the danger fill");
     }
 
-    /// Typing during a turn flips the same button back to Send: the input
-    /// listener repaints it, so a queued or steered message is never hidden
-    /// behind the stop square.
+    /// Typing during a turn replaces Stop with the Steer/Queue pill: the
+    /// input listener repaints it, so a queued or steered message is never
+    /// hidden behind the stop square - and clearing the draft brings the
+    /// square back, because Stop is gated on the empty composer.
     #[test]
-    fn typing_during_a_turn_flips_the_composer_button_to_send() {
+    fn typing_during_a_turn_puts_the_button_in_steer_queue_state() {
         let js = include_str!("web/static/app.js");
         let at = js
             .find("taskInput.addEventListener('input'")
@@ -4797,8 +4798,22 @@ mod tests {
             "typing does not repaint the button: {listener}"
         );
         let paint = js_function(js, "paintComposerActionButton");
+        assert!(paint.contains("composerActionIsSteerQueue()"), "the draft state is not a state of its own");
+        assert!(
+            paint.contains("stop ? 'stop' : steerQueue"),
+            "an empty composer while running must fall back to Stop, not the pill"
+        );
+        let steer_queue = js_function(js, "composerActionIsSteerQueue");
+        assert!(
+            steer_queue.contains("isMainSessionRunning && composerHasDraft()"),
+            "the pill must need a running turn AND a draft"
+        );
+        let stop = js_function(js, "composerActionIsStop");
+        assert!(stop.contains("!composerHasDraft()"), "clearing the draft must restore Stop");
         assert!(paint.contains("COMPOSER_SEND_GLYPH"), "the draft state has no arrow");
-        assert!(paint.contains("'Send'"), "the draft state has no accessible name");
+        assert!(paint.contains("composer-action-label"), "the draft state has no word");
+        assert!(paint.contains("'Steer running agent'"), "steer has no accessible name");
+        assert!(paint.contains("'Queue prompt for next turn'"), "queue has no accessible name");
     }
 
     /// Idle is the arrow: the square needs a running turn, so an idle composer
@@ -4817,8 +4832,11 @@ mod tests {
         );
     }
 
-    /// The one click dispatches to the two handlers the old buttons owned:
-    /// stop while the square shows, send otherwise (which honours send mode).
+    /// The one click dispatches by state: Stop while the square shows, and
+    /// the shared submit path otherwise - idle Send and the mid-turn
+    /// Steer/Queue pill both reach handlePromptSubmit, which honours the
+    /// send mode. The paint names all three states, and only Stop may
+    /// escape the readiness gate.
     #[test]
     fn the_composer_button_dispatches_stop_or_send_by_state() {
         let js = include_str!("web/static/app.js");
@@ -4831,14 +4849,88 @@ mod tests {
             js.contains("btnSubmit.addEventListener('click', handleComposerActionClick)"),
             "the dispatch is not bound to the button"
         );
+        let paint = js_function(js, "paintComposerActionButton");
+        assert!(paint.contains("'stop'"), "the Stop state has no dataset action");
+        assert!(paint.contains("'steerqueue'"), "the Steer/Queue state has no dataset action");
+        assert!(paint.contains("'send'"), "the Send state has no dataset action");
+        assert!(
+            paint.contains("btnSubmit.disabled = !stop && !ready"),
+            "Stop must never be disabled, and the send states must stay readiness-gated"
+        );
         // Both old handlers are still defined and intact.
         assert!(js.contains("async function stopActiveSession()"));
         assert!(js.contains("async function handlePromptSubmit()"));
     }
 
-    /// With a draft the single button is Send - a steer must be sendable - so a
-    /// running turn keeps a second stop affordance that does not depend on the
-    /// draft: Esc in the composer.
+    /// Running with an empty composer never shows a Steer/Queue word: the
+    /// only labelled content in the paint is inside the steerQueue branch,
+    /// and that branch needs a draft the stop state has already excluded.
+    #[test]
+    fn a_running_empty_composer_shows_no_steer_or_queue_label() {
+        let js = include_str!("web/static/app.js");
+        let paint = js_function(js, "paintComposerActionButton");
+        assert_eq!(
+            paint.matches("composer-action-label").count(),
+            1,
+            "the label must exist in exactly one branch"
+        );
+        let label = paint.find("composer-action-label").expect("no label branch");
+        let branch = paint.find("steerQueue\n").expect("no steerQueue branch");
+        assert!(branch < label, "the label sits outside the steerQueue branch");
+        let stop_glyph = paint.find("COMPOSER_STOP_GLYPH").expect("no stop glyph");
+        assert!(stop_glyph < label, "the square must be painted before the pill branch");
+    }
+
+    /// The pill's word follows the send mode: Steer in steer mode, Queue in
+    /// queue mode - in the visible label, the accessible name and the title
+    /// (which keeps the Esc escape hatch). Toggling the mode mid-draft must
+    /// repaint, so the painted key carries the mode even though the dataset
+    /// action stays "steerqueue".
+    #[test]
+    fn steer_mode_labels_the_button_steer_and_queue_mode_labels_it_queue() {
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+        let paint = js_function(js, "paintComposerActionButton");
+        assert!(
+            paint.contains("activeSendMode === 'steer' ? 'Steer' : 'Queue'"),
+            "the visible word does not follow the send mode"
+        );
+        assert!(paint.contains("'Steer running agent'"), "steer has no accessible name");
+        assert!(paint.contains("'Queue prompt for next turn'"), "queue has no accessible name");
+        assert!(
+            paint.contains("(Enter) · Esc stops the turn"),
+            "the pill title must keep the Esc escape hatch"
+        );
+        assert!(
+            paint.contains("composerPaintedAction !== paintedKey") && paint.contains("activeSendMode"),
+            "toggling the mode mid-draft must repaint the word"
+        );
+        assert!(paint.contains("'btn-pill'"), "the pill must take the pill radius, not stay a circle");
+        let pill = rule_block(css, "#btn-submit.composer-steerqueue {");
+        assert!(pill.contains("width: auto"), "the pill must size to its word");
+        assert!(pill.contains("height: 30px"), "the pill must keep the circle's height");
+    }
+
+    /// Idle with a draft is still Send, not the pill: the Steer/Queue state
+    /// needs a running turn, so the dataset falls through to "send".
+    #[test]
+    fn an_idle_composer_with_a_draft_is_send_not_steerqueue() {
+        let js = include_str!("web/static/app.js");
+        let steer_queue = js_function(js, "composerActionIsSteerQueue");
+        assert!(
+            steer_queue.contains("isMainSessionRunning && composerHasDraft()"),
+            "the pill must not fire while idle"
+        );
+        let paint = js_function(js, "paintComposerActionButton");
+        assert!(
+            paint.contains("steerQueue ? 'steerqueue' : 'send'"),
+            "idle must fall through to the send action"
+        );
+    }
+
+    /// With a draft the single button is the Steer/Queue pill - a steer must
+    /// be sendable - so a running turn keeps a second stop affordance that
+    /// does not depend on the draft: Esc in the composer.
     #[test]
     fn escape_stops_a_running_turn_without_discarding_the_draft() {
         let js = include_str!("web/static/app.js");
