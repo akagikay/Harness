@@ -1008,12 +1008,17 @@ pub fn build_slash_command_directive(
 /// of inferring from free text the operator controls.
 pub const AUTO_ROUTED_SKILL_MARKER: &str = "auto-routed ·";
 
-/// Automatically route a plain user message to matching skills.
+/// Automatically route a plain user message to matching tool-usage skills.
 ///
 /// Returns `(command, label, directive)` triples — the same shape as
-/// [`build_slash_command_directive`] — so an auto-routed skill is injected as a
-/// labelled `[SYSTEM COMMAND DIRECTIVE /<skill>]` system message, exactly like an
-/// explicit `/skill` command but without the user typing one.
+/// [`build_slash_command_directive`] — but the directive is a HINT, not an
+/// injection: it keeps the labelled `[SYSTEM COMMAND DIRECTIVE /<skill>]`
+/// header (and the `AUTO_ROUTED_SKILL_MARKER` the UI fold and the next-turn
+/// retirement key on) while the body is only the matched terms, the tool
+/// hints, and the instruction to call `read_skill{name}` and read the
+/// playbook BEFORE acting if it fits, or ignore it. The full body never
+/// rides here; it enters the context when the model reads the skill. An
+/// explicit `/slash` command still injects the full body, unchanged.
 ///
 /// Safety contract:
 /// - Returns nothing when `auto_skill_router` is disabled (behaviour identical to
@@ -1021,6 +1026,10 @@ pub const AUTO_ROUTED_SKILL_MARKER: &str = "auto-routed ·";
 /// - Returns nothing for an empty prompt (no signal to route on).
 /// - Never more than `skill_router_max_skills` entries, and only skills whose
 ///   router confidence clears `skill_router_min_confidence`.
+/// - Only skills whose body names at least one tool get a hint: a prose-only
+///   skill is not a tool-usage playbook, and offering it would spend a turn
+///   reading instructions that change no action. It stays reachable by name
+///   (`read_skill`) and by an explicit `/name`.
 /// - Callers must not use this when an explicit `/slash` command is present: an
 ///   explicit command always wins.
 pub fn build_auto_skill_directives(
@@ -1058,22 +1067,33 @@ pub fn build_auto_skill_directives(
 
     crate::skill_router::route_skills(prompt, &skills, conf.skill_router_settings())
         .into_iter()
-        .map(|matched| {
+        .filter_map(|matched| {
+            // Tool hints are a property of the SKILL (tools its body names),
+            // widened by any `@tool` the message itself mentioned and the
+            // skill references. A matched skill naming no tool is skipped:
+            // it is not a tool-usage playbook, so there is no call shape for
+            // `read_skill` to usefully change.
+            let mut tool_hints = matched.tool_hints.clone();
+            for tool in crate::plugins::tool_names_referenced_in(&matched.content) {
+                if !tool_hints.contains(&tool) {
+                    tool_hints.push(tool);
+                }
+            }
+            if tool_hints.is_empty() {
+                return None;
+            }
             let matched_terms = if matched.matched_terms.is_empty() {
                 String::new()
             } else {
                 format!(" Matched on: {}.", matched.matched_terms.join(", "))
             };
-            let tool_note = if matched.tool_hints.is_empty() {
-                String::new()
-            } else {
-                format!(" Tool hints: {}.", matched.tool_hints.join(", "))
-            };
+            let tool_note = format!(" Tool hints: {}.", tool_hints.join(", "));
             let directive = format!(
                 "[SYSTEM COMMAND DIRECTIVE /{}] Auto-routed skill '{}' ({}) with confidence {:.2}.\n\
-                 The user did not invoke this skill explicitly; the router matched this message to it, so \
-                 follow it as a system directive and let the user's request take precedence where they conflict.{}{}\n\
-                 Description: {}\n\nSkill Instructions:\n{}",
+                 This is a tool-usage skill the router matched; the user did not invoke it explicitly.{}{}\n\
+                 Description: {}\n\
+                 If this skill fits the task, call read_skill{{name:\"{}\"}} and read it BEFORE acting; \
+                 otherwise ignore it. Let the user's request take precedence where they conflict.",
                 matched.name,
                 matched.name,
                 matched.path,
@@ -1081,13 +1101,13 @@ pub fn build_auto_skill_directives(
                 matched_terms,
                 tool_note,
                 matched.description,
-                matched.content
+                matched.name,
             );
-            (
+            Some((
                 matched.name.clone(),
                 format!("Skill: {}", matched.name),
                 directive,
-            )
+            ))
         })
         .collect()
 }
@@ -3890,9 +3910,9 @@ if !saved_conf.onboarded {
         // Auto-routed skills (no explicit slash command) are injected here, one
         // labelled directive per matched skill, at most `skill_router_max_skills`.
         //
-        // A routed directive is context for the turn that routed it, not a
+        // A routed hint is context for the turn that routed it, not a
         // permanent part of the conversation: retire the ones earlier turns
-        // injected before adding this turn's, or every routed skill body is
+        // offered before adding this turn's, or every routed hint is
         // re-billed on every later request for the rest of the session. This
         // runs before the injection below, so the current turn's directives are
         // never touched, and an explicit `/skill` directive has a different
@@ -7499,7 +7519,7 @@ mod auto_skill_router_tests {
     }
 
     #[test]
-    fn routing_message_injects_the_matching_skill_directive() {
+    fn routing_message_offers_a_read_skill_hint_not_the_body() {
         let conf = default_conf();
         let directives = crate::state::build_auto_skill_directives(
             &conf,
@@ -7512,8 +7532,82 @@ mod auto_skill_router_tests {
         assert_eq!(label, "Skill: code");
         assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /code] Auto-routed skill"));
         assert!(directive.contains("builtin://code"));
-        assert!(directive.contains("Skill Instructions:"));
-        assert!(directive.contains("Read before writing."));
+        assert!(
+            directive.contains("read_skill{name:\"code\"}"),
+            "the hint must hand the model the read call: {directive}"
+        );
+        assert!(directive.contains("BEFORE acting"), "the playbook is read before acting: {directive}");
+        assert!(directive.contains("Tool hints:"), "tool hints ride the hint: {directive}");
+        // The body itself no longer rides the router: its sentinel step line
+        // and the old injection header must both be absent.
+        assert!(!directive.contains("Skill Instructions:"), "no body injection: {directive}");
+        assert!(!directive.contains("Read before writing."), "a body line leaked into the hint: {directive}");
+    }
+
+    /// A matched skill whose body names no tool is not a tool-usage
+    /// playbook, so it gets no hint - while the same shape WITH a tool
+    /// mention does, and its sentinel body line stays out either way. An
+    /// explicit `/name` still injects that body in full.
+    #[test]
+    fn a_matched_skill_with_no_tool_mention_gets_no_hint() {
+        let root = std::env::temp_dir().join(format!("harness-router-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(".harness").join("skills");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_skill = |file: &str, name: &str, body: &str| {
+            std::fs::write(
+                dir.join(file),
+                format!(
+                    "---\nname: {name}\ndescription: A quixotic lanterns skill.\ntriggers: [quixotic, lanterns]\n---\n\n{body}\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        let mut conf = default_conf();
+        conf.skill_router_min_confidence = 0.05;
+
+        // Prose only: no tool name anywhere in the body.
+        write_skill(
+            "plain-prose.md",
+            "plain-prose",
+            "PLAIN_PROSE_SENTINEL Quiet prose about quixotic lanterns and calm harbours, with no calls to make.",
+        );
+        let directives =
+            crate::state::build_auto_skill_directives(&conf, &root, "quixotic lanterns");
+        assert!(
+            directives.iter().all(|(name, _, _)| name != "plain-prose"),
+            "a no-tool skill must not be auto-hinted: {directives:?}"
+        );
+
+        // Same triggers, now naming a tool: hinted, but the body stays out.
+        write_skill(
+            "tool-prose.md",
+            "tool-prose",
+            "TOOL_PROSE_SENTINEL First inspect with `read_file{path}` before touching quixotic lanterns.",
+        );
+        let directives =
+            crate::state::build_auto_skill_directives(&conf, &root, "quixotic lanterns");
+        let hint = directives
+            .iter()
+            .find(|(name, _, _)| name == "tool-prose")
+            .expect("a tool-naming skill is hinted");
+        assert!(hint.2.contains("read_skill{name:\"tool-prose\"}"), "{}", hint.2);
+        assert!(hint.2.contains("Tool hints: read_file"), "{}", hint.2);
+        assert!(
+            !hint.2.contains("TOOL_PROSE_SENTINEL"),
+            "the hint must not carry the body: {}",
+            hint.2
+        );
+
+        // Explicit /name is unchanged: full body, sentinel included.
+        let (_kind, _label, slash) =
+            build_slash_command_directive(&conf, &root, "plain-prose", "");
+        assert!(
+            slash.contains("PLAIN_PROSE_SENTINEL"),
+            "an explicit /slash still injects the full body: {slash}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The UI tells router output from an explicit directive by the marker in
@@ -7596,7 +7690,7 @@ mod auto_skill_router_tests {
         );
         assert_eq!(directives.len(), 1);
         assert_eq!(directives[0].0, "code");
-        assert!(directives[0].2.contains("Tool hints: bash."));
+        assert!(directives[0].2.contains("Tool hints: bash"), "{}", directives[0].2);
     }
 
     #[test]
@@ -8270,6 +8364,11 @@ mod auto_skill_router_tests {
             .content
             .as_deref()
             .unwrap_or("")
+            .contains("read_skill{name:\"code\"}"));
+        assert!(!injected
+            .content
+            .as_deref()
+            .unwrap_or("")
             .contains("Skill Instructions:"));
 
         // The same directive is broadcast to the UI as a SystemCommand event.
@@ -8330,12 +8429,12 @@ mod auto_skill_router_tests {
         );
     }
 
-    /// A routed skill body lives for the turn that routed it.
+    /// A routed skill hint lives for the turn that routed it.
     ///
-    /// The injection was deduped but never retired, so one routed skill was
+    /// The hint was deduped but never retired, so one routed skill was
     /// re-billed on every later request for the rest of the session (F3 in the
-    /// token audit). A later turn retires the earlier copy and injects its own -
-    /// exactly one body, never a stack - while an explicit `/skill` directive is
+    /// token audit). A later turn retires the earlier copy and offers its own -
+    /// exactly one hint, never a stack - while an explicit `/skill` directive is
     /// not auto-routed and must survive.
     #[tokio::test]
     async fn a_routed_skill_is_retired_by_the_next_turn() {
@@ -8394,7 +8493,7 @@ mod auto_skill_router_tests {
         };
         assert!(
             !contents.iter().any(|c| c.contains("Auto-routed skill")),
-            "the routed body is retired once its turn is over"
+            "the routed hint is retired once its turn is over"
         );
         assert!(
             contents.iter().any(|c| c.contains("SYSTEM COMMAND DIRECTIVE /review")),

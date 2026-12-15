@@ -3157,9 +3157,9 @@ mod prefix_stability_tests {
     /// The number is the payload that rides EVERY request and that nothing in the
     /// conversation can compact away: the base system prompt, the skills
     /// catalogue, the standing goal, and the tool schema. The tools array is
-    /// ~5,370 tokens and the skills catalogue ~764 (both printed by this test);
-    /// the budget below is pinned just above the measured total so a change that
-    /// grows the fixed part is caught here rather than in production.
+    /// ~5,676 tokens and the skills catalogue tail ~851 (both printed by this
+    /// test); the budget below is pinned just above the measured total so a
+    /// change that grows the fixed part is caught here rather than in production.
     ///
     /// Run `cargo test --lib the_fixed_per_request_cost_is_measured -- --nocapture`.
     #[tokio::test]
@@ -3221,12 +3221,15 @@ mod prefix_stability_tests {
         );
         // A budget, so a future change that grows the fixed part is caught here
         // rather than in production. It is pinned just above the measured total
-        // (7,638 tokens: system 2,144 + tools 5,491); the point is the canary.
-        // The last raise came with the browser_ui step enum advertising the
-        // interactions the parser already accepts (+121) - a real capability,
-        // so the budget moved by the measured amount, not by a guess.
+        // (7,965 tokens: system 2,289 + tools 5,676); the point is the canary.
+        // The last raise (7,700 -> 8,050) came with the SKILLS wave, measured:
+        // the new `read_skill` tool (~94 in the schema canary) plus the
+        // create_skill playbook guidance in the tools array, and the
+        // read_skill workflow paragraph in the skills catalogue tail - a
+        // real capability (skills the model can actually call mid-turn), so
+        // the budget moved by the measured amount, not by a guess.
         assert!(
-            system_toks + tool_toks <= 7_700,
+            system_toks + tool_toks <= 8_050,
             "the fixed per-request cost is ~{} tokens; that is a cost on EVERY turn, \
              so it must not grow silently",
             system_toks + tool_toks

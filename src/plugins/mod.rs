@@ -47,6 +47,7 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "undo_read",
     "goal_control",
     "create_skill",
+    "read_skill",
     "manage_automations",
     "request_path_access",
     "github_link",
@@ -55,6 +56,27 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
 
 pub fn is_builtin_tool_name(name: &str) -> bool {
     BUILTIN_TOOL_NAMES.contains(&name) || name.starts_with("mcp_")
+}
+
+/// The builtin tool names a text references, in order of first appearance.
+///
+/// Tokenised on non-identifier characters, so `read_file{path}`, `@bash` and
+/// a bare `` `swarm_board` `` all count, and a longer word that merely
+/// contains a tool name as a substring does not. The skill router's hint
+/// filter reads this: only a skill whose body actually names a tool is a
+/// tool-usage playbook worth offering.
+pub(crate) fn tool_names_referenced_in(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for raw in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if BUILTIN_TOOL_NAMES.contains(&lower.as_str()) && !found.contains(&lower) {
+            found.push(lower);
+        }
+    }
+    found
 }
 
 /// Returns whether a tool may be advertised and executed inside a standalone Knowledge-Work
@@ -128,8 +150,8 @@ pub trait ToolPlugin: Send + Sync {
     /// A COMPACT schema to advertise instead of the full one.
     ///
     /// The advertised array is a fixed cost on every single request - measured at
-    /// ~5,187 tokens for the default registry, of which `browser_ui` alone is
-    /// ~1,056. Two-phase discovery keeps the tool fully available while only
+    /// ~5,676 tokens for the default registry, of which `browser_ui` alone is
+    /// ~1,095. Two-phase discovery keeps the tool fully available while only
     /// shrinking what the model is shown: whatever this returns is what is sent,
     /// and `manage_tools` with `action: "inspect"` still answers with the FULL
     /// contract, field by field.
@@ -284,6 +306,7 @@ impl PluginRegistry {
         self.register(Arc::new(meta_tools::UndoReadPlugin));
         self.register(Arc::new(meta_tools::GoalControlPlugin));
         self.register(Arc::new(skill_tool::CreateSkillPlugin));
+        self.register(Arc::new(skill_tool::ReadSkillPlugin));
         self.register(Arc::new(automation_tool::ManageAutomationsPlugin));
         self.register(Arc::new(path_access_tool::RequestPathAccessPlugin));
         // Links to the repo / a file / a PR on GitHub, from the project's own remote.
@@ -794,6 +817,24 @@ impl ToolPlugin for ProbeTool {
         }
     }
 
+    /// `read_skill` is text-only (meta tier, no filesystem/shell category,
+    /// no workspace write), so the knowledge-mode gate lets it through: a
+    /// Knowledge conversation can still read a playbook and follow it with
+    /// the tools it does have. The deny list names the local tools; this one
+    /// is not among them.
+    #[test]
+    fn read_skill_is_allowed_in_knowledge_mode() {
+        let plugin = skill_tool::ReadSkillPlugin;
+        let contract = plugin.contract();
+        assert_eq!(contract.permission_level, contract::ToolPermission::Meta);
+        assert!(
+            is_tool_allowed_in_knowledge_mode("read_skill", Some(&contract)),
+            "read_skill needs no local tool, so knowledge mode must admit it"
+        );
+        let found = tool_names_referenced_in("Use `read_file{path}` and @bash, never read_files.");
+        assert_eq!(found, vec!["read_file".to_string(), "bash".to_string()]);
+    }
+
     #[test]
     fn the_schema_is_memoised_for_a_repeat_of_the_same_mode() {
         let r = registry();
@@ -965,10 +1006,11 @@ impl ToolPlugin for ProbeTool {
     /// The advertised tool surface is a fixed cost on EVERY request, and it is the
     /// single largest line in the prompt.
     ///
-    /// Measured at this wave: 21 advertised schemas totalling ~5,187 tokens
-    /// (18,152 bytes) for the default registry, where `browser_ui` alone is
-    /// ~1,056. That is the largest single line in every prompt the harness sends,
-    /// so it is the one thing worth measuring continuously rather than once.
+    /// Measured at this wave: 22 advertised schemas totalling ~5,676 tokens
+    /// (19,866 bytes) for the default registry, where `browser_ui` alone is
+    /// ~1,095 and the new `read_skill` is ~94. That is the largest single line
+    /// in every prompt the harness sends, so it is the one thing worth
+    /// measuring continuously rather than once.
     ///
     /// Run with `cargo test --lib advertised_tool_surface -- --nocapture` for the
     /// per-tool breakdown.
@@ -1009,8 +1051,12 @@ impl ToolPlugin for ProbeTool {
             "the harness advertises {} tools; the surface is a fixed per-request cost, so it must not grow silently: {per:?}",
             tools.len()
         );
+        // Raised 5,600 -> 5,800 at the SKILLS wave on a MEASURED 5,676:
+        // `read_skill` (~94 by the per-tool line above) plus the create_skill
+        // tool-playbook guidance now in its description and schema. Measured,
+        // not guessed; the next raise needs its own wave saying so.
         assert!(
-            tokens <= 5_600,
+            tokens <= 5_800,
             "the advertised schema costs ~{tokens} tokens on every request; it is the largest line in the prompt, so it must not grow without a wave that says so"
         );
     }

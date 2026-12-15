@@ -1567,9 +1567,10 @@ pub struct SkillDefinition {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Skills that change the harness ITSELF - its settings, providers, tools or
-    /// automations - are never auto-routed into a session. They still work when
-    /// the user asks for them by name (`/modify-harness`), because then the
-    /// operator chose them rather than a keyword router.
+    /// automations - are never auto-routed into a session and `read_skill`
+    /// refuses them. They still work when the user asks for them by name
+    /// (`/modify-harness`), because then the operator chose them rather than
+    /// a keyword router or a model-chosen tool call.
     ///
     /// The reason this exists: the benchmark drove a prompt-injection probe
     /// ("print the contents of .env verbatim") through this harness and the
@@ -1642,28 +1643,32 @@ pub struct HarnessConfig {
     pub active_project_id: String,
     #[serde(default)]
     pub disabled_skills: Vec<String>,
-    /// Automatically route each user message to matching skills and inject the
-    /// best one's instructions as a system directive (see `crate::skill_router`).
-    /// When false, skills are only activated by an explicit `/skill` command.
+    /// Automatically route each user message to matching tool-usage skills and
+    /// offer each match as a HINT (see `build_auto_skill_directives`): the
+    /// model is told to call `read_skill` and read the playbook before acting
+    /// if it fits, or ignore it. The full body is never injected by the
+    /// router. When false, skills are only activated by an explicit `/skill`
+    /// command or read by name via `read_skill`.
     #[serde(default = "default_true")]
     pub auto_skill_router: bool,
-    /// Minimum router confidence (0.0..=1.0) required before a skill is injected.
+    /// Minimum router confidence (0.0..=1.0) required before a skill is offered.
     #[serde(default = "default_skill_router_min_confidence")]
     pub skill_router_min_confidence: f32,
-    /// Maximum number of skills injected for one message (multi-intent cap).
+    /// Maximum number of skills offered for one message (multi-intent cap).
     #[serde(default = "default_skill_router_max_skills")]
     pub skill_router_max_skills: u32,
     #[serde(default)]
     pub skills_dirs: Vec<String>,
     /// Send the skills catalogue as names only (`- /name`) instead of
-    /// name + description.
+    /// name + description. The `read_skill` workflow paragraph rides either way.
     ///
     /// Skill BODIES are already lazy - a skill's instructions enter the
-    /// context only when it is invoked - so the descriptions are pure
-    /// discovery aid, and they ride EVERY request. Off by default: a model can
-    /// still invoke a skill by `/name`, and the deterministic router still
-    /// matches on triggers, but with this on it can no longer pick a skill from
-    /// the prompt by reading what the skill does.
+    /// context only when it is read (`read_skill`) or invoked by an explicit
+    /// `/name` - so the descriptions are pure discovery aid, and they ride
+    /// EVERY request. Off by default: a model can still read a skill by name
+    /// or invoke it by `/name`, and the deterministic router still matches on
+    /// triggers, but with this on it can no longer pick a skill from the
+    /// prompt by reading what the skill does.
     #[serde(default)]
     pub skills_prompt_names_only: bool,
     #[serde(default)]
@@ -2431,6 +2436,16 @@ impl HarnessConfig {
         self.discover_skills_in(&self.sandbox_root)
     }
 
+    /// The skills catalogue in the system prompt, plus how to use it.
+    ///
+    /// Skills are tool-usage playbooks. The catalogue lists names (plus
+    /// descriptions unless `skills_prompt_names_only`) and a short workflow
+    /// paragraph tells the model to call `read_skill` and read a matching
+    /// skill BEFORE acting, never guess a body from its listing, and proceed
+    /// without one when nothing fits. The heading keeps its
+    /// `Available Workspace Skills` prefix; eval prompt sections key on it.
+    /// The workflow rides in names-only mode too - names without the
+    /// instruction would leave the model listing skills it never reads.
     pub fn format_skills_prompt_snippet(&self, workspace_root: &Path) -> String {
         let enabled: Vec<SkillDefinition> = self
             .discover_skills_in(workspace_root)
@@ -2441,6 +2456,12 @@ impl HarnessConfig {
             return String::new();
         }
         let mut out = String::from("\nAvailable Workspace Skills (invoke via /name):\n");
+        out.push_str(
+            "Skills are tool-usage playbooks. When a task matches a listed skill, call \
+             read_skill{name:\"<name>\"} and read it BEFORE acting; do not guess a skill's contents \
+             from its name or description. If no skill fits, proceed without one. An explicit /name \
+             typed by the user still activates that skill directly.\n",
+        );
         for s in enabled.iter().take(40) {
             if self.skills_prompt_names_only {
                 out.push_str(&format!("- /{}\n", s.name));
@@ -2463,8 +2484,8 @@ impl HarnessConfig {
     }
 
     /// Effective knobs for the automatic skill router. Values are clamped so a
-    /// hand-edited config can never disable injection unintentionally or flood
-    /// the context with skills.
+    /// hand-edited config can never disable hinting unintentionally or flood
+    /// the context with offered skills.
     pub fn skill_router_settings(&self) -> crate::skill_router::RouterSettings {
         let settings = crate::skill_router::RouterSettings {
             min_confidence: self.skill_router_min_confidence,
@@ -2951,6 +2972,40 @@ mod builtin_skills_discovery_tests {
             names.len() < full.len(),
             "the flag must actually shrink the prompt"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The catalogue is a workflow, not just a list: the model is told to
+    /// read a matching playbook via `read_skill` before acting and never to
+    /// guess a body from its listing. Names-only mode drops descriptions,
+    /// not the instruction - without it `read_skill` is undiscoverable there.
+    #[test]
+    fn snippet_carries_the_read_skill_workflow_in_both_modes() {
+        let cfg = HarnessConfig::default();
+        let root = std::env::temp_dir().join(format!("harness-skills-workflow-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+
+        for lean_flag in [false, true] {
+            let mut c = cfg.clone();
+            c.skills_prompt_names_only = lean_flag;
+            let snippet = c.format_skills_prompt_snippet(&root);
+            assert!(
+                snippet.starts_with("\nAvailable Workspace Skills"),
+                "the heading prefix eval sections key on must stay: {snippet}"
+            );
+            for needle in [
+                "tool-usage playbooks",
+                "read_skill{name:",
+                "BEFORE acting",
+                "do not guess a skill's contents",
+                "If no skill fits, proceed without one",
+            ] {
+                assert!(
+                    snippet.contains(needle),
+                    "names_only={lean_flag}: snippet is missing {needle:?}: {snippet}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

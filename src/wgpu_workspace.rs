@@ -863,7 +863,7 @@ fn permission_args_block_height(painter: &mut Painter, args: &str, expanded: boo
         }
 }
 
-/// A router-applied skill directive: its args carry the router's own marker
+/// A router-hinted skill: its args carry the router's own marker
 /// (`AUTO_ROUTED_SKILL_MARKER`, src/state.rs). Returns the thinking line it
 /// folds into the activity group as, or None when this is an explicit /slash
 /// command (which keeps its banner) - even one whose args happen to start

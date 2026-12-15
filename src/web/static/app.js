@@ -3627,7 +3627,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 persistDisplayVerbosityConfig();
                 showToast(
                     currentConfig.auto_skill_router
-                        ? 'Automatic skill routing enabled - matching skills are injected automatically.'
+                        ? 'Automatic skill routing enabled - matching tool-usage skills are offered as hints; the model reads them via read_skill if they fit.'
                         : 'Automatic skill routing disabled - use /skill-name to invoke a skill.',
                     'info'
                 );
@@ -7618,14 +7618,14 @@ async function runSkillRouteDryRun() {
     const prompt = skillRouteTestInput.value.trim();
     if (!prompt) {
         skillRouteTestResult.classList.remove('hidden');
-        skillRouteTestResult.textContent = 'Enter a sample prompt to see which skills would auto-apply.';
+        skillRouteTestResult.textContent = 'Enter a sample prompt to see which skills would be offered to the model.';
         return;
     }
     try {
         const res = await fetch('/api/skills/route', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt, session_id: activeSessionId || undefined })
+            body: JSON.stringify({ prompt, session_id: currentSessionId || undefined })
         });
         const data = await res.json();
         skillRouteTestResult.classList.remove('hidden');
@@ -7633,7 +7633,7 @@ async function runSkillRouteDryRun() {
         const cands = Array.isArray(data.candidates) ? data.candidates : [];
         if (sel.length > 0) {
             const parts = sel.map(m => `/${m.name} (${m.confidence_pct}% · ${(m.matched_terms || []).slice(0, 4).join(', ')})`);
-            skillRouteTestResult.innerHTML = `<strong style="color:var(--accent-green);">Will auto-apply:</strong> ${escapeHtml(parts.join(' + '))}`;
+            skillRouteTestResult.innerHTML = `<strong style="color:var(--accent-green);">Will be offered to the model (it reads it via read_skill if it fits):</strong> ${escapeHtml(parts.join(' + '))}`;
         } else if (cands.length > 0) {
             const top = cands[0];
             skillRouteTestResult.innerHTML = `<span style="color:var(--text-muted);">No skill clears ${Math.round((data.min_confidence || 0.35) * 100)}% threshold. Closest: /${escapeHtml(top.name)} (${top.confidence_pct}%).</span>`;
@@ -11710,7 +11710,7 @@ function renderSystemCommandBanner(data) {
                 ${args ? `<span class="system-command-args">${escapeHtml(args)}</span>` : ''}
             </div>
         </div>
-        <span class="system-command-tag">${isAuto ? 'Auto-applied' : 'Directive'}</span>
+        <span class="system-command-tag">${isAuto ? 'Hinted' : 'Directive'}</span>
     `;
     streamContainer.appendChild(banner);
     return banner;
@@ -11722,7 +11722,8 @@ function renderSystemCommandBanner(data) {
 /// proves nothing.
 const AUTO_ROUTED_SKILL_MARKER = 'auto-routed ·';
 
-/// A router-applied skill directive: the args carry the router's marker.
+/// A router-hinted skill: the args carry the router's marker. The directive
+/// is a hint only - the model reads the playbook via read_skill if it fits.
 function isAutoRoutedSkill(data) {
     if (!data) return false;
     return String(data.args || '').trim().toLowerCase().startsWith(AUTO_ROUTED_SKILL_MARKER);

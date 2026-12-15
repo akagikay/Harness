@@ -4681,6 +4681,34 @@ mod tests {
         );
     }
 
+    /// The skills dry run read `activeSessionId`, which is declared nowhere
+    /// (the session variable is `currentSessionId`), so every Test
+    /// Auto-Apply click threw a ReferenceError before the fetch and surfaced
+    /// as "Routing check failed". The dry run now passes the active session
+    /// and says a match is OFFERED, not applied - the router hints and the
+    /// model reads via `read_skill`.
+    #[test]
+    fn the_skill_route_dry_run_uses_the_declared_session_variable() {
+        let js = include_str!("web/static/app.js");
+        assert!(
+            !js.contains("activeSessionId"),
+            "app.js still reads the undeclared activeSessionId"
+        );
+        let dry_run = js_function(js, "runSkillRouteDryRun");
+        assert!(
+            dry_run.contains("session_id: currentSessionId || undefined"),
+            "the dry run must scope itself to the active session: {dry_run}"
+        );
+        assert!(
+            dry_run.contains("reads it via read_skill if it fits"),
+            "the result text must say the match is offered, not auto-applied: {dry_run}"
+        );
+        assert!(
+            !dry_run.contains("Will auto-apply"),
+            "the old auto-apply wording survived: {dry_run}"
+        );
+    }
+
     /// A worker is openable from every place it appears, and the panel it
     /// opens carries the whole conversation: header, task, timeline, result
     /// and one message box that posts to that worker.

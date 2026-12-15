@@ -10302,7 +10302,9 @@ pub struct RouteSkillsRequest {
     pub session_id: Option<String>,
 }
 
-/// `POST /api/skills/route` — dry-run skill auto-apply router for UI transparency and testing.
+/// `POST /api/skills/route` — dry-run skill router for UI transparency and testing.
+/// `selected` is what a live turn would OFFER as a hint (the model then reads
+/// it via `read_skill` if it fits); `candidates` stays the unfiltered ranking.
 pub async fn route_skills_dry_run(
     State(state): State<AppState>,
     Json(payload): Json<RouteSkillsRequest>,
@@ -10321,8 +10323,14 @@ pub async fn route_skills_dry_run(
             )
         })
         .collect();
-    let (selected, candidates) =
+    let (mut selected, candidates) =
         crate::skill_router::route_skills_detailed(&payload.prompt, &routable, settings);
+    // Same filter the live router applies (state.rs): only a skill whose
+    // body names a tool is offered. The dry run must not promise a hint a
+    // real turn would never make.
+    selected.retain(|m| {
+        !m.tool_hints.is_empty() || !crate::plugins::tool_names_referenced_in(&m.content).is_empty()
+    });
     let to_json = |m: &crate::skill_router::SkillMatch| {
         serde_json::json!({
             "name": m.name,

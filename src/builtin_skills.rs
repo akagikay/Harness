@@ -6,10 +6,13 @@
 //!
 //! Every entry also carries `triggers`: the high-signal keywords the deterministic
 //! router in `crate::skill_router` matches a user message against (word-stemmed,
-//! case-insensitive) so a relevant skill can be injected without the user typing
-//! `/skill-name`. Keep them concrete verbs/nouns of the skill's subject, and keep
-//! each body tight (100-700 words, enforced by `bodies_stay_tight_and_actionable`)
-//! — bodies are injected verbatim into context.
+//! case-insensitive) so a relevant tool-usage skill can be OFFERED without the
+//! user typing `/skill-name`. The router never injects a body: it hints, and
+//! the model reads the playbook via `read_skill` before acting. An explicit
+//! `/skill-name` still injects the body verbatim. Keep triggers concrete
+//! verbs/nouns of the skill's subject, name the tools in each body (a body
+//! naming no tool is never auto-hinted), and keep each body tight
+//! (100-700 words, enforced by `bodies_stay_tight_and_actionable`).
 
 /// A built-in skill. Fields mirror the user-authored `SkillDefinition`, plus the
 /// router's `triggers` keywords.
@@ -270,11 +273,11 @@ Create concise, high-density skills or `/condense` a session workflow into a reu
 ## Procedure
 1. **Check existing.** Inspect workspace skill list first; extend rather than duplicate, and do not shadow built-in slugs unintentionally.
 2. **Slug & triggers.** Choose an ASCII kebab-case `name` (`/<name>` command). Write a trigger-shaped 1-sentence `description` plus concrete domain keywords matching user phrasing (avoid generic verbs).
-3. **Tight actionable body (100-700 words, enforced).** Cover: scope + neighbor boundary, ordered steps with verified tool contracts (`read_file`, `edit_file`, `bash`, `browser_ui`, `swarm_board`), constraints, and exact verification check.
+3. **Tight actionable body (100-700 words, enforced).** Cover: scope + neighbor boundary, ordered steps with verified tool contracts (`read_file`, `edit_file`, `bash`, `browser_ui`, `swarm_board`), constraints, and exact verification check. Name every tool in backticked call shape (`read_file{path}`); a body naming no tool will not be auto-hinted, though it can still be read by name or invoked by `/<name>`.
 4. **Save & verify.** Call `create_skill{name, description, triggers, content}` or `write_file` to `.harness/skills/<slug>.md` with YAML frontmatter, then test `/<slug>` cleanly.
 
 ## Tools
-`read_file`, `grep_search`, `list_dir`, `write_file`, `create_skill`."#,
+`read_file`, `grep_search`, `list_dir`, `write_file`, `create_skill`, `read_skill`."#,
         privileged: true,
     },
     BuiltinSkill {
@@ -1262,6 +1265,28 @@ mod tests {
         );
     }
 
+    /// The authoring guidance must teach the shape the router hints: a
+    /// skill is a tool-usage playbook, so its body names its tools in call
+    /// shape - and a body naming none is told, in so many words, that it
+    /// will not be auto-hinted.
+    #[test]
+    fn skill_authoring_teaches_the_tool_playbook_shape() {
+        let skill = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "skill-authoring")
+            .expect("skill present");
+        for required in [
+            "Name every tool in backticked call shape",
+            "a body naming no tool will not be auto-hinted",
+            "`read_skill`",
+        ] {
+            assert!(
+                skill.content.contains(required),
+                "skill-authoring must keep {required:?}"
+            );
+        }
+    }
+
     /// A number in a body is a promise about a check that exists.
     ///
     /// skill-authoring told the agent to write a 110-220-word body. No code
@@ -1383,6 +1408,7 @@ mod tests {
         "undo_read",
         "goal_control",
         "create_skill",
+        "read_skill",
         "manage_automations",
         "request_path_access",
         "send_image",
