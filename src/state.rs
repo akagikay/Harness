@@ -948,12 +948,14 @@ pub fn build_slash_command_directive(
                      - A goal can be unbounded: keep running waves until it is SATISFIED (verified), or the operator stops you. {max_waves} waves is the SAFETY STOP for this turn, not the target - it is prompt-enforced (the engine counts no waves), and the operator's Stop is the hard stop. At the cap with the goal unmet, stop and report it as PARTIAL with exactly what remains - never report the goal as done at the cap.{wave_line}\n\
                      - Ownership: `goal_control` belongs to the conversation that set the standing goal. If the standing goal came from another conversation, report the result instead of chasing it - you cannot complete it.\n\n\
                      SWARM: you plan, decompose, assign and integrate; workers execute the slices. Do NOT implement while a swarm runs. Give every worker a clear role and disjoint file ownership. Route the acceptance check to the read-only `verifier` specialist (`specialist:\"verifier\"`): it confirms the goal against the acceptance criteria. Coordinate via `swarm_board` (`set_title`, `create_job`, `create_specialist`, `send_message`, `wait` with `wait_all:true`, `complete_job`) and `invoke_subagent` with `wait:false`.\n\n\
-                     Per wave: 1. SURVEY via parallel `read_only:true` scouts (`file:line` + baseline numbers) -> \
-                     2. FIX root causes cleanly in disjoint files (`undo_read` stale reads) -> \
-                     3. VERIFY live + `cargo test` -> 4. CLEAN UP scratch files (`git status` clean) -> \
-                     5. REPORT the wave number and exact measured numbers in:\n\n\
+                     Per wave, five phases in order: \
+                     1. Measure baseline (`harness-cli eval baseline --name rsi-wave-<n>`, `--repeats 3`, manifest quoted beside the numbers) -> \
+                     2. Profile in detail (parallel `read_only:true` scouts report `file:line` + profile numbers: per-task pass/time/tokens, TTFT vs decode, context-token breakdown, tool counts/durations; rank candidates by measured hotspot numbers - no measured number = guess, deprioritize) -> \
+                     3. Optimize one candidate at a time (or disjoint candidates per worker, disjoint files; `undo_read` stale reads), acceptance number stated BEFORE the edit -> \
+                     4. Verify - apply or remove (targeted rerun where allowed, full `--baseline` run for the wave verdict, live + `cargo test`): SUCCESS keep/apply; FAILURE REVERT that candidate completely (`git checkout`/inverse edits by you, the orchestrator), record removed with numbers -> \
+                     5. Merge & report, then continue: kept candidates land as the wave's commits, CLEAN UP scratch (`git status` clean), baseline advances ONLY on adoption (`harness-cli eval baseline --name rsi-wave-<n+1>`, never overwrite), then CONTINUE to the next wave while the goal is unmet. REPORT the wave number and exact measured numbers in:\n\n\
                      ```rsi-report\n\
-                     {{\"wave\":<number>,\"lens\":\"<lens>\",\"goal\":\"met|partial|cap|ambiguous\",\"metric\":{{\"name\":\"<measured>\",\"before\":<num|null>,\"after\":<num|null>,\"unit\":\"<unit>\"}},\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
+                     {{\"wave\":<number>,\"lens\":\"<lens>\",\"goal\":\"met|partial|cap|ambiguous\",\"metric\":{{\"name\":\"<measured>\",\"before\":<num|null>,\"after\":<num|null>,\"unit\":\"<unit>\"}},\"candidates\":[{{\"name\":\"<candidate>\",\"hotspot\":\"<profile number>\",\"before\":<num>,\"after\":<num>,\"unit\":\"<unit>\",\"kept\":true|false}}],\"fixes\":<number>,\"tests_green\":<number>,\"verified_live\":true|false}}\n\
                      ```",
                     max_waves = RSI_MAX_WAVES
                 ),
@@ -8045,7 +8047,15 @@ mod auto_skill_router_tests {
         );
 
         // The report schema carries the goal state, so "satisfied" is not prose.
-        for field in ["\"goal\":\"met|partial|cap|ambiguous\"", "\"wave\"", "\"lens\""] {
+        // `candidates` is additive: per-candidate kept/removed with numbers.
+        for field in [
+            "\"goal\":\"met|partial|cap|ambiguous\"",
+            "\"wave\"",
+            "\"lens\"",
+            "\"candidates\":[{\"name\"",
+            "\"hotspot\"",
+            "\"kept\":true|false",
+        ] {
             assert!(
                 directive.contains(field),
                 "the rsi-report schema must carry {field}: {directive}"
@@ -8058,6 +8068,62 @@ mod auto_skill_router_tests {
                 && directive.contains("cannot complete it"),
             "the directive must not send a conversation after another's goal: {directive}"
         );
+    }
+
+    /// A /rsi wave runs five phases in order - measure, profile, optimize,
+    /// verify-or-remove, merge-and-report - so candidates are ranked by
+    /// measured hotspots before any edit, and a failed candidate is reverted
+    /// per candidate instead of kept on appearance.
+    #[test]
+    fn the_rsi_directive_runs_the_five_phases_in_order() {
+        let conf = default_conf();
+        let (_kind, _label, directive) = build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "rsi",
+            "",
+        );
+        let phases = [
+            "1. Measure baseline",
+            "2. Profile in detail",
+            "3. Optimize",
+            "4. Verify - apply or remove",
+            "5. Merge & report, then continue",
+        ];
+        let mut last = 0;
+        for phase in phases {
+            let at = directive
+                .find(phase)
+                .unwrap_or_else(|| panic!("the /rsi directive is missing {phase:?}: {directive}"));
+            assert!(at >= last, "the /rsi directive runs {phase:?} out of order: {directive}");
+            last = at;
+        }
+        for required in [
+            "TTFT vs decode",
+            "context-token breakdown",
+            "tool counts/durations",
+            "no measured number = guess",
+            "acceptance number stated BEFORE the edit",
+            "REVERT that candidate completely",
+            "inverse edits by you, the orchestrator",
+            "record removed with numbers",
+            "baseline advances ONLY on adoption",
+            "CLEAN UP",
+            "git status",
+            "\"candidates\":[{\"name\"",
+            "\"hotspot\"",
+            "\"kept\":true|false",
+        ] {
+            assert!(
+                directive.contains(required),
+                "the /rsi directive must keep {required:?}: {directive}"
+            );
+        }
+        // The pre-restructure contracts survive: prefix, safety stop, report.
+        assert!(directive.starts_with("[SYSTEM COMMAND DIRECTIVE /rsi]"));
+        assert!(directive.contains(&RSI_MAX_WAVES.to_string()));
+        assert!(directive.contains("```rsi-report"));
+        assert!(directive.contains("\"before\"") && directive.contains("\"after\""));
     }
 
     /// Swarm is a sole-orchestrator model: the main agent plans, assigns and

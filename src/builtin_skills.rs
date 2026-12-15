@@ -192,26 +192,25 @@ Workers do not survive a restart. Keep waves short and checkpoint the plan (jobs
             "recursive self-improvement", "self-improvement", "rsi wave", "improvement wave",
         ],
         content: r#"# Recursive Self-Improvement (`/rsi`)
-**MANDATORY ORCHESTRATOR + SWARM MODE.** The goal is the end condition: drive high-leverage improvement waves against the live repository until it is satisfied and verified, with specialized subagents, the time-cost harness as each wave's benchmark, and strict verification. You are the sole orchestrator - plan, decompose, assign, integrate; workers execute the slices.
+**MANDATORY ORCHESTRATOR + SWARM MODE.** The goal is the end condition: drive high-leverage waves until satisfied and verified, via subagents, time-cost harness as benchmark, strict verification. You are the sole orchestrator - plan, decompose, assign, integrate; workers execute. Do not implement while the swarm runs.
 
 ## Goal First
-State the goal first. A goal in the arguments wins over the standing goal: the standing goal is the fallback and stays in force after the turn. A foreign standing goal is reported, not chased - `goal_control` belongs where it was set. If the goal is AMBIGUOUS - two readings that would change what gets fixed - ask ONE clarifying question and stop until answered; never guess (a standing goal is never ambiguous - it is the fallback, not a second goal). With no goal stated, pick ONE highest-leverage lens (UI / UX, red team & security, new features & capability gaps, architecture, end-to-end QA, code quality, speed & performance, resource usage (memory, CPU, disk), database & I/O, test coverage) and say why. A goal can be unbounded: keep running waves until it is SATISFIED (verified), or the operator stops you. The wave cap is a SAFETY STOP for one turn, prompt-enforced - the operator's Stop is the hard stop; it is the cap the directive states (`RSI_MAX_WAVES`), not the target: at the cap with the goal unmet the wave is PARTIAL, never done - stop and report what remains.
+State the goal first. Argument goal wins over the standing goal (fallback, stays in force after). A foreign standing goal is reported, not chased - `goal_control` belongs where it was set. If the goal is AMBIGUOUS (two readings changing what gets fixed), ask ONE clarifying question and stop until answered; never guess (standing goal: never ambiguous). With no goal stated, pick ONE highest-leverage lens (UI / UX, red team & security, new features & capability gaps, architecture, end-to-end QA, code quality, speed & performance, resource usage (memory, CPU, disk), database & I/O, test coverage) and say why. A goal can be unbounded: run until SATISFIED (verified) or operator stops you. Cap (`RSI_MAX_WAVES`, the cap the directive states) is a SAFETY STOP, prompt-enforced - the operator's Stop is the hard stop - not the target: at the cap with goal unmet, PARTIAL, never done; stop, report what remains.
 
 ## The Yardstick
-`rsi-tasks.jsonl` is the fixed yardstick: it does not change within a comparison. `harness-cli eval manifest` records which harness version the numbers belong to - quote it beside every baseline. `harness-cli eval baseline --name rsi-wave-<n>` records a run as the baseline; `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` measures a wave against it and prints quality, time, tokens, cost and verdict (`--repeats 3` is required: below three repeats one flaky task can fail a wave, so `--baseline` is refused); `harness-cli eval compare <before> <after>` reads stored pairs.
+`rsi-tasks.jsonl` is the fixed yardstick: it does not change within a comparison. `harness-cli eval manifest` records the harness version - quote beside every baseline. `harness-cli eval baseline --name rsi-wave-<n>` records a baseline; `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` measures a wave and prints quality/time/tokens/cost/verdict (`--repeats 3` required - below three, one flaky task can fail a wave); `harness-cli eval compare <before> <after>` reads stored pairs.
 
 ## Wave Discipline (goal-driven)
-1. **Baseline before the wave.** Cite the baseline. If none exists: record `harness-cli eval manifest`, run the yardstick once, then `harness-cli eval baseline --name rsi-wave-<n>`. The baseline file is the before number, never a memory of one.
-2. **Plan and assign.** Decompose the wave into disjoint slices with a clear role, file ownership and acceptance criteria; register them via `swarm_board{action:"set_title"|"create_job"|"create_specialist"}` and assign each with `invoke_subagent` (`wait:false`). Do not implement while the swarm runs.
-3. **Parallel swarm survey.** Fan out `read_only:true` scouts across disjoint subsystems for exact `file:line` defects and baseline metrics; sleep zero-CPU via `swarm_board{action:"wait", wait_all:true}`.
-4. **Probe -> verify.** Workers probe each proposal against the yardstick and verify it before keeping it; they report blockers/findings via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`. Keep context trim with `undo_read`.
-5. **Build-verify-accept.** If the harness cannot run (compile error, eval error), fixing it is the wave's first job - nothing measures with a broken yardstick. Prove every fix live (server/UI/binary) AND run `cargo test` via `bash`. Route the acceptance check to the read-only `verifier` specialist (`specialist:"verifier"`): it confirms the goal against the acceptance criteria. Remove scratch files (`git status` clean outside intentional changes) and mark jobs done via `swarm_board{action:"complete_job", job_tag}`.
-6. **Measure after.** The wave is not done until `harness-cli eval run --tasks rsi-tasks.jsonl --repeats 3 --baseline rsi-wave-<n>` has run.
-7. **Gate the verdict.** "quality down" is REVERTED, not kept; "faster at equal quality" is adopted and the baseline advances (`harness-cli eval baseline --name rsi-wave-<n+1>` - refused without `--force`, so never overwrite the evidence). "mixed" or "slower" is kept only if the quality delta pays for the time, and the report says why. A "refused" comparison (exit 2: too few repeats or a changed task set) measures NOTHING: fix the yardstick (re-record with `--force` only when the harness really changed) and rerun - never treat it as a pass; a missing baseline is an error, not a verdict.
-8. **Required Metric Block.** End EVERY wave with exact measured numbers (never fabricated), including the eval verdict line and its deltas:
+Five phases, in order:
+1. **Measure baseline.** Cite the baseline; if none exists, record `harness-cli eval manifest`, run the yardstick once, then `harness-cli eval baseline --name rsi-wave-<n>` - the baseline file is the before number. Harness cannot run (compile error, eval error)? Fixing is first: nothing measures with a broken yardstick.
+2. **Profile in detail.** Before any edit, decompose the baseline - where time/tokens/quality go: eval ledger sections (per-task pass/time/tokens), TTFT vs decode split, context-token breakdown, tool-call counts/durations - largest measured hotspots. Fan out `read_only:true` scouts across disjoint subsystems (`swarm_board{action:"set_title"|"create_job"|"create_specialist"}`, `invoke_subagent` wait:false, zero-CPU `swarm_board{action:"wait", wait_all:true}`); scouts report profile numbers + exact `file:line` defects, not defects alone. Cut disjoint slices (role, file ownership, acceptance criteria), spawn. Rank candidates BY those numbers; a fix whose target hotspot has no measured number is a guess - say so, deprioritize it.
+3. **Optimize.** One candidate at a time (or disjoint per worker), each tied to a profile hotspot with an acceptance number stated BEFORE the edit ("this should cut X by Y"). Blockers via `swarm_board{action:"send_message", target:"coordinator"|"<peer_id>", content:"..."}`.
+4. **Verify - apply or remove.** Measure each candidate against the yardstick (targeted rerun where allowed; full `--baseline` run for the wave verdict), prove live + `cargo test` via `bash`. Route the acceptance check to read-only `verifier` (`specialist:"verifier"`), confirming the goal. SUCCESS: quality not down, target metric moved as predicted -> keep/apply. FAILURE: quality down, no movement, or slower at equal quality without paying quality delta -> REVERT that candidate completely (`git checkout`/inverse edits by the orchestrator; workers never leave a failed candidate in the tree), record removed with its numbers. No candidate kept on "looks right". Gate: "quality down" is REVERTED; "faster at equal quality" is adopted; "mixed"/"slower" only if quality delta pays - report why. A "refused" comparison (exit 2: too few repeats or changed task set) measures NOTHING: fix yardstick (re-record `--force` only if harness changed), rerun - never treat it as a pass; a missing baseline is an error, not a verdict.
+5. **Merge & report, then continue.** Kept candidates land as the wave's commits. CLEAN UP scratch (`git status` clean outside intentional changes); mark jobs done via `swarm_board{action:"complete_job", job_tag}`. Advance the baseline ONLY on an adopted wave (`harness-cli eval baseline --name rsi-wave-<n+1>` - refused without `--force`, so never overwrite the evidence). End EVERY wave in the rsi-report block - exact measured numbers (never fabricated), eval verdict/deltas, each candidate kept/removed with before/after:
 ```rsi-report
-{"wave":<n>,"lens":"<lens>","goal":"met|partial|cap|ambiguous","metric":{"name":"<measured>","before":<num|null>,"after":<num|null>,"unit":"<unit>"},"eval":{"baseline":"rsi-wave-<n>","verdict":"<line>","pass_delta":<n>,"seconds_delta":<n>,"tokens_delta":<n>,"cost_delta_usd":<n>},"fixes":<n>,"tests_green":<n>,"verified_live":true|false}
+{"wave":<n>,"lens":"<lens>","goal":"met|partial|cap|ambiguous","metric":{"name":"<measured>","before":<num|null>,"after":<num|null>,"unit":"<unit>"},"candidates":[{"name":"<candidate>","hotspot":"<profile number>","before":<num>,"after":<num>,"unit":"<unit>","kept":true|false}],"eval":{"baseline":"rsi-wave-<n>","verdict":"<line>","pass_delta":<n>,"seconds_delta":<n>,"tokens_delta":<n>,"cost_delta_usd":<n>},"fixes":<n>,"tests_green":<n>,"verified_live":true|false}
 ```
+Then CONTINUE while goal unmet (cap = safety stop, PARTIAL reporting unchanged).
 
 ## Tools
 `invoke_subagent`, `swarm_board`, `read_file`, `edit_file`, `write_file`, `undo_read`, `bash`, `create_artifact`."#,
@@ -669,6 +668,8 @@ mod tests {
             "\"seconds_delta\"",
             "\"tokens_delta\"",
             "\"cost_delta_usd\"",
+            "\"candidates\":[{\"name\"",
+            "\"kept\":true|false",
         ] {
             assert!(
                 rsi.content.contains(required),
@@ -729,6 +730,107 @@ mod tests {
                 rsi.content.contains(lens),
                 "the /rsi body must name the {lens:?} lens"
             );
+        }
+    }
+
+    /// The /rsi wave runs five phases in order: measure, profile, optimize,
+    /// verify-or-remove, merge-and-continue. Profiling is the gate against
+    /// guessing - no measured hotspot, deprioritized - and a failed candidate
+    /// is removed by the orchestrator, not kept on appearance.
+    #[test]
+    fn rsi_runs_the_five_phases_in_order() {
+        let rsi = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "rsi")
+            .expect("skill present");
+        let phases = [
+            "1. **Measure baseline.**",
+            "2. **Profile in detail.**",
+            "3. **Optimize.**",
+            "4. **Verify - apply or remove.**",
+            "5. **Merge & report, then continue.**",
+        ];
+        let mut last = 0;
+        for phase in phases {
+            let at = rsi
+                .content
+                .find(phase)
+                .unwrap_or_else(|| panic!("the /rsi body is missing {phase:?}"));
+            assert!(at >= last, "the /rsi body runs {phase:?} out of order");
+            last = at;
+        }
+        for required in [
+            "per-task pass/time/tokens",
+            "TTFT vs decode split",
+            "context-token breakdown",
+            "tool-call counts/durations",
+            "has no measured number is a guess",
+            "deprioritize it",
+            "acceptance number stated BEFORE the edit",
+            "REVERT that candidate completely",
+            "inverse edits by the orchestrator",
+            "workers never leave a failed candidate in the tree",
+            "record removed with its numbers",
+            "No candidate kept on \"looks right\"",
+            "Advance the baseline ONLY on an adopted wave",
+            "harness-cli eval baseline --name rsi-wave-<n+1>",
+            "\"hotspot\"",
+        ] {
+            assert!(
+                rsi.content.contains(required),
+                "the /rsi body must keep {required:?} in the five-phase discipline"
+            );
+        }
+    }
+
+    /// The skill body and the /rsi directive are one workflow at two lengths:
+    /// both name the five phases, in the same order, so following either text
+    /// runs the same loop.
+    #[test]
+    fn rsi_skill_and_directive_name_the_same_five_phases_in_order() {
+        let rsi = super::BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.name == "rsi")
+            .expect("skill present");
+        let conf = crate::config::HarnessConfig::default();
+        let (_kind, _label, directive) = crate::state::build_slash_command_directive(
+            &conf,
+            std::path::Path::new("."),
+            "rsi",
+            "",
+        );
+        for phase in [
+            "Measure baseline",
+            "Profile in detail",
+            "Optimize",
+            "Verify - apply or remove",
+            "Merge & report, then continue",
+        ] {
+            for (text_name, text) in [("skill body", rsi.content), ("directive", directive.as_str())] {
+                assert!(
+                    text.contains(phase),
+                    "the /rsi {text_name} must name {phase:?}: {text}"
+                );
+            }
+        }
+        let mut last_skill = 0;
+        let mut last_directive = 0;
+        for phase in [
+            "Measure baseline",
+            "Profile in detail",
+            "Optimize",
+            "Verify - apply or remove",
+            "Merge & report, then continue",
+        ] {
+            let at_skill = rsi.content.find(phase).expect("skill phase present");
+            let at_directive = directive.find(phase).expect("directive phase present");
+            assert!(at_skill >= last_skill, "the /rsi skill body runs {phase:?} out of order");
+            assert!(
+                at_directive >= last_directive,
+                "the /rsi directive runs {phase:?} out of order"
+            );
+            last_skill = at_skill;
+            last_directive = at_directive;
         }
     }
 
