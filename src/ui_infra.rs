@@ -3192,8 +3192,10 @@ mod tests {
                 }
             }
         }
+        // 261 minus the three `1px solid` borders on the removed
+        // specialist tag pills and the subagent profile card.
         assert_eq!(
-            one_px, 261,
+            one_px, 258,
             "a border literal moved - migrate it onto --border-width or update the count"
         );
         assert_eq!(token_borders, 22, "a --border-width border was removed");
@@ -3605,7 +3607,7 @@ mod tests {
             ("3px", 35),
             ("40px", 1),
             ("56px", 1),
-            ("5px", 60),
+            ("5px", 59),
             ("7px", 59),
             ("9px", 28),
         ];
@@ -4831,6 +4833,133 @@ mod tests {
         assert!(rule_block(css, ".worker-panel-timeline {").contains("overflow-y: auto"));
     }
 
+    /// The specialist layer is gone from Orchestrator settings: the profiles
+    /// editor wrote `subagent_profiles` (and the removed `subagent_mode`) back
+    /// to server fields that no longer exist, so the page must not render,
+    /// draft or save them. The controls that remain - enable, models, RSI
+    /// toggle, stall monitor, webhook, prompt - are still bound: removing the
+    /// editor must not take them with it.
+    #[test]
+    fn the_orchestrator_page_keeps_its_controls_and_drops_the_profiles_editor() {
+        let js = include_str!("web/static/app.js");
+        let html = include_str!("web/static/index.html");
+
+        // `subagent_model` is a different, live key whose text starts with
+        // the removed `subagent_mode`, so the mode is matched with a guard.
+        let names_removed_mode = |text: &str| {
+            text.match_indices("subagent_mode")
+                .any(|(i, _)| !text[i..].starts_with("subagent_model"))
+        };
+        assert!(!names_removed_mode(js), "app.js still wires the removed subagent_mode");
+        assert!(!names_removed_mode(html), "index.html still renders the removed subagent_mode");
+        for gone in [
+            "subagent_profiles",
+            "data-subagent-mode",
+            "btn-add-subagent-profile",
+            "subagent-profiles-container",
+            "subagent-profile-card",
+            "renderSubagentProfiles",
+            "addSubagentProfile",
+            "syncSubagentStrategyVisibility",
+        ] {
+            assert!(!js.contains(gone), "app.js still wires the removed profiles editor ({gone})");
+        }
+        for gone in [
+            "subagent_profiles",
+            "data-subagent-mode",
+            "btn-add-subagent-profile",
+            "subagent-profiles-container",
+            "orch-multi-subagent-panel",
+        ] {
+            assert!(!html.contains(gone), "index.html still renders the removed profiles editor ({gone})");
+        }
+
+        let save = js_function(js, "saveOrchestratorConfig");
+        assert!(!save.contains("subagent_profiles"), "the save still writes subagent_profiles back");
+        assert!(!save.contains("subagent_mode:"), "the save still writes the removed subagent_mode");
+        for kept in [
+            "subagent_model",
+            "subagent_provider_id",
+            "subagent_thinking_effort",
+            "subagent_server_id",
+            "system_prompt",
+        ] {
+            assert!(save.contains(kept), "the save dropped the remaining subagent default ({kept})");
+        }
+
+        let sync = js_function(js, "syncOrchestratorControls");
+        for kept in [
+            "orchEnabled",
+            "orchRsiAutoSwarm",
+            "stallMonitorEnabled",
+            "stallMonitorModel",
+            "cfgDiscordWebhook",
+            "orchSystemPrompt",
+            "orchSubagentServer",
+        ] {
+            assert!(sync.contains(kept), "syncOrchestratorControls no longer binds {kept}");
+        }
+
+        // Every remaining control still exists in the markup the JS binds.
+        for id in [
+            "orch-enabled",
+            "btn-orch-model-picker",
+            "btn-subagent-model-picker",
+            "orch-subagent-effort",
+            "orch-subagent-server",
+            "orch-rsi-auto-swarm",
+            "stall-monitor-enabled",
+            "stall-monitor-model",
+            "cfg-discord-webhook",
+            "orch-system-prompt",
+            "btn-save-orchestrator",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "index.html has no #{id}");
+        }
+    }
+
+    /// The specialist layer is gone from the swarm surfaces: a worker is a row
+    /// of role/status/model and the board carries job tags, so no render path
+    /// may still read a specialist field. The positive halves pin what the
+    /// rows and the worker subtitle must keep showing.
+    #[test]
+    fn swarm_surfaces_render_workers_by_role_not_specialist() {
+        let js = include_str!("web/static/app.js");
+        let html = include_str!("web/static/index.html");
+        let css = include_str!("web/static/style.css");
+
+        assert!(!js.contains("sessionSwarmSpecialists"), "the specialists store is back");
+        assert!(!js.contains("data.specialists"), "the state loader still reads a specialists list");
+        for builder in [
+            "fetchSessionSwarmState",
+            "renderInspectorSwarmTags",
+            "buildMemberRowHtml",
+            "renderInspectorSwarm",
+            "renderWorkerPanel",
+            "renderInspectorBoard",
+            "handleSubagentSpawned",
+            "handleSubagentUpdate",
+            "handleSubagentCompleted",
+        ] {
+            let body = js_function(js, builder);
+            assert!(!body.contains("specialist"), "{builder} still renders a specialist");
+        }
+
+        let row = js_function(js, "buildMemberRowHtml");
+        for kept in ["member.role", "member.task", "modelShort", "member.job_tag"] {
+            assert!(row.contains(kept), "the member row dropped {kept}");
+        }
+        let panel = js_function(js, "renderWorkerPanel");
+        for kept in ["info.role", "info.model", "info.job_tag"] {
+            assert!(panel.contains(kept), "the worker subtitle dropped {kept}");
+        }
+
+        assert!(!html.contains("inspector-swarm-specialists"), "index.html still has the specialists strip");
+        assert!(!html.contains(">Specialists<"), "index.html still labels a specialists list");
+        assert!(!css.contains(".specialist"), "style.css still styles a specialist tag");
+        assert!(!css.contains("subagent-profile"), "style.css still styles the profiles editor");
+    }
+
     /// The progress row pulses with ONE dot - the same single dot the
     /// reasoning accordion and status pill already used - not a row of
     /// three that read as an oversized ellipsis box.
@@ -5557,7 +5686,6 @@ mod tests {
             ".model-name",
             ".prompt-toolbar .btn-circle",
             ".settings-hub-card",
-            ".subagent-profile-grid",
             ".tools-search-wrap",
             ".browser-table-head .col-date",
             ".standing-goal-banner",

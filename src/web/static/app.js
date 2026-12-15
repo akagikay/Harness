@@ -90,12 +90,10 @@ let draftOrchState = {
     provider_id: '',
     model: '',
     thinking_effort: 'high',
-    subagent_mode: 'single',
     subagent_provider_id: '',
     subagent_model: '',
     subagent_thinking_effort: 'step_down',
     subagent_server_id: 'local',
-    subagent_profiles: [],
     rsi_auto_swarm: true
 };
 let allSkills = [];
@@ -109,7 +107,6 @@ const sessionSubagents = new Map();
 let swarmBoardMessages = [];
 let swarmBoardSeqSet = new Set();
 let sessionSwarmJobs = [];
-let sessionSwarmSpecialists = [];
 let sessionSwarmTasks = [];
 let swarmTitle = '';
 let swarmCoordinator = null;
@@ -257,7 +254,6 @@ const btnRsiClear = document.getElementById('btn-rsi-clear');
 const inspectorAgentsSummary = document.getElementById('inspector-agents-summary');
 const inspectorSwarmTagsSection = document.getElementById('inspector-swarm-tags-section');
 const inspectorSwarmJobs = document.getElementById('inspector-swarm-jobs');
-const inspectorSwarmSpecialists = document.getElementById('inspector-swarm-specialists');
 const inspectorSubagentsList = document.getElementById('inspector-subagents-list');
 const inspectorBoardMessages = document.getElementById('inspector-board-messages');
 const btnRefreshSwarm = document.getElementById('btn-refresh-swarm');
@@ -381,16 +377,11 @@ const btnOrchModelPicker = document.getElementById('btn-orch-model-picker');
 const labelOrchModel = document.getElementById('label-orch-model');
 const labelOrchEffort = document.getElementById('label-orch-effort');
 const labelOrchProviderHint = document.getElementById('label-orch-provider-hint');
-const orchSubagentModeCtrl = document.getElementById('orch-subagent-mode-ctrl');
-const orchSingleSubagentPanel = document.getElementById('orch-single-subagent-panel');
-const orchMultiSubagentPanel = document.getElementById('orch-multi-subagent-panel');
 const btnSubagentModelPicker = document.getElementById('btn-subagent-model-picker');
 const labelSubagentModel = document.getElementById('label-subagent-model');
 const labelSubagentEffort = document.getElementById('label-subagent-effort');
 const labelSubagentProviderHint = document.getElementById('label-subagent-provider-hint');
 const orchSubagentServer = document.getElementById('orch-subagent-server');
-const btnAddSubagentProfile = document.getElementById('btn-add-subagent-profile');
-const subagentProfilesContainer = document.getElementById('subagent-profiles-container');
 const orchSystemPrompt = document.getElementById('orch-system-prompt');
 const orchRsiAutoSwarm = document.getElementById('orch-rsi-auto-swarm');
 const stallMonitorEnabled = document.getElementById('stall-monitor-enabled');
@@ -3498,17 +3489,6 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         });
     }
-    if (orchSubagentModeCtrl) {
-        orchSubagentModeCtrl.querySelectorAll('[data-subagent-mode]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                draftOrchState.subagent_mode = btn.getAttribute('data-subagent-mode') || 'single';
-                syncSubagentStrategyVisibility();
-            });
-        });
-    }
-    if (btnAddSubagentProfile) {
-        btnAddSubagentProfile.addEventListener('click', addSubagentProfile);
-    }
     if (btnCloseProjSettings) btnCloseProjSettings.addEventListener('click', closeProjectSettingsModal);
     if (btnCancelProjSettings) btnCancelProjSettings.addEventListener('click', closeProjectSettingsModal);
     if (btnSaveProjSettings) btnSaveProjSettings.addEventListener('click', saveProjectDefaults);
@@ -5657,7 +5637,6 @@ function resetInspectorState() {
     swarmBoardMessages = [];
     swarmBoardSeqSet = new Set();
     sessionSwarmJobs = [];
-    sessionSwarmSpecialists = [];
     sessionSwarmTasks = [];
     swarmTitle = '';
     swarmCoordinator = null;
@@ -5702,9 +5681,6 @@ async function fetchSessionSwarmState(sessionId) {
         if (Array.isArray(data.jobs)) {
             sessionSwarmJobs = data.jobs;
         }
-        if (Array.isArray(data.specialists)) {
-            sessionSwarmSpecialists = data.specialists;
-        }
         if (Array.isArray(data.tasks)) {
             sessionSwarmTasks = data.tasks;
         }
@@ -5721,7 +5697,6 @@ async function fetchSessionSwarmState(sessionId) {
                     parent_id: info.parent_id,
                     status: info.status,
                     job_tag: info.job_tag || existing.job_tag || null,
-                    specialist: info.specialist || existing.specialist || null,
                     model: info.model || existing.model || null,
                     last_seq: info.last_seq != null ? info.last_seq : (existing.last_seq ?? null),
                     summary: compactPreviewText(info.summary || existing.summary || '', 140),
@@ -5751,9 +5726,8 @@ async function fetchSessionSwarmState(sessionId) {
 
 function renderInspectorSwarmTags() {
     const hasJobs = Array.isArray(sessionSwarmJobs) && sessionSwarmJobs.length > 0;
-    const hasSpecs = Array.isArray(sessionSwarmSpecialists) && sessionSwarmSpecialists.length > 0;
     if (inspectorSwarmTagsSection) {
-        inspectorSwarmTagsSection.classList.toggle('hidden', !hasJobs && !hasSpecs);
+        inspectorSwarmTagsSection.classList.toggle('hidden', !hasJobs);
     }
 
     if (inspectorSwarmJobs) {
@@ -5769,34 +5743,19 @@ function renderInspectorSwarmTags() {
             }).join('');
         }
     }
-
-    if (inspectorSwarmSpecialists) {
-        if (!hasSpecs) {
-            inspectorSwarmSpecialists.innerHTML = '<span class="empty-state inline">No specialists</span>';
-        } else {
-            inspectorSwarmSpecialists.innerHTML = sessionSwarmSpecialists.map(spec => {
-                const name = compactPreviewText(spec.name || spec.id || 'specialist', 28);
-                const ro = spec.default_read_only ? ' · RO' : '';
-                const tip = spec.specialty || spec.name || spec.id || '';
-                return `<span class="swarm-tag-pill specialist" title="${escapeHtml(tip)}"><span class="swarm-tag-kind">(member ${escapeHtml(name)})</span>${ro ? `<span>${escapeHtml(ro)}</span>` : ''}</span>`;
-            }).join('');
-        }
-    }
 }
 
 /// The verifier's latest verdict, when the swarm has one.
 ///
-/// There is no dedicated API field: a verifier is a specialist that speaks on
-/// the shared board, so the newest message from a sender that names itself a
-/// verifier IS the verdict. No verifier, no line - an empty board must not read
-/// as "verified".
+/// There is no dedicated API field: a verifier is a read-only worker that
+/// speaks on the shared board, so the newest message from a sender that names
+/// itself a verifier IS the verdict. No verifier, no line - an empty board must
+/// not read as "verified".
 function renderSwarmVerdict() {
     if (!swarmVerdictBar) return;
     const verifierMsg = [...swarmBoardMessages].reverse().find(m => /verif/i.test(String(m.sender || '')));
-    const verifierSpec = (sessionSwarmSpecialists || []).find(s => /verif/i.test(String(s.name || s.id || '')));
     let text = '';
     if (verifierMsg) text = compactPreviewText(verifierMsg.content || '', 140);
-    else if (verifierSpec) text = compactPreviewText(verifierSpec.specialty || `${verifierSpec.name || 'Verifier'} ready`, 140);
     if (!text) {
         swarmVerdictBar.classList.add('hidden');
         return;
@@ -5875,7 +5834,6 @@ function buildMemberRowHtml(member, isRetired) {
     const tagTitles = [
         member.server_id ? `Server: ${member.server_id}` : null,
         member.job_tag ? `(job) ${member.job_tag}` : null,
-        member.specialist ? `(member ${member.specialist})` : null,
         task ? `Task ${task.id} [${task.status}] ${task.title || ''}` : null
     ].filter(Boolean).join(' · ');
     const serverChipHtml = member.server_id
@@ -5884,11 +5842,10 @@ function buildMemberRowHtml(member, isRetired) {
     const taskChipHtml = task
         ? `<span class="swarm-inline-tag task" title="${escapeHtml(`Task ${task.id} [${task.status}] ${task.title || ''}`)}"><span class="swarm-tag-status ${swarmTaskStatusClass(task.status)}">${escapeHtml(String(task.status || 'open'))}</span> ${escapeHtml(task.id)}</span>`
         : '';
-    const tagsHtml = (!isRetired && (member.server_id || member.job_tag || member.specialist || task))
+    const tagsHtml = (!isRetired && (member.server_id || member.job_tag || task))
         ? `<div class="swarm-member-tags">
             ${serverChipHtml}
             ${member.job_tag ? `<span class="swarm-inline-tag job">(job) ${escapeHtml(compactPreviewText(member.job_tag, 24))}</span>` : ''}
-            ${member.specialist ? `<span class="swarm-inline-tag specialist">(member ${escapeHtml(compactPreviewText(member.specialist, 24))})</span>` : ''}
             ${taskChipHtml}
            </div>`
         : '';
@@ -5976,7 +5933,7 @@ function renderInspectorSwarm() {
 
     const matchesFilter = (m) => {
         if (!q) return true;
-        return [m.id, m.role, m.task, m.summary, m.job_tag, m.specialist, m.model, m.server_id]
+        return [m.id, m.role, m.task, m.summary, m.job_tag, m.model, m.server_id]
             .filter(Boolean)
             .some(v => String(v).toLowerCase().includes(q));
     };
@@ -5993,7 +5950,7 @@ function renderInspectorSwarm() {
     const coordItem = activeItems.find(m => m.id === 'coordinator');
     if (coordItem) appendSwarmMemberRow(swarmMembersActive, coordItem, false);
 
-    // Job groups: a job's specialists under one header, so a board with three
+    // Job groups: a job's workers under one header, so a board with three
     // jobs reads as three groups rather than one flat list of handles.
     const jobById = new Map((sessionSwarmJobs || []).map(j => [String(j.id), j]));
     const groups = new Map();
@@ -6535,7 +6492,6 @@ function renderWorkerPanel() {
         const parts = [
             info.role,
             info.model,
-            info.specialist ? `(member ${info.specialist})` : '',
             info.job_tag ? `(job ${info.job_tag})` : '',
             info.server_id ? `on ${info.server_id}` : ''
         ].filter(Boolean);
@@ -6713,7 +6669,6 @@ function openWorkerConversation(subId, member) {
             summary: member.summary,
             started_at: member.created_at,
             job_tag: member.job_tag,
-            specialist: member.specialist,
             server_id: member.server_id
         } : null,
         messages: [],
@@ -6886,7 +6841,7 @@ function renderInspectorBoard() {
     if (swarmBoardFilterMode === 'mentions') {
         msgs = msgs.filter(m => m.target || (m.content && m.content.includes('@')));
     } else if (swarmBoardFilterMode === 'tagged') {
-        msgs = msgs.filter(m => m.job_tag || m.specialist);
+        msgs = msgs.filter(m => m.job_tag);
     }
 
     if (q) {
@@ -6896,8 +6851,7 @@ function renderInspectorBoard() {
             String(m.target || '').toLowerCase().includes(q) ||
             `@` + String(m.target || '').toLowerCase() === q ||
             String(m.content || '').toLowerCase().includes(q) ||
-            String(m.job_tag || '').toLowerCase().includes(q) ||
-            String(m.specialist || '').toLowerCase().includes(q)
+            String(m.job_tag || '').toLowerCase().includes(q)
         );
     }
 
@@ -6922,7 +6876,6 @@ function renderInspectorBoard() {
             ? `<span class="board-msg-arrow">→</span><span class="board-msg-targets">${targetsList.map(t => `<span class="board-msg-target">@${escapeHtml(t)}</span>`).join(' ')}</span>`
             : '';
         const jobHtml = m.job_tag ? `<span class="swarm-inline-tag job">(job) ${escapeHtml(compactPreviewText(m.job_tag, 20))}</span>` : '';
-        const specHtml = m.specialist ? `<span class="swarm-inline-tag specialist">(member ${escapeHtml(compactPreviewText(m.specialist, 20))})</span>` : '';
         const timeStr = formatBoardTimestamp(m.timestamp);
         const bodyHtml = formatSwarmBoardHtml(m.content || '');
         const isLongBody = (m.content || '').split('\n').length > 4 || (m.content || '').length > 260;
@@ -6933,7 +6886,6 @@ function renderInspectorBoard() {
                     <span class="board-msg-sender" data-filter-sender="@${escapeHtml(m.sender)}" title="Filter by @${escapeHtml(m.sender)}">@${escapeHtml(m.sender)}</span>
                     ${targetHtml}
                     ${jobHtml}
-                    ${specHtml}
                     <span class="board-msg-time">#${m.seq}${timeStr ? ` · ${escapeHtml(timeStr)}` : ''}</span>
                 </div>
                 <div class="board-msg-body${isLongBody ? ' clampable' : ''}" title="${isLongBody ? 'Click to expand / collapse' : ''}">${bodyHtml}</div>
@@ -13610,7 +13562,6 @@ function handleSubagentSpawned(data, isReplay) {
         task: compactPreviewText(data.task || '', 120),
         parent_id: data.parent_id || null,
         job_tag: data.job_tag || null,
-        specialist: data.specialist || null,
         status: 'running',
         summary: 'Spawned in background...',
         duration_secs: null,
@@ -13637,7 +13588,6 @@ function handleSubagentUpdate(data) {
             task: '',
             parent_id: null,
             job_tag: data.job_tag || null,
-            specialist: data.specialist || null,
             status: data.status || 'running',
             summary: '',
             duration_secs: null,
@@ -13648,7 +13598,6 @@ function handleSubagentUpdate(data) {
 
     if (data.status) sub.status = data.status;
     if (data.job_tag) sub.job_tag = data.job_tag;
-    if (data.specialist) sub.specialist = data.specialist;
     if (data.content) {
         sub.summary = compactPreviewText(data.content, 140);
         sub.traces.push({
@@ -13672,7 +13621,6 @@ function handleSubagentCompleted(data) {
             task: '',
             parent_id: null,
             job_tag: data.job_tag || null,
-            specialist: data.specialist || null,
             status: data.success ? 'completed' : 'failed',
             summary: compactPreviewText(data.summary || '', 140),
             duration_secs: data.duration_secs,
@@ -13682,7 +13630,6 @@ function handleSubagentCompleted(data) {
     } else {
         sub.status = data.success ? 'completed' : 'failed';
         if (data.job_tag) sub.job_tag = data.job_tag;
-        if (data.specialist) sub.specialist = data.specialist;
         if (data.summary) sub.summary = compactPreviewText(data.summary, 140);
         sub.duration_secs = data.duration_secs;
     }
@@ -15367,7 +15314,7 @@ function renderFilteredModels(preserveScroll = true) {
                 <div class="model-hover-detail-meta">
                     <span>Lead: ${escapeHtml(orchModelName)}</span>
                     <span>·</span>
-                    <span>Subagents: ${orch.subagent_mode === 'multi' ? 'Multiple specialized types' : escapeHtml(orchSubName)}</span>
+                    <span>Subagents: ${escapeHtml(orchSubName)}</span>
                 </div>
             `);
         });
@@ -17312,7 +17259,7 @@ function persistCurrentConfigInBackground() {
     Promise.resolve().then(saveCurrentConfig).catch(() => {});
 }
 
-const DEFAULT_ORCHESTRATOR_PROMPT = 'You are operating in Orchestrator Mode.\n- Decompose complex requests into clear, independent workstreams and delegate execution cleanly using `invoke_subagent` (and `swarm_board` for coordination).\n- Choose specialized subagent types when configured, pass `read_only: true` for verification/review agents, and assign remote `server_id` nodes when offloading onto worker servers.\n- Synthesize verified results cleanly for the user without repeating redundant raw logs.';
+const DEFAULT_ORCHESTRATOR_PROMPT = 'You are operating in Orchestrator Mode.\n- Decompose complex requests into clear, independent workstreams and delegate execution cleanly using `invoke_subagent` (and `swarm_board` for coordination).\n- Spawn subagents by role, write each task into its prompt or a board job, and pick the model/effort/server per spawn; spawn a read-only `verifier` with the acceptance criteria for the check.\n- Synthesize verified results cleanly for the user without repeating redundant raw logs.';
 
 function getServerSelectOptionsHtml(selectedId = 'local') {
     const servers = (currentConfig && currentConfig.servers) || [];
@@ -17350,118 +17297,6 @@ function updateOrchPickerLabels() {
     if (typeof syncSubagentEffortControls === 'function') syncSubagentEffortControls();
 }
 
-function syncSubagentStrategyVisibility() {
-    const mode = draftOrchState.subagent_mode === 'multi' ? 'multi' : 'single';
-    if (orchSubagentModeCtrl) {
-        orchSubagentModeCtrl.querySelectorAll('[data-subagent-mode]').forEach(b => {
-            b.classList.toggle('active', b.getAttribute('data-subagent-mode') === mode);
-        });
-    }
-    if (orchSingleSubagentPanel) orchSingleSubagentPanel.classList.toggle('hidden', mode !== 'single');
-    if (orchMultiSubagentPanel) orchMultiSubagentPanel.classList.toggle('hidden', mode !== 'multi');
-    if (mode === 'multi') renderSubagentProfiles();
-}
-
-function renderSubagentProfiles() {
-    if (!subagentProfilesContainer) return;
-    const profiles = Array.isArray(draftOrchState.subagent_profiles) ? draftOrchState.subagent_profiles : [];
-    subagentProfilesContainer.innerHTML = '';
-
-    if (profiles.length === 0) {
-        subagentProfilesContainer.innerHTML = '<div style="padding:10px;color:var(--text-dim);font-size:0.78rem;">No subagent types defined yet. Click + Add Subagent Type.</div>';
-        return;
-    }
-
-    profiles.forEach((prof, idx) => {
-        const card = document.createElement('div');
-        card.className = 'subagent-profile-card';
-        const mShort = prof.model ? prof.model.split('/').pop() : 'Inherit Lead Model';
-        const eLabel = formatReasoningLevelLabel(prof.thinking_effort || 'medium');
-        card.innerHTML = `
-            <div class="subagent-profile-head">
-                <input type="text" class="form-input" data-prof-name="${idx}" value="${escapeHtml(prof.name || '')}" placeholder="Type name (e.g. Research, Coding, Reviewer)" style="flex:1;padding:5px 8px;font-size:0.8rem;">
-                <input type="text" class="form-input" data-prof-id="${idx}" value="${escapeHtml(prof.id || '')}" placeholder="slug (research)" style="width:110px;padding:5px 8px;font-size:0.76rem;font-family:var(--font-mono);">
-                <button type="button" class="btn-card-action danger" data-prof-del="${idx}" title="Delete subagent type">✕</button>
-            </div>
-            <input type="text" class="form-input" data-prof-desc="${idx}" value="${escapeHtml(prof.description || '')}" placeholder="When the orchestrator should use this subagent type..." style="padding:5px 8px;font-size:0.76rem;">
-            <div class="subagent-profile-grid">
-                <button type="button" class="model-picker-pill orch-model-picker-pill" data-prof-model-btn="${idx}" title="${escapeHtml(getProviderNameLabel(prof.provider_id))}">
-                    <span class="model-name">${escapeHtml(mShort)}</span>
-                    <span class="model-effort-inline">${escapeHtml(eLabel)}</span>
-                    <span class="arrow-down">⌵</span>
-                </button>
-                <select class="form-input" data-prof-server="${idx}" style="padding:5px 8px;font-size:0.76rem;">
-                    ${getServerSelectOptionsHtml(prof.server_id || 'local')}
-                </select>
-                <label class="subagent-ro-toggle" title="Restrict this subagent type to read-only inspection">
-                    <input type="checkbox" data-prof-ro="${idx}" ${prof.read_only ? 'checked' : ''}>
-                    <span>Read-Only</span>
-                </label>
-            </div>
-        `;
-        card.querySelector(`[data-prof-name="${idx}"]`)?.addEventListener('input', (e) => {
-            prof.name = e.target.value;
-            if (!prof._idEdited) {
-                prof.id = prof.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || `type-${idx + 1}`;
-                const idIn = card.querySelector(`[data-prof-id="${idx}"]`);
-                if (idIn) idIn.value = prof.id;
-            }
-        });
-        card.querySelector(`[data-prof-id="${idx}"]`)?.addEventListener('input', (e) => {
-            prof._idEdited = true;
-            prof.id = e.target.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-        });
-        card.querySelector(`[data-prof-desc="${idx}"]`)?.addEventListener('input', (e) => {
-            prof.description = e.target.value;
-        });
-        card.querySelector(`[data-prof-server="${idx}"]`)?.addEventListener('change', (e) => {
-            prof.server_id = e.target.value;
-        });
-        card.querySelector(`[data-prof-ro="${idx}"]`)?.addEventListener('change', (e) => {
-            prof.read_only = !!e.target.checked;
-        });
-        card.querySelector(`[data-prof-model-btn="${idx}"]`)?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const btn = e.currentTarget;
-            openUnifiedModelPicker(btn, {
-                title: `${prof.name || 'Subagent'} Model`,
-                hideOrchestrator: true,
-                selectedModel: prof.model || draftOrchState.model || (currentConfig && currentConfig.model) || '',
-                selectedProviderId: prof.provider_id || draftOrchState.provider_id || '',
-                selectedEffort: prof.thinking_effort || 'medium',
-                onSelect: (sel) => {
-                    prof.model = sel.model;
-                    prof.provider_id = sel.provider_id;
-                    if (sel.thinking_effort) prof.thinking_effort = sel.thinking_effort;
-                    renderSubagentProfiles();
-                }
-            });
-        });
-        card.querySelector(`[data-prof-del="${idx}"]`)?.addEventListener('click', () => {
-            draftOrchState.subagent_profiles.splice(idx, 1);
-            renderSubagentProfiles();
-        });
-        subagentProfilesContainer.appendChild(card);
-    });
-}
-
-function addSubagentProfile() {
-    if (!Array.isArray(draftOrchState.subagent_profiles)) draftOrchState.subagent_profiles = [];
-    const n = draftOrchState.subagent_profiles.length + 1;
-    draftOrchState.subagent_profiles.push({
-        id: `custom-${n}`,
-        name: `Custom Agent ${n}`,
-        description: 'Specialized subagent role',
-        provider_id: draftOrchState.subagent_provider_id || draftOrchState.provider_id || '',
-        model: draftOrchState.subagent_model || '',
-        thinking_effort: draftOrchState.subagent_thinking_effort || 'medium',
-        server_id: 'local',
-        read_only: false
-    });
-    draftOrchState.subagent_mode = 'multi';
-    syncSubagentStrategyVisibility();
-}
-
 function syncOrchestratorControls() {
     if (!currentConfig) return;
     const orch = currentConfig.orchestrator || {};
@@ -17470,14 +17305,10 @@ function syncOrchestratorControls() {
         provider_id: orch.provider_id || '',
         model: orch.model || '',
         thinking_effort: orch.thinking_effort || 'high',
-        subagent_mode: orch.subagent_mode || 'single',
         subagent_provider_id: orch.subagent_provider_id || '',
         subagent_model: orch.subagent_model || '',
         subagent_thinking_effort: orch.subagent_thinking_effort || 'step_down',
         subagent_server_id: orch.subagent_server_id || 'local',
-        subagent_profiles: Array.isArray(orch.subagent_profiles)
-            ? JSON.parse(JSON.stringify(orch.subagent_profiles))
-            : [],
         // A missing key is an install that predates the setting: RSI forces
         // swarm mode unless the operator explicitly turned it off.
         rsi_auto_swarm: currentConfig.rsi_auto_swarm !== false
@@ -17499,22 +17330,10 @@ function syncOrchestratorControls() {
         orchSubagentServer.innerHTML = getServerSelectOptionsHtml(draftOrchState.subagent_server_id || 'local');
     }
     updateOrchPickerLabels();
-    syncSubagentStrategyVisibility();
 }
 
 async function saveOrchestratorConfig() {
     if (!currentConfig) return;
-    const cleanedProfiles = (draftOrchState.subagent_profiles || []).map((p, idx) => ({
-        id: (p.id || '').trim() || `worker-${idx + 1}`,
-        name: (p.name || '').trim() || `Worker ${idx + 1}`,
-        description: (p.description || '').trim(),
-        provider_id: p.provider_id || '',
-        model: (p.model || '').trim(),
-        thinking_effort: p.thinking_effort || 'medium',
-        server_id: p.server_id || 'local',
-        read_only: Boolean(p.read_only)
-    }));
-
     // `rsi_auto_swarm` is a top-level config field, not an orchestrator one:
     // the toggle lives on this page but the turn-start code reads it there.
     currentConfig.rsi_auto_swarm = orchRsiAutoSwarm ? !!orchRsiAutoSwarm.checked : true;
@@ -17530,12 +17349,10 @@ async function saveOrchestratorConfig() {
         provider_id: draftOrchState.provider_id || '',
         model: draftOrchState.model || '',
         thinking_effort: draftOrchState.thinking_effort || 'high',
-        subagent_mode: draftOrchState.subagent_mode || 'single',
         subagent_provider_id: draftOrchState.subagent_provider_id || '',
         subagent_model: draftOrchState.subagent_model || '',
         subagent_thinking_effort: draftOrchState.subagent_thinking_effort || 'step_down',
         subagent_server_id: orchSubagentServer ? orchSubagentServer.value : (draftOrchState.subagent_server_id || 'local'),
-        subagent_profiles: cleanedProfiles,
         system_prompt: orchSystemPrompt ? orchSystemPrompt.value : DEFAULT_ORCHESTRATOR_PROMPT
     };
     try {

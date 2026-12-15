@@ -3350,12 +3350,6 @@ a.md-url-link:hover {
     color: color-mix(in srgb, var(--accent-blue) 30%, var(--text-primary));
 }
 
-.swarm-tag-pill.specialist {
-    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent-purple) 32%, transparent);
-    color: color-mix(in srgb, var(--accent-purple) 30%, var(--text-primary));
-}
-
 .swarm-tag-kind {
     color: var(--text-muted);
     font-weight: 600;
@@ -3409,12 +3403,6 @@ a.md-url-link:hover {
     background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
     color: var(--accent-blue-300);
     border: 1px solid color-mix(in srgb, var(--accent-blue) 26%, transparent);
-}
-
-.swarm-inline-tag.specialist {
-    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
-    color: color-mix(in srgb, var(--accent-purple) 35%, var(--text-primary));
-    border: 1px solid color-mix(in srgb, var(--accent-purple) 26%, transparent);
 }
 
 /* Swarm UI */
@@ -9051,42 +9039,6 @@ body[data-verbosity="compact"] .msg-footer-bar {
     margin-top: var(--space-2);
     margin-bottom: var(--space-5);
 }
-.subagent-profiles-container {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-}
-.subagent-profile-card {
-    background: var(--hover-surface);
-    border: 1px solid var(--border-card);
-    border-radius: var(--radius-md);
-    padding: var(--space-5) var(--space-6);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-}
-.subagent-profile-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-4);
-}
-.subagent-profile-grid {
-    display: grid;
-    grid-template-columns: 1.4fr 1fr auto;
-    gap: var(--space-4);
-    align-items: center;
-}
-.subagent-ro-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--text-md);
-    color: var(--text-secondary);
-    cursor: pointer;
-    white-space: nowrap;
-}
-
 .conversations-header {
     display: flex;
     align-items: center;
@@ -10706,9 +10658,6 @@ body[data-verbosity="compact"] .ag-activity-steps {
     .editor-actions,
     .editor-save-group {
         flex-wrap: wrap;
-    }
-    .subagent-profile-grid {
-        grid-template-columns: 1fr;
     }
     .tools-search-wrap {
         min-width: 0;
