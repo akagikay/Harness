@@ -2954,6 +2954,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // The three draggable splits: inspector width, Files tree/viewer, composer height.
     initResizablePanels();
+    // A viewport change re-wraps the permission cards, so the clearance the
+    // dock needs over the transcript is re-measured too.
+    window.addEventListener('resize', updatePermissionDockSpace);
 
     // Swarm Board Composer & Subtabs
     document.querySelectorAll('.swarm-subtab').forEach(btn => {
@@ -13775,32 +13778,42 @@ function renderPermissionPrompt(permId, tool, description, args, isReplay = fals
     // cards that still carry it, and it is removed the moment it is answered.
     card.setAttribute('data-pending', '1');
     markPendingPermission(permId, tool);
-    // The ask is a decision, not a payload dump: one line naming the call and a
-    // bounded hint for the rest of the arguments. The FULL payload stays one
-    // disclosure away - PermissionRequested arrives BEFORE ToolCallStarted, so
-    // at decision time this card is the only surface that has it at all.
+    // The ask is a decision, not a payload dump: ONE row naming the call with
+    // its three answers beside it. The FULL payload stays one chevron away -
+    // PermissionRequested arrives BEFORE ToolCallStarted, so at decision time
+    // this card is the only surface that has it at all.
     const action = permissionActionText(tool, args);
     const argsObject = args && typeof args === 'object' ? args : null;
-    const compactJson = argsObject ? JSON.stringify(argsObject) : '';
     const prettyJson = argsObject ? JSON.stringify(argsObject, null, 2) : '';
-    const hasArgs = Boolean(compactJson && compactJson !== '{}');
-    const hint = hasArgs ? compactPreviewText(compactJson, 96) : '';
+    const hasArgs = Boolean(prettyJson && prettyJson !== '{}');
     card.innerHTML = `
         <div class="permission-card-head">
             <span class="perm-shield-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-            <span class="permission-card-action">Request permission for <span class="permission-card-tool">${escapeHtml(action)}</span></span>
+            <span class="permission-card-action">Agent request <span class="permission-card-tool">${escapeHtml(action)}</span></span>
+            ${hasArgs ? `<button type="button" class="permission-card-expander" aria-expanded="false" aria-controls="perm-args-${permId}" title="Show full arguments" aria-label="Show full arguments">▸</button>` : ''}
+            <div class="permission-card-actions">
+                <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0" title="Deny this call">Deny</button>
+                <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1" title="Approve this one call">Approve</button>
+                <button class="btn-secondary btn-small" data-perm-id="${permId}" data-perm-approved="1" data-perm-always="1" title="Approve this and stop asking for this tool">Always allow</button>
+            </div>
         </div>
-        ${hint ? `<span class="permission-card-hint" title="${escapeHtml(compactPreviewText(compactJson, 240))}">${escapeHtml(hint)}</span>` : ''}
-        ${hasArgs ? `<details class="permission-card-details">
-            <summary class="permission-card-summary">Full arguments</summary>
-            <pre class="permission-card-args">${escapeHtml(prettyJson)}</pre>
-        </details>` : ''}
-        <div class="permission-card-actions">
-            <button class="btn-danger btn-small" data-perm-id="${permId}" data-perm-approved="0" title="Deny this call">Deny</button>
-            <button class="btn-primary btn-small" data-perm-id="${permId}" data-perm-approved="1" title="Approve this one call">Approve</button>
-            <button class="btn-secondary btn-small" data-perm-id="${permId}" data-perm-approved="1" data-perm-always="1" title="Approve this and stop asking for this tool">Approve & always allow</button>
-        </div>
+        ${hasArgs ? `<pre class="permission-card-args" id="perm-args-${permId}" hidden>${escapeHtml(prettyJson)}</pre>` : ''}
     `;
+    // The chevron opens the same escaped payload the old <details> held. The
+    // box is a sibling of the row, so expanding it never reflows the buttons.
+    const expander = card.querySelector('.permission-card-expander');
+    const argsBox = hasArgs ? card.querySelector('.permission-card-args') : null;
+    if (expander && argsBox) {
+        expander.addEventListener('click', () => {
+            const open = expander.getAttribute('aria-expanded') === 'true';
+            expander.setAttribute('aria-expanded', String(!open));
+            expander.textContent = open ? '▸' : '▾';
+            expander.title = open ? 'Show full arguments' : 'Hide arguments';
+            expander.setAttribute('aria-label', expander.title);
+            argsBox.hidden = open;
+            updatePermissionDockSpace();
+        });
+    }
     // Newest first, so a second worker's prompt never pushes the first out of
     // sight, and each card keeps its own perm id - answering one answers one.
     if (permissionDockCards) permissionDockCards.prepend(card);
@@ -13899,6 +13912,24 @@ function syncPermissionDock() {
         permissionDockCount.classList.toggle('hidden', n === 0);
         permissionDockCount.title = n === 1 ? '1 approval waiting' : `${n} approvals waiting`;
     }
+    updatePermissionDockSpace();
+}
+
+/// The dock floats over the transcript, so the stream needs room for it as
+/// well as for the composer: without this a decided line appended at the end
+/// paints UNDER the dock's badge and cards (the screenshot's overlap).
+/// The base clearance is read once from the stylesheet, then the dock's own
+/// measured height is added on top.
+let streamBaseBottomPad = null;
+function updatePermissionDockSpace() {
+    if (!streamScrollArea) return;
+    if (streamBaseBottomPad === null) {
+        streamBaseBottomPad = parseFloat(getComputedStyle(streamScrollArea).paddingBottom) || 0;
+    }
+    const extra = permissionDock && !permissionDock.classList.contains('hidden')
+        ? permissionDock.offsetHeight + 12
+        : 0;
+    streamScrollArea.style.paddingBottom = extra ? `${streamBaseBottomPad + extra}px` : '';
 }
 
 /// Empty the dock. Called wherever the transcript is torn down - the cards

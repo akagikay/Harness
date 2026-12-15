@@ -2905,6 +2905,7 @@ a.md-url-link:hover {
 }
 
 .permission-card-action {
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2917,38 +2918,35 @@ a.md-url-link:hover {
     color: var(--accent-amber-400);
 }
 
-/* The arguments, bounded to one truncated line behind the action - never the
-   full box the card used to carry. */
-.permission-card-hint {
-    font-family: var(--font-mono);
-    font-size: var(--text-md);
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-}
-
-/* The full payload, one disclosure away. PermissionRequested arrives BEFORE
-   ToolCallStarted, so at decision time this card is the only surface that has
-   the arguments - the hint can name them but cannot hold them. Wrapped rather
-   than truncated, and its own scroll box so a long command cannot push the
-   decision buttons out of the dock. */
-.permission-card-details {
-    min-width: 0;
-}
-
-.permission-card-summary {
-    cursor: pointer;
-    font-size: var(--text-sm);
+/* The full payload's chevron: a small toggle on the ask row, collapsed by
+   default. The box it opens is the same escaped payload the disclosure
+   carried - PermissionRequested arrives BEFORE ToolCallStarted, so at
+   decision time this card is the only surface that has the arguments. */
+.permission-card-expander {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: none;
     color: var(--text-muted);
-    user-select: none;
+    font-family: inherit;
+    font-size: var(--text-md);
+    line-height: 1;
+    cursor: pointer;
 }
 
-.permission-card-summary:hover {
+.permission-card-expander:hover {
     color: var(--text-primary);
+    background: var(--hover-surface);
 }
 
+/* The payload box: wrapped rather than truncated, and its own scroll box so a
+   long command cannot push the decision buttons out of the dock. */
 .permission-card-args {
     margin: var(--space-2) 0 0;
     padding: var(--space-3);
@@ -2969,6 +2967,8 @@ a.md-url-link:hover {
     justify-content: flex-end;
     flex-wrap: wrap;
     gap: var(--space-4);
+    margin-left: auto;
+    flex-shrink: 0;
 }
 
 /* The transcript's plain record of an approval outcome - the card's one-line
@@ -6466,11 +6466,22 @@ select.form-input {
     .permission-card {
         padding: var(--space-4) var(--space-5);
     }
+    /* The one row becomes two only here: the decisions take their own line
+       with full-width, touch-sized targets. */
+    .permission-card-head {
+        flex-wrap: wrap;
+    }
     .permission-card-actions {
+        flex: 1 0 100%;
         justify-content: stretch;
     }
     .permission-card-actions .btn-small {
         flex: 1 1 auto;
+        min-height: 40px;
+    }
+    .permission-card-expander {
+        width: 40px;
+        height: 40px;
     }
     .form-grid {
         grid-template-columns: 1fr;

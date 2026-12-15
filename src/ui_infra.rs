@@ -4581,23 +4581,49 @@ mod tests {
             "the timeout label must name the engine's wait, not a hardcoded number"
         );
 
-        // The card stays one compact ask, but the FULL payload is one
-        // disclosure away: PermissionRequested arrives before the tool call,
-        // so nothing else on screen has the arguments when the operator
-        // decides. Escaped, pretty-printed, wrapped and scrollable.
+        // The ask is ONE row: the action, the payload chevron and the three
+        // decisions share the head container - no hint line above them.
         assert!(
-            render.contains("Request permission for"),
-            "the ask does not say what it is asking for"
+            render.contains("Agent request"),
+            "the ask does not name itself as an agent request"
+        );
+        assert!(
+            !render.contains("Request permission for"),
+            "the old request-permission wording survived"
+        );
+        assert!(
+            !render.contains("permission-card-hint"),
+            "the hint line is back - the action already names the call"
+        );
+        assert!(
+            !html.contains("Waiting for approval") && !js.contains("Waiting for approval"),
+            "the dock headline is back"
         );
         assert!(
             render.contains("permissionActionText(tool, args)"),
             "the action is not derived from the tool and its argument"
         );
+        let head = render.find("<div class=\"permission-card-head\">").expect("no ask row");
+        let actions = render.find("permission-card-actions").expect("no decisions");
+        let args_pre = render.find("permission-card-args").expect("no payload box");
+        assert!(
+            head < actions && actions < args_pre,
+            "the decisions left the ask row"
+        );
         assert!(
             !render.contains("the agent is paused"),
             "the pause clause is back on the card"
         );
-        assert!(render.contains("<details"), "the full payload has no disclosure");
+        // The payload is one chevron away - collapsed by default, escaped,
+        // pretty-printed, and still the full box.
+        assert!(
+            render.contains("class=\"permission-card-expander\" aria-expanded=\"false\""),
+            "the payload has no collapsed chevron"
+        );
+        assert!(
+            render.contains("aria-controls=\"perm-args-${permId}\""),
+            "the chevron controls nothing"
+        );
         assert!(
             render.contains("JSON.stringify(argsObject, null, 2)"),
             "the disclosure is not the pretty-printed payload"
@@ -4607,7 +4633,7 @@ mod tests {
             "the payload is injected unescaped"
         );
         assert!(
-            render.find("escapeHtml(prettyJson)").unwrap_or(0) > render.find("permission-card-args").unwrap_or(0),
+            render.find("escapeHtml(prettyJson)").unwrap_or(0) > args_pre,
             "the escaped payload is not the one inside the args box"
         );
         assert!(
@@ -4621,10 +4647,15 @@ mod tests {
             3,
             "the card no longer carries exactly one decision per action"
         );
-        let hint = rule_block(css, ".permission-card-hint {");
+        let actions_rule = rule_block(css, ".permission-card-actions {");
         assert!(
-            hint.contains("text-overflow: ellipsis") && hint.contains("white-space: nowrap"),
-            "the argument hint is not bounded to one truncated line"
+            actions_rule.contains("margin-left: auto"),
+            "the decisions are not right-aligned on the ask row"
+        );
+        let expander = rule_block(css, ".permission-card-expander {");
+        assert!(
+            expander.contains("cursor: pointer") && expander.contains("background: none"),
+            "the payload chevron is not a small inline toggle"
         );
         let args_box = rule_block(css, ".permission-card-args {");
         for needle in ["white-space: pre-wrap", "overflow-wrap: anywhere", "overflow: auto", "max-height"] {
