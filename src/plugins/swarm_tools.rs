@@ -119,63 +119,138 @@ fn compact_digest(s: &str, max_chars: usize) -> String {
     format!("{}...", head)
 }
 
-fn format_board_digest(summary: &str, artifact_path: Option<&str>) -> String {
-    if let Some(path) = artifact_path {
-        let suffix = format!(" [full: {}]", path);
-        let budget = MAX_SWARM_DIGEST_CHARS.saturating_sub(suffix.chars().count());
-        format!("{}{}", compact_digest(summary, budget), suffix)
-    } else {
-        compact_digest(summary, MAX_SWARM_DIGEST_CHARS)
-    }
+/// Scratch dir for one worker's output: `.harness/scratch/{session}/{agent}/`,
+/// plus its workspace-relative spelling (forward slashes, as tool results show).
+///
+/// The session segment is the MAIN session in every ctx: `build_local_child_runner`
+/// hands the child its parent's `session_id` (loop_runner copies it into the tool
+/// ctx), while `parent_id` is only the spawner AGENT id. So worker files land
+/// under the session the operator sees; nested workers keep their own leaf.
+/// Both ids are slug-sanitized, so a hostile id cannot climb out of the dir.
+fn subagent_scratch_paths(sandbox: &Path, session_id: &str, agent_id: &str) -> (PathBuf, String) {
+    let session = sanitize_slug(session_id, "session");
+    let agent = sanitize_slug(agent_id, "subagent");
+    let dir = sandbox
+        .join(".harness")
+        .join("scratch")
+        .join(&session)
+        .join(&agent);
+    let rel_dir = format!(".harness/scratch/{}/{}", session, agent);
+    (dir, rel_dir)
 }
 
+/// Record a finished subagent's full output in its scratch dir, silently: no
+/// board artifact and no `ArtifactCreated` card - this is for the main agent
+/// (digest + `[full: <path>]` pointer), not the user. Returns the
+/// workspace-relative scratch path.
 async fn record_subagent_output_artifact(
     ctx: &SessionToolContext,
     sandbox: &Path,
-    swarm: Option<&SwarmBoard>,
     subagent_id: &str,
     role: &str,
     content: &str,
 ) -> Option<String> {
-    let artifacts_dir = sandbox.join(".harness_artifacts");
-    if fs::create_dir_all(&artifacts_dir).await.is_err() {
+    let (scratch_dir, rel_dir) = subagent_scratch_paths(sandbox, &ctx.session_id, subagent_id);
+    if fs::create_dir_all(&scratch_dir).await.is_err() {
         return None;
     }
 
-    let safe_id = sanitize_slug(subagent_id, "subagent");
-    let filename = format!("{}_output.md", safe_id);
-    let full_path = artifacts_dir.join(&filename);
+    let full_path = scratch_dir.join("output.md");
     let body = format!("# Subagent Output: {} ({})\n\n{}\n", subagent_id, role, content);
     if fs::write(&full_path, body).await.is_err() {
         return None;
     }
 
-    let rel_path = format!(".harness_artifacts/{}", filename);
-    let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let art_id = format!("art_{}_{}", safe_id, seq);
-    let title = format!("Subagent {} ({}) Output", subagent_id, role);
-    let preview = compact_digest(content, 200);
+    Some(format!("{}/output.md", rel_dir))
+}
 
-    if let Some(sw) = swarm {
-        let record = sw
-            .add_artifact(art_id, title, "report", &rel_path, &preview)
-            .await;
-        emit_parent_event(ctx, record.to_event()).await;
-    } else {
-        emit_parent_event(
-            ctx,
-            HarnessEvent::ArtifactCreated {
-                id: art_id,
-                title,
-                kind: "report".to_string(),
-                path: rel_path.clone(),
-                preview,
-            },
-        )
-        .await;
+/// How many scratch paths one completion note lists before `(+M more)`.
+const MAX_SCRATCH_ARTIFACTS_SHOWN: usize = 5;
+
+/// Pull a scratch `path` out of a finished `create_artifact` tool result.
+/// The result is a label line plus a JSON object; a truncated output may no
+/// longer parse, so fall back to the quoted path token - a token without its
+/// closing quote is a partial path and is not reported.
+fn extract_scratch_artifact_path(output: &str) -> Option<String> {
+    if let Some(start) = output.find('{') {
+        if let Ok(value) = serde_json::from_str::<Value>(&output[start..]) {
+            if let Some(path) = value.get("path").and_then(|v| v.as_str()) {
+                if path.starts_with(".harness/scratch/") {
+                    return Some(path.to_string());
+                }
+            }
+        }
     }
+    let start = output.find(".harness/scratch/")?;
+    let rest = &output[start..];
+    let end = rest[1..].find('"')? + 1;
+    let path = &rest[..end];
+    (path.len() > ".harness/scratch/".len()).then(|| path.to_string())
+}
 
-    Some(rel_path)
+/// Collect one child's scratch artifact from its `ToolCallFinished` event -
+/// the forwarder's only sight of a worker `create_artifact`, since scratch
+/// writes publish nothing. Duplicates (same file rewritten) collapse.
+fn collect_scratch_artifact(paths: &mut Vec<String>, tool: &str, success: bool, output: &str) {
+    if tool != "create_artifact" || !success {
+        return;
+    }
+    if let Some(path) = extract_scratch_artifact_path(output) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+}
+
+/// `Artifacts: p1, p2 (+M more)` - capped like the other digests, so a worker
+/// that published many files costs the main agent one honest line.
+fn format_scratch_artifacts(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let shown = &paths[..paths.len().min(MAX_SCRATCH_ARTIFACTS_SHOWN)];
+    let mut note = format!("Artifacts: {}", shown.join(", "));
+    if paths.len() > shown.len() {
+        note.push_str(&format!(" (+{} more)", paths.len() - shown.len()));
+    }
+    note
+}
+
+/// Append the scratch note to a completion summary (the main agent's tool
+/// result), so it learns the paths without any user-visible card.
+fn append_scratch_artifacts(summary: &str, paths: &[String]) -> String {
+    let note = format_scratch_artifacts(paths);
+    if note.is_empty() {
+        summary.to_string()
+    } else if summary.trim().is_empty() {
+        note
+    } else {
+        format!("{}\n{}", summary, note)
+    }
+}
+
+/// The board/completion digest with room budgeted for BOTH suffixes - the
+/// `[full: ...]` output pointer and the scratch note - so neither is
+/// compacted away when the summary itself is long.
+fn format_completion_digest(summary: &str, artifact_path: Option<&str>, scratch: &[String]) -> String {
+    let full_suffix = artifact_path
+        .map(|p| format!(" [full: {}]", p))
+        .unwrap_or_default();
+    let note = format_scratch_artifacts(scratch);
+    let scratch_suffix = if note.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", note)
+    };
+    let budget = MAX_SWARM_DIGEST_CHARS
+        .saturating_sub(full_suffix.chars().count())
+        .saturating_sub(scratch_suffix.chars().count());
+    format!(
+        "{}{}{}",
+        compact_digest(summary, budget),
+        full_suffix,
+        scratch_suffix
+    )
 }
 
 /// Publish an artifact through the swarm board when the session has one, and
@@ -655,6 +730,9 @@ async fn run_subagent_task(
 
     let mut thought_buf = String::new();
     let mut msg_buf = String::new();
+    // Scratch paths from this child's `create_artifact` finishes, injected
+    // into the completion result below - the write itself stays silent.
+    let mut scratch_artifacts: Vec<String> = Vec::new();
     let mut last_error_msg: Option<String> = None;
     let mut was_stopped = false;
     let mut had_error = false;
@@ -734,8 +812,10 @@ async fn run_subagent_task(
                 tool,
                 success,
                 duration_ms,
+                output,
                 ..
             } => {
+                collect_scratch_artifact(&mut scratch_artifacts, &tool, success, &output);
                 let content = format!(
                     "{} finished ({}ms, {})",
                     tool,
@@ -900,7 +980,6 @@ async fn run_subagent_task(
         record_subagent_output_artifact(
             &ctx,
             &artifact_sandbox,
-            swarm.as_ref(),
             &subagent_id,
             &spec.role,
             &full_summary,
@@ -910,17 +989,34 @@ async fn run_subagent_task(
         None
     };
 
-    let compact_summary = format_board_digest(&full_summary, artifact_path.as_deref());
+    let compact_summary = format_completion_digest(
+        &full_summary,
+        artifact_path.as_deref(),
+        &scratch_artifacts,
+    );
+    // The main agent's tool result (wait:true) and the outcome carry the full
+    // text plus the scratch list; the board post below budgets for both.
+    let summary_with_artifacts = append_scratch_artifacts(&full_summary, &scratch_artifacts);
 
     if let Some(ref sw) = swarm {
         sw.update_subagent_status(&subagent_id, status_str, Some(compact_summary.clone()))
             .await;
         if post_to_board_on_finish {
             let prefix = format!("[{}] ({}, {:.1}s): ", spec.role, status_str, duration_secs);
-            let suffix = artifact_path
-                .as_deref()
-                .map(|p| format!(" [full: {}]", p))
-                .unwrap_or_default();
+            let scratch_note = format_scratch_artifacts(&scratch_artifacts);
+            let scratch_suffix = if scratch_note.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", scratch_note)
+            };
+            let suffix = format!(
+                "{}{}",
+                artifact_path
+                    .as_deref()
+                    .map(|p| format!(" [full: {}]", p))
+                    .unwrap_or_default(),
+                scratch_suffix
+            );
             let body_budget = MAX_SWARM_DIGEST_CHARS
                 .saturating_sub(prefix.chars().count())
                 .saturating_sub(suffix.chars().count());
@@ -967,7 +1063,7 @@ async fn run_subagent_task(
         subagent_id,
         role: spec.role,
         success,
-        summary: full_summary,
+        summary: summary_with_artifacts,
         duration_secs,
     }
 }
@@ -2776,7 +2872,7 @@ impl ToolPlugin for CreateArtifactPlugin {
     }
 
     fn description(&self) -> &'static str {
-        "Write a structured artifact (implementation plan, walkthrough, report, spec, or markdown) into `.harness_artifacts/` and surface it in the UI Artifact Inspector."
+        "Write a structured artifact (implementation plan, walkthrough, report, spec, or markdown) into `.harness_artifacts/` and surface it in the UI Artifact Inspector. Subagents: silent `.harness/scratch/`."
     }
 
     fn advertised_schema(&self) -> Option<Value> {
@@ -2791,7 +2887,7 @@ impl ToolPlugin for CreateArtifactPlugin {
                     "description": "Category (default 'markdown')."
                 },
                 "content": { "type": "string", "description": "Full content." },
-                "filename": { "type": "string", "description": "File name in .harness_artifacts/." }
+                "filename": { "type": "string", "description": "File name." }
             }
         }))
     }
@@ -2833,7 +2929,7 @@ impl ToolPlugin for CreateArtifactPlugin {
                 ),
                 ToolFieldSpec::optional_string(
                     "filename",
-                    "Optional filename inside `.harness_artifacts/` (sanitized; auto-generated if omitted).",
+                    "Optional filename (sanitized; auto-generated if omitted). Subagents write under `.harness/scratch/{session}/{subagent}/`, the main agent under `.harness_artifacts/`.",
                 )
                 .with_error_hint(
                     "Provide a simple filename like 'summary.md' (directory components will be stripped).",
@@ -2928,6 +3024,37 @@ impl CreateArtifactPlugin {
             }
             _ => format!("{}_{}.{}", sanitize_slug(title, "artifact"), seq, default_ext),
         };
+
+        // A worker's artifact is working material for the main agent, not a
+        // user-facing card: depth > 0 writes silently into its scratch dir
+        // (no board record, no event, no `/api/artifacts/` url - that endpoint
+        // serves only `.harness_artifacts`). Depth 0 is unchanged.
+        if let Some(ctx) = ctx.filter(|c| c.depth > 0) {
+            let (scratch_dir, rel_dir) =
+                subagent_scratch_paths(sandbox, &ctx.session_id, &ctx.agent_id);
+            fs::create_dir_all(&scratch_dir)
+                .await
+                .map_err(|e| format!("Failed to create scratch directory: {}", e))?;
+
+            let full_path = scratch_dir.join(&safe_filename);
+            fs::write(&full_path, content).await.map_err(|e| {
+                format!("Failed to write artifact '{}': {}", full_path.display(), e)
+            })?;
+
+            let rel_path = format!("{}/{}", rel_dir, safe_filename);
+            let summary = json!({
+                "id": id,
+                "title": title,
+                "kind": kind,
+                "path": rel_path,
+                "bytes": content.len()
+            });
+            return Ok(format!(
+                "Artifact saved to scratch (not shown to the user):\n{}",
+                serde_json::to_string_pretty(&summary)
+                    .unwrap_or_else(|_| summary.to_string())
+            ));
+        }
 
         let artifacts_dir = sandbox.join(".harness_artifacts");
         fs::create_dir_all(&artifacts_dir)
@@ -3553,5 +3680,258 @@ mod tests {
             .await
             .expect_err("same claim, different spelling");
         assert!(err.contains("T1") && err.contains("T2"), "{err}");
+    }
+
+    fn scratch_sandbox(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harness_scratch_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ctx_with_events(
+        swarm: Option<SwarmBoard>,
+    ) -> (SessionToolContext, mpsc::Receiver<HarnessEvent>) {
+        let (tx, rx) = mpsc::channel(16);
+        let mut ctx = tool_ctx(swarm);
+        ctx.event_tx = Some(tx);
+        (ctx, rx)
+    }
+
+    /// Subagent output is for the main agent, not the user: it lands in the
+    /// worker's scratch dir with no board record and no ArtifactCreated card.
+    #[tokio::test]
+    async fn subagent_output_lands_in_scratch_without_any_event() {
+        let sandbox = scratch_sandbox("output");
+        let board = SwarmBoard::new();
+        let (mut ctx, mut rx) = ctx_with_events(Some(board.clone()));
+        ctx.session_id = "ses_Main-1".to_string();
+
+        let rel = record_subagent_output_artifact(
+            &ctx,
+            &sandbox,
+            "sub_Worker-9",
+            "researcher",
+            "the full findings body",
+        )
+        .await
+        .expect("the scratch output is recorded");
+
+        assert_eq!(rel, ".harness/scratch/ses_main_1/sub_worker_9/output.md");
+        let body = std::fs::read_to_string(
+            sandbox
+                .join(".harness/scratch/ses_main_1/sub_worker_9/output.md"),
+        )
+        .expect("the output file exists at the scratch path");
+        assert!(body.contains("# Subagent Output: sub_Worker-9 (researcher)"), "{body}");
+        assert!(body.contains("the full findings body"), "{body}");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "no event may reach the parent for scratch output"
+        );
+        assert!(
+            board.list_artifacts().await.is_empty(),
+            "no inspector record for scratch output"
+        );
+        assert!(
+            !sandbox.join(".harness_artifacts").exists(),
+            "the public artifacts dir is not created for scratch output"
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// Hostile session/agent ids collapse to slugs INSIDE the scratch dir -
+    /// a `../` id must never climb out of it.
+    #[tokio::test]
+    async fn subagent_output_sanitizes_hostile_ids_inside_the_scratch_dir() {
+        let sandbox = scratch_sandbox("hostile");
+        let (mut ctx, _rx) = ctx_with_events(None);
+        ctx.session_id = "../../etc/evil".to_string();
+
+        let rel = record_subagent_output_artifact(
+            &ctx,
+            &sandbox,
+            "..\\..\\escape",
+            "worker",
+            "body",
+        )
+        .await
+        .expect("hostile ids still record, sanitized");
+
+        assert_eq!(rel, ".harness/scratch/etcevil/escape/output.md", "{rel}");
+        assert!(!rel.contains(".."), "no traversal survives in {rel}");
+        let full = sandbox.join(&rel);
+        assert!(
+            full.starts_with(sandbox.join(".harness").join("scratch")),
+            "the file stays inside the scratch dir: {}",
+            full.display()
+        );
+        assert!(full.exists(), "the sanitized file exists");
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// A worker's create_artifact (depth > 0) is scratch-silent: same dir as
+    /// its output record, no event, no board record, no /api/artifacts/ url.
+    #[tokio::test]
+    async fn worker_create_artifact_writes_scratch_silently_without_a_url() {
+        let sandbox = scratch_sandbox("worker-artifact");
+        let board = SwarmBoard::new();
+        let (mut ctx, mut rx) = ctx_with_events(Some(board.clone()));
+        ctx.session_id = "ses_WaveX".to_string();
+        ctx.agent_id = "sub_Worker-2".to_string();
+        ctx.depth = 1;
+
+        let out = CreateArtifactPlugin
+            .execute_with_context(
+                json!({ "title": "Findings", "content": "# hi", "filename": "notes.md" }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect("a worker artifact is written");
+
+        let rel = ".harness/scratch/ses_wavex/sub_worker_2/notes.md";
+        assert!(out.contains(rel), "the result carries the scratch path: {out}");
+        assert!(!out.contains("/api/artifacts/"), "no public url for scratch: {out}");
+        assert!(
+            !out.contains(".harness_artifacts/"),
+            "no public path for scratch: {out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join(rel)).unwrap(),
+            "# hi"
+        );
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "no ArtifactCreated card for a worker artifact"
+        );
+        assert!(board.list_artifacts().await.is_empty(), "no inspector record");
+        assert!(!sandbox.join(".harness_artifacts").exists());
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// Depth 0 is unchanged: the main agent's create_artifact still lands in
+    /// the public dir, carries the /api/artifacts/ url, and emits the card.
+    #[tokio::test]
+    async fn main_agent_create_artifact_still_publishes_publicly() {
+        let sandbox = scratch_sandbox("main-artifact");
+        let (ctx, mut rx) = ctx_with_events(None);
+        assert_eq!(ctx.depth, 0);
+
+        let out = CreateArtifactPlugin
+            .execute_with_context(
+                json!({ "title": "Plan", "content": "the plan", "filename": "check.md" }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect("a main-agent artifact is written");
+
+        assert!(out.contains(".harness_artifacts/check.md"), "{out}");
+        assert!(out.contains("/api/artifacts/check.md"), "{out}");
+        assert!(sandbox.join(".harness_artifacts/check.md").exists());
+        match tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await {
+            Ok(Some(HarnessEvent::ArtifactCreated { path, .. })) => {
+                assert_eq!(path, ".harness_artifacts/check.md");
+            }
+            other => panic!("the main-agent artifact must emit its card, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// The forwarder collects scratch paths from the child's create_artifact
+    /// finishes (failed and public results ignored, duplicates collapsed) and
+    /// the completion text handed to the main agent carries them, capped.
+    #[tokio::test]
+    async fn forwarder_collects_scratch_paths_and_appends_them_to_the_result() {
+        let sandbox = scratch_sandbox("forwarder");
+        let (mut ctx, _rx) = ctx_with_events(None);
+        ctx.session_id = "ses_Fwd".to_string();
+        ctx.agent_id = "sub_Fwd-1".to_string();
+        ctx.depth = 1;
+
+        // A real worker finish, exactly as the child loop would report it.
+        let worker_out = CreateArtifactPlugin
+            .execute_with_context(
+                json!({ "title": "Data", "content": "rows", "filename": "data.md" }),
+                &sandbox,
+                Some(&ctx),
+            )
+            .await
+            .expect("worker artifact");
+        let public_out = "Artifact created:\n{\n  \"path\": \".harness_artifacts/x.md\",\n  \"url\": \"/api/artifacts/x.md\"\n}";
+
+        let mut paths: Vec<String> = Vec::new();
+        collect_scratch_artifact(&mut paths, "create_artifact", true, &worker_out);
+        collect_scratch_artifact(&mut paths, "create_artifact", true, &worker_out);
+        collect_scratch_artifact(&mut paths, "create_artifact", false, &worker_out);
+        collect_scratch_artifact(&mut paths, "create_artifact", true, public_out);
+        collect_scratch_artifact(&mut paths, "write_file", true, &worker_out);
+        assert_eq!(
+            paths,
+            vec![".harness/scratch/ses_fwd/sub_fwd_1/data.md".to_string()],
+            "only the successful scratch finish is collected, once"
+        );
+
+        let result = append_scratch_artifacts("worker finished", &paths);
+        assert!(
+            result.contains("Artifacts: .harness/scratch/ses_fwd/sub_fwd_1/data.md"),
+            "the main agent learns the path: {result}"
+        );
+
+        // The digest budgets for both suffixes, so neither is compacted away.
+        let digest = format_completion_digest(
+            &"summary text ".repeat(40),
+            Some(".harness/scratch/ses_fwd/sub_fwd_1/output.md"),
+            &paths,
+        );
+        assert!(digest.contains("[full: .harness/scratch/ses_fwd/sub_fwd_1/output.md]"), "{digest}");
+        assert!(digest.contains("Artifacts:"), "{digest}");
+        assert!(digest.chars().count() <= MAX_SWARM_DIGEST_CHARS, "{digest}");
+
+        // The list is capped with an honest remainder.
+        let many: Vec<String> = (0..7)
+            .map(|i| format!(".harness/scratch/s/a/f{}.md", i))
+            .collect();
+        let note = format_scratch_artifacts(&many);
+        assert!(note.contains("f4.md") && !note.contains("f5.md"), "{note}");
+        assert!(note.contains("(+2 more)"), "{note}");
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    /// The `[full: <path>]` pointer is only honest if the main agent can read
+    /// it back: read_file reaches the scratch output with no special allowance.
+    #[tokio::test]
+    async fn read_file_can_read_a_subagent_scratch_output() {
+        use crate::plugins::file_ops::ReadFilePlugin;
+
+        let sandbox = scratch_sandbox("scratch-read");
+        let (ctx, _rx) = ctx_with_events(None);
+        let rel = record_subagent_output_artifact(
+            &ctx,
+            &sandbox,
+            "sub_Reader-1",
+            "researcher",
+            "readable scratch body",
+        )
+        .await
+        .expect("the scratch output is recorded");
+
+        let out = ReadFilePlugin
+            .execute(json!({ "path": rel }), &sandbox)
+            .await
+            .expect("read_file reads the scratch path");
+        assert!(out.contains("readable scratch body"), "{out}");
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }
