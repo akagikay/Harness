@@ -33,8 +33,9 @@ use crate::engine::swarm::{
 };
 use crate::models::{
     capabilities::{
-        classify_model_kind, effective_max_context_tokens, resolve_model_capabilities,
-        ModelCapabilities, ModelKind, ModelModalityCaps, ModelReasoningSpec,
+        classify_model_kind, effective_max_context_tokens, infer_known_model_context_window,
+        resolve_model_capabilities, ModelCapabilities, ModelKind, ModelModalityCaps,
+        ModelReasoningSpec,
     },
     google_search_client::{is_google_search_model, GoogleSearchClient},
     mock_client::MockClient,
@@ -5720,6 +5721,10 @@ pub fn built_in_experimental_models() -> Vec<RemoteModelItem> {
 #[derive(Deserialize, Default)]
 pub struct ModelReasoningQuery {
     pub model: Option<String>,
+    /// The provider the caller knows owns this model. Without it the active
+    /// custom provider is used; either way a stored key only ever goes to
+    /// its own provider's base.
+    pub provider_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -5733,6 +5738,11 @@ pub struct ModelReasoningResponse {
     /// provider metadata to consult, so a number is all it can offer - consumers
     /// must treat it as an estimate and never display it as a known window.
     pub max_context_tokens: usize,
+    /// The window when it is genuinely known - reported by the owning
+    /// provider or matched by a family rule; `null` when unknown. Unlike
+    /// `max_context_tokens` this is a fact the UI may display, so it is the
+    /// one field allowed into the display cache.
+    pub known_max_context_tokens: Option<usize>,
     pub experimental: bool,
 }
 
@@ -5748,22 +5758,66 @@ pub async fn get_model_reasoning(
     // family table. Passing `None` here meant the ONLY source of a window was the
     // table, and the table's tail was a flat 128000 - so every unrecognised model
     // was reported as 128k even where the provider knew better.
-    let api_meta = live_model_metadata(&state, &model_id).await;
+    let api_meta = live_model_metadata(&state, &model_id, params.provider_id.as_deref()).await;
     let caps = resolve_model_capabilities(&model_id, api_meta.as_ref());
     let experimental = is_google_search_model(&model_id);
     Json(ModelReasoningResponse {
         reasoning: caps.reasoning,
         modalities: caps.modalities,
         max_context_tokens: caps.max_context_tokens,
+        // `resolve_model_capabilities` reports 0 for "nobody knows"; that is
+        // the unknown case and must stay `null`, not a stated window.
+        known_max_context_tokens: (caps.max_context_tokens > 0)
+            .then_some(caps.max_context_tokens),
         experimental,
     })
 }
 
+/// The `(base, key)` pair that owns a model id's live metadata lookup.
+///
+/// An explicit `provider_id` names a saved custom provider's own base and
+/// key, or the top-level pair when it names the active top-level provider;
+/// an unknown id resolves to nothing rather than borrowing another
+/// provider's credential. With no id, the active custom provider
+/// (`conf.provider` pointing at a saved entry) beats the top-level base -
+/// the case that used to query the wrong host with the wrong key, so a
+/// custom provider's reported window never arrived.
+fn live_model_provider(
+    conf: &HarnessConfig,
+    provider_id: Option<&str>,
+) -> Option<(String, String)> {
+    let pair = |base: &str, key: &str| {
+        (crate::config::normalize_provider_base_url(base), key.to_string())
+    };
+    if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = conf.custom_providers.iter().find(|p| p.id == pid) {
+            return Some(pair(&p.api_base, &p.api_key));
+        }
+        if pid == conf.provider || (pid == "default" && conf.provider.is_empty()) {
+            return Some(pair(&conf.api_base, &conf.api_key));
+        }
+        return None;
+    }
+    if let Some(p) = conf
+        .custom_providers
+        .iter()
+        .find(|p| !conf.provider.is_empty() && p.id == conf.provider)
+    {
+        return Some(pair(&p.api_base, &p.api_key));
+    }
+    Some(pair(&conf.api_base, &conf.api_key))
+}
+
 /// The provider's own metadata for one model id, or `None` when the provider is
 /// unreachable, has no key, or does not list it.
-async fn live_model_metadata(state: &AppState, model_id: &str) -> Option<serde_json::Value> {
+async fn live_model_metadata(
+    state: &AppState,
+    model_id: &str,
+    provider_id: Option<&str>,
+) -> Option<serde_json::Value> {
     let conf = state.config.read().await.clone();
-    let base = conf.api_base.trim().trim_end_matches('/');
+    let (base, api_key) = live_model_provider(&conf, provider_id)?;
+    let base = base.trim().trim_end_matches('/');
     if base.is_empty() || is_google_search_model(model_id) {
         return None;
     }
@@ -5777,8 +5831,16 @@ async fn live_model_metadata(state: &AppState, model_id: &str) -> Option<serde_j
         .build()
         .ok()?;
     let mut req = client.get(&url);
-    if !conf.api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", conf.api_key));
+    if !api_key.is_empty() {
+        // Same credential shape as the provider model fetch: Anthropic
+        // takes its key in a dedicated header, everyone else bearer.
+        if base.to_ascii_lowercase().contains("api.anthropic.com") {
+            req = req
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.header("Authorization", format!("Bearer {}", api_key));
+        }
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
@@ -5807,37 +5869,11 @@ pub async fn get_model_capabilities(
         None => conf.model.clone(),
     };
 
-    let mut api_meta: Option<serde_json::Value> = None;
-    let base = conf.api_base.trim().trim_end_matches('/');
-    if !base.is_empty() && !is_google_search_model(&model_id) {
-        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(6)).build() {
-            let url = if base.ends_with("/models") {
-                base.to_string()
-            } else {
-                format!("{}/models", base)
-            };
-            let mut req = client.get(&url);
-            if !conf.api_key.is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", conf.api_key));
-            }
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<serde_json::Value>().await {
-                        if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
-                            api_meta = arr
-                                .iter()
-                                .find(|item| {
-                                    item.get("id")
-                                        .and_then(|v| v.as_str())
-                                        .is_some_and(|id| id.eq_ignore_ascii_case(&model_id))
-                                })
-                                .cloned();
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // The same owning-provider lookup as the reasoning endpoint: a second
+    // top-level-only fetch here meant a custom provider's model never got
+    // its own reported window on this path either.
+    let api_meta =
+        live_model_metadata(&state, &model_id, params.provider_id.as_deref()).await;
 
     Json(resolve_model_capabilities(&model_id, api_meta.as_ref()))
 }
@@ -6073,9 +6109,13 @@ pub async fn list_all_provider_models(
                         reasoning: caps.reasoning,
                         modalities: caps.modalities,
                         kind: classify_model_kind(&p_clone.default_model, None),
-                        // Synthesised from the provider's configured model: no window
-                        // was reported, so none is claimed.
-                        max_context_tokens: None,
+                        // Synthesised from the provider's configured model: no
+                        // window was reported, but a family rule that knows
+                        // this id is still stated, like the live fetch path.
+                        max_context_tokens: infer_known_model_context_window(
+                            &p_clone.default_model,
+                            None,
+                        ),
                         experimental: is_google_search_model(&p_clone.default_model),
                     });
                 }
@@ -6121,7 +6161,10 @@ pub async fn list_all_provider_models(
                             reasoning: caps.reasoning,
                             modalities: caps.modalities,
                             kind: classify_model_kind(&p_clone.default_model, None),
-                            max_context_tokens: None,
+                            max_context_tokens: infer_known_model_context_window(
+                                &p_clone.default_model,
+                                None,
+                            ),
                             experimental: is_google_search_model(&p_clone.default_model),
                         });
                     }
@@ -6176,7 +6219,7 @@ pub async fn list_all_provider_models(
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
                 kind: classify_model_kind(&conf.model, None),
-                max_context_tokens: None,
+                max_context_tokens: infer_known_model_context_window(&conf.model, None),
                 experimental: is_google_search_model(&conf.model),
             });
         }
@@ -14566,5 +14609,133 @@ mod process_api_tests {
         );
 
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod model_context_tests {
+    use super::*;
+
+    /// The reasoning response states a known window as a fact and leaves an
+    /// unknown one `null`: the family rule knows Gemini, nobody knows the
+    /// mystery model, and neither may borrow the other's answer.
+    #[tokio::test]
+    async fn the_reasoning_endpoint_reports_a_known_window_and_null_for_unknown() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let Json(body) = get_model_reasoning(
+            State(state.clone()),
+            Query(ModelReasoningQuery {
+                model: Some("google/gemini-2.5-pro".to_string()),
+                provider_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            body.known_max_context_tokens,
+            Some(1_048_576),
+            "a family-known window must be reported as known"
+        );
+        assert_eq!(body.max_context_tokens, 1_048_576);
+
+        let Json(unknown) = get_model_reasoning(
+            State(state),
+            Query(ModelReasoningQuery {
+                model: Some("some-vendor/model-nobody-knows".to_string()),
+                provider_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            unknown.known_max_context_tokens, None,
+            "an unknown window must stay null, not a stated number"
+        );
+        assert_eq!(unknown.max_context_tokens, 0);
+    }
+
+    /// A synthesised fallback row states the family window it knows, like
+    /// the live fetch path beside it, instead of claiming nothing.
+    #[tokio::test]
+    async fn a_fallback_row_states_the_family_window_it_knows() {
+        let mut conf = crate::config::HarnessConfig::default();
+        conf.custom_providers = vec![CustomProvider {
+            id: "family-provider".to_string(),
+            name: "Family Provider".to_string(),
+            api_base: "https://provider.example/v1".to_string(),
+            api_key: String::new(),
+            default_model: "google/gemini-2.5-pro".to_string(),
+            is_active: false,
+            enabled: true,
+        }];
+        let state = AppState::new(conf);
+        let Json(groups) = list_all_provider_models(State(state)).await;
+        let group = groups
+            .iter()
+            .find(|g| g.provider_id == "family-provider")
+            .expect("the custom provider group is listed");
+        assert_eq!(group.models.len(), 1, "the configured model is synthesised");
+        assert_eq!(
+            group.models[0].max_context_tokens,
+            Some(1_048_576),
+            "the fallback row must state the family window, not None"
+        );
+    }
+
+    /// The owning provider wins: an explicit id names its own base/key, the
+    /// active custom provider beats the top-level pair, and an unknown id
+    /// resolves to nothing instead of borrowing another provider's key.
+    #[test]
+    fn live_metadata_resolves_the_owning_provider() {
+        let mut conf = crate::config::HarnessConfig::default();
+        conf.provider = "p2".to_string();
+        conf.api_base = "https://top.example/v1".to_string();
+        conf.api_key = "top-key".to_string();
+        conf.custom_providers = vec![
+            CustomProvider {
+                id: "p1".to_string(),
+                name: "One".to_string(),
+                api_base: "https://one.example/v1".to_string(),
+                api_key: "key-one".to_string(),
+                default_model: String::new(),
+                is_active: false,
+                enabled: true,
+            },
+            CustomProvider {
+                id: "p2".to_string(),
+                name: "Two".to_string(),
+                api_base: "https://two.example/v1".to_string(),
+                api_key: "key-two".to_string(),
+                default_model: String::new(),
+                is_active: true,
+                enabled: true,
+            },
+        ];
+
+        assert_eq!(
+            live_model_provider(&conf, Some("p1")),
+            Some(("https://one.example/v1".to_string(), "key-one".to_string())),
+            "an explicit provider id names its own base and key"
+        );
+        assert_eq!(
+            live_model_provider(&conf, None),
+            Some(("https://two.example/v1".to_string(), "key-two".to_string())),
+            "the active custom provider beats the top-level base"
+        );
+        assert_eq!(
+            live_model_provider(&conf, Some("no-such-provider")),
+            None,
+            "an unknown provider id must not borrow any stored key"
+        );
+
+        // With no custom provider in force, the top-level pair is the owner.
+        conf.provider = "openai".to_string();
+        assert_eq!(
+            live_model_provider(&conf, None),
+            Some(("https://top.example/v1".to_string(), "top-key".to_string()))
+        );
+        assert_eq!(
+            live_model_provider(&conf, Some("openai")),
+            Some(("https://top.example/v1".to_string(), "top-key".to_string())),
+            "naming the active top-level provider still resolves to its own pair"
+        );
     }
 }

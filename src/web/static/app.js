@@ -13554,7 +13554,7 @@ async function checkModelCapabilities(modelId) {
     const id = (modelId || '').trim();
     if (!id) return null;
     try {
-        const res = await fetch(`/api/models/capabilities?model=${encodeURIComponent(id)}`);
+        const res = await fetch(capabilitiesEndpointUrl(id));
         if (!res.ok) return null;
         const caps = await res.json();
         if (caps && caps.reasoning) modelReasoningCache.set(id, caps.reasoning);
@@ -13645,7 +13645,30 @@ function formatModelContextLabel(modelId) {
     return known ? `${formatTokenCount(known)} ctx` : 'ctx ?';
 }
 
-async function resolveModelContextWindow(modelId) {
+/// The provider that owns this model when the caller knows it, else the
+/// active provider for the active model. Sent to the reasoning/capabilities
+/// endpoints so the owning provider's own `/models` row (and key) is used
+/// instead of the top-level base by default.
+function providerIdForModelQuery(modelId, providerIdOverride = null) {
+    if (providerIdOverride) return providerIdOverride;
+    if (activeModelPickerContext && activeModelPickerContext.selectedModel === modelId && activeModelPickerContext.selectedProviderId) {
+        return activeModelPickerContext.selectedProviderId;
+    }
+    if (currentConfig && currentConfig.model === modelId && currentConfig.provider) return currentConfig.provider;
+    return '';
+}
+
+function reasoningEndpointUrl(modelId, providerIdOverride = null) {
+    const pid = providerIdForModelQuery(modelId, providerIdOverride);
+    return `/api/models/reasoning?model=${encodeURIComponent(modelId)}${pid ? `&provider_id=${encodeURIComponent(pid)}` : ''}`;
+}
+
+function capabilitiesEndpointUrl(modelId, providerIdOverride = null) {
+    const pid = providerIdForModelQuery(modelId, providerIdOverride);
+    return `/api/models/capabilities?model=${encodeURIComponent(modelId)}${pid ? `&provider_id=${encodeURIComponent(pid)}` : ''}`;
+}
+
+async function resolveModelContextWindow(modelId, providerIdOverride = null) {
     const id = (modelId || '').trim();
     if (!id) return 128000;
     if (modelContextCache.has(id)) return modelContextCache.get(id);
@@ -13655,11 +13678,17 @@ async function resolveModelContextWindow(modelId) {
         return remoteMatch.max_context_tokens;
     }
     try {
-        const res = await fetch(`/api/models/reasoning?model=${encodeURIComponent(id)}`);
+        const res = await fetch(reasoningEndpointUrl(id, providerIdOverride));
         if (res.ok) {
             const spec = await res.json();
             if (spec && spec.support) modelReasoningCache.set(id, spec);
             if (spec && spec.modalities) modelModalitiesCache.set(id, spec.modalities);
+            if (spec && typeof spec.known_max_context_tokens === 'number' && spec.known_max_context_tokens > 0) {
+                // Provider-reported or a family rule named it: a fact, so it
+                // may enter the display cache and be stated to the user.
+                modelContextCache.set(id, spec.known_max_context_tokens);
+                return spec.known_max_context_tokens;
+            }
             if (spec && typeof spec.max_context_tokens === 'number' && spec.max_context_tokens > 0) {
                 // A GUESS, kept out of `modelContextCache` on purpose: that cache is
                 // what `knownModelContextWindow` reads to decide whether the UI may
@@ -13700,23 +13729,28 @@ function applyResolvedContextWindow(maxCtx) {
     renderContextBudget(lastCurrentContextTokens || 0, effectiveMax);
 }
 
-async function syncModelContextWindowIfAuto(modelId) {
+async function syncModelContextWindowIfAuto(modelId, providerIdOverride = null) {
     syncAutoContextUiState();
     if (!isAutoDetectContextEnabled()) return;
     const immediate = getCachedOrInferredModelContextWindow(modelId);
     applyResolvedContextWindow(immediate);
-    const resolved = await resolveModelContextWindow(modelId);
+    const resolved = await resolveModelContextWindow(modelId, providerIdOverride);
     applyResolvedContextWindow(resolved);
 }
 
-async function resolveModelReasoningSpec(modelId) {
+async function resolveModelReasoningSpec(modelId, providerIdOverride = null) {
     const id = (modelId || '').trim();
     if (!id) return getModelReasoningSpec(id);
     if (modelReasoningCache.has(id)) return modelReasoningCache.get(id);
     try {
-        const res = await fetch(`/api/models/reasoning?model=${encodeURIComponent(id)}`);
+        const res = await fetch(reasoningEndpointUrl(id, providerIdOverride));
         if (res.ok) {
             const spec = await res.json();
+            if (spec && typeof spec.known_max_context_tokens === 'number' && spec.known_max_context_tokens > 0) {
+                // A known window (provider-reported or family rule), unlike
+                // the estimate below: it may enter the display cache.
+                modelContextCache.set(id, spec.known_max_context_tokens);
+            }
             if (spec && typeof spec.max_context_tokens === 'number' && spec.max_context_tokens > 0) {
                 // An estimate for the compaction budget, never a stated fact: it
                 // must not land in `modelContextCache`, which is what the UI reads
@@ -14051,7 +14085,7 @@ function modelMatchesCapsAndCtx(m) {
 }
 
 async function selectModel(modelId, effortOverride = null, providerIdOverride = null) {
-    const spec = await resolveModelReasoningSpec(modelId);
+    const spec = await resolveModelReasoningSpec(modelId, providerIdOverride);
     const pickerCtx = activeModelPickerContext;
     let nextEffort = effortOverride || (pickerCtx ? pickerCtx.selectedEffort : (currentConfig && currentConfig.reasoning_effort)) || 'high';
     if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0 && !spec.levels.includes(nextEffort)) {
@@ -14094,14 +14128,14 @@ async function selectModel(modelId, effortOverride = null, providerIdOverride = 
         currentConfig.model = modelId;
         currentConfig.reasoning_effort = nextEffort;
         if (isAutoDetectContextEnabled()) {
-            const nextCtx = await resolveModelContextWindow(modelId);
+            const nextCtx = await resolveModelContextWindow(modelId, providerIdOverride);
             if (!currentConfig.memory) currentConfig.memory = {};
             currentConfig.memory.max_context_tokens = nextCtx;
             applyResolvedContextWindow(nextCtx);
         }
         persistCurrentConfigInBackground();
     } else {
-        await syncModelContextWindowIfAuto(modelId);
+        await syncModelContextWindowIfAuto(modelId, providerIdOverride);
     }
     updateModelPillDisplay();
     updateComposerReadiness();
@@ -14277,6 +14311,12 @@ function renderFilteredModels(preserveScroll = true) {
     groups.forEach(group => {
         const filtered = (group.models || []).filter(m => {
             if (!modelMatchesCapsAndCtx(m)) return false;
+            // Non-chat models (embeddings, generators, ...) cannot hold a
+            // turn, so they are not offered - except the model already
+            // selected here, which must never vanish from its own picker.
+            const rowProvId = m.provider_id || group.provider_id;
+            const isSelectedRow = m.id === activeModelId && (!activeProviderId || rowProvId === activeProviderId);
+            if (!isSelectedRow && !isChatModel(m)) return false;
             if (!query || !query.trim()) return true;
             const shortName = m.id.split('/').pop();
             return matchesModelSearch(query, m.id, shortName, m.owned_by || '', group.provider_name || '');
@@ -14307,7 +14347,11 @@ function renderFilteredModels(preserveScroll = true) {
             const idLower = m.id.toLowerCase();
             const spec = m.reasoning || getModelReasoningSpec(m.id);
             const mods = m.modalities || getModelModalityCaps(m.id) || {};
-            const ctxKnown = knownModelContextWindow(m.id);
+            // This row's own window first: the same id on another provider
+            // must not lend this row its window through the id-keyed cache.
+            const rowCtx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
+                ? m.max_context_tokens : null;
+            const ctxKnown = rowCtx !== null ? rowCtx : knownModelContextWindow(m.id);
             const ctxTokens = ctxKnown || 0;
             const isExperimental = Boolean(m.experimental) || idLower.includes('google-search-model');
             const hasSubmenu = spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0;
@@ -14838,13 +14882,16 @@ async function testNewProvider() {
         const data = await res.json().catch(() => ({}));
         if (data.ok) {
             addProviderTested = { base, key };
-            const models = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            const listed = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            // The default model is the first CHAT model, never an embedding
+            // or generator that happens to sort first.
+            const chatModels = listed.filter(isChatModel);
             setAddProviderTestStatus(
-                `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${models.length} models)`}`,
+                `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${chatModels.length} models)`}`,
                 'success'
             );
             const modelEl = document.getElementById('add-provider-model');
-            if (modelEl && !modelEl.value && models.length > 0) modelEl.value = models[0].id;
+            if (modelEl && !modelEl.value && chatModels.length > 0) modelEl.value = chatModels[0].id;
             if (btn) btn.textContent = `✓ ${data.latency_ms}ms`;
             return true;
         }
@@ -15136,7 +15183,11 @@ async function testProviderConnection() {
             editProviderBase.value = data.normalized_base;
         }
         if (data.ok) {
-            const models = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            const listed = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            // Same chat filter as the refresh path, keeping the model
+            // already in the field offered even when it is auxiliary.
+            const currentModel = (editProviderModel.value || '').trim();
+            const models = listed.filter(m => isChatModel(m) || m.id === currentModel);
             setProviderProbe("success", `✓ ${data.hint || `Connected (${data.latency_ms}ms · ${models.length} models)`}`);
             btnTestProviderConnection.textContent = `✓ ${data.latency_ms}ms · ${models.length} Models`;
             if (!editProviderModel.value && models.length > 0) editProviderModel.value = models[0].id;
@@ -20097,7 +20148,11 @@ async function loadOnboardingModelChoices({ force = false, silent = false } = {}
             throw new Error(await serverErrorText(res, 'the provider gave no reason'));
         }
         const models = await res.json();
-        onboardingModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        const listed = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        // Chat models only, keeping any name already typed in the field
+        // (a preset default) offered even when it classifies auxiliary.
+        const currentModel = (modelEl && modelEl.value ? modelEl.value : '').trim();
+        onboardingModelChoices = listed.filter(m => isChatModel(m) || m.id === currentModel);
         // A preset prefills the model field (`gpt-4o-mini`), and that value then
         // filters the very list the provider just returned. Round-11 UX P1-1: with
         // the hint reading "4 models available" and the field still holding the
@@ -20163,7 +20218,11 @@ async function onboardingTestKey() {
             throw new Error(await serverErrorText(res, 'the provider gave no reason'));
         }
         const models = await res.json();
-        const count = Array.isArray(models) ? models.length : 0;
+        const listed = Array.isArray(models) ? models.filter(m => m && m.id) : [];
+        // Chat models only (keeping a typed id offered), so the count below
+        // and the combobox agree on what "available" means.
+        onboardingModelChoices = listed.filter(m => isChatModel(m) || m.id === model);
+        const count = onboardingModelChoices.length;
         if (status) {
             status.textContent = `Key works - ${count} model${count === 1 ? '' : 's'} available.`;
             status.style.color = '#3fb950';
@@ -20171,7 +20230,6 @@ async function onboardingTestKey() {
         if (btn) btn.textContent = 'Key works';
         // The same response feeds the model combobox, so the user picks from what
         // this provider actually offers instead of typing an id.
-        onboardingModelChoices = Array.isArray(models) ? models.filter(m => m && m.id) : [];
         const hint = document.getElementById('onboarding-model-hint');
         if (hint) {
             hint.textContent = onboardingModelChoices.length > 0
@@ -20184,8 +20242,9 @@ async function onboardingTestKey() {
         if (count > 0 && !model) {
             const modelEl = document.getElementById('onboarding-model');
             if (modelEl) {
-                modelEl.value = models[0].id;
-                lastAutoModel = models[0].id;
+                // The first CHAT model, now that the choices are filtered.
+                modelEl.value = onboardingModelChoices[0].id;
+                lastAutoModel = onboardingModelChoices[0].id;
             }
         }
         refreshOnboardingReasoningUi();

@@ -549,6 +549,10 @@ pub struct ModelRow {
     /// The window the PROVIDER reported. `None` when nobody knows - the picker
     /// says "not reported" rather than printing a guess.
     pub max_context_tokens: Option<u64>,
+    /// The server's classification (`conversational` / `auxiliary` /
+    /// `unknown`). Carried so the picker can drop non-turn models instead of
+    /// listing every embedding and generator the provider advertises.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1447,6 +1451,15 @@ async fn run_worker(
                                                 max_context_tokens: m
                                                     .get("max_context_tokens")
                                                     .and_then(|v| v.as_u64()),
+                                                // The server's kind, kept so the
+                                                // picker can drop auxiliary rows;
+                                                // an absent kind reads unknown,
+                                                // which stays listed.
+                                                kind: m
+                                                    .get("kind")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("unknown")
+                                                    .to_string(),
                                             })
                                         })
                                         .collect()
@@ -2903,8 +2916,17 @@ impl WorkspaceApp {
     /// Both the painter and the click handler walk this, so the row a click
     /// lands on is the row that was drawn - which is the whole reason it is one
     /// function rather than two parallel iterations that can disagree.
+    ///
+    /// Auxiliary rows (embeddings, generators, ...) are dropped here, the
+    /// one place both walkers share - except the model currently in use,
+    /// which must never vanish from the picker that would change it.
+    /// `unknown` stays listed, as the server treats it.
     pub fn flat_models(&self) -> Vec<&ModelRow> {
-        self.model_catalog.iter().flat_map(|g| g.models.iter()).collect()
+        self.model_catalog
+            .iter()
+            .flat_map(|g| g.models.iter())
+            .filter(|m| m.kind != "auxiliary" || m.id == self.model)
+            .collect()
     }
 
     /// A context window, shortened for a 100px pill label.
@@ -11731,7 +11753,21 @@ WsHit::RenameSave => {
                     clip: None,
                 });
 
-                if self.model_catalog.is_empty() {
+                // Flattened (and auxiliary-filtered) BEFORE the empty check,
+                // so a catalogue of only non-chat models reads as no models
+                // listed rather than a blank panel. Clone rather than
+                // borrow: the row loop below pushes into `self.hits`, which
+                // needs `&mut self`, while an owned `Vec<ModelRow>` releases
+                // the immutable borrow at the end of this statement. The
+                // click handler resolves through `flat_models()`
+                // independently, and both walk the same filtered order, so
+                // a row drawn here is the row a click picks.
+                let flat: Vec<ModelRow> = self
+                    .flat_models()
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if flat.is_empty() {
                     let loading = if self.model_catalog_loading { "Loading models…" } else { "No models listed" };
                     texts.push(StyledTextDraw {
                         rect: Rect { x: mr.x + 16.0, y: mr.y + 64.0, w: mw - 60.0, h: 18.0 },
@@ -11754,17 +11790,6 @@ WsHit::RenameSave => {
                     // the mouse address one list rather than nested ones. The SAME
                     // helper the click handler uses, so the row that was drawn is
                     // the row a click resolves to.
-                    // Clone rather than borrow: the loop below pushes into `self.hits`, which
-                    // needs `&mut self`, while an owned `Vec<ModelRow>` releases the
-                    // immutable borrow at the end of this statement. The click
-                    // handler resolves through `flat_models()` independently, and
-                    // both walk the same order, so a row drawn here is the row a
-                    // click picks.
-                    let flat: Vec<ModelRow> = self
-                        .flat_models()
-                        .into_iter()
-                        .cloned()
-                        .collect();
                     // Iterate with the ABSOLUTE index, so the hit pushed for a row and the
                     // highlight drawn on it both refer to the same element the click
                     // handler resolves. Iterating `.skip(scroll)` with a
@@ -13038,11 +13063,13 @@ mod tests {
                         id: "qwen4-35b-a3b".into(),
                         // Reported, so it is stated.
                         max_context_tokens: Some(262_144),
+                        kind: "conversational".into(),
                     },
                     ModelRow {
                         id: "nemotron-3-nano".into(),
                         // NOT reported, so the row must say so rather than guess.
                         max_context_tokens: None,
+                        kind: "unknown".into(),
                     },
                 ],
             },
@@ -13051,6 +13078,7 @@ mod tests {
                 models: vec![ModelRow {
                     id: "llama-4-scout".into(),
                     max_context_tokens: Some(1_048_576),
+                    kind: "unknown".into(),
                 }],
             },
         ];
@@ -13109,6 +13137,51 @@ mod tests {
         assert_eq!(count_draws_with(&mut app, "Loading models…"), 0);
     }
 
+    /// The flattened catalogue drops auxiliary rows - embeddings and
+    /// generators cannot hold a turn - except the model currently in use,
+    /// which stays reachable so it can be changed. `unknown` stays listed,
+    /// exactly as the server keeps it selectable.
+    #[test]
+    fn the_native_catalogue_drops_auxiliary_except_the_current_model() {
+        let row = |id: &str, kind: &str| ModelRow {
+            id: id.into(),
+            max_context_tokens: None,
+            kind: kind.into(),
+        };
+        let mut app = WorkspaceApp::new();
+        app.model_catalog = vec![
+            ModelGroup {
+                name: "p1".into(),
+                models: vec![
+                    row("alpha-chat", "conversational"),
+                    row("nv-embed", "auxiliary"),
+                    row("mystery-model", "unknown"),
+                ],
+            },
+            ModelGroup {
+                name: "p2".into(),
+                models: vec![row("seedance-1.0", "auxiliary")],
+            },
+        ];
+
+        app.model = "alpha-chat".into();
+        let ids: Vec<&str> = app.flat_models().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["alpha-chat", "mystery-model"],
+            "auxiliary rows drop, conversational and unknown stay"
+        );
+
+        // And the model in use is never hidden, even when it is auxiliary.
+        app.model = "seedance-1.0".into();
+        let ids: Vec<&str> = app.flat_models().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["alpha-chat", "mystery-model", "seedance-1.0"],
+            "the current model stays visible whatever its kind"
+        );
+    }
+
     /// The context-window label shortens for a 100px pill.
     ///
     /// `262144` must read "262k", not "262.1k" and not the raw number - a pill
@@ -13129,9 +13202,9 @@ mod tests {
         app.model_catalog = vec![ModelGroup {
             name: "schizodev".into(),
             models: vec![
-                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000) },
-                ModelRow { id: "beta".into(), max_context_tokens: None },
-                ModelRow { id: "gamma".into(), max_context_tokens: Some(1_048_576) },
+                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000), kind: "unknown".into() },
+                ModelRow { id: "beta".into(), max_context_tokens: None, kind: "unknown".into() },
+                ModelRow { id: "gamma".into(), max_context_tokens: Some(1_048_576), kind: "unknown".into() },
             ],
         }];
         app.model = "beta".into();
@@ -13556,6 +13629,7 @@ mod tests {
             .map(|i| ModelRow {
                 id: format!("model-{i:02}"),
                 max_context_tokens: Some(128_000),
+                kind: "unknown".into(),
             })
             .collect();
         let mut app = WorkspaceApp::new();
@@ -15207,8 +15281,8 @@ mod tests {
         app.model_catalog = vec![ModelGroup {
             name: "schizodev".into(),
             models: vec![
-                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000) },
-                ModelRow { id: "beta".into(), max_context_tokens: None },
+                ModelRow { id: "alpha".into(), max_context_tokens: Some(128_000), kind: "unknown".into() },
+                ModelRow { id: "beta".into(), max_context_tokens: None, kind: "unknown".into() },
             ],
         }];
         app.model = "alpha".into();

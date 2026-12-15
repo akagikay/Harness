@@ -4255,6 +4255,120 @@ mod tests {
         );
     }
 
+    /// The composer picker filters by the server's `kind` like every other
+    /// surface, keeps the selected model visible, and prefers a row's own
+    /// window over the id-keyed cache so one provider cannot lend another
+    /// provider's same-id model its window.
+    #[test]
+    fn the_composer_picker_filters_auxiliary_keeps_selected_and_prefers_row_ctx() {
+        let js = include_str!("web/static/app.js");
+        let picker = js_function(js, "renderFilteredModels");
+        assert!(
+            picker.contains("!isChatModel(m)"),
+            "the composer picker renders every model kind a provider returns"
+        );
+        assert!(
+            picker.contains("m.id === activeModelId"),
+            "the picker filter has no keep-selected carve-out"
+        );
+        let own_ctx = picker
+            .find("m.max_context_tokens")
+            .expect("a picker row never reads its own window");
+        let cached_ctx = picker
+            .find("knownModelContextWindow(m.id)")
+            .expect("a picker row never falls back to the cache");
+        assert!(
+            own_ctx < cached_ctx,
+            "a row's own window must be preferred over the id-keyed cache"
+        );
+    }
+
+    /// Both onboarding fetch paths offer chat models only (keeping a typed
+    /// id), and the Test-key path adopts the first CHAT model, not whatever
+    /// sorts first.
+    #[test]
+    fn onboarding_choices_are_filtered_on_both_paths() {
+        let js = include_str!("web/static/app.js");
+        for name in ["loadOnboardingModelChoices", "onboardingTestKey"] {
+            let body = js_function(js, name);
+            assert!(
+                body.contains("isChatModel(m)"),
+                "{name} offers non-chat models in the combobox"
+            );
+        }
+        let test_key = js_function(js, "onboardingTestKey");
+        assert!(
+            test_key.contains("onboardingModelChoices[0].id"),
+            "onboarding adopts a default from the unfiltered list"
+        );
+        assert!(
+            !test_key.contains("models[0].id"),
+            "onboarding still defaults to models[0], chat or not"
+        );
+    }
+
+    /// The edit-provider Test path filters its choices like the refresh
+    /// path beside it, and the add-provider Test path defaults to the
+    /// first chat model rather than the first model of any kind.
+    #[test]
+    fn provider_test_paths_filter_choices_and_default_to_a_chat_model() {
+        let js = include_str!("web/static/app.js");
+        let edit_test = js_function(js, "testProviderConnection");
+        assert!(
+            edit_test.contains("isChatModel(m)"),
+            "edit-provider Test stores unfiltered models as editor choices"
+        );
+        assert!(
+            edit_test.contains("models[0].id"),
+            "edit-provider Test no longer defaults an empty model field"
+        );
+        let add_test = js_function(js, "testNewProvider");
+        assert!(
+            add_test.contains("isChatModel"),
+            "add-provider Test never looks at the server kind"
+        );
+        assert!(
+            !add_test.contains("models[0].id"),
+            "add-provider still defaults to models[0], chat or not"
+        );
+        assert!(
+            add_test.contains("chatModels[0].id"),
+            "add-provider does not default to the first chat model"
+        );
+    }
+
+    /// The reasoning response's known window may enter the display cache;
+    /// the estimate field keeps its inferred-only handling, and the
+    /// owning provider is passed to the endpoint when known.
+    #[test]
+    fn a_known_reasoning_window_enters_the_display_cache() {
+        let js = include_str!("web/static/app.js");
+        for name in ["resolveModelContextWindow", "resolveModelReasoningSpec"] {
+            let body = js_function(js, name);
+            assert!(
+                body.contains("known_max_context_tokens"),
+                "{name} ignores the known window in the reasoning response"
+            );
+            assert!(
+                body.contains("modelContextCache.set(id, spec.known_max_context_tokens)"),
+                "{name} does not put the known window in the display cache"
+            );
+            assert!(
+                body.contains("inferredContextCache.set(id, spec.max_context_tokens)"),
+                "{name} stopped keeping the estimate out of the display cache"
+            );
+            assert!(
+                body.contains("reasoningEndpointUrl(id, providerIdOverride)"),
+                "{name} does not route through the provider-aware endpoint URL"
+            );
+        }
+        let url = js_function(js, "reasoningEndpointUrl");
+        assert!(
+            url.contains("provider_id="),
+            "the reasoning URL does not pass the owning provider"
+        );
+    }
+
     /// The models list's two columns: the id takes the room and ellipsises, the
     /// context badge has a fixed right-aligned column, and the scroll area has
     /// a styled bar so a long list is visibly scrollable.

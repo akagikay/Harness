@@ -236,8 +236,35 @@ fn parse_plausible_context_len(val: &Value) -> Option<usize> {
         usize::try_from(n).ok()
     } else if let Some(n) = val.as_i64() {
         usize::try_from(n).ok()
+    } else if let Some(f) = val.as_f64() {
+        // Providers also spell a window as a JSON float (`1048576.0`); only
+        // an integral one is a token count.
+        if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
+            None
+        } else {
+            Some(f as usize)
+        }
     } else if let Some(s) = val.as_str() {
-        s.trim().parse::<usize>().ok()
+        // `"1,048,576"`, `"1_048_576"`, `"128k"` and `"1m"` are all spellings
+        // providers use for the same number; a suffix must still land whole.
+        let cleaned: String = s.chars().filter(|c| *c != ',' && *c != '_').collect();
+        let cleaned = cleaned.trim();
+        let (num_part, multiplier) = if let Some(stripped) = cleaned.strip_suffix(['k', 'K']) {
+            (stripped, 1_000.0)
+        } else if let Some(stripped) = cleaned.strip_suffix(['m', 'M']) {
+            (stripped, 1_000_000.0)
+        } else {
+            (cleaned, 1.0)
+        };
+        let parsed: f64 = num_part.trim().parse().ok()?;
+        if !parsed.is_finite() || parsed < 0.0 {
+            None
+        } else {
+            let scaled = parsed * multiplier;
+            let rounded = scaled.round();
+            ((scaled - rounded).abs() < 1e-6 && rounded >= 0.0)
+                .then_some(rounded as usize)
+        }
     } else {
         None
     }?;
@@ -303,6 +330,9 @@ const WIDE_CONTEXT_KEYS: &[&str] = &[
     "context_size",
     "max_context_tokens",
     "inputTokenLimit",
+    "max_ctx",
+    "max_context",
+    "token_limit",
 ];
 
 /// Keys that hold an array of `{"key"|"name": ..., "value"|"maximum": ...}`
@@ -394,11 +424,13 @@ fn extract_reported_context_window(item: &Value) -> Option<usize> {
     if let Some(len) = context_from_object(item) {
         return Some(len);
     }
-    // ...and only then the nested `top_provider.context_length` pairing, which
-    // was the LAST candidate in the original reader. It used to sit first here,
-    // silently flipping precedence for providers that state both.
-    if let Some(v) = item.get("top_provider").and_then(|tp| tp.get("context_length")) {
-        if let Some(len) = parse_plausible_context_len(v) {
+    // ...and only then the nested `top_provider` pairing, which was the LAST
+    // candidate in the original reader. It used to sit first here, silently
+    // flipping precedence for providers that state both. The whole object is
+    // read, not just `context_length`: OpenRouter states the window there
+    // under the wide spellings too.
+    if let Some(tp) = item.get("top_provider") {
+        if let Some(len) = context_from_object(tp) {
             return Some(len);
         }
     }
@@ -502,6 +534,15 @@ const AUXILIARY_TYPE_TOKENS: &[&str] = &[
     "veo",
     "imagen",
     "midjourney",
+    "seedance",
+    "seedream",
+    "kling",
+    "pika",
+    "cosmos",
+    "lumina",
+    "skyreels",
+    "cogvideo",
+    "diffusion",
     // Moderation / guard rails.
     "moderation",
     "guard",
@@ -544,8 +585,34 @@ const AUXILIARY_NAME_SUBSTRINGS: &[&str] = &[
     "stablediffusion",
     "imagen",
     "midjourney",
+    // `stablediffusion` above covers the concatenated spelling; this one
+    // catches every other diffusion generator however it is spelled.
+    "diffusion",
 ];
-const AUXILIARY_NAME_TOKENS: &[&str] = &["tts", "bge", "e5", "gte", "flux", "sora", "veo"];
+// Delimited only, never substrings: a generator family's name as a whole
+// token (`seedance-1.0`, `kling-v2`) is auxiliary, but those letters inside
+// an unrelated chat id must not hide it. Declared metadata and pipeline
+// tags are still consulted first, so a vision model that outputs text
+// stays conversational whatever its name carries.
+const AUXILIARY_NAME_TOKENS: &[&str] = &[
+    "tts",
+    "bge",
+    "e5",
+    "gte",
+    "flux",
+    "sora",
+    "veo",
+    "seedance",
+    "seedream",
+    "kling",
+    "pika",
+    "cosmos",
+    "lumina",
+    "skyreels",
+    "cogvideo",
+    // The shipped spelling is CogVideoX; the token above is the family stem.
+    "cogvideox",
+];
 const CONVERSATIONAL_TYPE_TOKENS: &[&str] = &[
     "chat", "vlm", "completion", "qa", "instruct", "llm", "code", "reasoning", "base",
 ];
@@ -1786,5 +1853,151 @@ mod tests {
         // Case does not matter for the fuzzy pass either.
         let upper = json!({ "metadata": { "MAX_MODEL_LEN": 1_048_576 } });
         assert_eq!(reported_model_context_window(Some(&upper)), Some(1_048_576));
+    }
+
+    /// The current image/video generator families classify auxiliary by name,
+    /// while a vision/chat id keeps its conversational standing: declared
+    /// metadata and text output are consulted before the name, and no
+    /// delimited generator token hides an ordinary chat model.
+    #[test]
+    fn ctx_5_new_generator_families_are_auxiliary_and_vision_stays_selectable() {
+        let generators = [
+            "bytedance/seedance-1.0-pro",
+            "bytedance/seedream-4.0",
+            "kuaishou/kling-v2.1",
+            "pika/pika-2.2",
+            "nvidia/cosmos-predict2-14b",
+            "org/lumina-image-2.0",
+            "org/skyreels-v2",
+            "zhipu/cogvideox-5b",
+            "stabilityai/stable-diffusion-3.5-large",
+            "org/text-diffusion-v2",
+        ];
+        for id in generators {
+            assert_eq!(
+                classify_model_kind(id, None),
+                ModelKind::Auxiliary,
+                "{id} is a generator, not a turn-taking model"
+            );
+            assert!(
+                !is_model_selectable_for_turns(id, None, false),
+                "{id} must not be offered for turns"
+            );
+            assert!(
+                is_model_selectable_for_turns(id, None, true),
+                "{id} stays usable once the user has configured it"
+            );
+        }
+
+        // A VLM with text output is conversational even when its name would
+        // otherwise look like a generator: metadata precedence decides.
+        let vlm_named_generator = json!({
+            "id": "org/lumina-vl-chat",
+            "model_type": "vlm",
+            "pipeline_tag": "image-text-to-text",
+        });
+        assert_eq!(
+            classify_model_kind("org/lumina-vl-chat", Some(&vlm_named_generator)),
+            ModelKind::Conversational,
+            "a declared vlm type outputs text and must stay conversational"
+        );
+        let omni_text_out = json!({
+            "id": "org/cosmos-omni",
+            "output_modalities": ["text"],
+        });
+        assert_eq!(
+            classify_model_kind("org/cosmos-omni", Some(&omni_text_out)),
+            ModelKind::Conversational,
+            "a text-only output modality list beats the generator name"
+        );
+
+        // Ordinary vision/chat ids carry no generator token and stay listed.
+        for id in [
+            "qwen/qwen2.5-vl-72b-instruct",
+            "openai/gpt-4o-vision-preview",
+            "google/gemini-2.5-flash",
+            "meta-llama/llama-3.2-11b-vision-instruct",
+        ] {
+            assert_ne!(
+                classify_model_kind(id, None),
+                ModelKind::Auxiliary,
+                "{id} is a chat/VLM id and must not be filtered"
+            );
+            assert!(is_model_selectable_for_turns(id, None, false), "{id} stays selectable");
+        }
+    }
+
+    /// Floats, grouped digits and k/m shorthand are the same number a
+    /// provider means; the plausibility bounds still decide what is believed.
+    #[test]
+    fn ctx_6_context_len_accepts_float_comma_and_suffix_forms() {
+        let floats = json!({ "context_length": 1_048_576.0 });
+        assert_eq!(reported_model_context_window(Some(&floats)), Some(1_048_576));
+        let fractional = json!({ "context_length": 131_072.5 });
+        assert_eq!(
+            reported_model_context_window(Some(&fractional)),
+            None,
+            "a non-integral float is not a token count"
+        );
+
+        for (raw, expected) in [
+            ("1,048,576", 1_048_576usize),
+            ("1_048_576", 1_048_576),
+            ("131072.0", 131_072),
+            ("128k", 128_000),
+            ("128K", 128_000),
+            ("262.144k", 262_144),
+            ("1m", 1_000_000),
+            ("2M", 2_000_000),
+        ] {
+            let item = json!({ "context_length": raw });
+            assert_eq!(
+                reported_model_context_window(Some(&item)),
+                Some(expected),
+                "{raw} must parse as {expected}"
+            );
+        }
+
+        // Shorthand does not smuggle an implausible window past the bounds.
+        for raw in ["512", "0.5k", "3m", "banana", "128kk"] {
+            let item = json!({ "context_length": raw });
+            assert_eq!(
+                reported_model_context_window(Some(&item)),
+                None,
+                "{raw} is not a plausible context window"
+            );
+        }
+    }
+
+    /// `top_provider` is read with the wide spellings, and the added wide
+    /// keys are read wherever the wide list applies.
+    #[test]
+    fn ctx_7_top_provider_wide_keys_and_new_spellings_read() {
+        let tp_wide = json!({ "top_provider": { "max_model_len": 524_288 } });
+        assert_eq!(reported_model_context_window(Some(&tp_wide)), Some(524_288));
+        let tp_seq = json!({ "top_provider": { "max_sequence_length": 262_144 } });
+        assert_eq!(reported_model_context_window(Some(&tp_seq)), Some(262_144));
+        let tp_ctx = json!({ "top_provider": { "max_ctx": 131_072 } });
+        assert_eq!(reported_model_context_window(Some(&tp_ctx)), Some(131_072));
+
+        for (key, expected) in [
+            ("max_ctx", 131_072usize),
+            ("max_context", 65_536),
+            ("token_limit", 32_768),
+        ] {
+            let item = json!({ "metadata": { key: expected } });
+            assert_eq!(
+                reported_model_context_window(Some(&item)),
+                Some(expected),
+                "metadata.{key} must be read"
+            );
+        }
+
+        // The flat top-level keys still beat a wide top_provider spelling.
+        let precedence = json!({
+            "context_length": 200_000,
+            "top_provider": { "max_model_len": 524_288 },
+        });
+        assert_eq!(reported_model_context_window(Some(&precedence)), Some(200_000));
     }
 }
