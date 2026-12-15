@@ -2310,7 +2310,15 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{prop} is not a number: {value}"))
         }
         let l = LayoutSpec::WEB_PARITY;
-        assert_eq!(px(css_block(css, ".sidebar {"), "width"), l.sidebar_w);
+        // The sidebar width is a dragged variable now; its tier fallback is
+        // the value the native window must still mirror.
+        let sidebar_block = css_block(css, ".sidebar {");
+        let sidebar_fallback_at = sidebar_block
+            .find("var(--sidebar-width, ")
+            .expect("the sidebar width lost its tier fallback");
+        let sidebar_fallback = &sidebar_block[sidebar_fallback_at + "var(--sidebar-width, ".len()..];
+        let sidebar_fallback: f32 = sidebar_fallback[..sidebar_fallback.find("px").expect("no px")].parse().expect("the sidebar fallback is a number");
+        assert_eq!(sidebar_fallback, l.sidebar_w);
         assert_eq!(px(css_block(css, ".inspector-pane {"), "width"), l.inspector_w);
         assert_eq!(px(css_block(css, ".top-nav {"), "height"), l.top_nav_h);
         assert_eq!(px(css_block(css, ".stream-content {"), "max-width"), l.stream_max_w);
@@ -3188,7 +3196,7 @@ mod tests {
             one_px, 261,
             "a border literal moved - migrate it onto --border-width or update the count"
         );
-        assert_eq!(token_borders, 19, "a --border-width border was removed");
+        assert_eq!(token_borders, 20, "a --border-width border was removed");
         assert_eq!(
             literal_shadows, 31,
             "a box-shadow literal moved - migrate it onto --shadow-* or update the count"
@@ -5062,6 +5070,7 @@ mod tests {
         let css = include_str!("web/static/style.css");
 
         for (id, orientation) in [
+            ("sidebar-resize-handle", "vertical"),
             ("inspector-resize-handle", "vertical"),
             ("files-resize-handle", "horizontal"),
             ("composer-resize-handle", "horizontal"),
@@ -5091,8 +5100,12 @@ mod tests {
         );
         let maker = js_function(js, "makeResizableSplit");
         assert!(
-            maker.contains("clampResizeValue(stored === null ? defaultValue : stored, min, maxValue())"),
+            maker.contains("clampResizeValue(stored === null ? resolveDefaultValue() : stored, min, maxValue())"),
             "a stored value is not clamped on read"
+        );
+        assert!(
+            maker.contains("typeof defaultValue === 'function'"),
+            "a tiered default (the sidebar) cannot be resolved"
         );
         assert!(maker.contains("writeStoredResize(key, value)"), "a drag is not persisted");
         assert!(
@@ -5107,7 +5120,7 @@ mod tests {
             maker.contains("handle.addEventListener('dblclick'"),
             "double-click does not reset"
         );
-        assert!(maker.contains("setValue(defaultValue, true)"), "double-click does not reset to the default");
+        assert!(maker.contains("setValue(resolveDefaultValue(), true)"), "double-click does not reset to the default");
         // No stored value: the separator starts from the pane's MEASURED size.
         // The stylesheet tiers the inspector (380/420/460), so a fixed default
         // made aria-valuenow and the first drag disagree with the screen.
@@ -5139,6 +5152,7 @@ mod tests {
             "the open transition never re-seeds a pane that was collapsed at boot"
         );
         for key in [
+            "harness.resize.sidebarWidth",
             "harness.resize.inspectorWidth",
             "harness.resize.filesTree",
             "harness.resize.composerHeight",
@@ -5184,6 +5198,221 @@ mod tests {
             phone.contains("width: 100vw"),
             "the phone tier no longer takes the full width"
         );
+    }
+
+    /// The sidebar is the fourth split: same separator contract, persisted
+    /// under its own key, clamped 200..420, and its double-click reset is the
+    /// CURRENT tier (280/264/236) rather than one frozen number. In CSS the
+    /// tiers are only fallbacks, collapsed still wins, and the drawer tier
+    /// never reads the variable.
+    #[test]
+    fn sidebar_width_split_is_draggable_on_desktop_and_tiered_in_css() {
+        let html = include_str!("web/static/index.html");
+        let js = include_str!("web/static/app.js");
+        let css = include_str!("web/static/style.css");
+
+        assert!(
+            js.contains("const sidebarResizeHandle = document.getElementById('sidebar-resize-handle')"),
+            "the sidebar handle is never captured"
+        );
+        let handle_at = html.find("id=\"sidebar-resize-handle\"").expect("no sidebar handle in index.html");
+        let handle_open = html[..handle_at].rfind('<').expect("the handle tag opens");
+        let handle_close = handle_at + html[handle_at..].find('>').expect("the handle tag closes");
+        let handle_tag = &html[handle_open..=handle_close];
+        for needle in [
+            "role=\"separator\"",
+            "aria-orientation=\"vertical\"",
+            "aria-valuemin=\"200\"",
+            "aria-valuemax=\"420\"",
+            "aria-valuenow=\"264\"",
+            "tabindex=\"0\"",
+        ] {
+            assert!(handle_tag.contains(needle), "the sidebar handle lacks ({needle}): {handle_tag}");
+        }
+        let init = js_function(js, "initResizablePanels");
+        for needle in [
+            "harness.resize.sidebarWidth",
+            "min: 200",
+            "max: 420",
+            "defaultValue: sidebarTierDefault",
+            "sidebar.style.setProperty('--sidebar-width'",
+            "sidebar.classList.contains('collapsed')",
+        ] {
+            assert!(init.contains(needle), "the sidebar split lacks ({needle})");
+        }
+        // The reset follows the viewport tier, exactly as the CSS tiers do.
+        for needle in ["(min-width: 120em)", "return 280;", "(max-width: 80em)", "return 236;", "return 264;"] {
+            assert!(init.contains(needle), "the sidebar tier default lacks ({needle})");
+        }
+
+        let base = rule_block(css, ".sidebar {");
+        assert!(
+            base.contains("width: var(--sidebar-width, 264px)"),
+            "the base tier is not the variable's fallback: {base}"
+        );
+        assert!(css.contains("width: var(--sidebar-width, 280px)"), "the large tier lost its fallback");
+        assert!(css.contains("width: var(--sidebar-width, 236px)"), "the narrow tier lost its fallback");
+        let collapsed = rule_block(css, ".sidebar.collapsed:not(.open) {");
+        assert!(collapsed.contains("width: 0"), "collapsed no longer wins over the stored width");
+        let handle = rule_block(css, ".resize-handle-sidebar {");
+        assert!(handle.contains("right: 0"), "the sidebar handle is not on the inner edge");
+        let drawer = css_block(css, "@media (max-width: 64em) {");
+        assert!(
+            drawer.contains("width: min(280px, 86vw)"),
+            "the drawer lost its own width"
+        );
+        assert!(
+            !drawer.contains("--sidebar-width"),
+            "the drawer tier reads the dragged width"
+        );
+        assert!(
+            drawer.contains(".resize-handle-sidebar"),
+            "the sidebar handle still shows in the drawer tier"
+        );
+    }
+
+    /// Shell heights track the visible viewport (dvh) with vh first for
+    /// engines that do not know it, and the shell is 100% wide - 100vw
+    /// includes the classic scrollbar and overflows by exactly that much.
+    #[test]
+    fn shell_heights_use_dvh_with_vh_fallback_and_no_100vw_on_shell() {
+        let css = include_str!("web/static/style.css");
+        for selector in ["body.dark-theme {", ".app-layout {", ".workspace-shell {", ".modal-backdrop {"] {
+            let block = rule_block(css, selector);
+            let vh = block.find("height: 100vh;").unwrap_or_else(|| panic!("{selector} lost its vh fallback"));
+            let dvh = block.find("height: 100dvh;").unwrap_or_else(|| panic!("{selector} has no dvh line"));
+            assert!(vh < dvh, "{selector} declares dvh before its vh fallback");
+        }
+        for selector in ["body.dark-theme {", ".app-layout {"] {
+            let block = rule_block(css, selector);
+            assert!(!block.contains("width: 100vw"), "{selector} is still 100vw wide");
+            assert!(block.contains("width: 100%;"), "{selector} is not 100% wide");
+        }
+        let drawer = css_block(css, "@media (max-width: 64em) {");
+        let at = drawer.find(".sidebar {").expect("the drawer tier lost its sidebar rule");
+        let sidebar = &drawer[at..];
+        let vh = sidebar.find("height: 100vh;").expect("the drawer lost its vh fallback");
+        let dvh = sidebar.find("height: 100dvh;").expect("the drawer has no dvh line");
+        assert!(vh < dvh, "the drawer declares dvh before its vh fallback");
+    }
+
+    /// No popover or modal may be wider than the phone it opens on: the
+    /// model picker was 348px on a 320px viewport, sidebar clamp or not.
+    #[test]
+    fn popovers_and_modals_are_capped_to_the_viewport() {
+        let css = include_str!("web/static/style.css");
+        for selector in [
+            ".popover-menu {",
+            ".model-picker-popover {",
+            ".thinking-effort-submenu {",
+            ".ctx-breakdown-popover {",
+            ".process-popover {",
+            ".attach-menu-popover {",
+            ".token-analytics-popover {",
+            ".reasoning-popover {",
+            ".autocomplete-popover {",
+            ".cb-effort-submenu {",
+            ".ui-combobox-menu {",
+        ] {
+            let block = rule_block(css, selector);
+            assert!(
+                block.contains("calc(100vw - 16px)"),
+                "{selector} has no viewport cap: {block}"
+            );
+        }
+        for selector in [
+            ".modal-card {",
+            ".modal-large {",
+            ".settings-hub-card {",
+            ".tools-modal-card {",
+            ".command-palette-card {",
+            ".file-browser-card {",
+            ".ui-dialog-card {",
+            ".worker-panel-card {",
+            ".lightbox-card {",
+        ] {
+            let block = rule_block(css, selector);
+            assert!(
+                block.contains("calc(100vw - 32px)"),
+                "{selector} has no viewport cap: {block}"
+            );
+        }
+        // The px caps themselves, so a cap that only exists in one tier
+        // cannot pass for the whole family.
+        for needle in [
+            "min(600px, calc(100vw - 32px))",
+            "min(640px, calc(100vw - 32px))",
+            "min(840px, calc(100vw - 32px))",
+            "min(900px, calc(100vw - 32px))",
+            "min(940px, calc(100vw - 32px))",
+            "min(620px, calc(100vw - 32px))",
+            "min(780px, calc(100vw - 32px))",
+            "min(440px, calc(100vw - 32px))",
+            "min(720px, calc(100vw - 32px))",
+        ] {
+            assert!(css.contains(needle), "no modal keeps its px cap under ({needle})");
+        }
+    }
+
+    /// The late phone-audit block is the one that lands at <=64em: the grids
+    /// it stacks sit below the first breakpoint block in the file, so only
+    /// a rule written after them can win. Tabs scroll sideways, panels
+    /// scroll vertically, and wide tables scroll inside their pane.
+    #[test]
+    fn phone_audit_rules_keep_narrow_viewports_inside_their_panes() {
+        let css = include_str!("web/static/style.css");
+        let tabs = rule_block(css, ".inspector-tabs {");
+        assert!(tabs.contains("overflow-x: auto"), "the inspector tabs clip instead of scrolling");
+        let tab = rule_block(css, ".inspector-tab {");
+        assert!(tab.contains("flex-shrink: 0"), "a tab squashes instead of scrolling out");
+        let panel = rule_block(css, ".inspector-tab-panel {");
+        assert!(
+            panel.contains("overflow-y: auto") && panel.contains("overscroll-behavior: contain"),
+            "the inspector sheet does not scroll internally"
+        );
+        let at = css.rfind("RESPONSIVE phone audit").expect("the phone audit block is gone");
+        let audit = &css[at..];
+        for needle in [
+            ".runtime-telemetry-strip",
+            ".settings-toggles-row",
+            ".tools-builder-meta-grid",
+            ".ct-http-grid",
+            ".ct-field-row",
+            ".contract-table-wrap",
+            ".browser-split-body",
+            ".browser-sidebar",
+            ".bc-active",
+            ".task-running-indicator",
+            ".permission-badge",
+            ".top-nav .btn-ghost",
+            "min-width: 40px",
+            ".toolbar-right",
+            ".model-name",
+            ".prompt-toolbar .btn-circle",
+            ".settings-hub-card",
+            ".subagent-profile-grid",
+            ".tools-search-wrap",
+            ".browser-table-head .col-date",
+            ".standing-goal-banner",
+            ".swarm-target-input",
+            "#skill-route-test-input",
+            "#btn-test-skill-route",
+        ] {
+            assert!(audit.contains(needle), "the phone audit lacks ({needle})");
+        }
+    }
+
+    /// Skills route by hint now; nothing applies them. The test button and
+    /// its placeholder said otherwise, under the id the handler still uses.
+    #[test]
+    fn skill_route_test_is_named_for_routing_not_auto_apply() {
+        let html = include_str!("web/static/index.html");
+        assert!(html.contains(">Test Routing</button>"), "the button is not named for routing");
+        assert!(html.contains("Test skill routing:"), "the placeholder still promises auto-apply");
+        assert!(html.contains("id=\"btn-test-skill-route\""), "the handler's id changed");
+        for gone in ["Test Auto-Apply", "auto-apply:", "Auto-Apply Triggers"] {
+            assert!(!html.contains(gone), "the auto-apply wording survived ({gone})");
+        }
     }
 
     /// A pasted or dropped file names itself in the prompt: `stageFiles`

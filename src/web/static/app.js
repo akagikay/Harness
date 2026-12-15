@@ -316,6 +316,7 @@ const inspectorResizeHandle = document.getElementById('inspector-resize-handle')
 const filesSplit = document.getElementById('files-split');
 const filesResizeHandle = document.getElementById('files-resize-handle');
 const composerResizeHandle = document.getElementById('composer-resize-handle');
+const sidebarResizeHandle = document.getElementById('sidebar-resize-handle');
 
 // Image Lightbox Elements
 const imageLightboxModal = document.getElementById('image-lightbox-modal');
@@ -5220,10 +5221,10 @@ function switchSwarmSubtab(subtab) {
 // ==========================================================================
 // Resizable Panels
 // ==========================================================================
-// One divider recipe for the inspector width, the Files tree/viewer split and
-// the composer height. Each split owns one localStorage key, and a stored
-// value is clamped on read - a shrunken window or a hand-edited key must never
-// leave a panel that cannot be used.
+// One divider recipe for the sidebar width, the inspector width, the Files
+// tree/viewer split and the composer height. Each split owns one localStorage
+// key, and a stored value is clamped on read - a shrunken window or a
+// hand-edited key must never leave a panel that cannot be used.
 
 /// Read one stored size. Anything that is not a finite number reads as "no
 /// preference", so the caller falls back to its default.
@@ -5261,6 +5262,8 @@ function clampResizeValue(value, min, max) {
 /// that grows toward the pointer's NEGATIVE side (the inspector sits on the
 /// right, the composer at the bottom), so a left/up drag means bigger. `max`
 /// may be a function: the inspector's ceiling depends on the viewport.
+/// `defaultValue` may be one too: the sidebar's reset is its current CSS
+/// tier, which changes with the viewport, not one fixed number.
 /// `measure` reads the pane's painted size - with no stored value that is the
 /// truth the stylesheet already applied, so the separator starts from it
 /// instead of a fixed default the CSS tiers (380/420/460) disagree with.
@@ -5279,9 +5282,10 @@ function makeResizableSplit({ handle, key, axis, invert = false, min, max, defau
         needsSeed = false;
         setValue(size, false);
     };
+    const resolveDefaultValue = () => (typeof defaultValue === 'function' ? defaultValue() : defaultValue);
     // Clamped on READ: an out-of-bounds value from a wider window is folded
     // back into this one's bounds before it ever reaches the layout.
-    let value = clampResizeValue(stored === null ? defaultValue : stored, min, maxValue());
+    let value = clampResizeValue(stored === null ? resolveDefaultValue() : stored, min, maxValue());
     // With no stored preference the stylesheet's own default is already on
     // screen, so leave it alone until the operator actually moves something
     // (or the pane turns out to be measurable at a size the default misses).
@@ -5354,7 +5358,7 @@ function makeResizableSplit({ handle, key, axis, invert = false, min, max, defau
     handle.addEventListener('dblclick', (e) => {
         e.preventDefault();
         needsSeed = false;
-        setValue(defaultValue, true);
+        setValue(resolveDefaultValue(), true);
     });
     // A viewport change can lower the ceiling; re-clamp what is on screen.
     window.addEventListener('resize', () => {
@@ -5365,6 +5369,29 @@ function makeResizableSplit({ handle, key, axis, invert = false, min, max, defau
 }
 
 function initResizablePanels() {
+    // Sidebar: grows rightward from its inner edge. Its reset is the CURRENT
+    // CSS tier (236/264/280), so the default is resolved per double-click
+    // rather than frozen at boot. Collapsed still wins in CSS (width: 0),
+    // and the <=64em drawer keeps its own width and hides this handle.
+    const sidebarTierDefault = () => {
+        if (window.matchMedia('(min-width: 120em)').matches) return 280;
+        if (window.matchMedia('(max-width: 80em)').matches) return 236;
+        return 264;
+    };
+    makeResizableSplit({
+        handle: sidebarResizeHandle,
+        key: 'harness.resize.sidebarWidth',
+        axis: 'x',
+        min: 200,
+        max: 420,
+        defaultValue: sidebarTierDefault,
+        measure: () => {
+            if (!sidebar || sidebar.classList.contains('collapsed')) return 0;
+            if (window.matchMedia('(max-width: 64em)').matches) return 0;
+            return sidebar.getBoundingClientRect().width;
+        },
+        apply: (px) => { if (sidebar) sidebar.style.setProperty('--sidebar-width', `${px}px`); },
+    });
     // Inspector: grows leftward from its inner edge. The <=64em overlay keeps
     // its own fixed sheet width (style.css), so this value only shapes the
     // in-flow column.

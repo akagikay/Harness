@@ -513,8 +513,11 @@ body.dark-theme {
     background-color: var(--bg-base-paint);
     color: var(--text-primary);
     font-family: var(--font-body);
+    /* dvh tracks the visible viewport on mobile, where 100vh sits under the
+       URL bar; the vh line stays first as the fallback for older engines. */
     height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
     overflow: hidden;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
@@ -527,7 +530,8 @@ body.dark-theme {
 .app-layout {
     display: flex;
     height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
     overflow: hidden;
     background: var(--bg-base-paint);
 }
@@ -538,6 +542,7 @@ body.dark-theme {
     display: flex;
     flex-direction: column;
     height: 100vh;
+    height: 100dvh;
     overflow: hidden;
     background: var(--bg-base-paint);
 }
@@ -554,7 +559,11 @@ body.dark-theme {
    1. LEFT SIDEBAR
    ========================================================================== */
 .sidebar {
-    width: 264px;
+    /* Anchors the width handle on the inner edge; the drawer tier below
+       replaces this with absolute positioning. The dragged width rides the
+       variable, and each tier's px is only its fallback when unset. */
+    position: relative;
+    width: var(--sidebar-width, 264px);
     background-color: var(--bg-sidebar-paint);
     border-right: 1px solid var(--border-subtle);
     display: flex;
@@ -2024,7 +2033,7 @@ a.md-url-link:hover {
    CONTEXT BREAKDOWN POPOVER — what is taking the window.
    ========================================================================== */
 .ctx-breakdown-popover {
-    width: 320px;
+    width: min(320px, calc(100vw - 16px));
 }
 .ctx-break-total {
     display: flex;
@@ -2116,8 +2125,8 @@ a.md-url-link:hover {
     color: var(--ink-white);
 }
 .process-popover {
-    width: 380px;
-    max-width: 92vw;
+    width: min(380px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
     z-index: 1200;
 }
 .process-list {
@@ -3048,12 +3057,19 @@ a.md-url-link:hover {
     padding: 3px;
     border-radius: 8px;
     border: 1px solid var(--border-subtle);
+    /* Five tabs do not fit a phone sheet or a narrow dragged column: the
+       strip scrolls sideways instead of clipping its last tab. */
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
 }
 
 .inspector-tab {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    flex-shrink: 0;
     background: transparent;
     border: none;
     color: var(--text-muted);
@@ -3099,6 +3115,7 @@ a.md-url-link:hover {
     flex-direction: column;
     overflow-y: auto;
     overflow-x: hidden;
+    overscroll-behavior: contain;
     padding: var(--space-6);
     gap: var(--space-6);
 }
@@ -3413,6 +3430,8 @@ a.md-url-link:hover {
     padding: 0 16px;
     border-bottom: 1px solid var(--border-muted);
     flex-shrink: 0;
+    max-width: 100%;
+    overflow-x: auto;
 }
 
 .swarm-subtab {
@@ -4089,7 +4108,7 @@ a.md-url-link:hover {
 
 /* Worker sub-conversation panel */
 .worker-panel-card {
-    max-width: 720px;
+    max-width: min(720px, calc(100vw - 32px));
     width: 94%;
 }
 
@@ -4751,10 +4770,11 @@ a.md-url-link:hover {
 /* --------------------------------------------------------------------------
    RESIZABLE SPLITS
 
-   One handle recipe for the inspector width, the Files tree/viewer split and
-   the composer height. The hit area is exactly 6px - thin enough not to eat
-   the layout, wide enough to grab - with a quiet grip that lights up on
-   hover, keyboard focus and while dragging. Bounds live in app.js; the stored
+   One handle recipe for the sidebar width, the inspector width, the Files
+   tree/viewer split and the composer height. The hit area is exactly 6px -
+   thin enough not to eat the layout, wide enough to grab - with a quiet
+   grip that lights up on hover, keyboard focus and while dragging. Bounds
+   live in app.js; the stored
    size is a CSS variable so the layout reads it without a repaint loop.
    -------------------------------------------------------------------------- */
 .resize-handle {
@@ -4820,6 +4840,13 @@ a.md-url-link:hover {
     background: var(--accent-blue);
 }
 
+/* The sidebar handle rides its inner (right) edge, the mirror of the
+   inspector's left-edge grip. */
+.resize-handle-sidebar {
+    left: auto;
+    right: 0;
+}
+
 /* The composer handle rides its top edge, so it costs no layout height. */
 .resize-handle-composer {
     position: absolute;
@@ -4832,6 +4859,10 @@ a.md-url-link:hover {
 /* A drag must track the pointer, not glide behind it: the pane's width
    transition is for open/close, not for every pointermove. */
 .inspector-pane:has(> .resize-handle.is-dragging) {
+    transition: none;
+}
+
+.sidebar:has(> .resize-handle.is-dragging) {
     transition: none;
 }
 
@@ -5077,13 +5108,13 @@ a.md-url-link:hover {
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72);
     padding: var(--space-3);
     z-index: 60;
-    min-width: 280px;
-    max-width: 390px;
+    min-width: min(280px, calc(100vw - 16px));
+    max-width: min(390px, calc(100vw - 16px));
 }
 
 .model-picker-popover {
-    width: 348px;
-    max-width: 92vw;
+    width: min(348px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
     padding: var(--space-3);
     display: flex;
     flex-direction: column;
@@ -5293,8 +5324,8 @@ a.md-url-link:hover {
 
 /* Cascading Thinking Effort Submenu */
 .thinking-effort-submenu {
-    min-width: 175px;
-    max-width: 220px;
+    min-width: min(175px, calc(100vw - 16px));
+    max-width: min(220px, calc(100vw - 16px));
     padding: var(--space-3);
     z-index: 1210;
     background: color-mix(in srgb, var(--surface-13) 98%, transparent);
@@ -5383,8 +5414,9 @@ a.md-url-link:hover {
     position: fixed;
     top: 0;
     left: 0;
-    width: 100vw;
+    width: 100%;
     height: 100vh;
+    height: 100dvh;
     background: rgba(0, 0, 0, 0.72);
     backdrop-filter: blur(6px);
     display: flex;
@@ -5408,7 +5440,7 @@ a.md-url-link:hover {
     border: 1px solid var(--border-card);
     border-radius: var(--radius-lg);
     width: 92%;
-    max-width: 600px;
+    max-width: min(600px, calc(100vw - 32px));
     max-height: 86vh;
     display: flex;
     flex-direction: column;
@@ -5418,7 +5450,7 @@ a.md-url-link:hover {
     -webkit-backdrop-filter: var(--surface-filter);
 }
 
-.modal-large { max-width: 840px !important; }
+.modal-large { max-width: min(840px, calc(100vw - 32px)) !important; }
 
 .modal-header {
     display: flex;
@@ -6100,7 +6132,7 @@ select.form-input {
 /* Command Palette & Autocomplete */
 /* The palette needs no !important: it is the only modal of its width and the
    rules below are all specific enough on their own. */
-.command-palette-card { max-width: 620px; padding: 0; background: var(--bg-elevated); }
+.command-palette-card { max-width: min(620px, calc(100vw - 32px)); padding: 0; background: var(--bg-elevated); }
 .palette-search-bar { display: flex; align-items: center; padding: 13px 16px; border-bottom: 1px solid var(--border-card); gap: var(--space-6); }
 .palette-search-icon { font-size: 1rem; color: var(--text-muted); }
 #palette-search-input { flex: 1; background: transparent; border: none; color: var(--ink-white); font-size: 0.93rem; outline: none; }
@@ -6117,7 +6149,7 @@ select.form-input {
 .palette-footer { display: flex; align-items: center; justify-content: flex-end; padding: var(--space-4) 16px; border-top: 1px solid var(--border-subtle); font-size: var(--text-sm); color: var(--text-dim); background: var(--bg-elevated); }
 .palette-hint span { background: var(--hover-surface); padding: 1px 5px; border-radius: 3px; font-family: var(--font-mono); color: var(--text-muted); }
 
-.autocomplete-popover { position: fixed; width: 340px; max-height: 270px; overflow-y: auto; z-index: 100; background: var(--bg-elevated); border: 1px solid var(--border-card); border-radius: var(--radius-md); box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58); padding: var(--space-2); }
+.autocomplete-popover { position: fixed; width: min(340px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: 270px; overflow-y: auto; z-index: 100; background: var(--bg-elevated); border: 1px solid var(--border-card); border-radius: var(--radius-md); box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58); padding: var(--space-2); }
 .autocomplete-header { font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; color: var(--text-dim); padding: var(--space-3) var(--space-4) var(--space-2) var(--space-4); }
 .autocomplete-item { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); cursor: pointer; font-size: 0.8rem; color: var(--text-secondary); }
 .autocomplete-item:hover, .autocomplete-item.active { background: color-mix(in srgb, var(--accent-blue) 18%, transparent); color: var(--ink-white); }
@@ -6126,7 +6158,7 @@ select.form-input {
 .autocomplete-item-desc { font-size: 0.7rem; color: var(--text-muted); margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 165px; }
 
 /* Token Analytics Popover */
-.token-analytics-popover { width: 380px; max-width: 95vw; background: var(--bg-elevated); padding: 0; overflow: hidden; }
+.token-analytics-popover { width: min(380px, calc(100vw - 16px)); max-width: calc(100vw - 16px); background: var(--bg-elevated); padding: 0; overflow: hidden; }
 .token-analytics-body { padding: 14px; display: flex; flex-direction: column; gap: var(--space-6); }
 .token-meter-section { display: flex; flex-direction: column; gap: var(--space-3); }
 .meter-labels { display: flex; align-items: center; justify-content: space-between; font-size: 0.76rem; color: var(--text-secondary); }
@@ -6141,7 +6173,7 @@ select.form-input {
 .token-analytics-footer-hint { font-size: 0.7rem; color: var(--text-dim); text-align: center; border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
 
 /* File Browser Modal */
-.file-browser-card { width: 780px; max-width: 95vw; height: 540px; max-height: 90vh; padding: 0; background: var(--bg-card); }
+.file-browser-card { width: min(780px, calc(100vw - 32px)); max-width: calc(100vw - 32px); height: 540px; max-height: 90vh; padding: 0; background: var(--bg-card); }
 .browser-nav-bar { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-4) 16px; background: var(--bg-inspector); border-bottom: 1px solid var(--border-subtle); }
 .browser-nav-left { display: flex; gap: var(--space-2); }
 .browser-path-bar { flex: 1; }
@@ -6187,7 +6219,7 @@ select.form-input {
     background: var(--bg-card);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-lg);
-    max-width: 90vw;
+    max-width: calc(100vw - 32px);
     max-height: 90vh;
     display: flex;
     flex-direction: column;
@@ -6241,7 +6273,7 @@ select.form-input {
 /* --- Large screens: give the conversation room to breathe --- */
 @media (min-width: 120em) {
     .sidebar {
-        width: 280px;
+        width: var(--sidebar-width, 280px);
     }
     .inspector-pane {
         width: 460px;
@@ -6250,13 +6282,13 @@ select.form-input {
         max-width: 900px;
     }
     .settings-hub-card {
-        max-width: 1024px !important;
+        max-width: min(1024px, calc(100vw - 32px)) !important;
     }
     .modal-card {
-        max-width: 640px;
+        max-width: min(640px, calc(100vw - 32px));
     }
     .modal-large {
-        max-width: 960px !important;
+        max-width: min(960px, calc(100vw - 32px)) !important;
     }
 }
 
@@ -6285,7 +6317,7 @@ select.form-input {
 
 @media (max-width: 80em) {
     .sidebar {
-        width: 236px;
+        width: var(--sidebar-width, 236px);
     }
     .bc-active {
         max-width: 150px;
@@ -6302,6 +6334,7 @@ select.form-input {
         top: 0;
         left: 0;
         height: 100vh;
+        height: 100dvh;
         width: min(280px, 86vw);
         transform: translateX(-100%);
         box-shadow: 12px 0 40px rgba(0, 0, 0, 0.65);
@@ -6344,7 +6377,8 @@ select.form-input {
         box-shadow: -12px 0 40px rgba(0, 0, 0, 0.65);
         transform: translateX(0);
     }
-    .resize-handle-inspector {
+    .resize-handle-inspector,
+    .resize-handle-sidebar {
         display: none;
     }
     .inspector-pane.swarm-expanded {
@@ -6485,7 +6519,7 @@ select.form-input {
         max-height: 92vh;
     }
     .tools-modal-card {
-        max-width: 96% !important;
+        max-width: calc(100vw - 32px) !important;
     }
     .bc-active {
         max-width: 110px;
@@ -6527,7 +6561,7 @@ select.form-input {
 /* ==========================================================================
    Tools & Contracts Modal + Custom Tool Builder
    ========================================================================== */
-.tools-modal-card { max-width: 940px !important; }
+.tools-modal-card { max-width: min(940px, calc(100vw - 32px)) !important; }
 .tools-header-actions { display: flex; align-items: center; gap: var(--space-5); }
 .tools-modal-body { gap: var(--space-6); }
 
@@ -7104,7 +7138,7 @@ select.form-input {
    Unified Tabbed Settings Hub, Google AI Search MCP & Memory / Retry Pills
    ========================================================================== */
 .settings-hub-card {
-    max-width: 900px !important;
+    max-width: min(900px, calc(100vw - 32px)) !important;
     width: 94%;
     height: 82vh;
     max-height: 700px;
@@ -7488,6 +7522,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     position: absolute;
     left: 0;
     right: 0;
+    max-width: calc(100vw - 16px);
     top: calc(100% + 5px);
     z-index: 240;
     background: var(--surface-14);
@@ -7547,7 +7582,8 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 .cb-effort-submenu {
     position: fixed;
     z-index: 260;
-    min-width: 150px;
+    min-width: min(150px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
 }
 .cb-effort-submenu .submenu-header {
     padding: var(--space-3) var(--space-5) var(--space-2);
@@ -7723,7 +7759,8 @@ input[type="number"].form-input::-webkit-inner-spin-button {
     background: var(--hover-surface);
 }
 .reasoning-popover {
-    min-width: 200px;
+    min-width: min(200px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
 }
 .reasoning-popover .popover-item {
     padding: var(--space-4) var(--space-6);
@@ -7737,8 +7774,8 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 
 /* Custom Confirm / Prompt Dialog Modal */
 .ui-dialog-card {
-    max-width: 440px;
-    width: 92vw;
+    max-width: min(440px, calc(100vw - 32px));
+    width: min(440px, calc(100vw - 32px));
 }
 .ui-dialog-body {
     display: flex;
@@ -7921,7 +7958,7 @@ body.has-pending-permission .permission-card {
     right: 20px;
     bottom: 20px;
     z-index: 9998;
-    width: min(340px, 92vw);
+    width: min(340px, calc(100vw - 16px));
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
@@ -8542,7 +8579,8 @@ body[data-verbosity="compact"] .msg-footer-bar {
 }
 
 .attach-menu-popover {
-    width: 300px;
+    width: min(300px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
 }
 
 .composer-attachments-row {
@@ -10376,4 +10414,169 @@ body[data-verbosity="compact"] .ag-activity-steps {
     background: color-mix(in srgb, var(--text-primary) 14%, transparent);
     color: var(--text-primary);
     border-color: var(--border-card);
+}
+
+/* ==========================================================================
+   RESPONSIVE phone audit - late on purpose, like the settings stacking
+   overrides above: several base rules (.ct-field-row, the settings grids,
+   .settings-hub-card) sit BELOW the first breakpoint blocks, so an equally
+   specific rule written earlier loses to them at any viewport. Everything
+   here must therefore come last to land at all.
+   ========================================================================== */
+@media (max-width: 64em) {
+    /* Multi-column grids whose one-column rules were written above their
+       base rules and so never applied: they squeezed instead of stacking. */
+    .runtime-telemetry-strip,
+    .settings-toggles-row,
+    .tools-builder-meta-grid,
+    .ct-http-grid {
+        grid-template-columns: 1fr;
+    }
+    .ct-field-row {
+        grid-template-columns: 1fr;
+    }
+    /* Wide content scrolls inside its pane, never the page. */
+    .modal-body,
+    .settings-pages-pane {
+        overflow-x: hidden;
+    }
+    .contract-table-wrap {
+        max-width: 100%;
+    }
+}
+
+@media (max-width: 52em) {
+    /* The inspector is a full-width sheet here: keep it a column whose body
+       scrolls internally, not a banner over the page. */
+    .inspector-pane:not(.collapsed) {
+        height: 100%;
+    }
+    .inspector-header {
+        min-width: 0;
+    }
+    /* The file browser's 200px rail plus its 270px table cannot share a
+       phone: stack them and let the split scroll. */
+    .browser-split-body {
+        flex-direction: column;
+        overflow-y: auto;
+    }
+    .browser-sidebar {
+        width: 100%;
+        flex-shrink: 0;
+        border-right: none;
+        border-bottom: var(--border-width) solid var(--border-subtle);
+    }
+    .browser-main-panel {
+        min-height: 240px;
+        flex-shrink: 0;
+    }
+    .browser-footer {
+        flex-wrap: wrap;
+        gap: var(--space-4);
+    }
+}
+
+@media (max-width: 40em) {
+    /* 320px top bar: the breadcrumb and the task pill truncate harder so
+       the icon buttons keep a 40px target each and never collide. */
+    .top-nav {
+        padding: 0 var(--space-3);
+        gap: var(--space-2);
+    }
+    .top-nav-left {
+        gap: var(--space-2);
+    }
+    .bc-active {
+        max-width: 64px;
+    }
+    .task-running-indicator {
+        max-width: 64px;
+    }
+    .permission-badge {
+        max-width: 96px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .top-nav .btn-ghost,
+    .mobile-sidebar-toggle {
+        min-width: 40px;
+        min-height: 40px;
+    }
+    .mobile-sidebar-toggle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    /* Composer: the model name truncates and the right cluster may shrink
+       around a send button that never squashes out of its circle. */
+    .prompt-dock-container {
+        padding: 0 var(--space-4);
+        bottom: 12px;
+    }
+    .toolbar-left,
+    .toolbar-right {
+        min-width: 0;
+    }
+    .toolbar-right {
+        flex-shrink: 1;
+    }
+    .model-name {
+        max-width: 120px;
+    }
+    .model-picker-pill {
+        min-width: 0;
+    }
+    .prompt-toolbar .btn-circle {
+        flex-shrink: 0;
+    }
+
+    /* Settings hub: the early 40em sizing lost to the late base card, so
+       the phone size is restated here, where it actually wins. */
+    .settings-hub-card {
+        width: calc(100vw - 16px);
+        max-width: calc(100vw - 16px) !important;
+        height: 94vh;
+        height: 94dvh;
+        max-height: 94vh;
+        max-height: 94dvh;
+    }
+    .editor-actions,
+    .editor-save-group {
+        flex-wrap: wrap;
+    }
+    .subagent-profile-grid {
+        grid-template-columns: 1fr;
+    }
+    .tools-search-wrap {
+        min-width: 0;
+        flex: 1 1 140px;
+    }
+
+    /* File browser: the date column is the one the name can live without. */
+    .browser-table-head .col-date,
+    .browser-entry-row .col-date {
+        display: none;
+    }
+    .browser-selection-info {
+        max-width: 100%;
+        min-width: 0;
+    }
+
+    .standing-goal-banner {
+        flex-wrap: wrap;
+    }
+    .swarm-target-input {
+        width: 72px;
+        min-width: 0;
+    }
+    #palette-search-input {
+        min-width: 0;
+    }
+    #skill-route-test-input {
+        min-width: 0;
+    }
+    #btn-test-skill-route {
+        flex-shrink: 0;
+    }
 }

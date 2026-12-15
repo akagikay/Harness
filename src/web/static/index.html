@@ -45,6 +45,10 @@
     <div class="app-layout" id="app-layout">
         <!-- 1. LEFT SIDEBAR -->
         <aside class="sidebar" id="sidebar">
+            <!-- The pane's inner (right) edge: drag to trade width with the
+                 workspace. Hidden in the <=64em drawer, where the sidebar is
+                 a sheet over the workspace rather than a column. -->
+            <div class="resize-handle resize-handle-v resize-handle-sidebar" id="sidebar-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" aria-valuemin="200" aria-valuemax="420" aria-valuenow="264" tabindex="0" title="Drag to resize the sidebar · double-click to reset to the tier default"></div>
             <div class="sidebar-header">
                 <div class="sidebar-brand">
                     <div class="brand-mark" title="Harness Agentic IDE">
@@ -2101,7 +2105,7 @@
                                 </div>
                             </div>
                             <div class="form-group">
-                                <label for="edit-skill-triggers">Auto-Apply Triggers (comma-separated keywords or phrases)</label>
+                                <label for="edit-skill-triggers">Routing Triggers (comma-separated keywords or phrases)</label>
                                 <input type="text" id="edit-skill-triggers" class="form-input" placeholder="e.g. sql, query plan, slow query, sqlite">
                             </div>
                             <div class="form-group">
@@ -2125,8 +2129,8 @@
 
                         <div class="provider-editor-card" style="margin-bottom:12px;padding:10px 12px;">
                             <div style="display:flex;gap:8px;align-items:center;">
-                                <input type="text" id="skill-route-test-input" class="form-input" placeholder="Test skill auto-apply: type a sample prompt (e.g. 'debug a segfault in parser.rs')..." style="flex:1;">
-                                <button type="button" class="btn-secondary" id="btn-test-skill-route">Test Auto-Apply</button>
+                                <input type="text" id="skill-route-test-input" class="form-input" placeholder="Test skill routing: type a sample prompt (e.g. 'debug a segfault in parser.rs')..." style="flex:1;">
+                                <button type="button" class="btn-secondary" id="btn-test-skill-route">Test Routing</button>
                             </div>
                             <div id="skill-route-test-result" class="form-hint hidden" style="margin-top:8px;"></div>
                         </div>
