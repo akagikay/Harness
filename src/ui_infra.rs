@@ -6194,4 +6194,39 @@ mod tests {
             "the update drawer lost its frosted surface"
         );
     }
+
+    /// Every `btn*` identifier app.js references must be DECLARED somewhere.
+    ///
+    /// A removed button left its listener behind twice now - the inspector
+    /// close button (1.8.1) and the projects sort toggle (1.9.0). The
+    /// `if (btnX)` guard reads as safe, but referencing an UNDECLARED
+    /// identifier throws a ReferenceError on load before the guard is ever
+    /// evaluated; guards only protect declared-but-null elements. This is the
+    /// cheap static stand-in for the browser boot check that caught them.
+    #[test]
+    fn every_btn_identifier_app_js_references_is_declared() {
+        let js = include_str!("web/static/app.js");
+        let referenced: std::collections::BTreeSet<&str> = js
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| {
+                w.starts_with("btn") && w.len() > 3 && w.as_bytes()[3].is_ascii_uppercase()
+            })
+            .collect();
+        assert!(referenced.len() > 20, "the scan found no btn identifiers at all");
+        let undeclared: Vec<&&str> = referenced
+            .iter()
+            .filter(|name| {
+                !["const", "let", "var"].iter().any(|kw| {
+                    js.contains(&format!("{kw} {name} ="))
+                        || js.contains(&format!("{kw} {name}="))
+                        || js.contains(&format!("{kw} {name},"))
+                })
+            })
+            .collect();
+        assert!(
+            undeclared.is_empty(),
+            "app.js references btn identifiers it never declares (a removed element's \
+             listener throws a ReferenceError on load): {undeclared:?}"
+        );
+    }
 }

@@ -4,6 +4,109 @@ All notable changes to Harness are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-16
+
+The loop learns its own discipline, the swarm loses a second identity system,
+and the web UI stops paying for every token twice. 35 commits since 1.8.1,
+each verified by its focused tests and the full suite before landing
+(1,320 library + 201 integration tests at the cut).
+
+### Added
+
+- **Modify mode**: a per-session mode that advertises only `manage_tools`
+  and the new `request_mode_switch` tool, with an execution guard as defense
+  in depth. The agent requests a switch, the operator approves or denies it
+  from the dock (or toggles the mode directly); the surface changes on the
+  next turn. Persisted per conversation, inherited by forks, with a MODIFY
+  chip on the web and a pill in the native window.
+- **`read_skill`** and the tool-usage skill workflow: the prompt catalogue says
+  skills are playbooks the model reads before acting, the keyword router now
+  *hints* (it no longer injects skill bodies), only skills that name tools are
+  auto-hinted, and privileged skills refuse the tool by name.
+- **RSI five-phase loop** (measure baseline -> profile in detail -> optimize ->
+  verify, apply or remove -> merge, report, continue) in both the skill and the
+  `/rsi` directive, with the `rsi-report` now enforced as each round's exit
+  condition: the loop nudges a missing report, refuses to complete the turn
+  until it arrives, and gives up with a Warning after three ignored nudges.
+- **Jump-to-latest pill** in the transcript, and the worker conversation viewer
+  now renders a worker's real event log (tool cards with output, reasoning,
+  markdown) with the main viewer's own builders; the log is bounded (500
+  events / 4 MB).
+- **Prefill/decode graph** in the Stats tab, scaled on context on request, with
+  placeholders - never zero-height bars - for unmeasured turns.
+- **Resizable sidebar** (persisted, keyboard operable) beside the existing
+  inspector, Files split and composer handles; phone-width audit across
+  popovers, modals, top bar, composer, settings and the file browser.
+- **Time to first token** is measured per model call, with honest prefill and
+  decode rates (`null`, never a fake zero, when unmeasured).
+- **Live shell/background-job visibility**: a bounded process registry, `GET
+  /api/processes` plus a stop action at the shell-running capability, and a
+  composer chip with per-row Stop.
+- **Browser tool**: JS dialogs are answered instead of hanging the page, plus
+  file upload, visible-state and network-idle waits, per-step timeouts,
+  modifier keys and text insertion, iframe-scoped steps and richer
+  failed-request detail.
+
+### Changed
+
+- **The specialist layer is gone.** Workers spawn by free-form role with
+  per-spawn model/provider/effort/server/read-only parameters, and the task
+  board assigns the work; the verifier is a read-only role spawn. The
+  profiles editor, specialist tags and `/api/subagents` CRUD are removed
+  (saved configs' old keys are ignored, not migrated).
+- **Autonomous permission mode now auto-applies known shell and web tools**
+  on the contract path, matching what its fallback already did; unknown
+  dangerous tools still ask.
+- **Minimal permission ask**: `Agent request {tool} {content}` with Deny /
+  Approve / Always allow on one row, the full arguments one chevron away, and
+  no dock headline.
+- **Models that are not chat models are filtered on every surface** (composer,
+  onboarding, provider editor, native catalogue) while the selected model stays
+  visible; context windows are fetched from the provider that actually owns
+  the model, parsed from more spellings, and never invented.
+- **Provider settings page** rebuilt as a form: consistent card grid, readable
+  long values, chat-model-only list with aligned context badges, one action row.
+- **The context popover totals what the ring shows** (the tool schema was
+  missing) and the Stats tab gained a total-tokens cell; provider-reported
+  counts are labelled apart from estimates.
+- Skills page: the routing dry-run no longer crashes on an undeclared variable,
+  and its copy describes hints rather than auto-apply.
+
+### Fixed
+
+- **Web UI lag while streaming**: markdown was re-parsed for the whole message
+  on every token chunk. It now renders once per animation frame, coalesced with
+  the scroll and activity-summary updates; completed transcript items skip
+  layout; large surfaces lost their backdrop blur.
+- **Scrolling up while generating was pulled back down**: progress renders
+  force re-pinned auto-scroll. Force now survives only at submit, replay,
+  session load and the jump pill.
+- Conversation rows no longer grow on hover (the time/actions swap reserved its
+  space).
+- Pasting an image inserts `@name` at the caret under a unique name, and the
+  composer draft now belongs to its conversation across switches; model and
+  provider switches leave it alone.
+- A non-ASCII base64 attachment could panic the turn (string slice at a
+  non-char boundary) - it now slices bytes.
+- A failed Discord webhook POST could leak the webhook URL (the token) into
+  session history through reqwest's error text; an empty conversation-level
+  webhook shredded the RSI summary because an empty needle matches everywhere;
+  a whitespace-padded redaction marker could be stored as a webhook; and
+  `WEBHOOK`-named MCP env values were sealed at rest but echoed in clear by
+  the list endpoints.
+- The RSI summary for a wave is sent even when a queued prompt drains right
+  after it.
+- `activeSessionId` was referenced but never declared in the skills routing
+  test path - every Test click threw before the request.
+
+### Performance
+
+- Streamed markdown, reasoning summaries and scroll updates coalesce to one
+  animation frame; the reasoning drawer appends instead of re-reading its own
+  text; rsi-report parsing is gated on its fence marker; finished tool cards
+  and sealed activity groups use `content-visibility` so long sessions stop
+  laying out everything.
+
 ## [1.8.1] - 2026-12-13
 
 ### Fixed

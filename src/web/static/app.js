@@ -4045,13 +4045,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    if (btnToggleProjectsSort) {
-        btnToggleProjectsSort.addEventListener('click', () => {
-            allProjects.reverse();
-            renderProjectsTree();
-        });
-    }
-
     if (btnCloseProject) btnCloseProject.addEventListener('click', closeNewProjectModal);
     if (btnCancelProject) btnCancelProject.addEventListener('click', closeNewProjectModal);
     if (btnSubmitProject) btnSubmitProject.addEventListener('click', submitNewProject);
