@@ -2162,7 +2162,6 @@ async fn test_compact_session_and_config_api_endpoints() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
     {
         let mut lock = state.sessions.write().await;
         let sess = lock.get_mut(&session_id).unwrap();
@@ -13096,9 +13095,9 @@ async fn test_provider_readiness_comes_from_the_server() {
     // 1) Nothing configured -> not ready.
     let mut cfg = HarnessConfig::default();
     cfg.sandbox_root = temp_dir.clone();
-    cfg.api_base = "https://example.invalid/v1".to_string();
+    cfg.api_base = String::new();
     cfg.api_key = String::new();
-    cfg.model = "test/model".to_string();
+    cfg.model = String::new();
     let state = AppState::new(cfg);
     let srv = tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
@@ -13115,7 +13114,7 @@ async fn test_provider_readiness_comes_from_the_server() {
         .unwrap();
     assert_eq!(
         status["provider_configured"], false,
-        "an install with no key and no local endpoint is not ready"
+        "an install with no base and no model is not ready"
     );
     srv.abort();
 
@@ -15489,23 +15488,31 @@ async fn w40_get_returns_no_key_field_and_post_refuses_the_redaction_marker() {
         "the refusal must NAME the marker, got: {message}"
     );
 
-    // A trivially short key, and an empty one, are refused too.
-    for (key, why) in [("short", "too short"), ("", "empty")] {
-        let (status, body) = post_json(
-            &base,
-            &format!("/api/accounts/{account_id}/provider"),
-            Some(&admin),
-            json!({"api_base": "https://personal.example.org/v1", "api_key": key, "model": "personal-model"}),
-        )
-        .await;
-        assert_eq!(status, 400, "a {why} key must be refused: {body:?}");
-    }
+    // A trivially short key is still refused.
+    let (status, body) = post_json(
+        &base,
+        &format!("/api/accounts/{account_id}/provider"),
+        Some(&admin),
+        json!({"api_base": "https://personal.example.org/v1", "api_key": "short", "model": "personal-model"}),
+    )
+    .await;
+    assert_eq!(status, 400, "a too-short key must be refused: {body:?}");
 
     // Every refusal above left the row exactly as it was.
     let (_status, still) =
         get_json(&base, &format!("/api/accounts/{account_id}/provider"), Some(&admin)).await;
     assert_eq!(still["api_base"], "https://personal.example.org/v1");
     assert!(still.get("api_key").is_none(), "no key field at all: {still:?}");
+
+    // API keys are optional: an empty key is accepted for a remote endpoint.
+    let (status, keyless) = post_json(
+        &base,
+        &format!("/api/accounts/{account_id}/provider"),
+        Some(&admin),
+        json!({"api_base": "https://personal.example.org/v1", "api_key": "", "model": "personal-model"}),
+    )
+    .await;
+    assert_eq!(status, 200, "an empty key must be accepted: {keyless:?}");
 
     // --- 6) DELETE clears it.
     let status = status_only(
@@ -16153,8 +16160,8 @@ async fn test_wave8f_provider_added_through_the_api_serves_the_next_turn() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
-/// Requirement: an unusable row - a base with no key - FALLS BACK rather than
-/// erroring the turn.
+/// Requirement: API keys are optional, so a keyless row is a usable provider.
+/// An unusable row (no base) falls back rather than erroring the turn.
 #[test]
 fn test_wave8f_unusable_provider_row_falls_back_instead_of_erroring_the_turn() {
     let mut cfg = HarnessConfig::default();
@@ -16163,13 +16170,23 @@ fn test_wave8f_unusable_provider_row_falls_back_instead_of_erroring_the_turn() {
     cfg.api_key = "sk-fallback".into();
     cfg.model = "fallback-model".into();
     cfg.custom_providers = vec![
-        // A base with no key: it cannot authenticate anything.
+        // A base with a blank key is still a configured provider.
         CustomProvider {
             id: "keyless".into(),
             name: "Keyless".into(),
             api_base: "https://keyless.example.com/v1".into(),
             api_key: String::new(),
             default_model: "keyless-model".into(),
+            is_active: false,
+            enabled: true,
+        },
+        // A row with no base at all cannot serve a turn.
+        CustomProvider {
+            id: "baseless".into(),
+            name: "Baseless".into(),
+            api_base: String::new(),
+            api_key: "sk-baseless".into(),
+            default_model: "baseless-model".into(),
             is_active: false,
             enabled: true,
         },
@@ -16186,10 +16203,16 @@ fn test_wave8f_unusable_provider_row_falls_back_instead_of_erroring_the_turn() {
         },
     ];
 
-    // The row that cannot serve a turn is skipped, and the hint resolves to
-    // the install-wide provider instead of to an endpoint that can only 401.
+    // The keyless row is selected by name; an empty key is not a veto.
     let (pid, base, key) = cfg.resolve_provider_credentials("", Some("keyless"));
-    assert_eq!(pid, "fallback", "an unusable row must not be selected by name");
+    assert_eq!(pid, "keyless");
+    assert_eq!(base, "https://keyless.example.com/v1");
+    assert_eq!(key, "");
+
+    // A row with no base is skipped, and the hint resolves to the install-wide
+    // provider instead of an endpoint with nothing to call.
+    let (pid, base, key) = cfg.resolve_provider_credentials("", Some("baseless"));
+    assert_eq!(pid, "fallback", "a base-less row must not be selected by name");
     assert_eq!(base, "https://fallback.example.com/v1");
     assert_eq!(key, "sk-fallback");
 
@@ -16198,9 +16221,10 @@ fn test_wave8f_unusable_provider_row_falls_back_instead_of_erroring_the_turn() {
     assert_eq!(pid, "ollama");
     assert_eq!(base, "http://localhost:11434/v1");
 
-    // And the model-match arm agrees: a keyless row never wins on a model
-    // either, which is the same rule step 3 has always applied.
-    assert_eq!(cfg.resolve_provider_credentials("keyless-model", None).0, "fallback");
+    // The model-match arm selects a keyless row too.
+    assert_eq!(cfg.resolve_provider_credentials("keyless-model", None).0, "keyless");
+    // A base-less row never wins on a model.
+    assert_eq!(cfg.resolve_provider_credentials("baseless-model", None).0, "fallback");
 }
 
 /// Part 3: a config change takes effect on the NEXT turn, not the next

@@ -5873,8 +5873,8 @@ mod tests {
         );
     }
 
-    /// A row whose base has no key cannot authenticate anything, so it is not a
-    /// provider: the account falls back instead of being routed to a 401.
+    /// API keys are OPTIONAL: a row with a base and no key is a configured
+    /// provider. A missing base is the only unusable case.
     #[test]
     fn w40_a_row_without_a_usable_credential_falls_back() {
         let db = HarnessDb::open_in_memory().expect("db");
@@ -5883,14 +5883,23 @@ mod tests {
             .set_account_provider(&acct.id, "https://personal.example.org/v1", "", "personal-model")
             .expect("set");
         assert!(
-            !stored.is_usable(),
-            "an empty key on a remote endpoint cannot authenticate anything"
+            stored.is_usable(),
+            "a base with no key is still a configured provider"
         );
         // A LOCAL endpoint may legitimately hold a placeholder.
         let local = db
             .set_account_provider(&acct.id, "http://localhost:11434/v1", "ollama", "llama3")
             .expect("set");
         assert!(local.is_usable(), "a local endpoint has no credential to protect");
+        // With no base at all there is nothing to route to.
+        assert!(
+            !crate::config::AccountProvider {
+                api_base: String::new(),
+                ..local
+            }
+            .is_usable(),
+            "an empty base is not a provider"
+        );
     }
 
     /// Requirement: deleting an account must not leave its provider behind.

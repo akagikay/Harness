@@ -3774,6 +3774,35 @@ document.addEventListener('DOMContentLoaded', () => {
     // Popover Trigger: More Options
     document.addEventListener('click', closeAllPopovers);
 
+    // Clicking outside the model picker (even inside a .modal-card that stops
+    // click propagation) must close the model popover and its effort submenu.
+    const dismissModelPopoverOutside = (e) => {
+        if (!modelPopover || modelPopover.classList.contains('hidden')) return;
+        const target = e.target;
+        if (modelPopover.contains(target)) return;
+        if (thinkingEffortSubmenu && !thinkingEffortSubmenu.classList.contains('hidden') && thinkingEffortSubmenu.contains(target)) return;
+        if (target && target.closest && target.closest('#btn-model-dropdown, #btn-orch-model-picker, #btn-subagent-model-picker, #btn-proj-def-model-picker')) return;
+        modelPopover.classList.add('hidden');
+        hideThinkingEffortSubmenu();
+        activeModelPickerContext = null;
+        if (btnModelDropdown) btnModelDropdown.setAttribute('aria-expanded', 'false');
+    };
+    document.addEventListener('mousedown', dismissModelPopoverOutside, true);
+    document.addEventListener('click', dismissModelPopoverOutside, true);
+
+    // Escape closes the model picker before any enclosing modal.
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        if (modelPopover && !modelPopover.classList.contains('hidden')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            modelPopover.classList.add('hidden');
+            hideThinkingEffortSubmenu();
+            activeModelPickerContext = null;
+            if (btnModelDropdown) btnModelDropdown.setAttribute('aria-expanded', 'false');
+        }
+    }, true);
+
     // One entry used to be in this list that no longer exists: the popover for the
     // unreachable "More Options" menu. Leaving it turned this line into a
     // ReferenceError that killed the rest of the boot block - the same class of
@@ -3806,15 +3835,47 @@ document.addEventListener('DOMContentLoaded', () => {
     if (addProviderPreset) addProviderPreset.addEventListener('change', addProviderPresetChanged);
     const btnTestNewProvider = document.getElementById('btn-test-new-provider');
     if (btnTestNewProvider) btnTestNewProvider.addEventListener('click', testNewProvider);
-    // A changed URL or key invalidates the last test's verdict.
+    // A changed URL or key invalidates the last test's verdict, and the
+    // optional-key guidance follows the base URL as it is typed.
     ['add-provider-base', 'add-provider-key'].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.addEventListener('input', resetAddProviderTestStatus);
+        if (el) el.addEventListener('input', () => {
+            resetAddProviderTestStatus();
+            updateAddProviderHints();
+        });
     });
+    const addProviderNameEl = document.getElementById('add-provider-name');
+    if (addProviderNameEl) addProviderNameEl.addEventListener('input', updateAddProviderHints);
     const btnSaveCustomProvider = document.getElementById('btn-save-custom-provider');
     if (btnSaveCustomProvider) btnSaveCustomProvider.addEventListener('click', saveSelectedProvider);
     const btnDeleteSelectedProvider = document.getElementById('btn-delete-selected-provider');
     if (btnDeleteSelectedProvider) btnDeleteSelectedProvider.addEventListener('click', deleteSelectedProvider);
+    const providerModelsFilterEl = document.getElementById('provider-models-filter');
+    const btnClearProviderModelsFilter = document.getElementById('btn-clear-provider-models-filter');
+    if (providerModelsFilterEl) {
+        providerModelsFilterEl.addEventListener('input', () => {
+            if (btnClearProviderModelsFilter) btnClearProviderModelsFilter.classList.toggle('hidden', !providerModelsFilterEl.value);
+            if (selectedProviderId) renderProviderModels(selectedProviderId);
+        });
+    }
+    if (btnClearProviderModelsFilter && providerModelsFilterEl) {
+        btnClearProviderModelsFilter.addEventListener('click', () => {
+            providerModelsFilterEl.value = '';
+            btnClearProviderModelsFilter.classList.add('hidden');
+            if (selectedProviderId) renderProviderModels(selectedProviderId);
+            providerModelsFilterEl.focus();
+        });
+    }
+    const btnUseProviderModel = document.getElementById('btn-use-provider-model');
+    if (btnUseProviderModel) {
+        btnUseProviderModel.addEventListener('click', () => {
+            if (!selectedDetailModelId) return;
+            if (editProviderModel) editProviderModel.value = selectedDetailModelId;
+            refreshProviderEditorReasoningUi();
+            if (selectedProviderId) renderProviderModels(selectedProviderId);
+            showToast(`Default model set to ${selectedDetailModelId} — press Save to keep it.`, 'info');
+        });
+    }
     // A click anywhere on a provider row selects it. The delegated action
     // buttons sit inside the same row, so they are matched first and this arm
     // only fires for a click that landed on the card itself.
@@ -6346,7 +6407,7 @@ function renderWorkerEventTimeline(container) {
             case 'Error':
                 sealGroup();
                 sealMessage();
-                appendEl(buildSystemNoticeCard('error', data.message || ''));
+                appendEl(buildSystemNoticeCard(data.fatal === false ? 'warning' : 'error', data.message || ''));
                 break;
             case 'SwarmBoardMessage':
                 sealGroup();
@@ -12091,7 +12152,7 @@ function handleHarnessEvent(event, isReplay = false) {
             appendSystemWarning(data.message || '');
             break;
 
-        case 'Error':
+        case 'Error': {
             // A replayed error must not draw a second card and a second footer
             // for a turn that already has them. A terminal Error ends the SSE
             // stream, the EventSource reconnects, and the replay then re-sends
@@ -12100,14 +12161,18 @@ function handleHarnessEvent(event, isReplay = false) {
             // MessageDelta/SessionCompleted duplication. The turn the error
             // belongs to is the one the transcript is showing, so the guard is
             // exact: skip drawing when its footer is already on screen.
+            const soft = data.fatal === false;
             const errorAlreadyDrawn = isReplay && activeTurnId
                 ? !!streamContainer.querySelector(`.msg-footer-bar-error[data-turn-id="${activeTurnId}"]`)
                 : false;
             if (!errorAlreadyDrawn) {
-                appendSystemError(data.message || '');
+                if (soft) appendSystemWarning(data.message || '');
+                else appendSystemError(data.message || '');
                 // A terminal Error is an end of turn: draw the footer so the stream is
                 // visibly over, exactly like a completed run (round-10 UX P2-5).
-                finishSessionWithError(data.message || '', isReplay);
+                // A soft error (provider auth) gets a warning footer with a route
+                // to fix provider settings instead of a harsh "Task failed".
+                finishSessionWithError(data.message || '', isReplay, soft);
             }
             // A terminal Error means the turn is over, so any pending approval is
             // dead with it. Without this the top bar kept claiming "N awaiting
@@ -12115,6 +12180,7 @@ function handleHarnessEvent(event, isReplay = false) {
             // 404'd against an already-finished session.
             clearAllPendingPermissions();
             break;
+        }
 
         case 'SessionCompleted':
             // A replayed completion must not draw a second "Task completed"
@@ -14182,22 +14248,35 @@ async function decideModeSwitch(requestId, approved) {
 /// `Error` used to draw only the red error card and no footer, so the stream just
 /// stopped with no "this run is over" marker (round-10 UX P2-5). The pill state is
 /// finalised first so the footer sits under a settled stream.
-function finishSessionWithError(message, isReplay = false) {
+function finishSessionWithError(message, isReplay = false, soft = false) {
     // Turn end: no later delta will flush the coalesced markdown for us.
     flushPendingMarkdown();
     finalizeOrphanedStreamStates('failed');
     if (!isReplay) clearProgressIndicator(); // the turn is over
     const footerBar = document.createElement('div');
-    footerBar.className = 'msg-footer-bar msg-footer-bar-error';
+    // Keep the shared `msg-footer-bar-error` class for both hard and soft
+    // failures so the replay dedup guard matches either.
+    footerBar.className = `msg-footer-bar msg-footer-bar-error${soft ? ' msg-footer-bar-soft' : ''}`;
     // The turn this failure belongs to, so a replay can recognise it and refuse
     // to draw the footer a second time (round-17 UI P1-2, error path).
     if (activeTurnId) footerBar.setAttribute('data-turn-id', String(activeTurnId));
-    footerBar.innerHTML = isReplay
-        ? `<span>Task failed</span><button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="continue">Continue turn</button>`
-        : `<span>Task failed</span><span>&#183;</span><span>just now</span><button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="continue">Continue turn</button>`;
+    if (soft) {
+        const openBtn = `<button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="open-providers">Open provider settings</button>`;
+        footerBar.innerHTML = isReplay
+            ? `<span>Needs attention — provider credentials</span>${openBtn}`
+            : `<span>Needs attention — provider credentials</span><span>&#183;</span><span>just now</span>${openBtn}`;
+    } else {
+        footerBar.innerHTML = isReplay
+            ? `<span>Task failed</span><button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="continue">Continue turn</button>`
+            : `<span>Task failed</span><span>&#183;</span><span>just now</span><button type="button" class="btn-ghost btn-small msg-footer-continue" data-action="continue">Continue turn</button>`;
+    }
     streamContainer.appendChild(footerBar);
     const continueBtn = footerBar.querySelector('[data-action="continue"]');
     if (continueBtn) continueBtn.addEventListener('click', () => continueFailedTurn(continueBtn));
+    const openProvidersBtn = footerBar.querySelector('[data-action="open-providers"]');
+    if (openProvidersBtn) openProvidersBtn.addEventListener('click', () => {
+        if (typeof openSettingsModal === 'function') openSettingsModal('providers');
+    });
     if (!isReplay) {
         updateComposerReadiness();
         if (swarmCoordinator) swarmCoordinator.status = 'failed';
@@ -15514,17 +15593,22 @@ async function fetchRemoteModels() {
 
         // Surface per-provider failures: previously these were silently dropped,
         // so a provider returning 401/404 just showed its default model as "Ready".
+        // Auth rejections (401/403) are soft warnings so the user knows they can
+        // fix the key without treating it as a fatal crash.
         const failed = allProviderModelGroups.filter(g => g && g.error);
         if (failed.length > 0) {
             const summary = failed
                 .map(g => `${g.provider_name || g.provider_id}: ${g.error}`)
                 .join('; ');
-            showToast('Provider fetch failed — ' + summary, 'error', 9000);
+            const allAuth = failed.every(g => /401|403|unauthorized|invalid api key/i.test(String(g.error || '')));
+            showToast((allAuth ? 'Provider auth needs attention — ' : 'Provider fetch failed — ') + summary, allAuth ? 'warning' : 'error', 9000);
         }
 
         renderModelActiveCapsBar();
         renderComposerAttachments();
         renderFilteredModels();
+        renderConfiguredProviders();
+        if (selectedProviderId) renderProviderModels(selectedProviderId);
         updateModelPillDisplay();
         updateComposerReadiness();
         if (currentConfig && currentConfig.model) {
@@ -15568,6 +15652,38 @@ async function fetchRemoteModels() {
 
 /// The provider the right pane is showing. `null` before anything is clicked.
 let selectedProviderId = null;
+/// The model currently inspected in `#provider-model-detail`.
+let selectedDetailModelId = null;
+
+function upsertProviderModelGroup(providerId, models) {
+    if (!providerId || !Array.isArray(models)) return;
+    const p = ((currentConfig && currentConfig.custom_providers) || []).find(x => x.id === providerId);
+    const groupName = (p && p.name) || providerId;
+    const tagged = models.map(m => ({ ...m, provider_id: m.provider_id || providerId, provider_name: m.provider_name || groupName }));
+    const existing = (allProviderModelGroups || []).find(g => g.provider_id === providerId);
+    if (existing) {
+        existing.models = tagged;
+        existing.error = null;
+        existing.has_credentials = true;
+    } else {
+        if (!Array.isArray(allProviderModelGroups)) allProviderModelGroups = [];
+        allProviderModelGroups.push({
+            provider_id: providerId,
+            provider_name: groupName,
+            is_active: providerId === (currentConfig && currentConfig.provider),
+            has_credentials: true,
+            error: null,
+            models: tagged
+        });
+    }
+    tagged.forEach(m => {
+        if (m.reasoning) modelReasoningCache.set(m.id, m.reasoning);
+        if (m.modalities) modelModalitiesCache.set(m.id, m.modalities);
+        if (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0) {
+            modelContextCache.set(m.id, m.max_context_tokens);
+        }
+    });
+}
 
 function renderConfiguredProviders() {
     if (!configuredProvidersContainer) return;
@@ -15607,7 +15723,8 @@ function renderConfiguredProviders() {
         card.tabIndex = 0;
         card.setAttribute('role', 'button');
         const local = isLocalProviderUrl(p.api_base);
-        const keyState = local ? ' · local' : (p.api_key ? '' : ' · no API key');
+        const hasStoredKey = typeof p.api_key === 'string' && p.api_key.trim().length > 0;
+        const keyState = local ? ' · local' : (hasStoredKey ? '' : ' · keyless');
         const models = providerModelCount(p.id);
         const name = p.name || p.id || '';
         // One line each, ellipsised by the stylesheet; the title carries the
@@ -15680,17 +15797,22 @@ window.selectProvider = function (pId) {
     // A stored key is never put back in the box: the redaction marker in the
     // config is what a round-trip would store as the credential. Blank keeps it.
     editProviderKey.value = '';
-    const stored = Boolean(p.api_key) && p.api_key !== '__harness_redacted__';
+    // The redaction marker in GET /api/config still means "a key is stored":
+    // the browser never receives the real value, and an empty box keeps it.
+    const stored = Boolean(p.api_key && String(p.api_key).trim());
     const local = isLocalProviderUrl(p.api_base);
     editProviderKey.placeholder = stored
-        ? (local ? 'Local endpoint - key optional' : 'Stored key - leave blank to keep')
-        : (local ? 'Optional for a local endpoint' : 'No key stored - one is required');
+        ? (local ? 'Local endpoint — stored key (optional)' : 'Stored key — leave blank to keep (optional)')
+        : (local ? 'Optional for a local endpoint' : 'Optional — leave blank for a keyless endpoint');
     const keyState = document.getElementById('provider-key-state');
     if (keyState) {
         keyState.textContent = stored
-            ? (local ? 'Local endpoint - a stored key is present but usually unnecessary.' : 'A key is stored. Leave the box empty to keep it, or paste a new one.')
-            : (local ? 'Local endpoints do not need a key.' : 'Required when the base URL is not a local endpoint.');
+            ? (local ? 'A key is stored for this local endpoint (usually unnecessary). Leave the box empty to keep it, or paste a new one.'
+                     : 'A key is stored. Leave the box empty to keep it, or paste a new one. A rejected key is shown as a soft warning.')
+            : 'No key stored — that is fine. Leave blank to call this endpoint without an Authorization header; if it rejects the request you will get a soft warning with a link back here.';
     }
+    const probeStatus = document.getElementById('provider-probe-status');
+    if (probeStatus) { probeStatus.textContent = ''; probeStatus.className = 'provider-test-status provider-probe-status hidden'; }
     editProviderModel.value = p.default_model || '';
 
     renderProviderModels(pId);
@@ -15728,33 +15850,58 @@ function isChatModel(m) {
 function renderProviderModels(providerId) {
     const list = document.getElementById('provider-models-list');
     const status = document.getElementById('provider-models-status');
+    const filterRow = document.getElementById('provider-models-filter-row');
+    const filterInput = document.getElementById('provider-models-filter');
     if (!list) return;
     list.innerHTML = '';
     const group = (allProviderModelGroups || []).find(g => g.provider_id === providerId);
     const all = (group && group.models) || [];
     const models = all.filter(isChatModel);
     const hidden = all.length - models.length;
+    const filterQuery = (filterInput && filterInput.value || '').trim();
+    if (filterRow) {
+        filterRow.classList.toggle('hidden', models.length < 6 && !filterQuery);
+    }
     if (models.length === 0) {
         if (status) status.textContent = hidden > 0
             ? `No chat models listed - ${hidden} non-chat model${hidden === 1 ? '' : 's'} hidden.`
             : 'No models listed yet — press "Fetch models" to ask this provider.';
         return;
     }
+    const filtered = filterQuery
+        ? models.filter(m => matchesModelSearch(filterQuery, m.id, m.id.split('/').pop(), m.owned_by || ''))
+        : models;
     if (status) {
-        status.textContent = `${models.length} chat model${models.length === 1 ? '' : 's'}`
+        status.textContent = `${filterQuery ? `${filtered.length} of ${models.length}` : models.length} chat model${models.length === 1 ? '' : 's'}`
             + `${hidden > 0 ? ` · ${hidden} non-chat hidden` : ''}`
             + ` · from ${group.provider_name || providerId}`;
     }
-    models.forEach(m => {
+    const currentDefault = (editProviderModel && editProviderModel.value || '').trim();
+    if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'form-hint';
+        empty.style.padding = '8px';
+        empty.textContent = `No models match "${filterQuery}".`;
+        list.appendChild(empty);
+        return;
+    }
+    filtered.forEach(m => {
         const row = document.createElement('button');
         row.type = 'button';
-        row.className = 'btn-card-action provider-model-row';
+        const isDef = Boolean(currentDefault && m.id === currentDefault);
+        row.className = `btn-card-action provider-model-row${isDef ? ' is-default' : ''}`;
         row.dataset.modelId = m.id;
-        row.title = m.id;
+        row.title = `${m.id} (click for details, double-click to set as default)`;
         const ctx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
             ? formatTokenCount(m.max_context_tokens) : 'ctx ?';
-        row.innerHTML = `<span class="provider-model-row-id">${escapeHtml(m.id)}</span><span class="provider-model-row-ctx">${escapeHtml(ctx)}</span>`;
+        row.innerHTML = `<span class="provider-model-row-id">${escapeHtml(m.id)}</span>${isDef ? '<span class="provider-model-row-default-badge">default</span>' : ''}<span class="provider-model-row-ctx">${escapeHtml(ctx)}</span>`;
         row.addEventListener('click', () => showModelDetail(m, group.provider_name || providerId));
+        row.addEventListener('dblclick', () => {
+            if (editProviderModel) editProviderModel.value = m.id;
+            refreshProviderEditorReasoningUi();
+            renderProviderModels(providerId);
+            showToast(`Default model set to ${m.id} — press Save to keep it.`, 'info');
+        });
         list.appendChild(row);
     });
 }
@@ -15764,6 +15911,7 @@ function renderProviderModels(providerId) {
 window.showModelDetail = function (m, providerName) {
     const pane = document.getElementById('provider-model-detail');
     if (!pane) return;
+    selectedDetailModelId = m && m.id ? m.id : null;
     pane.classList.remove('hidden');
     document.getElementById('provider-model-detail-name').textContent = m.id;
 
@@ -15806,9 +15954,15 @@ function showAddProviderCard() {
     const card = document.getElementById('provider-add-card');
     if (!card) return;
     card.classList.remove('hidden');
+    // Re-trigger the entrance animation on each open.
+    card.classList.remove('provider-add-card-enter');
+    void card.offsetWidth;
+    card.classList.add('provider-add-card-enter');
     selectedProviderId = null;
     renderConfiguredProviders();
     loadAddProviderPresets();
+    updateAddProviderHints();
+    try { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}
     const nameEl = document.getElementById('add-provider-name');
     if (nameEl) nameEl.focus();
 }
@@ -15858,6 +16012,7 @@ async function loadAddProviderPresets() {
         });
         sel.appendChild(og);
     });
+    renderAddProviderPresetChips();
 }
 
 function addProviderPresetChanged() {
@@ -15870,9 +16025,52 @@ function addProviderPresetChanged() {
     const modelEl = document.getElementById('add-provider-model');
     if (nameEl) nameEl.value = spec.name;
     if (baseEl) baseEl.value = spec.api_base;
-    if (keyEl) keyEl.placeholder = spec.key_placeholder || 'sk-...';
+    if (keyEl) keyEl.placeholder = spec.key_placeholder || 'sk-... (optional)';
     if (modelEl) modelEl.value = spec.default_model || '';
     resetAddProviderTestStatus();
+    updateAddProviderHints();
+    const chips = document.querySelectorAll('#add-provider-preset-chips [data-preset-id]');
+    chips.forEach(c => c.classList.toggle('selected', c.dataset.presetId === spec.id));
+}
+
+/// Render quick-pick chips above the preset select, grouped by category.
+function renderAddProviderPresetChips() {
+    const wrap = document.getElementById('add-provider-preset-chips');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    const groups = [
+        ['popular', 'Cloud'],
+        ['local', 'Local · no key'],
+        ['custom', 'Custom'],
+    ];
+    groups.forEach(([category, label]) => {
+        const specs = (addProviderPresetCatalog || []).filter(p => p.category === category);
+        if (specs.length === 0) return;
+        const group = document.createElement('div');
+        group.className = 'provider-preset-chip-group';
+        const heading = document.createElement('span');
+        heading.className = 'provider-preset-chip-label';
+        heading.textContent = label;
+        group.appendChild(heading);
+        const row = document.createElement('div');
+        row.className = 'provider-preset-chip-row';
+        specs.forEach(p => {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'provider-preset-chip';
+            chip.dataset.presetId = p.id;
+            chip.textContent = p.name;
+            chip.title = `${p.api_base}${p.default_model ? ' · ' + p.default_model : ''} · key optional`;
+            chip.addEventListener('click', () => {
+                const sel = document.getElementById('add-provider-preset');
+                if (sel) sel.value = p.id;
+                addProviderPresetChanged();
+            });
+            row.appendChild(chip);
+        });
+        group.appendChild(row);
+        wrap.appendChild(group);
+    });
 }
 
 /// What the add card's last successful test covered, so a save can tell
@@ -15883,8 +16081,54 @@ function setAddProviderTestStatus(message, state) {
     const el = document.getElementById('add-provider-test-status');
     if (!el) return;
     el.textContent = message;
-    el.classList.remove('error', 'success');
+    el.classList.remove('error', 'success', 'warning', 'probing');
     if (state) el.classList.add(state);
+}
+
+/// Derive the provider id the server will store, matching saveNewProvider.
+function providerIdFromName(name) {
+    return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+/// Refresh the add card's optional-key messaging and derived id preview.
+function updateAddProviderHints() {
+    const base = (document.getElementById('add-provider-base')?.value || '').trim();
+    const name = (document.getElementById('add-provider-name')?.value || '').trim();
+    const local = isLocalProviderUrl(base);
+    const baseHint = document.getElementById('add-provider-base-hint');
+    const keyHint = document.getElementById('add-provider-key-hint');
+    const optionalTag = document.getElementById('add-provider-key-optional');
+    if (baseHint) {
+        baseHint.textContent = !base
+            ? 'Local endpoints usually need no key; remote endpoints can also be keyless.'
+            : (local ? 'Looks like a local endpoint — a key is usually unnecessary and optional.'
+                     : 'Remote endpoint — a key is optional; leave it blank if the endpoint does not require one.');
+    }
+    if (keyHint) {
+        keyHint.textContent = local
+            ? 'Optional for a local server (Ollama, LM Studio, vLLM). Leave blank unless your setup uses an auth proxy.'
+            : 'Optional. Leave blank to send requests without an Authorization header; a rejected key shows as a soft warning.';
+    }
+    if (optionalTag) optionalTag.textContent = 'optional';
+    const idPreview = document.getElementById('add-provider-id-preview');
+    if (idPreview) {
+        const id = providerIdFromName(name);
+        idPreview.textContent = id ? `Saved as: ${id}` : 'A provider id is derived from the display name.';
+    }
+}
+
+/// The provider probe line in the selected-provider pane. This used to be
+/// called without a definition, so Test Connection threw before updating any
+/// status at all.
+function setProviderProbe(state, message) {
+    const el = document.getElementById('provider-probe-status');
+    if (!el) {
+        showToast(message || 'Provider test finished.', state === 'error' ? 'error' : (state === 'warning' ? 'warning' : 'info'));
+        return;
+    }
+    el.classList.remove('hidden', 'success', 'error', 'warning', 'probing');
+    if (state) el.classList.add(state);
+    el.textContent = message || '';
 }
 
 function resetAddProviderTestStatus() {
@@ -15929,8 +16173,15 @@ async function testNewProvider() {
             return true;
         }
         addProviderTested = null;
-        setAddProviderTestStatus(`✕ ${data.hint || 'Connection failed'}`, 'error');
-        if (btn) btn.textContent = 'Test failed';
+        if (data.soft_error || data.auth_error) {
+            // A rejected or missing key is a soft, fixable condition: warn
+            // instead of painting it as a hard connection failure.
+            setAddProviderTestStatus(`⚠ ${data.hint || 'Authentication rejected (401/403) — check the API key or leave it blank.'}`, 'warning');
+            if (btn) btn.textContent = 'Auth needs attention';
+        } else {
+            setAddProviderTestStatus(`✕ ${data.hint || 'Connection failed'}`, 'error');
+            if (btn) btn.textContent = 'Test failed';
+        }
         return false;
     } catch (e) {
         addProviderTested = null;
@@ -15946,40 +16197,70 @@ async function testNewProvider() {
 }
 
 async function saveNewProvider() {
-    const name = document.getElementById('add-provider-name').value.trim();
-    const base = document.getElementById('add-provider-base').value.trim();
-    const key = document.getElementById('add-provider-key').value.trim();
-    const model = document.getElementById('add-provider-model').value.trim() || 'default';
+    const nameEl = document.getElementById('add-provider-name');
+    const baseEl = document.getElementById('add-provider-base');
+    const keyEl = document.getElementById('add-provider-key');
+    const modelEl = document.getElementById('add-provider-model');
+    const saveBtn = document.getElementById('btn-save-new-provider');
+    const name = (nameEl?.value || '').trim();
+    const base = (baseEl?.value || '').trim();
+    const key = (keyEl?.value || '').trim();
+    const model = (modelEl?.value || '').trim() || 'default';
+    const id = providerIdFromName(name);
     if (!name || !base) {
         showToast('A display name and an API base URL are required.', 'warning');
         return;
     }
+    if (!id) {
+        showToast('Enter a display name with at least one letter or number.', 'warning');
+        return;
+    }
     // A remote provider that was never tested is allowed, but only after an
-    // explicit confirmation: a typo in the key otherwise surfaces on the first
-    // chat. A passing test of THIS url and key skips the question, and local
-    // endpoints need no key to be valid.
+    // explicit confirmation: a typo in the URL or key otherwise surfaces on
+    // the first chat. A passing test of THIS url and key skips the question,
+    // and local endpoints need no key to be valid.
     const tested = addProviderTested && addProviderTested.base === base && addProviderTested.key === key;
     if (!isLocalProviderUrl(base) && !tested) {
-        const proceed = await uiConfirm('This provider has not been tested. Add it anyway?', {
-            title: 'Add untested provider',
-            confirmText: 'Add anyway'
-        });
+        const proceed = await uiConfirm(
+            key
+                ? 'This provider has not been tested with this URL and key. Add it anyway? You can fix the key later — a rejected key is a soft warning.'
+                : 'This provider has not been tested. It will be added keyless (no Authorization header). Add it anyway?',
+            {
+                title: 'Add untested provider',
+                confirmText: 'Add anyway'
+            }
+        );
         if (!proceed) return;
     }
+    const originalLabel = saveBtn ? saveBtn.textContent : 'Add provider';
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Adding...'; }
     try {
         const res = await fetch('/api/providers', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), name, api_base: base, api_key: key, default_model: model, enabled: true, activate: true })
+            body: JSON.stringify({ id, name, api_base: base, api_key: key, default_model: model, enabled: true, activate: true })
         });
         if (!res.ok) throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
         await loadConfig();
         hideAddProviderCard();
         renderConfiguredProviders();
-        if (typeof refreshRemoteModels === 'function') refreshRemoteModels();
+        try { window.selectProvider(id); } catch (_) {}
+        fetchRemoteModels();
         showToast(`Provider '${name}' added.`, 'success');
+        if (nameEl) nameEl.value = '';
+        if (baseEl) baseEl.value = '';
+        if (keyEl) keyEl.value = '';
+        if (modelEl) modelEl.value = '';
+        const presetSel = document.getElementById('add-provider-preset');
+        if (presetSel) presetSel.value = '';
+        document.querySelectorAll('#add-provider-preset-chips .provider-preset-chip.selected')
+            .forEach(c => c.classList.remove('selected'));
+        addProviderTested = null;
+        updateAddProviderHints();
     } catch (e) {
         showToast('Failed to add the provider: ' + e.message, 'error', 7000);
+    } finally {
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = originalLabel; }
     }
 }
 
@@ -16010,7 +16291,7 @@ async function saveSelectedProvider() {
         await loadConfig();
         renderConfiguredProviders();
         renderProviderModels(selectedProviderId);
-        if (typeof refreshRemoteModels === 'function') refreshRemoteModels();
+        fetchRemoteModels();
         showToast(`Provider '${name}' saved.`, 'success');
     } catch (e) {
         showToast('Failed to save the provider: ' + e.message, 'error', 7000);
@@ -16078,7 +16359,9 @@ window.deleteCustomProvider = async function(pId) {
             throw new Error(await serverErrorText(res, `HTTP ${res.status}`));
         }
         await loadConfig();
+        if (selectedProviderId === pId) hideProviderDetail();
         renderConfiguredProviders();
+        fetchRemoteModels();
         showToast(`Deleted provider '${pId}'.`, 'info');
     } catch (e) {
         showToast('Failed to delete provider: ' + e.message, 'error');
@@ -16179,6 +16462,11 @@ async function loadProviderEditorModelChoices() {
             }
         }
         refreshProviderEditorReasoningUi();
+        if (selectedProviderId && listed.length > 0) {
+            upsertProviderModelGroup(selectedProviderId, listed);
+            renderProviderModels(selectedProviderId);
+            renderConfiguredProviders();
+        }
         return providerEditorModelChoices;
     } catch (e) {
         providerEditorModelChoices = [];
@@ -16226,6 +16514,15 @@ async function testProviderConnection() {
             if (!editProviderModel.value && models.length > 0) editProviderModel.value = models[0].id;
             providerEditorModelChoices = models;
             refreshProviderEditorReasoningUi();
+            if (selectedProviderId && listed.length > 0) {
+                upsertProviderModelGroup(selectedProviderId, listed);
+                renderProviderModels(selectedProviderId);
+                renderConfiguredProviders();
+            }
+        } else if (data.soft_error || data.auth_error) {
+            // Rejected/missing credential: soft, actionable warning.
+            setProviderProbe("warning", `⚠ ${data.hint || 'Authentication rejected (401/403) — check the API key or leave it blank.'}`);
+            btnTestProviderConnection.textContent = "Auth needs attention";
         } else {
             setProviderProbe("error", `✕ ${data.hint || 'Connection failed'}`);
             btnTestProviderConnection.textContent = "Test Failed";
@@ -16251,6 +16548,8 @@ window.testSpecificProvider = async function(base, key, providerId, providerName
         const data = await res.json();
         if (data.ok) {
             showToast(data.hint || `Provider online (${data.latency_ms}ms · ${data.model_count} models)`, 'success', 5000);
+        } else if (data.soft_error || data.auth_error) {
+            showToast(data.hint || 'Authentication rejected (401/403) — check the API key or leave it blank.', 'warning', 8000);
         } else {
             showToast(data.hint || 'Provider unreachable', 'error', 6000);
         }
@@ -20707,13 +21006,13 @@ document.addEventListener('DOMContentLoaded', () => {
 let onboardingState = { step: 1, total: 3, info: null };
 
 const ONBOARDING_PRESETS = {
-    openai:     { base: 'https://api.openai.com/v1',        model: 'gpt-4o-mini',  keyLabel: 'sk-...' },
-    deepseek:   { base: 'https://api.deepseek.com/v1',      model: 'deepseek-chat', keyLabel: 'sk-...' },
-    openrouter: { base: 'https://openrouter.ai/api/v1',     model: 'openai/gpt-4o-mini', keyLabel: 'sk-or-...' },
-    groq:       { base: 'https://api.groq.com/openai/v1',   model: 'llama-3.3-70b-versatile', keyLabel: 'gsk_...' },
-    nvidia:     { base: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/llama-3.1-nemotron-70b-instruct', keyLabel: 'nvapi-...' },
-    ollama:     { base: 'http://localhost:11434/v1',        model: 'llama3.3',     keyLabel: 'not required' },
-    vllm:       { base: 'http://localhost:8000/v1',         model: 'default',      keyLabel: 'not required' }
+    openai:     { base: 'https://api.openai.com/v1',        model: 'gpt-4o-mini',  keyLabel: 'sk-... (optional)' },
+    deepseek:   { base: 'https://api.deepseek.com/v1',      model: 'deepseek-chat', keyLabel: 'sk-... (optional)' },
+    openrouter: { base: 'https://openrouter.ai/api/v1',     model: 'openai/gpt-4o-mini', keyLabel: 'sk-or-... (optional)' },
+    groq:       { base: 'https://api.groq.com/openai/v1',   model: 'llama-3.3-70b-versatile', keyLabel: 'gsk_... (optional)' },
+    nvidia:     { base: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/llama-3.1-nemotron-70b-instruct', keyLabel: 'nvapi-... (optional)' },
+    ollama:     { base: 'http://localhost:11434/v1',        model: 'llama3.3',     keyLabel: 'not required (optional)' },
+    vllm:       { base: 'http://localhost:8000/v1',         model: 'default',      keyLabel: 'not required (optional)' }
 };
 
 async function checkOnboarding() {
@@ -20732,8 +21031,11 @@ function openOnboarding() {
     const modal = document.getElementById('onboarding-modal');
     if (!modal) return;
     onboardingState.step = 1;
+    onboardingState.savedProviderSummary = '';
     const pathEl = document.getElementById('onboarding-project-path');
     if (pathEl && onboardingState.info) pathEl.value = onboardingState.info.project_path || '';
+    loadOnboardingPresets();
+    updateOnboardingHints();
     renderOnboardingStep();
     modal.classList.remove('hidden');
     // Escape dismisses the wizard (it is completable later from Settings).
@@ -20767,6 +21069,14 @@ function renderOnboardingStep() {
         const el = document.getElementById(`onboarding-step-${i}`);
         if (el) el.classList.toggle('hidden', i !== s);
     }
+    // Update the visual stepper pills.
+    document.querySelectorAll('#onboarding-stepper .onboarding-step-pill').forEach(pill => {
+        const stepNum = Number(pill.dataset.step);
+        pill.classList.toggle('active', stepNum === s);
+        pill.classList.toggle('done', stepNum < s);
+        const dot = pill.querySelector('.onboarding-step-dot');
+        if (dot) dot.textContent = stepNum < s ? '✓' : String(stepNum);
+    });
     // Keep focus useful as the steps advance.
     requestAnimationFrame(() => focusOnboardingFirstControl());
     const titles = ['Welcome to Harness', 'Connect a Model Provider', 'Your Workspace'];
@@ -20782,6 +21092,15 @@ function renderOnboardingStep() {
     if (nextEl) nextEl.textContent = s === onboardingState.total ? 'Finish' : 'Continue';
     // A refusal shown on this step must not linger into the next visit.
     if (s === 3) {
+        const summaryEl = document.getElementById('onboarding-step3-summary');
+        if (summaryEl) {
+            if (onboardingState.savedProviderSummary) {
+                summaryEl.textContent = `✓ Connected: ${onboardingState.savedProviderSummary}`;
+                summaryEl.classList.remove('hidden');
+            } else {
+                summaryEl.classList.add('hidden');
+            }
+        }
         const errEl = document.getElementById('onboarding-path-error');
         if (errEl && errEl.textContent) {
             errEl.textContent = '';
@@ -20799,10 +21118,125 @@ function renderOnboardingStep() {
 // the first model of a provider that does not serve it.
 let lastAutoModel = '';
 
+async function loadOnboardingPresets() {
+    const sel = document.getElementById('onboarding-preset');
+    if (!addProviderPresetCatalog) {
+        try {
+            const res = await fetch('/api/providers/presets');
+            if (res.ok) {
+                const data = await res.json();
+                addProviderPresetCatalog = Array.isArray(data.presets) ? data.presets : [];
+            }
+        } catch (_) { /* keep hardcoded options offline */ }
+    }
+    if (sel && Array.isArray(addProviderPresetCatalog) && addProviderPresetCatalog.length > 0) {
+        const prev = sel.value;
+        const groups = [
+            ['popular', 'Popular cloud providers'],
+            ['local', 'Local servers (no key needed)'],
+            ['custom', 'Custom']
+        ];
+        sel.innerHTML = '<option value="">Choose a provider...</option>';
+        groups.forEach(([category, label]) => {
+            const specs = addProviderPresetCatalog.filter(p => p.category === category);
+            if (specs.length === 0) return;
+            const og = document.createElement('optgroup');
+            og.label = label;
+            specs.forEach(p => {
+                const opt = document.createElement('option');
+                opt.value = p.id;
+                opt.textContent = p.name;
+                og.appendChild(opt);
+            });
+            sel.appendChild(og);
+        });
+        if (prev) sel.value = prev;
+    }
+    renderOnboardingPresetChips();
+}
+
+function renderOnboardingPresetChips() {
+    const wrap = document.getElementById('onboarding-preset-chips');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    const catalog = Array.isArray(addProviderPresetCatalog) && addProviderPresetCatalog.length > 0
+        ? addProviderPresetCatalog
+        : Object.keys(ONBOARDING_PRESETS).map(id => ({
+            id,
+            name: id === 'openai' ? 'OpenAI' : id === 'deepseek' ? 'DeepSeek' : id === 'openrouter' ? 'OpenRouter' : id === 'groq' ? 'Groq' : id === 'nvidia' ? 'NVIDIA NIM' : id === 'ollama' ? 'Ollama' : id === 'vllm' ? 'vLLM' : id,
+            api_base: ONBOARDING_PRESETS[id].base,
+            default_model: ONBOARDING_PRESETS[id].model,
+            category: isLocalProviderUrl(ONBOARDING_PRESETS[id].base) ? 'local' : 'popular'
+        }));
+    const groups = [
+        ['popular', 'Cloud'],
+        ['local', 'Local · no key']
+    ];
+    groups.forEach(([category, label]) => {
+        const specs = catalog.filter(p => p.category === category);
+        if (specs.length === 0) return;
+        const group = document.createElement('div');
+        group.className = 'provider-preset-chip-group';
+        const heading = document.createElement('span');
+        heading.className = 'provider-preset-chip-label';
+        heading.textContent = label;
+        group.appendChild(heading);
+        const row = document.createElement('div');
+        row.className = 'provider-preset-chip-row';
+        specs.forEach(p => {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'provider-preset-chip';
+            chip.dataset.presetId = p.id;
+            chip.textContent = p.name;
+            chip.title = `${p.api_base}${p.default_model ? ' · ' + p.default_model : ''} · key optional`;
+            chip.addEventListener('click', () => {
+                const sel = document.getElementById('onboarding-preset');
+                if (sel) sel.value = p.id;
+                onboardingPresetChanged();
+            });
+            row.appendChild(chip);
+        });
+        group.appendChild(row);
+        wrap.appendChild(group);
+    });
+}
+
+function updateOnboardingHints() {
+    const base = (document.getElementById('onboarding-api-base')?.value || '').trim();
+    const local = isLocalProviderUrl(base);
+    const baseHint = document.getElementById('onboarding-base-hint');
+    const keyHint = document.getElementById('onboarding-key-hint');
+    if (baseHint) {
+        baseHint.textContent = !base
+            ? 'Local endpoints usually need no key; remote endpoints can also be keyless.'
+            : (local ? 'Looks like a local endpoint — no API key is needed.'
+                     : 'Remote endpoint — a key is optional; leave blank if your endpoint does not require one.');
+    }
+    if (keyHint) {
+        keyHint.textContent = local
+            ? 'Optional for local servers (Ollama, LM Studio, vLLM). Leave blank unless you use an auth proxy.'
+            : 'Stored encrypted on disk. Optional — leave blank for keyless gateways; a rejected key is a soft warning.';
+    }
+}
+
+function resetOnboardingTestStatus() {
+    const btn = document.getElementById('btn-onboarding-test-key');
+    if (btn && !btn.disabled) btn.textContent = 'Test connection';
+    const status = document.getElementById('onboarding-test-status');
+    if (status) { status.textContent = ''; status.style.color = 'var(--text-dim)'; }
+}
+
 function onboardingPresetChanged() {
     const sel = document.getElementById('onboarding-preset');
     if (!sel) return;
-    const preset = ONBOARDING_PRESETS[sel.value];
+    const serverSpec = Array.isArray(addProviderPresetCatalog)
+        ? addProviderPresetCatalog.find(p => p.id === sel.value)
+        : null;
+    const fallback = ONBOARDING_PRESETS[sel.value];
+    const preset = serverSpec
+        ? { base: serverSpec.api_base, model: serverSpec.default_model || '', keyLabel: serverSpec.key_placeholder || 'sk-... (optional)' }
+        : fallback;
     if (!preset) return;
     const baseEl = document.getElementById('onboarding-api-base');
     const modelEl = document.getElementById('onboarding-model');
@@ -20815,6 +21249,10 @@ function onboardingPresetChanged() {
         refreshOnboardingReasoningUi();
     }
     if (keyEl) keyEl.placeholder = preset.keyLabel;
+    document.querySelectorAll('#onboarding-preset-chips .provider-preset-chip')
+        .forEach(c => c.classList.toggle('selected', c.dataset.presetId === sel.value));
+    resetOnboardingTestStatus();
+    updateOnboardingHints();
 }
 
 async function onboardingNext() {
@@ -20825,32 +21263,34 @@ async function onboardingNext() {
         const model = (document.getElementById('onboarding-model')?.value || '').trim();
         const status = document.getElementById('onboarding-provider-status');
         if (base) {
-            // A remote provider with no key cannot work, and a wrong key only
-            // fails on the user's first prompt. Verify it before the wizard
-            // stores it, so a typo is fixed here rather than post-onboarding.
+            // API keys are optional: a keyless remote endpoint is a valid
+            // provider and its auth problems surface as a soft warning later.
+            // When a key IS supplied for a remote provider, verify it before the
+            // wizard stores it so a typo is fixed here rather than on the first
+            // prompt.
             const isLocal = isLocalProviderUrl(base);
-            if (!isLocal && !key) {
-                // The snapshot save accepts this, but the composer then refuses
-                // to send and the wizard has already said "You are all set."
-                if (status) {
-                    status.textContent = 'API Key is required for a remote provider - leave blank only for local endpoints.';
-                    status.style.color = 'var(--accent-red)';
-                }
-                return;
-            }
             if (key && !isLocal) {
                 const works = await onboardingTestKey();
                 if (!works) return; // stay on this step
             }
-            const id = (document.getElementById('onboarding-preset')?.value || 'custom') + '-' + Date.now().toString(36);
+            const presetSel = document.getElementById('onboarding-preset');
+            const presetVal = (presetSel && presetSel.value) || '';
+            const serverSpec = Array.isArray(addProviderPresetCatalog)
+                ? addProviderPresetCatalog.find(p => p.id === presetVal)
+                : null;
+            const friendlyName = (serverSpec && serverSpec.name)
+                || (presetSel && presetSel.selectedIndex > 0 && presetSel.options[presetSel.selectedIndex].textContent.trim())
+                || (presetVal ? presetVal : 'Custom');
+            const id = (presetVal || 'custom') + '-' + Date.now().toString(36);
             if (!currentConfig) { currentConfig = await (await fetch('/api/config')).json(); }
             refreshComposerReadiness();
             if (!currentConfig.custom_providers) currentConfig.custom_providers = [];
             currentConfig.custom_providers.push({
-                id, name: (document.getElementById('onboarding-preset')?.value || 'Custom'),
+                id, name: friendlyName,
                 api_base: base, api_key: key, default_model: model || 'default',
                 is_active: true, enabled: true
             });
+            onboardingState.savedProviderSummary = `${friendlyName} · ${model || 'default'}`;
             currentConfig.provider = id;
             currentConfig.api_base = base;
             currentConfig.api_key = key;
@@ -21112,61 +21552,71 @@ async function onboardingTestKey() {
         if (status) { status.textContent = 'Enter an API Base URL first.'; status.style.color = '#f85149'; }
         return;
     }
-    const originalLabel = btn ? btn.textContent : '';
+    const originalLabel = btn ? btn.textContent : 'Test connection';
     if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
-    if (status) { status.textContent = `Connecting to ${base}/models ...`; status.style.color = 'var(--text-dim)'; }
+    if (status) { status.textContent = `Connecting to ${base} ...`; status.style.color = 'var(--text-dim)'; }
 
     try {
-        const res = await fetch('/api/models/remote', {
+        const res = await fetch('/api/providers/test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ api_base: base, api_key: key })
         });
-        if (!res.ok) {
-            // The server's own sentence, not the raw {"error": ...} envelope.
-            throw new Error(await serverErrorText(res, 'the provider gave no reason'));
+        const data = await res.json().catch(() => ({}));
+        if (data.normalized_base && data.normalized_base !== base) {
+            const baseEl = document.getElementById('onboarding-api-base');
+            if (baseEl) baseEl.value = data.normalized_base;
         }
-        const models = await res.json();
-        const listed = Array.isArray(models) ? models.filter(m => m && m.id) : [];
-        // Chat models only (keeping a typed id offered), so the count below
-        // and the combobox agree on what "available" means.
-        onboardingModelChoices = listed.filter(m => isChatModel(m) || m.id === model);
-        const count = onboardingModelChoices.length;
-        if (status) {
-            status.textContent = `Key works - ${count} model${count === 1 ? '' : 's'} available.`;
-            status.style.color = '#3fb950';
-        }
-        if (btn) btn.textContent = 'Key works';
-        // The same response feeds the model combobox, so the user picks from what
-        // this provider actually offers instead of typing an id.
-        const hint = document.getElementById('onboarding-model-hint');
-        if (hint) {
-            hint.textContent = onboardingModelChoices.length > 0
-                ? `${onboardingModelChoices.length} model${onboardingModelChoices.length === 1 ? '' : 's'} available - pick one, or type a name.`
-                : 'This provider listed no models - type the model name you want.';
-        }
-        // Adopt the first available model when the user left the field empty,
-        // exactly like the Settings card does. Remembered as auto-filled so a
-        // later preset switch can replace it.
-        if (count > 0 && !model) {
-            const modelEl = document.getElementById('onboarding-model');
-            if (modelEl) {
-                // The first CHAT model, now that the choices are filtered.
-                modelEl.value = onboardingModelChoices[0].id;
-                lastAutoModel = onboardingModelChoices[0].id;
+        if (data.ok) {
+            const listed = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
+            // Chat models only (keeping a typed id offered), so the count below
+            // and the combobox agree on what "available" means.
+            onboardingModelChoices = listed.filter(m => isChatModel(m) || m.id === model);
+            const count = onboardingModelChoices.length;
+            if (status) {
+                status.textContent = data.hint || `Connected (${data.latency_ms}ms · ${count} model${count === 1 ? '' : 's'} available).`;
+                status.style.color = '#3fb950';
             }
+            if (btn) btn.textContent = `✓ ${data.latency_ms}ms`;
+            const hint = document.getElementById('onboarding-model-hint');
+            if (hint) {
+                hint.textContent = onboardingModelChoices.length > 0
+                    ? `${onboardingModelChoices.length} model${onboardingModelChoices.length === 1 ? '' : 's'} available - pick one, or type a name.`
+                    : 'This provider listed no models - type the model name you want.';
+            }
+            if (count > 0 && !model) {
+                const modelEl = document.getElementById('onboarding-model');
+                if (modelEl) {
+                    modelEl.value = onboardingModelChoices[0].id;
+                    lastAutoModel = onboardingModelChoices[0].id;
+                }
+            }
+            refreshOnboardingReasoningUi();
+            return true;
         }
-        refreshOnboardingReasoningUi();
-        return true;
+        if (data.soft_error || data.auth_error) {
+            if (status) {
+                status.textContent = `⚠ ${data.hint || 'Authentication rejected (401/403) — check the API key or leave it blank.'}`;
+                status.style.color = 'var(--accent-amber)';
+            }
+            if (btn) btn.textContent = 'Auth needs attention';
+            return false;
+        }
+        if (status) {
+            status.textContent = `✕ ${data.hint || 'Connection test failed.'}`;
+            status.style.color = '#f85149';
+        }
+        if (btn) btn.textContent = 'Test failed';
+        return false;
     } catch (e) {
         if (status) {
-            status.textContent = `Key test failed: ${e.message}`;
+            status.textContent = `Connection test failed: ${e.message}`;
             status.style.color = '#f85149';
         }
         if (btn) btn.textContent = 'Test failed';
         return false;
     } finally {
-        if (btn) { btn.disabled = false; btn.textContent = btn.textContent || originalLabel; }
+        if (btn) { btn.disabled = false; if (btn.textContent === 'Testing...') btn.textContent = originalLabel; }
     }
 }
 
@@ -21215,7 +21665,13 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     ['onboarding-api-base', 'onboarding-api-key'].forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.addEventListener('change', scheduleOnboardingModelFetch);
+        if (el) {
+            el.addEventListener('change', scheduleOnboardingModelFetch);
+            el.addEventListener('input', () => {
+                resetOnboardingTestStatus();
+                updateOnboardingHints();
+            });
+        }
     });
     const obModelInput = document.getElementById('onboarding-model');
     if (obModelInput) {

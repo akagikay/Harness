@@ -318,6 +318,18 @@ const NESTED_CONTEXT_OBJECTS: &[&str] = &[
     "capabilities",
     "spec",
     "properties",
+    "info",
+    "details",
+    "attributes",
+    "config",
+    "settings",
+    "meta",
+    "model_metadata",
+    "model_config",
+    "parameters",
+    "defaults",
+    "limits",
+    "limit",
 ];
 
 /// Extra spellings for the same idea, read INSIDE the nested objects and inside
@@ -333,12 +345,39 @@ const WIDE_CONTEXT_KEYS: &[&str] = &[
     "max_ctx",
     "max_context",
     "token_limit",
+    // Additional provider spellings (Hugging Face, llama.cpp, vLLM, gateways).
+    "max_model_length",
+    "model_max_length",
+    "max_context_window",
+    "context_window_size",
+    "max_context_size",
+    "context_token_limit",
+    "context_limit",
+    "max_prompt_tokens",
+    "prompt_token_limit",
+    "max_input_length",
+    "max_input_context",
+    "input_context_window",
+    "max_position",
+    "n_ctx",
+    "num_ctx",
+    "seq_len",
+    "sequence_length",
+    "max_sequence",
 ];
 
 /// Keys that hold an array of `{"key"|"name": ..., "value"|"maximum": ...}`
 /// limit descriptors. Looked for at the top level and inside every nested
 /// object above.
-const LIMITS_ARRAY_KEYS: &[&str] = &["limits", "limits_sequences", "quota"];
+const LIMITS_ARRAY_KEYS: &[&str] = &[
+    "limits",
+    "limits_sequences",
+    "quota",
+    "limit",
+    "context_limits",
+    "token_limits",
+    "limits_tokens",
+];
 
 /// Compare a JSON key against a known spelling, ignoring separators and case so
 /// `maxModelLen`, `max-model-len` and `max_model_len` all match one entry.
@@ -360,8 +399,16 @@ fn context_from_limits_array(arr: &Value) -> Option<usize> {
         let key = entry
             .get("key")
             .and_then(|v| v.as_str())
-            .or_else(|| entry.get("name").and_then(|v| v.as_str()));
-        let value = entry.get("value").or_else(|| entry.get("maximum"));
+            .or_else(|| entry.get("name").and_then(|v| v.as_str()))
+            .or_else(|| entry.get("type").and_then(|v| v.as_str()))
+            .or_else(|| entry.get("id").and_then(|v| v.as_str()));
+        let value = entry
+            .get("value")
+            .or_else(|| entry.get("maximum"))
+            .or_else(|| entry.get("limit"))
+            .or_else(|| entry.get("max"))
+            .or_else(|| entry.get("count"))
+            .or_else(|| entry.get("tokens"));
         let (key, value) = match (key, value) {
             (Some(k), Some(v)) => (k, v),
             _ => continue,
@@ -435,35 +482,57 @@ fn extract_reported_context_window(item: &Value) -> Option<usize> {
         }
     }
 
-    // (b) Nested metadata objects.
+    // (b) Nested metadata objects, including a few levels deep: gateways wrap
+    // the upstream model entry in `data`/`info`/`attributes` objects.
+    if let Some(len) = search_nested_context(item, 3) {
+        return Some(len);
+    }
+
+    // (c) `limits`-style arrays, at the top level and inside nested objects.
+    if let Some(len) = search_nested_limits(item, 3) {
+        return Some(len);
+    }
+
+    None
+}
+
+fn search_nested_context(v: &Value, depth: u8) -> Option<usize> {
+    let obj = v.as_object()?;
+    if depth == 0 {
+        return None;
+    }
     for name in NESTED_CONTEXT_OBJECTS {
-        if let Some(nested) = item.get(*name) {
+        if let Some(nested) = obj.get(*name) {
             if let Some(len) = context_from_object(nested) {
+                return Some(len);
+            }
+            if let Some(len) = search_nested_context(nested, depth - 1) {
                 return Some(len);
             }
         }
     }
+    None
+}
 
-    // (c) `limits`-style arrays, at the top level and inside those same objects.
+fn search_nested_limits(v: &Value, depth: u8) -> Option<usize> {
+    let obj = v.as_object()?;
+    if depth == 0 {
+        return None;
+    }
     for name in LIMITS_ARRAY_KEYS {
-        if let Some(arr) = item.get(*name) {
+        if let Some(arr) = obj.get(*name) {
             if let Some(len) = context_from_limits_array(arr) {
                 return Some(len);
             }
         }
     }
-    for obj_name in NESTED_CONTEXT_OBJECTS {
-        if let Some(nested) = item.get(*obj_name) {
-            for name in LIMITS_ARRAY_KEYS {
-                if let Some(arr) = nested.get(*name) {
-                    if let Some(len) = context_from_limits_array(arr) {
-                        return Some(len);
-                    }
-                }
+    for name in NESTED_CONTEXT_OBJECTS {
+        if let Some(nested) = obj.get(*name) {
+            if let Some(len) = search_nested_limits(nested, depth - 1) {
+                return Some(len);
             }
         }
     }
-
     None
 }
 
@@ -869,11 +938,9 @@ pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>
         return Some(1_048_576);
     }
 
-    // Anthropic Claude
-    if short.contains("claude-3-5")
-        || short.contains("claude-3.5")
-        || short.contains("claude-3-7")
-        || short.contains("claude-3.7")
+    // Anthropic Claude (any claude-3 through claude-5, plus dated variants)
+    if short.contains("claude-3")
+        || short.contains("claude-4")
         || short.contains("claude-sonnet-4")
         || short.contains("claude-opus-4")
         || short.contains("claude-haiku-4")
@@ -906,8 +973,16 @@ pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>
     {
         return Some(200_000);
     }
-    if short.contains("gpt-4o") || short.contains("gpt-oss") || short.contains("gpt-4-turbo") {
+    if short.contains("gpt-4o")
+        || short.contains("gpt-oss")
+        || short.contains("gpt-4-turbo")
+        || short.contains("gpt-4.5")
+        || short.contains("chatgpt-4o")
+    {
         return Some(128_000);
+    }
+    if short.contains("gpt-3.5") {
+        return Some(16_385);
     }
 
     // DeepSeek
@@ -989,8 +1064,21 @@ pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>
     if short.contains("grok-4") {
         return Some(256_000);
     }
-    if short.contains("grok-3") {
+    if short.contains("grok-3") || short.contains("grok-2") || short.contains("grok-code") {
         return Some(131_072);
+    }
+
+    // Cohere Command
+    if short.contains("command-r") {
+        return Some(128_000);
+    }
+    if short.contains("command-a") {
+        return Some(256_000);
+    }
+
+    // Kimi K2 long-context models
+    if short.contains("kimi-k2") || short.contains("kimi-latest") {
+        return Some(256_000);
     }
 
     // A delimited "1m" in an id no family above claimed is the provider
@@ -1999,5 +2087,44 @@ mod tests {
             "top_provider": { "max_model_len": 524_288 },
         });
         assert_eq!(reported_model_context_window(Some(&precedence)), Some(200_000));
+    }
+
+    /// Newer provider spellings, nested wrappers, and additional family ids.
+    #[test]
+    fn ctx_8_nested_and_wide_context_aliases() {
+        for (item, expected) in [
+            (json!({"metadata": {"max_model_length": 262_144usize}}), 262_144usize),
+            (json!({"info": {"limits": {"context_token_limit": 131_072usize}}}), 131_072),
+            (json!({"details": {"attributes": {"n_ctx": 32_768usize}}}), 32_768),
+            (json!({"config": {"max_input_length": 65_536usize}}), 65_536),
+            (
+                json!({"spec": {"limits": [{"type": "context_length", "max": 16_384usize}]}}),
+                16_384,
+            ),
+        ] {
+            assert_eq!(
+                reported_model_context_window(Some(&item)),
+                Some(expected),
+                "{item}"
+            );
+        }
+
+        // Family coverage for newer Claude, Grok, Cohere, and Kimi ids.
+        assert_eq!(
+            infer_known_model_context_window("anthropic/claude-sonnet-4-6", None),
+            Some(200_000)
+        );
+        assert_eq!(
+            infer_known_model_context_window("x-ai/grok-code-fast-1", None),
+            Some(131_072)
+        );
+        assert_eq!(
+            infer_known_model_context_window("cohere/command-a-03-2025", None),
+            Some(256_000)
+        );
+        assert_eq!(
+            infer_known_model_context_window("moonshotai/kimi-k2", None),
+            Some(256_000)
+        );
     }
 }

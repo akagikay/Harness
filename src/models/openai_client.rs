@@ -20,6 +20,88 @@ use super::{ModelAdapter, ModelTurnResult};
 /// provider cannot OOM the process by streaming one endless line.
 const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Marker carried by a model-call error when the provider rejected the
+/// credential (HTTP 401/403, or an auth error inside a 200 stream).
+///
+/// The engine and turn runner use [`is_model_auth_error`] to turn these into a
+/// non-fatal, actionable warning instead of a fatal task failure.
+pub const MODEL_AUTH_ERROR_MARKER: &str = "Model API auth error";
+
+/// True when a model-call error is an authentication rejection rather than a
+/// generic transport/provider failure.
+pub fn is_model_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains(MODEL_AUTH_ERROR_MARKER)
+        || lower.contains("status 401")
+        || lower.contains("status 403")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("incorrect api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication failed")
+}
+
+/// Extract the cached-prompt token count from any provider's `usage` shape.
+///
+/// Providers disagree on both the spelling and the nesting (`cached_tokens` in
+/// `prompt_tokens_details`, DeepSeek's `prompt_cache_hit_tokens`, Anthropic's
+/// `cache_read_input_tokens`, Google's `cachedContentTokenCount`, ...). Walk
+/// the usage object and accept any cache-READ/HIT token field, keeping the
+/// largest value seen (a stream may report cumulative and per-event counts).
+fn usage_cached_tokens(usage: &Value) -> Option<usize> {
+    fn numeric(v: &Value) -> Option<usize> {
+        let n = v
+            .as_u64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+        Some(usize::try_from(n).unwrap_or(usize::MAX))
+    }
+    fn is_cache_read_key(key: &str) -> bool {
+        let norm: String = key
+            .chars()
+            .filter(|c| *c != '_' && *c != '-' && *c != ' ')
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if norm.contains("creation") || norm.contains("write") {
+            return false;
+        }
+        let mentions_cache = norm.contains("cache");
+        let mentions_read = norm.contains("read")
+            || norm.contains("hit")
+            || norm.contains("cached");
+        (mentions_cache && mentions_read)
+            || norm == "cachedtokens"
+            || norm == "cachedinputtokens"
+            || norm.starts_with("cached")
+    }
+    fn walk(v: &Value, depth: u8, best: &mut Option<usize>) {
+        if depth > 4 {
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if is_cache_read_key(k) {
+                        if let Some(n) = numeric(val) {
+                            *best = Some(best.map_or(n, |b| b.max(n)));
+                        }
+                    }
+                    walk(val, depth + 1, best);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, depth + 1, best);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut best = None;
+    walk(usage, 0, &mut best);
+    best
+}
+
 /// Prefix on the error a stream read failure carries once deltas were already
 /// delivered to the transcript.
 ///
@@ -435,23 +517,16 @@ impl ModelAdapter for OpenAiClient {
             messages.len(),
             tools.as_array().map(|a| a.len()).unwrap_or(0)
         ));
-        let is_local = crate::config::is_local_provider_endpoint(base);
         let key = self.config.api_key.trim();
         if base.is_empty() {
             return Err(
                 "No model provider configured — add one in Settings → Providers.".to_string(),
             );
         }
-        if key.is_empty() && !is_local {
-            return Err(format!(
-                "No API key for provider '{}'. Add one in Settings → Providers.",
-                if self.config.provider.is_empty() {
-                    base
-                } else {
-                    &self.config.provider
-                }
-            ));
-        }
+        // Keys are OPTIONAL. A keyless remote provider is a legitimate setup:
+        // the request goes out without an Authorization header and, if the
+        // endpoint rejects it, the 401/403 below becomes a soft, actionable
+        // auth error instead of blocking the call up front.
         if key == crate::secret_redaction::SECRET_REDACTED {
             return Err(
                 "The stored API key was not sent with this request — re-enter it in \
@@ -462,8 +537,8 @@ impl ModelAdapter for OpenAiClient {
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if !self.config.api_key.is_empty() {
-            let auth_val = format!("Bearer {}", self.config.api_key);
+        if !key.is_empty() {
+            let auth_val = format!("Bearer {}", key);
             match HeaderValue::from_str(&auth_val) {
                 Ok(hv) => {
                     headers.insert(AUTHORIZATION, hv);
@@ -602,6 +677,17 @@ impl ModelAdapter for OpenAiClient {
                     sleep_with_cancel(retry_delay, event_tx).await?;
                     continue;
                 }
+                if status_code == 401 || status_code == 403 {
+                    // A rejected/absent credential is NOT retried and is NOT a
+                    // fatal crash: the marker lets the runner surface a soft
+                    // warning that points the user at provider settings.
+                    let detail = err_body.trim();
+                    return Err(if detail.is_empty() {
+                        format!("{} (status {})", MODEL_AUTH_ERROR_MARKER, status)
+                    } else {
+                        format!("{} (status {}): {}", MODEL_AUTH_ERROR_MARKER, status, detail)
+                    });
+                }
                 return Err(format!("Model API error (status {}): {}", status, err_body));
             }
 
@@ -717,28 +803,8 @@ impl ModelAdapter for OpenAiClient {
                             {
                                 completion_tokens = ct as usize;
                             }
-                            let parsed_cached = usage
-                                .get("prompt_tokens_details")
-                                .and_then(|d| d.get("cached_tokens"))
-                                .and_then(|v| v.as_u64())
-                                .or_else(|| {
-                                    usage
-                                        .get("input_tokens_details")
-                                        .and_then(|d| d.get("cached_tokens"))
-                                        .and_then(|v| v.as_u64())
-                                })
-                                .or_else(|| {
-                                    usage
-                                        .get("prompt_cache_hit_tokens")
-                                        .and_then(|v| v.as_u64())
-                                })
-                                .or_else(|| {
-                                    usage
-                                        .get("cache_read_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                });
-                            if let Some(cached) = parsed_cached {
-                                cached_tokens = cached_tokens.max(cached as usize);
+                            if let Some(cached) = usage_cached_tokens(usage) {
+                                cached_tokens = cached_tokens.max(cached);
                             }
                         }
 
@@ -937,6 +1003,9 @@ impl ModelAdapter for OpenAiClient {
             // an empty answer. Once deltas went out a retry would duplicate
             // them, so it carries the partial marker the runner checks.
             if let Some(err) = stream_error {
+                if is_model_auth_error(&err) {
+                    return Err(format!("{}: {}", MODEL_AUTH_ERROR_MARKER, err));
+                }
                 return Err(if emitted_any {
                     format!("{}{}", PARTIAL_STREAM_ERROR, err)
                 } else {
@@ -1303,6 +1372,95 @@ mod tests {
             model: "test-model".to_string(),
             ..HarnessConfig::default()
         }
+    }
+
+    /// A rejected (or absent) credential is a soft, classified error: it is not
+    /// retried, and a keyless provider still reaches the endpoint instead of
+    /// failing up front with "No API key".
+    #[tokio::test]
+    async fn test_auth_rejection_is_a_soft_marker_and_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Some((mut socket, _)) = accept_one(&listener).await else { break; };
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                read_http_request(&mut socket).await;
+                let body = "{\"error\":{\"message\":\"Incorrect API key provided\"}}";
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = test_config(format!("http://{}", addr));
+        cfg.api_key = String::new();
+        let client = OpenAiClient::new(cfg);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = client
+            .stream_completion(&[], &json!([]), &tx)
+            .await
+            .unwrap_err();
+        assert!(
+            is_model_auth_error(&err),
+            "a 401 must be classified as an auth error: {err}"
+        );
+        assert!(err.contains("401"), "the status is preserved: {err}");
+        assert!(
+            !err.contains("No API key"),
+            "a keyless provider must reach the endpoint: {err}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "an auth rejection must not be retried"
+        );
+    }
+
+    /// Cached-token extraction accepts the providers' different spellings and
+    /// nesting, counts only cache READS (never writes), and keeps the largest
+    /// cumulative figure seen in the stream.
+    #[test]
+    fn test_cached_token_aliases_and_nested_shapes() {
+        assert_eq!(
+            usage_cached_tokens(&json!({"prompt_tokens_details": {"cached_tokens": 12}})),
+            Some(12)
+        );
+        assert_eq!(
+            usage_cached_tokens(&json!({"cache_read_input_tokens": 34})),
+            Some(34)
+        );
+        assert_eq!(
+            usage_cached_tokens(&json!({"cachedContentTokenCount": 56})),
+            Some(56)
+        );
+        assert_eq!(
+            usage_cached_tokens(&json!({"prompt_cache_hit_tokens": 78})),
+            Some(78)
+        );
+        assert_eq!(
+            usage_cached_tokens(&json!({"usage": {"details": {"cached_input_tokens": 90}}})),
+            Some(90)
+        );
+        // Cache creation/writes are not reads.
+        assert_eq!(
+            usage_cached_tokens(&json!({"cache_creation_input_tokens": 99})),
+            None
+        );
+        // The largest value wins.
+        assert_eq!(
+            usage_cached_tokens(&json!({
+                "prompt_cache_hit_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 40}
+            })),
+            Some(40)
+        );
     }
 
     #[tokio::test]

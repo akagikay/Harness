@@ -956,12 +956,26 @@ fn turn_account_id(
 /// the status LAST so the stream's terminal poll cannot close before the error
 /// has been broadcast.
 async fn finish_turn_failed(state: &AppState, session_id: &str, status: &str, message: String) {
+    finish_turn_failed_with_fatal(state, session_id, status, message, true).await;
+}
+
+/// Deliver a terminal failure with an explicit fatality flag. A soft error
+/// (`fatal: false`, e.g. a provider auth rejection) still settles the session
+/// and the UI stream, but renders as an actionable warning rather than a task
+/// failure and does not trigger auto-continue retries.
+async fn finish_turn_failed_with_fatal(
+    state: &AppState,
+    session_id: &str,
+    status: &str,
+    message: String,
+    fatal: bool,
+) {
     state
         .emit_session_event(
             session_id,
             HarnessEvent::Error {
                 message,
-                fatal: true,
+                fatal,
             },
         )
         .await;
@@ -1484,10 +1498,32 @@ pub fn spawn_session_turn(
                         state
                             .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "failed")
                             .await;
-                        finish_turn_failed(&state, &session_id, "failed", run_err).await;
+                        let auth_error =
+                            crate::models::openai_client::is_model_auth_error(&run_err);
+                        let (message, fatal) = if auth_error {
+                            (
+                                format!(
+                                    "The provider rejected the request's credentials. \
+                                     Check the API key for this provider in Settings → Providers \
+                                     (a blank key is allowed if the endpoint needs none). Detail: {}",
+                                    run_err
+                                ),
+                                false,
+                            )
+                        } else {
+                            (run_err, true)
+                        };
+                        finish_turn_failed_with_fatal(
+                            &state, &session_id, "failed", message, fatal,
+                        )
+                        .await;
                         // Auto-continue (opt-in): schedule the same resume the
                         // Continue button performs, after an exponential delay.
-                        maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
+                        // An auth rejection cannot heal by retrying the same
+                        // key, so it never enters the retry loop.
+                        if !auth_error {
+                            maybe_schedule_auto_continue(state.clone(), session_id.clone(), turn_account.clone());
+                        }
                     } else {
                         state
                             .notify_rsi_turn_finished(&session_id, turn_command.as_deref(), "stopped")
@@ -5048,7 +5084,8 @@ pub async fn activate_provider(
 // the account providers use - the raw database file holds ciphertext and an
 // EMPTY `api_key` field in `config_json`, never the credential.
 
-/// `POST /api/providers` - the body. The key is REQUIRED and ALWAYS fresh.
+/// `POST /api/providers` - the body. The key is OPTIONAL, and when supplied it
+/// is always fresh (never a redaction marker or re-sent placeholder).
 #[derive(Deserialize)]
 pub struct AddProviderRequest {
     pub id: String,
@@ -5119,10 +5156,10 @@ pub async fn get_provider(
 
 /// `POST /api/providers` - add an install-wide provider in ONE call.
 ///
-/// The key is ALWAYS required and ALWAYS fresh. `GET` never returns one to
-/// send back, so a caller who wants to change only the model re-sends the key
-/// - or uses `POST /api/providers/active`, which changes the model without
-/// touching the credential at all.
+/// The key is OPTIONAL and, when supplied, ALWAYS fresh. `GET` never returns
+/// one to send back, so a caller who wants to change only the model re-sends
+/// the key - or uses `POST /api/providers/active`, which changes the model
+/// without touching the credential at all.
 ///
 /// ADDITIVE ONLY. A row whose id is already stored is refused with a 409
 /// rather than overwritten, because overwriting is the exfiltration shape:
@@ -5352,13 +5389,21 @@ pub async fn update_provider(
                 )));
             }
         }
+        // Only re-pointing an EXISTING stored credential is exfiltration: a
+        // keyless provider has no bearer to leak, so its base may change (or a
+        // key may be added) without one.
+        let has_stored_key = !cur.api_key.trim().is_empty();
         if base_changed
+            && has_stored_key
             && !crate::config::is_local_provider_endpoint(&next_base)
             && supplied_key.is_none()
         {
             return Err(ApiError::from((
                 StatusCode::BAD_REQUEST,
-                "Changing api_base requires supplying a fresh api_key for security.".to_string(),
+                "Changing api_base requires supplying a fresh api_key for security, \
+                 because a key is already stored for this provider. Paste the key again \
+                 (or delete the provider and add it keyless)."
+                    .to_string(),
             )));
         }
 
@@ -5521,6 +5566,7 @@ pub async fn test_provider_connection(
         .unwrap_or_else(|| "Provider".to_string());
 
     let started = std::time::Instant::now();
+    let key_was_empty = effective_key.trim().is_empty();
     match fetch_models_for_provider(pid, pname, normalized_base.clone(), effective_key).await {
         Ok(models) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -5538,18 +5584,34 @@ pub async fn test_provider_connection(
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
             let msg = format!("{:?}", err);
+            let lower = msg.to_ascii_lowercase();
             let is_local = crate::config::is_local_provider_endpoint(&normalized_base);
-            let hint = if msg.contains("401") || msg.contains("403") || msg.to_ascii_lowercase().contains("unauthorized") {
-                "Authentication rejected (401/403) — verify your API key and account permissions.".to_string()
+            let is_auth = msg.contains("401")
+                || msg.contains("403")
+                || lower.contains("unauthorized")
+                || lower.contains("invalid api key")
+                || lower.contains("authentication");
+            let hint = if is_auth {
+                if key_was_empty {
+                    "This endpoint requires an API key (401/403). Paste a key for this provider, then test again — or use a local endpoint that allows anonymous access.".to_string()
+                } else {
+                    "The provider rejected this API key (401/403) — check that the key is valid and has permission for this endpoint, or leave it blank if the endpoint allows anonymous access.".to_string()
+                }
             } else if msg.contains("404") {
                 "Endpoint returned 404 — check if the base URL needs `/v1` appended.".to_string()
-            } else if is_local && (msg.to_ascii_lowercase().contains("connect") || msg.to_ascii_lowercase().contains("refused")) {
+            } else if is_local && (lower.contains("connect") || lower.contains("refused")) {
                 format!("Could not reach local server at {} — make sure Ollama / LM Studio / vLLM is running.", normalized_base)
             } else {
                 format!("Connection failed ({}ms): check Base URL and network access.", latency_ms)
             };
             Json(serde_json::json!({
                 "ok": false,
+                // Structured classification so the UI can style an auth
+                // rejection as a soft, actionable warning instead of a hard
+                // connection failure.
+                "soft_error": is_auth,
+                "auth_error": is_auth,
+                "key_was_empty": key_was_empty,
                 "latency_ms": latency_ms,
                 "status_code": 502,
                 "model_count": 0,
@@ -6142,13 +6204,15 @@ pub async fn list_all_provider_models(
     let mut futs = Vec::new();
 
     for p in conf.custom_providers.iter().filter(|p| p.enabled) {
+        // API keys are optional, so a keyless provider is still probed live:
+        // the request simply goes out without an Authorization header. It must
+        // not be mislabelled "No Key" and hidden from the model picker.
         let has_cred = !p.api_key.trim().is_empty()
-            || p.api_base.contains("localhost")
-            || p.api_base.contains("127.0.0.1");
+            || crate::config::is_local_provider_endpoint(&p.api_base);
         let p_clone = p.clone();
         let is_act = p.is_active || p.id == conf.provider;
         futs.push(async move {
-            if !has_cred || p_clone.api_base.trim().is_empty() {
+            if p_clone.api_base.trim().is_empty() {
                 let mut fallback = Vec::new();
                 if !p_clone.default_model.trim().is_empty() {
                     let caps = resolve_model_capabilities(&p_clone.default_model, None);
@@ -6174,7 +6238,7 @@ pub async fn list_all_provider_models(
                     provider_id: p_clone.id,
                     provider_name: p_clone.name,
                     is_active: is_act,
-                    has_credentials: false,
+                    has_credentials: has_cred,
                     error: None,
                     models: fallback,
                 };
@@ -6194,6 +6258,9 @@ pub async fn list_all_provider_models(
                         provider_id: p_clone.id,
                         provider_name: p_clone.name,
                         is_active: is_act,
+                        // A successful live fetch proves the endpoint works,
+                        // whether or not a key was supplied: a keyless remote
+                        // provider must not be labelled "No Key".
                         has_credentials: true,
                         error: None,
                         models,
@@ -6201,6 +6268,10 @@ pub async fn list_all_provider_models(
                 }
                 Err(e) => {
                     let err_msg = e.message;
+                    let is_auth = err_msg.contains("401")
+                        || err_msg.contains("403")
+                        || err_msg.to_ascii_lowercase().contains("unauthorized")
+                        || err_msg.to_ascii_lowercase().contains("invalid api key");
                     let mut fallback = Vec::new();
                     if !p_clone.default_model.trim().is_empty() {
                         let caps = resolve_model_capabilities(&p_clone.default_model, None);
@@ -6223,8 +6294,15 @@ pub async fn list_all_provider_models(
                         provider_id: p_clone.id,
                         provider_name: p_clone.name,
                         is_active: is_act,
-                        has_credentials: true,
-                        error: Some(err_msg),
+                        has_credentials: has_cred,
+                        error: Some(if is_auth {
+                            format!(
+                                "{} (check the API key in Settings \u{2192} Providers; a rejected key is a soft error you can fix without restarting)",
+                                err_msg
+                            )
+                        } else {
+                            err_msg
+                        }),
                         models: fallback,
                     }
                 }
@@ -10818,9 +10896,9 @@ pub fn spawn_boot_recovery(state: AppState) {
             )
             .await;
 
-        let can_run_model = conf.mock_mode
-            || (!conf.api_base.trim().is_empty() && !conf.api_key.trim().is_empty());
-        if !can_run_model {
+        // API keys are optional: readiness comes from the shared predicate, so
+        // a keyless base+model or a saved provider is resumed too.
+        if !crate::config::has_usable_provider(&conf) {
             return;
         }
         // The same atomic gate the UI uses, so a recovery turn cannot start beside a
@@ -13923,6 +14001,46 @@ mod round_web_rescan_tests {
             matches!(session.history.last(), Some(HarnessEvent::Error { .. })),
             "the error must also be in the replay history"
         );
+    }
+
+    /// A provider auth rejection is delivered as a NON-fatal Error so the UI
+    /// renders an actionable warning instead of a hard task failure.
+    #[tokio::test]
+    async fn an_auth_failure_is_delivered_as_a_non_fatal_error() {
+        let state = AppState::new(crate::config::HarnessConfig::default());
+        let sid = "ses-auth-error".to_string();
+        let (tx, _) = state
+            .create_session_with_options(
+                sid.clone(),
+                "terminal".to_string(),
+                "harness".to_string(),
+                None,
+                None,
+                None,
+                "running",
+            )
+            .await;
+        let mut rx = tx.subscribe();
+
+        finish_turn_failed_with_fatal(
+            &state,
+            &sid,
+            "failed",
+            "The provider rejected the request's credentials.".to_string(),
+            false,
+        )
+        .await;
+
+        match rx.recv().await.expect("the live stream must receive the soft error") {
+            HarnessEvent::Error { message, fatal } => {
+                assert!(message.contains("credentials"), "{message}");
+                assert!(!fatal, "an auth rejection must not be fatal");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        let lock = state.sessions.read().await;
+        let session = lock.get(&sid).expect("session");
+        assert_eq!(session.status, "failed", "the session must still settle");
     }
 
     // ----- Automation ids and edits -----

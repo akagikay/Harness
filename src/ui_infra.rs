@@ -1649,7 +1649,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "OpenAI",
         api_base: "https://api.openai.com/v1",
         default_model: "gpt-4o",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "sk-...",
     },
     ProviderPresetSpec {
@@ -1659,7 +1659,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Claude",
         api_base: "https://api.anthropic.com/v1",
         default_model: "claude-sonnet-4-20250514",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "sk-ant-...",
     },
     ProviderPresetSpec {
@@ -1669,7 +1669,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Gemini",
         api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
         default_model: "gemini-2.5-flash",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "AIza...",
     },
     ProviderPresetSpec {
@@ -1679,7 +1679,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "DeepSeek",
         api_base: "https://api.deepseek.com/v1",
         default_model: "deepseek-chat",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "sk-...",
     },
     ProviderPresetSpec {
@@ -1689,7 +1689,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Router",
         api_base: "https://openrouter.ai/api/v1",
         default_model: "deepseek/deepseek-r1",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "sk-or-v1-...",
     },
     ProviderPresetSpec {
@@ -1699,7 +1699,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Groq",
         api_base: "https://api.groq.com/openai/v1",
         default_model: "llama-3.3-70b-versatile",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "gsk_...",
     },
     ProviderPresetSpec {
@@ -1709,7 +1709,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Mistral",
         api_base: "https://api.mistral.ai/v1",
         default_model: "mistral-large-latest",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "API key...",
     },
     ProviderPresetSpec {
@@ -1719,7 +1719,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "xAI",
         api_base: "https://api.x.ai/v1",
         default_model: "grok-3",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "xai-...",
     },
     ProviderPresetSpec {
@@ -1729,7 +1729,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Nvidia",
         api_base: "https://integrate.api.nvidia.com/v1",
         default_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "nvapi-...",
     },
     ProviderPresetSpec {
@@ -1739,7 +1739,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Together",
         api_base: "https://api.together.xyz/v1",
         default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "API key...",
     },
     ProviderPresetSpec {
@@ -1749,7 +1749,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Fireworks",
         api_base: "https://api.fireworks.ai/inference/v1",
         default_model: "accounts/fireworks/models/deepseek-v3",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "fw_...",
     },
     ProviderPresetSpec {
@@ -1759,7 +1759,7 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "GitHub",
         api_base: "https://models.inference.ai.azure.com",
         default_model: "gpt-4o",
-        requires_key: true,
+        requires_key: false,
         key_placeholder: "ghp_...",
     },
     ProviderPresetSpec {
@@ -1799,8 +1799,8 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         badge: "Custom",
         api_base: "https://api.example.com/v1",
         default_model: "",
-        requires_key: true,
-        key_placeholder: "sk-... (optional for localhost)",
+        requires_key: false,
+        key_placeholder: "sk-... (optional — blank sends no Authorization header)",
     },
 ];
 
@@ -3198,7 +3198,7 @@ mod tests {
             one_px, 258,
             "a border literal moved - migrate it onto --border-width or update the count"
         );
-        assert_eq!(token_borders, 22, "a --border-width border was removed");
+        assert_eq!(token_borders, 28, "a --border-width border was removed");
         assert_eq!(
             literal_shadows, 31,
             "a box-shadow literal moved - migrate it onto --shadow-* or update the count"

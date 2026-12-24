@@ -1502,7 +1502,7 @@
                 </div>
                 <div class="form-group">
                     <label for="edit-provider-id">Provider ID</label>
-                    <input type="text" id="edit-provider-id" class="form-input" placeholder="e.g. custom-openai">
+                    <input type="text" id="edit-provider-id" class="form-input" readonly title="Provider ID cannot be changed after creation">
                 </div>
                 <div class="form-group">
                     <label for="edit-provider-base">API Base URL</label>
@@ -1511,9 +1511,9 @@
                     <textarea id="edit-provider-base" class="form-input provider-url-input" rows="2" spellcheck="false" placeholder="https://api.openai.com/v1"></textarea>
                 </div>
                 <div class="form-group">
-                    <label for="edit-provider-key">API Key</label>
-                    <input type="password" id="edit-provider-key" class="form-input" autocomplete="off" placeholder="Stored key — leave blank to keep">
-                    <span class="form-hint provider-key-hint" id="provider-key-state">Required when changing the base URL.</span>
+                    <label for="edit-provider-key">API Key <span class="provider-optional-tag">optional</span></label>
+                    <input type="password" id="edit-provider-key" class="form-input" autocomplete="off" placeholder="Stored key — leave blank to keep (optional)">
+                    <span class="form-hint provider-key-hint" id="provider-key-state">Optional. Leave blank to keep the stored key, or to use this endpoint without a key.</span>
                 </div>
                 <div class="form-group provider-field-wide">
                     <label for="edit-provider-model">Default Model</label>
@@ -1533,6 +1533,10 @@
             <span class="provider-menu-col-title">Models</span>
             <span class="form-hint" id="provider-models-status">Select a provider to list its models.</span>
         </div>
+        <div class="provider-models-filter-row hidden" id="provider-models-filter-row">
+            <input type="text" id="provider-models-filter" class="form-input" autocomplete="off" placeholder="Filter models...">
+            <button type="button" class="btn-ghost hidden" id="btn-clear-provider-models-filter" title="Clear model filter">✕</button>
+        </div>
         <div class="provider-models-list" id="provider-models-list"></div>
 
         <!-- A model's specification. The three things an operator actually asks
@@ -1540,6 +1544,7 @@
         <div class="provider-model-detail hidden" id="provider-model-detail">
             <div class="provider-menu-col-head">
                 <span class="provider-menu-col-title" id="provider-model-detail-name">Model</span>
+                <button type="button" class="btn-card-action primary" id="btn-use-provider-model" title="Set as this provider's default model">Use as default</button>
             </div>
             <dl class="provider-model-spec">
                 <div class="provider-model-spec-row">
@@ -1561,6 +1566,10 @@
             </dl>
             <p class="form-hint" id="provider-model-source"></p>
         </div>
+
+        <!-- Live probe feedback for the selected provider (set by
+             setProviderProbe in app.js). -->
+        <div class="provider-test-status provider-probe-status hidden" id="provider-probe-status" role="status"></div>
 
         <!-- One action row for the whole provider: the list/probe actions on
              the left, the destructive and the persisting ones on the right.
@@ -1591,43 +1600,49 @@
     <div class="editor-header">
         <div>
             <strong>Add a provider</strong>
-            <div class="provider-picker-sub">Connect a service so Harness can use it.</div>
+            <div class="provider-picker-sub">Pick a preset or connect any OpenAI-compatible endpoint. API keys are optional — a keyless provider still saves and can be tested at any time.</div>
         </div>
-        <button type="button" class="btn-ghost" id="btn-cancel-provider-editor">✕</button>
+        <button type="button" class="btn-ghost" id="btn-cancel-provider-editor" title="Close" aria-label="Close add provider">✕</button>
     </div>
-    <div class="form-group">
-        <label for="add-provider-preset">Preset</label>
-        <select id="add-provider-preset" class="form-input">
-            <option value="">Custom OpenAI-compatible endpoint</option>
-        </select>
-        <span class="form-hint">Pick a service to prefill the URL and model, or fill the fields yourself.</span>
+    <div class="provider-preset-picker">
+        <div class="provider-preset-chips" id="add-provider-preset-chips" role="group" aria-label="Provider presets"></div>
+        <div class="form-group">
+            <label for="add-provider-preset">Preset</label>
+            <select id="add-provider-preset" class="form-input">
+                <option value="">Custom OpenAI-compatible endpoint</option>
+            </select>
+            <span class="form-hint">Pick a service to prefill the URL and model, or fill the fields yourself.</span>
+        </div>
     </div>
     <div class="form-grid">
         <div class="form-group">
             <label for="add-provider-name">Display Name</label>
-            <input type="text" id="add-provider-name" class="form-input" placeholder="e.g. My OpenAI">
+            <input type="text" id="add-provider-name" class="form-input" placeholder="e.g. My OpenAI" autocomplete="off">
+            <span class="form-hint provider-add-id-hint" id="add-provider-id-preview"></span>
         </div>
         <div class="form-group">
             <label for="add-provider-base">API Base URL</label>
-            <input type="text" id="add-provider-base" class="form-input" placeholder="https://api.openai.com/v1">
+            <input type="text" id="add-provider-base" class="form-input" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false">
+            <span class="form-hint provider-add-key-hint" id="add-provider-base-hint">Local endpoints usually need no key; remote endpoints can also be keyless.</span>
         </div>
     </div>
     <div class="form-grid">
         <div class="form-group">
-            <label for="add-provider-key">API Key</label>
-            <input type="password" id="add-provider-key" class="form-input" autocomplete="off" placeholder="sk-... (optional for local)">
+            <label for="add-provider-key">API Key <span class="provider-optional-tag" id="add-provider-key-optional">optional</span></label>
+            <input type="password" id="add-provider-key" class="form-input" autocomplete="off" placeholder="sk-... (optional)">
+            <span class="form-hint provider-add-key-hint" id="add-provider-key-hint">Optional. Leave blank to send requests without an Authorization header.</span>
         </div>
         <div class="form-group">
             <label for="add-provider-model">Default Model</label>
-            <input type="text" id="add-provider-model" class="form-input" placeholder="e.g. gpt-4o">
+            <input type="text" id="add-provider-model" class="form-input" placeholder="e.g. gpt-4o" autocomplete="off" spellcheck="false">
         </div>
     </div>
     <!-- Verify before storing, the same contract the wizard teaches. The test
          runs against the real fields, and Add asks before saving an untested
-         remote provider. -->
+         remote provider. A rejected key is a soft warning, not a crash. -->
     <div class="provider-add-test-row">
         <button type="button" class="btn-card-action" id="btn-test-new-provider">⚡ Test</button>
-        <span class="form-hint" id="add-provider-test-status" role="status">Test the URL and key before saving.</span>
+        <span class="provider-test-status" id="add-provider-test-status" role="status">Test the URL and key before saving. Keys are optional.</span>
     </div>
     <div class="editor-actions">
         <div class="editor-save-group">
@@ -2806,6 +2821,24 @@
             <button class="btn-ghost" id="btn-onboarding-skip" title="Skip">Skip</button>
         </div>
         <div class="modal-body">
+            <!-- Visual step progress bar -->
+            <div class="onboarding-stepper" id="onboarding-stepper" role="tablist" aria-label="Onboarding steps">
+                <div class="onboarding-step-pill active" data-step="1">
+                    <span class="onboarding-step-dot">1</span>
+                    <span class="onboarding-step-label">Welcome</span>
+                </div>
+                <div class="onboarding-step-line" aria-hidden="true"></div>
+                <div class="onboarding-step-pill" data-step="2">
+                    <span class="onboarding-step-dot">2</span>
+                    <span class="onboarding-step-label">Provider</span>
+                </div>
+                <div class="onboarding-step-line" aria-hidden="true"></div>
+                <div class="onboarding-step-pill" data-step="3">
+                    <span class="onboarding-step-dot">3</span>
+                    <span class="onboarding-step-label">Workspace</span>
+                </div>
+            </div>
+
             <!-- Step 1: welcome -->
             <div id="onboarding-step-1">
                 <p style="margin:0 0 10px;line-height:1.6;">
@@ -2823,8 +2856,9 @@
             <!-- Step 2: provider -->
             <div id="onboarding-step-2" class="hidden">
                 <p style="margin:0 0 12px;line-height:1.6;">
-                    Add a model provider to start chatting. Nothing is configured by default.
+                    Pick a preset or connect any OpenAI-compatible endpoint. Nothing is configured by default.
                 </p>
+                <div class="provider-preset-chips onboarding-preset-chips" id="onboarding-preset-chips" role="group" aria-label="Provider presets"></div>
                 <div class="form-group">
                     <label for="onboarding-preset">Preset</label>
                     <select id="onboarding-preset" class="form-input">
@@ -2840,12 +2874,13 @@
                 </div>
                 <div class="form-group">
                     <label for="onboarding-api-base">API Base URL</label>
-                    <input type="text" id="onboarding-api-base" class="form-input" placeholder="https://api.example.com/v1">
+                    <input type="text" id="onboarding-api-base" class="form-input" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+                    <span class="form-hint" id="onboarding-base-hint">Local endpoints usually need no key; remote endpoints can also be keyless.</span>
                 </div>
                 <div class="form-group">
-                    <label for="onboarding-api-key">API Key</label>
-                    <input type="password" id="onboarding-api-key" class="form-input" autocomplete="off" placeholder="sk-...">
-                    <span class="form-hint">Stored encrypted on disk. Leave blank for local providers.</span>
+                    <label for="onboarding-api-key">API Key <span class="provider-optional-tag">optional</span></label>
+                    <input type="password" id="onboarding-api-key" class="form-input" autocomplete="off" placeholder="sk-... (optional)">
+                    <span class="form-hint" id="onboarding-key-hint">Stored encrypted on disk. Optional — leave blank for local endpoints or keyless gateways.</span>
                 </div>
                 <div class="form-group">
                     <div class="label-with-action">
@@ -2865,13 +2900,14 @@
                 </div>
                 <div id="onboarding-provider-status" style="font-size:0.8rem;"></div>
                 <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
-                    <button type="button" class="btn-secondary" id="btn-onboarding-test-key">Test key</button>
+                    <button type="button" class="btn-secondary" id="btn-onboarding-test-key">Test connection</button>
                     <span id="onboarding-test-status" style="font-size:0.8rem;color:var(--text-dim);"></span>
                 </div>
             </div>
 
             <!-- Step 3: project -->
             <div id="onboarding-step-3" class="hidden">
+                <div id="onboarding-step3-summary" class="onboarding-summary hidden"></div>
                 <p style="margin:0 0 12px;line-height:1.6;">
                     Your default project workspace:
                 </p>

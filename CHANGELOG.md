@@ -4,6 +4,49 @@ All notable changes to Harness are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-25
+
+Smoother onboarding, cleaner provider and model management, optional API keys
+with soft auth warnings, and reliable click-outside dismissal on every model
+picker.
+
+### Added
+
+- **Onboarding stepper & preset chips**: visual 3-step progress bar (Welcome,
+  Provider, Workspace), server-backed quick-pick preset chips (`GET
+  /api/providers/presets`) with offline fallback, dynamic local/remote key
+  guidance, and a Step 3 summary showing the configured provider and model.
+- **Provider model search & default selection**: filter box for providers with
+  large model lists, highlighted default-model row, double-click to set
+  default, and a "Use as default" button inside the model spec pane.
+- **Optional API keys & soft auth errors**: keyless local and remote endpoints
+  are accepted end-to-end; rejected keys (401/403) surface as non-fatal
+  warnings (`fatal: false`) with an amber footer and a route back to provider
+  settings instead of a hard task failure.
+- **Provider add card polish**: quick-pick preset chips grouped by category,
+  live derived provider ID preview, smooth scroll-into-view on open, and clean
+  preset/chip reset after saving.
+
+### Fixed
+
+- **Model picker click-outside & Escape**: clicking outside `#model-popover`
+  now closes it (and its thinking-effort submenu) everywhere, including inside
+  modals whose cards stop click propagation; pressing `Escape` dismisses the
+  picker before any enclosing modal.
+- **Provider model list sync**: replaced two calls to undefined
+  `refreshRemoteModels()` in `saveNewProvider` / `saveSelectedProvider` with
+  `fetchRemoteModels()`; fetching or testing models in the provider editor now
+  updates the provider's model list and card counts immediately.
+- **Deleting the selected provider** now clears the detail pane instead of
+  leaving stale details on screen.
+- **Provider ID field** in the edit pane is now read-only to match server
+  PATCH semantics.
+- **Onboarding test connection** now uses `/api/providers/test` for normalized
+  base URLs, latency, actionable hints, and soft auth warnings; saved
+  providers receive a human-readable display name instead of a raw preset id.
+- **Auth fetch warnings**: `fetchRemoteModels()` now surfaces 401/403 failures
+  as warning toasts instead of hard error toasts.
+
 ## [1.9.0] - 2026-12-16
 
 The loop learns its own discipline, the swarm loses a second identity system,

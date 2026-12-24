@@ -1729,9 +1729,25 @@ impl AgentLoopRunner {
                             }
                             continue;
                         }
+                        // A rejected or missing credential is a SOFT error: the
+                        // stream settles normally, no auto-continue retry loop
+                        // starts, and the UI points the user at provider
+                        // settings instead of declaring the whole task dead.
+                        let auth_error =
+                            crate::models::openai_client::is_model_auth_error(&err);
+                        let message = if auth_error {
+                            format!(
+                                "The provider rejected the request's credentials. \
+                                 Check the API key for this provider in Settings → Providers \
+                                 (a blank key is allowed if the endpoint needs none). Detail: {}",
+                                err
+                            )
+                        } else {
+                            format!("Model request failed: {}", err)
+                        };
                         let _ = event_tx.send(HarnessEvent::Error {
-                            message: format!("Model request failed: {}", err),
-                            fatal: true,
+                            message,
+                            fatal: !auth_error,
                         }).await;
                         return Err(err);
                     }

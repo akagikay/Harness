@@ -546,14 +546,13 @@ impl AccountProvider {
 
     /// True when this row can actually be used for a turn.
     ///
-    /// A row with no base or no key cannot authenticate anything; treating it
-    /// as "has a provider" would route the account to an endpoint that can only
-    /// answer 401. Falling through to the install-wide provider is the only
-    /// outcome that keeps the turn working, which is what the fallback exists
-    /// for.
+    /// API keys are OPTIONAL: a row with a base is usable even when the key is
+    /// blank. A keyless remote endpoint is a legitimate setup (local proxies,
+    /// gateways behind network auth, or endpoints that reject the request with
+    /// a soft auth error the user can fix). Only an empty base means there is
+    /// nothing to route to.
     pub fn is_usable(&self) -> bool {
         !self.api_base.trim().is_empty()
-            && (!self.api_key.trim().is_empty() || is_local_provider_endpoint(&self.api_base))
     }
 }
 
@@ -578,8 +577,9 @@ pub struct AccountProviderSummary {
 
 /// Validate a per-account provider before it is stored.
 ///
-/// The credential MUST be fresh. A key that is the redaction marker, or
-/// trivially short, is refused here rather than being stored - because a
+/// The key is OPTIONAL: an empty key is accepted for both local and remote
+/// endpoints. When a key IS supplied it must be fresh - the redaction marker or
+/// a trivially short key is refused here rather than being stored, because a
 /// stored placeholder is indistinguishable from a real key to any later turn
 /// and the only symptom is a confusing 401 (see [`AccountProviderSummary`]).
 ///
@@ -600,20 +600,20 @@ pub fn validate_account_provider_input(
     if model.is_empty() {
         return Err("model is required for an account provider.".to_string());
     }
-    if key.is_empty() {
-        return Err("api_key is required: an account provider is stored with a fresh key, never a re-sent placeholder.".to_string());
-    }
     if is_redaction_marker(key) {
         return Err(format!(
             "api_key was the redaction marker {}, which is not a credential. \
-             Send the real key, or omit it entirely to keep the existing one out of this request.",
+             Send the real key, or leave it blank to use this provider without a key.",
             crate::secret_redaction::SECRET_REDACTED
         ));
     }
-    if key.chars().count() < MIN_ACCOUNT_PROVIDER_KEY_LEN && !is_local_provider_endpoint(base) {
+    if !key.is_empty()
+        && key.chars().count() < MIN_ACCOUNT_PROVIDER_KEY_LEN
+        && !is_local_provider_endpoint(base)
+    {
         return Err(format!(
             "api_key is too short to be a credential ({} characters; {} is the minimum). \
-             A per-account provider always writes a real key.",
+             Leave the key blank if this endpoint does not need one.",
             key.chars().count(),
             MIN_ACCOUNT_PROVIDER_KEY_LEN
         ));
@@ -633,8 +633,8 @@ pub fn validate_account_provider_input(
 /// and posts that shape back stores the MARKER as the credential. A redacted
 /// value is a value: to a client that round-trips it, it is indistinguishable
 /// from a real one. So this view carries no key field, redacted or otherwise,
-/// and [`validate_provider_input`] therefore requires a fresh key on every
-/// write - there is nothing to send back.
+/// and [`validate_provider_input`] therefore accepts an empty key as "keyless"
+/// rather than offering a stored key back to send again.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSummary {
     pub id: String,
@@ -644,8 +644,8 @@ pub struct ProviderSummary {
     pub is_active: bool,
     pub enabled: bool,
     /// True when this row can actually serve a turn (see
-    /// [`CustomProvider::is_usable`]). False means the turn falls back rather
-    /// than being sent to an endpoint that can only answer 401.
+    /// [`CustomProvider::is_usable`]). False means the row has no base at all,
+    /// so there is nothing to route a request to.
     pub usable: bool,
 }
 
@@ -665,33 +665,28 @@ impl CustomProvider {
 
     /// True when this row can actually be used for a turn.
     ///
-    /// The install-wide twin of [`AccountProvider::is_usable`], and it answers
-    /// the same question for the same reason: a row with a base and no key
-    /// cannot authenticate anything, so treating it as "the provider" would
-    /// route the turn to an endpoint that can only 401. Falling through to the
-    /// next candidate is the only outcome that keeps the turn working, which is
-    /// what [`HarnessConfig::resolve_provider_credentials`] does with it.
-    ///
-    /// A LOCAL endpoint is exempt from the key rule, exactly as
-    /// [`SecretsBlob::extract_secrets`] is: Ollama and vLLM accept any
-    /// placeholder and have no credential to protect.
+    /// The install-wide twin of [`AccountProvider::is_usable`]: API keys are
+    /// OPTIONAL, so a base with a blank key is still a configured provider. A
+    /// rejected key surfaces as a soft, actionable auth error on the turn
+    /// rather than silently routing to a different provider.
     pub fn is_usable(&self) -> bool {
         !self.api_base.trim().is_empty()
-            && (!self.api_key.trim().is_empty() || is_local_provider_endpoint(&self.api_base))
     }
 }
 
 /// Validate an install-wide provider before it is stored.
 ///
-/// The credential MUST be fresh and MUST NOT be the redaction marker, which is
-/// refused BY NAME so the caller learns what they did instead of discovering a
-/// 401 three turns later. The length floor is the same one
-/// [`validate_account_provider_input`] applies, for the same reason: a
-/// trivially short key is almost always a paste accident, and the only symptom
-/// of storing one is a confusing 401 on every later turn.
+/// The API key is OPTIONAL. When a key IS supplied it must be fresh and MUST
+/// NOT be the redaction marker, which is refused BY NAME so the caller learns
+/// what they did instead of discovering a 401 three turns later. The length
+/// floor is the same one [`validate_account_provider_input`] applies, for the
+/// same reason: a trivially short key is almost always a paste accident, and
+/// the only symptom of storing one is a confusing 401 on every later turn.
 ///
-/// A LOCAL endpoint is exempt from the length rule, and a local endpoint with
-/// an empty key is accepted outright - there is no credential to protect.
+/// An empty key is accepted for both local and remote endpoints: the request
+/// goes out without an Authorization header, and a rejection surfaces as a
+/// soft, actionable auth error on the turn. A LOCAL endpoint is also exempt
+/// from the length rule because there is no credential to protect.
 pub fn validate_provider_input(
     id: &str,
     api_base: &str,
@@ -719,17 +714,10 @@ pub fn validate_provider_input(
             crate::secret_redaction::SECRET_REDACTED
         ));
     }
-    // A local endpoint has no credential to protect (Ollama/vLLM accept any
-    // placeholder), so an empty key is legitimate there and a short one is not
-    // a mistake worth refusing.
-    if key.is_empty() && !is_local_provider_endpoint(base) {
-        return Err(
-            "api_key is required for a non-local provider: a base with no key can \
-             only answer 401, and the turn would fall back to the install-wide \
-             provider instead of using this one."
-                .to_string(),
-        );
-    }
+    // The key is optional everywhere: a blank key is stored as-is and the turn
+    // sends the request without an Authorization header. If the endpoint
+    // rejects that, it becomes a soft, actionable auth error instead of a
+    // silent fallback. A supplied key still has to be plausible.
     if !key.is_empty()
         && key.chars().count() < MIN_ACCOUNT_PROVIDER_KEY_LEN
         && !is_local_provider_endpoint(base)
@@ -1724,9 +1712,14 @@ pub fn has_usable_provider(conf: &HarnessConfig) -> bool {
     if custom {
         return true;
     }
-    // The top-level (single) provider: either an explicit key, a local endpoint
-    // that needs no key, or a model that runs through a built-in integration.
+    // The top-level (single) provider: an explicit key, or a configured base +
+    // model with an optional (possibly blank) key. The exact-host local check
+    // is kept for the legacy case of a local base with a key; any real base
+    // with a model is now usable under the optional-key model.
     if !conf.api_key.trim().is_empty() {
+        return true;
+    }
+    if !base.is_empty() && !conf.model.trim().is_empty() {
         return true;
     }
     if local_base && !conf.model.trim().is_empty() {
@@ -2017,11 +2010,11 @@ impl HarnessConfig {
         //
         // `is_usable` is NOT redundant here even though step 3 repeats it: this
         // arm is the one that answers an explicit request, and without it a row
-        // with a base and no key would be returned for a hint that named it -
-        // the turn would then be sent to an endpoint that can only answer 401,
-        // with the working provider two steps further down. Skipping the
-        // unusable row and continuing to steps 2-4 is the fallback the spec
-        // asks for: an unusable row falls back, it does not error the turn.
+        // with no base at all would be returned for a hint that named it, with
+        // the working provider two steps further down. Skipping the unusable
+        // row and continuing to steps 2-4 is the fallback the spec asks for: an
+        // unusable row falls back, it does not error the turn. (A blank key is
+        // NOT unusable: keys are optional.)
         if let Some(hint) = hint {
             if let Some(p) = self.custom_providers.iter().find(|p| {
                 p.enabled
@@ -2047,8 +2040,7 @@ impl HarnessConfig {
         if !trimmed_model.is_empty() {
             if let Some(p) = self.custom_providers.iter().find(|p| {
                 p.enabled
-                    && !p.api_base.trim().is_empty()
-                    && (!p.api_key.trim().is_empty() || is_local_provider_endpoint(&p.api_base))
+                    && p.is_usable()
                     && p.default_model.eq_ignore_ascii_case(trimmed_model)
             }) {
                 return (p.id.clone(), p.api_base.clone(), p.api_key.clone());
@@ -2078,7 +2070,7 @@ impl HarnessConfig {
         };
         // Only dropped when there is something better to fall back to: with no
         // (usable) account provider the hint is left alone and resolves exactly
-        // as it always did. An account row that is unusable is NOT a fallback -
+        // as it always did. An account row with no base is NOT a fallback -
         // dropping the hint for it would skip the explicit-provider arm of
         // `resolve_provider_credentials` for nothing.
         if self.uses_account_provider()
@@ -3579,18 +3571,33 @@ mod account_provider_tests {
         assert_eq!(cfg.resolve_provider_credentials("nothing", None).0, "shared");
     }
 
-    /// An unusable row (no key, non-local base) is not a provider: the account
-    /// falls back rather than being routed to an endpoint that can only 401.
+    /// An unusable row (no base at all) is not a provider: the account falls
+    /// back rather than being routed to an endpoint with nothing to call.
     #[test]
     fn w40_an_unusable_row_falls_back_to_the_install_wide_provider() {
+        let mut cfg = install_wide_config();
+        cfg.account_provider = Some(AccountProvider {
+            api_base: String::new(),
+            ..own_provider("acct-6")
+        });
+        let turn = cfg.with_model_override("", None, None);
+        assert_eq!(turn.provider, "shared");
+        assert_eq!(turn.api_base, "https://shared.example.com/v1");
+    }
+
+    /// API keys are OPTIONAL: a remote row with a base and no key is a usable
+    /// provider, not a reason to silently route the turn elsewhere.
+    #[test]
+    fn w40_a_keyless_remote_row_is_usable() {
         let mut cfg = install_wide_config();
         cfg.account_provider = Some(AccountProvider {
             api_key: String::new(),
             ..own_provider("acct-6")
         });
         let turn = cfg.with_model_override("", None, None);
-        assert_eq!(turn.provider, "shared");
-        assert_eq!(turn.api_base, "https://shared.example.com/v1");
+        assert_eq!(turn.provider, "account:acct-6");
+        assert_eq!(turn.api_base, "https://personal.example.org/v1");
+        assert_eq!(turn.api_key, "");
     }
 
     /// A local endpoint with a placeholder key IS usable - the same carve-out
@@ -3642,7 +3649,7 @@ mod account_provider_tests {
     fn w1_an_unusable_account_row_does_not_swallow_the_hint() {
         let mut cfg = install_wide_config();
         cfg.account_provider = Some(AccountProvider {
-            api_key: String::new(),
+            api_base: String::new(),
             ..own_provider("acct-8")
         });
         assert!(!cfg.uses_account_provider());
@@ -3692,7 +3699,6 @@ mod account_provider_tests {
         assert!(validate_account_provider_input(base, key, "m").is_ok());
         for (b, k, m) in [
             ("", key, "m"),
-            (base, "", "m"),
             (base, key, ""),
             (base, "short", "m"),
             ("", "", ""),
@@ -3702,6 +3708,11 @@ mod account_provider_tests {
                 "({b:?}, {k:?}, {m:?}) must be refused"
             );
         }
+        // API keys are optional: an empty key is accepted for remote endpoints.
+        assert!(
+            validate_account_provider_input(base, "", "m").is_ok(),
+            "an empty key must be allowed for a remote endpoint"
+        );
         // A local endpoint may use a short placeholder; nothing to protect.
         assert!(validate_account_provider_input("http://127.0.0.1:11434/v1", "x", "llama3").is_ok());
     }
@@ -3920,8 +3931,9 @@ mod config_compat_tests {
         assert_eq!(cfg.permissions.web_policy, PermissionLevel::Allow);
     }
 
-    /// `has_usable_provider` is the readiness gate, so a lookalike host must not
-    /// pass for a local (keyless) endpoint.
+    /// `has_usable_provider` is the readiness gate. API keys are optional, so a
+    /// remote lookalike host with a base and model is still a configured
+    /// provider (it will surface auth problems as a soft error on the turn).
     #[test]
     fn has_usable_provider_matches_local_hosts_exactly() {
         let mut cfg = HarnessConfig::default();
@@ -3932,8 +3944,8 @@ mod config_compat_tests {
 
         cfg.api_base = "https://localhost.evil.com/v1".to_string();
         assert!(
-            !has_usable_provider(&cfg),
-            "a lookalike host is remote and needs a key"
+            has_usable_provider(&cfg),
+            "a remote endpoint with a base and model is usable even without a key"
         );
 
         cfg.api_base = "http://127.0.0.1:11434/v1".to_string();
@@ -3941,6 +3953,10 @@ mod config_compat_tests {
             has_usable_provider(&cfg),
             "a real local endpoint needs no key"
         );
+
+        // No base and no key is genuinely unconfigured.
+        cfg.api_base.clear();
+        assert!(!has_usable_provider(&cfg));
     }
 
     /// A custom provider with a key but no base can never serve a turn, so it
