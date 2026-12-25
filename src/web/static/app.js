@@ -3852,6 +3852,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnDeleteSelectedProvider) btnDeleteSelectedProvider.addEventListener('click', deleteSelectedProvider);
     const providerModelsFilterEl = document.getElementById('provider-models-filter');
     const btnClearProviderModelsFilter = document.getElementById('btn-clear-provider-models-filter');
+    const providerModelsShowAuxEl = document.getElementById('provider-models-show-aux');
     if (providerModelsFilterEl) {
         providerModelsFilterEl.addEventListener('input', () => {
             if (btnClearProviderModelsFilter) btnClearProviderModelsFilter.classList.toggle('hidden', !providerModelsFilterEl.value);
@@ -3864,6 +3865,11 @@ document.addEventListener('DOMContentLoaded', () => {
             btnClearProviderModelsFilter.classList.add('hidden');
             if (selectedProviderId) renderProviderModels(selectedProviderId);
             providerModelsFilterEl.focus();
+        });
+    }
+    if (providerModelsShowAuxEl) {
+        providerModelsShowAuxEl.addEventListener('change', () => {
+            if (selectedProviderId) renderProviderModels(selectedProviderId);
         });
     }
     const btnUseProviderModel = document.getElementById('btn-use-provider-model');
@@ -15507,6 +15513,7 @@ function renderFilteredModels(preserveScroll = true) {
                 } else {
                     hideThinkingEffortSubmenu();
                 }
+                const kindMeta = formatModelKindMeta(m.kind);
                 const capTags = ['vision', 'reasoning', 'tools', 'audio', 'video', 'pdf']
                     .filter(c => c === 'reasoning' ? spec.support !== 'none' : Boolean(mods[c]))
                     .map(c => `<span class="cap-pill supported">${escapeHtml(c)}</span>`)
@@ -15514,6 +15521,7 @@ function renderFilteredModels(preserveScroll = true) {
                 showModelHoverDetail(`
                     <div class="model-hover-detail-top">
                         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.id)}</span>
+                        <span class="model-kind-badge ${kindMeta.cls}" title="${escapeHtml(kindMeta.description)}">${escapeHtml(kindMeta.shortLabel)}</span>
                         <span class="tag-ctx">${ctxKnown ? `${ctxKnown.toLocaleString()} tokens (${escapeHtml(formatTokenCount(ctxKnown))})` : 'context window not reported'}</span>
                     </div>
                     <div class="model-hover-detail-meta">
@@ -15842,6 +15850,31 @@ function isChatModel(m) {
     return !!m && !!m.id && m.kind !== 'auxiliary';
 }
 
+function formatModelKindMeta(kind) {
+    if (kind === 'conversational') {
+        return {
+            shortLabel: 'LLM',
+            label: 'LLM (conversational / chat)',
+            cls: 'llm',
+            description: 'Detected as a chat/completion LLM that can hold a conversation turn.'
+        };
+    }
+    if (kind === 'auxiliary') {
+        return {
+            shortLabel: 'Non-LLM',
+            label: 'Non-LLM (auxiliary)',
+            cls: 'aux',
+            description: 'Detected as an auxiliary model (embedding, reranker, audio, image/video, moderation, etc.).'
+        };
+    }
+    return {
+        shortLabel: 'Unclassified',
+        label: 'Unclassified (selectable as LLM)',
+        cls: 'unknown',
+        description: 'Provider did not declare a model type and the name did not match a known LLM or auxiliary family.'
+    };
+}
+
 /// This provider's models, from what `/api/models/all` already returned.
 ///
 /// Models are never stored per provider anywhere in this codebase - every model
@@ -15852,28 +15885,32 @@ function renderProviderModels(providerId) {
     const status = document.getElementById('provider-models-status');
     const filterRow = document.getElementById('provider-models-filter-row');
     const filterInput = document.getElementById('provider-models-filter');
+    const showAuxEl = document.getElementById('provider-models-show-aux');
     if (!list) return;
     list.innerHTML = '';
     const group = (allProviderModelGroups || []).find(g => g.provider_id === providerId);
     const all = (group && group.models) || [];
-    const models = all.filter(isChatModel);
-    const hidden = all.length - models.length;
+    const showAux = Boolean(showAuxEl && showAuxEl.checked);
+    const chatModels = all.filter(isChatModel);
+    const auxCount = all.length - chatModels.length;
+    const models = showAux ? all : chatModels;
     const filterQuery = (filterInput && filterInput.value || '').trim();
     if (filterRow) {
-        filterRow.classList.toggle('hidden', models.length < 6 && !filterQuery);
+        filterRow.classList.toggle('hidden', all.length < 6 && auxCount === 0 && !filterQuery);
     }
     if (models.length === 0) {
-        if (status) status.textContent = hidden > 0
-            ? `No chat models listed - ${hidden} non-chat model${hidden === 1 ? '' : 's'} hidden.`
+        if (status) status.textContent = auxCount > 0
+            ? `No LLM models listed — ${auxCount} non-LLM model${auxCount === 1 ? '' : 's'} hidden (toggle "Show non-LLM" to inspect).`
             : 'No models listed yet — press "Fetch models" to ask this provider.';
         return;
     }
     const filtered = filterQuery
-        ? models.filter(m => matchesModelSearch(filterQuery, m.id, m.id.split('/').pop(), m.owned_by || ''))
+        ? models.filter(m => matchesModelSearch(filterQuery, m.id, m.id.split('/').pop(), m.owned_by || '', m.kind || ''))
         : models;
     if (status) {
-        status.textContent = `${filterQuery ? `${filtered.length} of ${models.length}` : models.length} chat model${models.length === 1 ? '' : 's'}`
-            + `${hidden > 0 ? ` · ${hidden} non-chat hidden` : ''}`
+        const llmCount = chatModels.filter(m => m.kind === 'conversational').length;
+        status.textContent = `${filterQuery ? `${filtered.length} of ${models.length}` : models.length} model${models.length === 1 ? '' : 's'}`
+            + ` (${llmCount} LLM${!showAux && auxCount > 0 ? ` · ${auxCount} non-LLM hidden` : (auxCount > 0 ? ` · ${auxCount} non-LLM` : '')})`
             + ` · from ${group.provider_name || providerId}`;
     }
     const currentDefault = (editProviderModel && editProviderModel.value || '').trim();
@@ -15889,12 +15926,13 @@ function renderProviderModels(providerId) {
         const row = document.createElement('button');
         row.type = 'button';
         const isDef = Boolean(currentDefault && m.id === currentDefault);
-        row.className = `btn-card-action provider-model-row${isDef ? ' is-default' : ''}`;
+        const kindMeta = formatModelKindMeta(m.kind);
+        row.className = `btn-card-action provider-model-row${isDef ? ' is-default' : ''}${m.kind === 'auxiliary' ? ' is-aux' : ''}`;
         row.dataset.modelId = m.id;
-        row.title = `${m.id} (click for details, double-click to set as default)`;
+        row.title = `${m.id} · ${kindMeta.label} (click for details, double-click to set as default)`;
         const ctx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
             ? formatTokenCount(m.max_context_tokens) : 'ctx ?';
-        row.innerHTML = `<span class="provider-model-row-id">${escapeHtml(m.id)}</span>${isDef ? '<span class="provider-model-row-default-badge">default</span>' : ''}<span class="provider-model-row-ctx">${escapeHtml(ctx)}</span>`;
+        row.innerHTML = `<span class="provider-model-row-id">${escapeHtml(m.id)}</span><span class="model-kind-badge ${kindMeta.cls}" title="${escapeHtml(kindMeta.description)}">${escapeHtml(kindMeta.shortLabel)}</span>${isDef ? '<span class="provider-model-row-default-badge">default</span>' : ''}<span class="provider-model-row-ctx">${escapeHtml(ctx)}</span>`;
         row.addEventListener('click', () => showModelDetail(m, group.provider_name || providerId));
         row.addEventListener('dblclick', () => {
             if (editProviderModel) editProviderModel.value = m.id;
@@ -15914,6 +15952,12 @@ window.showModelDetail = function (m, providerName) {
     selectedDetailModelId = m && m.id ? m.id : null;
     pane.classList.remove('hidden');
     document.getElementById('provider-model-detail-name').textContent = m.id;
+
+    const typeEl = document.getElementById('provider-model-type');
+    if (typeEl) {
+        const kindMeta = formatModelKindMeta(m.kind);
+        typeEl.innerHTML = `<span class="model-kind-badge ${kindMeta.cls}">${escapeHtml(kindMeta.shortLabel)}</span> <span class="form-hint">${escapeHtml(kindMeta.description)}</span>`;
+    }
 
     const mods = m.modalities || {};
     const caps = ['text', 'vision', 'tools', 'audio', 'video', 'pdf', 'files']

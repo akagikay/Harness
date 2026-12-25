@@ -10599,6 +10599,50 @@ body[data-verbosity="compact"] .ag-activity-steps {
     flex-shrink: 0;
 }
 
+.provider-models-aux-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+}
+
+.provider-model-row.is-aux {
+    opacity: 0.72;
+}
+
+.model-kind-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 var(--space-2);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    flex-shrink: 0;
+    background: var(--surface-1);
+    color: var(--text-dim);
+}
+
+.model-kind-badge.llm {
+    background: color-mix(in srgb, var(--accent-green) 14%, transparent);
+    color: var(--accent-green-300);
+}
+
+.model-kind-badge.aux {
+    background: color-mix(in srgb, var(--accent-amber) 14%, transparent);
+    color: var(--accent-amber);
+}
+
+.model-kind-badge.unknown {
+    background: color-mix(in srgb, var(--surface-1) 80%, transparent);
+    color: var(--text-dim);
+}
+
 /* Onboarding visual stepper & preset chips */
 .onboarding-stepper {
     display: flex;

@@ -44,6 +44,15 @@ picker.
 - **Onboarding test connection** now uses `/api/providers/test` for normalized
   base URLs, latency, actionable hints, and soft auth warnings; saved
   providers receive a human-readable display name instead of a raw preset id.
+- **Model context window**: stopped guessing `max_context_tokens` from model
+  family names or id tokens; `infer_known_model_context_window` now returns
+  only what the provider API actually reports (including nested `architecture`
+  metadata), showing `ctx ?` when omitted.
+- **LLM classification & visibility**: added conversational LLM family
+  detection after auxiliary checks, displayed `LLM` / `Non-LLM` /
+  `Unclassified` badges in the provider models list, spec pane, and model
+  picker hover details, and added a **Show non-LLM** toggle in the provider
+  models list.
 - **Auth fetch warnings**: `fetchRemoteModels()` now surfaces 401/403 failures
   as warning toasts instead of hard error toasts.
 

@@ -1536,6 +1536,10 @@
         <div class="provider-models-filter-row hidden" id="provider-models-filter-row">
             <input type="text" id="provider-models-filter" class="form-input" autocomplete="off" placeholder="Filter models...">
             <button type="button" class="btn-ghost hidden" id="btn-clear-provider-models-filter" title="Clear model filter">✕</button>
+            <label class="provider-models-aux-toggle" title="Include non-LLM models (embeddings, rerankers, audio, image/video)">
+                <input type="checkbox" id="provider-models-show-aux">
+                <span>Show non-LLM</span>
+            </label>
         </div>
         <div class="provider-models-list" id="provider-models-list"></div>
 
@@ -1547,6 +1551,10 @@
                 <button type="button" class="btn-card-action primary" id="btn-use-provider-model" title="Set as this provider's default model">Use as default</button>
             </div>
             <dl class="provider-model-spec">
+                <div class="provider-model-spec-row">
+                    <dt>Type</dt>
+                    <dd id="provider-model-type">—</dd>
+                </div>
                 <div class="provider-model-spec-row">
                     <dt>Capability</dt>
                     <dd id="provider-model-caps">—</dd>

@@ -315,6 +315,7 @@ const NESTED_CONTEXT_OBJECTS: &[&str] = &[
     "metadata",
     "model_info",
     "provider",
+    "architecture",
     "capabilities",
     "spec",
     "properties",
@@ -798,6 +799,34 @@ fn name_is_auxiliary(short: &str) -> bool {
         .any(|token| has_delimited_token(short, token))
 }
 
+/// Known conversational LLM families and suffixes, checked ONLY after
+/// `name_is_auxiliary` so guard/embed/rerank variants remain `Auxiliary`.
+const CONVERSATIONAL_NAME_PREFIXES: &[&str] = &[
+    "gpt-3", "gpt-4", "gpt-5", "gpt-oss", "chatgpt-",
+    "o1-", "o3-", "o4-",
+    "claude-", "gemini-", "gemma-",
+    "deepseek-", "llama-", "llama3", "llama4",
+    "qwen", "qwq", "mistral", "mixtral", "codestral", "devstral", "pixtral",
+    "grok-", "nemotron", "command-r", "command-a", "kimi-",
+    "glm-", "phi-3", "phi-4", "minimax-", "step-", "yi-",
+];
+const CONVERSATIONAL_NAME_TOKENS: &[&str] = &[
+    "o1", "o3", "o4",
+    "chat", "instruct", "coder", "reasoner", "reasoning", "vlm", "llm", "turbo",
+];
+
+fn name_is_conversational(short: &str) -> bool {
+    if CONVERSATIONAL_NAME_PREFIXES
+        .iter()
+        .any(|prefix| short.starts_with(prefix))
+    {
+        return true;
+    }
+    CONVERSATIONAL_NAME_TOKENS
+        .iter()
+        .any(|token| has_delimited_token(short, token))
+}
+
 /// Classify a model from provider metadata, then from its name as a last resort.
 ///
 /// Precedence: provider-declared type field (top level or nested under
@@ -871,10 +900,15 @@ pub fn classify_model_kind(model_id: &str, api_item: Option<&Value>) -> ModelKin
     }
 
     // 4. Name / id heuristic, and only when it says something recognisable.
+    // Auxiliary markers win over conversational families so `llama-guard` or
+    // `nv-embed` are never misclassified as LLMs.
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
     if name_is_auxiliary(short) {
         return ModelKind::Auxiliary;
+    }
+    if name_is_conversational(short) {
+        return ModelKind::Conversational;
     }
     ModelKind::Unknown
 }
@@ -903,193 +937,15 @@ pub fn infer_model_context_window(model_id: &str, api_item: Option<&Value>) -> u
     infer_known_model_context_window(model_id, api_item).unwrap_or(DEFAULT_CONTEXT_WINDOW)
 }
 
-/// The context window ONLY when it is genuinely known: the provider reported it,
-/// or one of the family rules below matched this model id. `None` means "nobody
-/// has told us", and the caller must not state a number to a user in that case.
+/// The context window ONLY when the provider API actually reported it.
 ///
-/// This exists because the family table ended in a flat 128000 default, so 28 of
-/// 30 live NVIDIA models were reported as 128,000 - including ones whose real
-/// window is 16k or 32k. A wrong number is worse than "ctx ?": the picker stated
-/// it as fact on every row, and the compaction budget was sized by it.
-pub fn infer_known_model_context_window(model_id: &str, api_item: Option<&Value>) -> Option<usize> {
-    // The provider's own number first: it beats the family guess below.
-    if let Some(item) = api_item {
-        if let Some(len) = extract_reported_context_window(item) {
-            return Some(len);
-        }
-    }
-
-    let lower = model_id.trim().to_ascii_lowercase();
-    let short = lower.rsplit('/').next().unwrap_or(&lower);
-
-
-    // Gemma / Gemini
-    if short.contains("gemma-3") {
-        return Some(128_000);
-    }
-    if short.contains("gemini-1.5-pro") {
-        return Some(2_097_152);
-    }
-    if short.contains("gemini-2.5")
-        || short.contains("gemini-2.0")
-        || short.contains("gemini-1.5")
-        || short.contains("gemini-3")
-    {
-        return Some(1_048_576);
-    }
-
-    // Anthropic Claude (any claude-3 through claude-5, plus dated variants)
-    if short.contains("claude-3")
-        || short.contains("claude-4")
-        || short.contains("claude-sonnet-4")
-        || short.contains("claude-opus-4")
-        || short.contains("claude-haiku-4")
-        || short.contains("claude-4")
-        || short.contains("claude-5")
-        || short.contains("claude-sonnet-5")
-        || short.contains("claude-opus-5")
-        || short.contains("claude-haiku-5")
-    {
-        return Some(if has_delimited_token(short, "1m") {
-            1_000_000
-        } else {
-            200_000
-        });
-    }
-
-    // OpenAI
-    if short.starts_with("gpt-5") || short.contains("gpt-5") {
-        return Some(400_000);
-    }
-    if short.contains("gpt-4.1") {
-        return Some(1_047_576);
-    }
-    if short == "o1"
-        || short.starts_with("o1-")
-        || short == "o3"
-        || short.starts_with("o3-")
-        || short == "o4"
-        || short.starts_with("o4-")
-    {
-        return Some(200_000);
-    }
-    if short.contains("gpt-4o")
-        || short.contains("gpt-oss")
-        || short.contains("gpt-4-turbo")
-        || short.contains("gpt-4.5")
-        || short.contains("chatgpt-4o")
-    {
-        return Some(128_000);
-    }
-    if short.contains("gpt-3.5") {
-        return Some(16_385);
-    }
-
-    // DeepSeek
-    if short.contains("deepseek-r1")
-        || short.contains("deepseek-v3")
-        || short.contains("deepseek-v4")
-        || short.contains("deepseek-chat")
-        || short.contains("deepseek-reasoner")
-    {
-        return Some(128_000);
-    }
-
-    // NVIDIA Nemotron (check before Llama because some Nemotron variants have llama-3.x in their ID)
-    //
-    // These numbers stay exactly as they are: they are guesses keyed on the
-    // substring "nemotron", and a number nobody can verify must not be restated
-    // as fact. That is precisely why the API value is read FIRST, in
-    // `extract_reported_context_window` above: NVIDIA NIM states the real window
-    // in `metadata` / `model_info` / a `limits` array, and a provider's own
-    // figure wins over this table. When the provider says nothing, the guess
-    // below is still what the internal compaction budget uses.
-    if short.contains("nemotron") {
-        return Some(if short.contains("super") {
-            262_144
-        } else {
-            128_000
-        });
-    }
-
-    // Meta Llama
-    if short.contains("llama-4-scout") || short.contains("llama4-scout") {
-        return Some(10_000_000);
-    }
-    if short.contains("llama-4-maverick") || short.contains("llama4-maverick") {
-        return Some(1_000_000);
-    }
-    if short.contains("llama-3.1")
-        || short.contains("llama-3.2")
-        || short.contains("llama-3.3")
-        || short.contains("llama3.1")
-        || short.contains("llama3.2")
-        || short.contains("llama3.3")
-    {
-        return Some(128_000);
-    }
-
-    // Qwen
-    if short.contains("qwen") || short.starts_with("qwq") {
-        if has_delimited_token(short, "1m") {
-            return Some(1_000_000);
-        }
-        if short.contains("qwen3-coder") {
-            return Some(262_144);
-        }
-        if short.contains("qwen3")
-            || short.starts_with("qwq")
-            || short.contains("qwen2.5")
-            || short.contains("qwen-2.5")
-        {
-            return Some(128_000);
-        }
-    }
-
-    // Mistral
-    if short.contains("devstral-2") {
-        return Some(256_000);
-    }
-    if short.contains("mistral-large-4") {
-        return Some(262_144);
-    }
-    if short.contains("mistral-large")
-        || short.contains("codestral")
-        || short.contains("devstral")
-    {
-        return Some(128_000);
-    }
-
-    // xAI Grok
-    if short.contains("grok-4") {
-        return Some(256_000);
-    }
-    if short.contains("grok-3") || short.contains("grok-2") || short.contains("grok-code") {
-        return Some(131_072);
-    }
-
-    // Cohere Command
-    if short.contains("command-r") {
-        return Some(128_000);
-    }
-    if short.contains("command-a") {
-        return Some(256_000);
-    }
-
-    // Kimi K2 long-context models
-    if short.contains("kimi-k2") || short.contains("kimi-latest") {
-        return Some(256_000);
-    }
-
-    // A delimited "1m" in an id no family above claimed is the provider
-    // spelling "one million tokens" - the modern long-context models this
-    // table would otherwise call unknown. Delimited, so a "1m" buried in a
-    // parameter count does not count as a claim.
-    if has_delimited_token(short, "1m") {
-        return Some(1_000_000);
-    }
-
-    None
+/// Never guesses from model family names or id tokens: a wrong number is worse
+/// than "ctx ?", because providers host quantized, truncated, or reconfigured
+/// deployments whose real window differs from the upstream family default.
+/// Returns `None` when the API entry carries no plausible context window, and
+/// `resolve_model_capabilities` serializes that as `0` so the UI shows "ctx ?".
+pub fn infer_known_model_context_window(_model_id: &str, api_item: Option<&Value>) -> Option<usize> {
+    api_item.and_then(extract_reported_context_window)
 }
 
 /// Resolve the active context window from auto-detection or explicit user configuration.
@@ -1479,75 +1335,44 @@ mod tests {
             assert_eq!(infer_model_context_window("custom/model", Some(meta)), *exp);
         }
 
-        // Implausible small integers (< 1024) are ignored and fall back to model family / default
+        // Implausible small integers (< 1024) are ignored and never guessed from family
         let tiny = json!({ "context_length": 512 });
-        assert_eq!(infer_model_context_window("openai/gpt-5", Some(&tiny)), 400_000);
-        assert_eq!(infer_model_context_window("unknown/model", Some(&tiny)), 128_000);
+        assert_eq!(infer_known_model_context_window("openai/gpt-5", Some(&tiny)), None);
+        assert_eq!(infer_model_context_window("openai/gpt-5", Some(&tiny)), DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(infer_model_context_window("unknown/model", Some(&tiny)), DEFAULT_CONTEXT_WINDOW);
     }
 
     #[test]
-    fn test_infer_model_context_window_by_family() {
-        // Gemini & Gemma
-        assert_eq!(infer_model_context_window("google/gemini-2.5-pro", None), 1_048_576);
-        assert_eq!(infer_model_context_window("gemini-2.0-flash", None), 1_048_576);
-        assert_eq!(infer_model_context_window("gemini-3-pro", None), 1_048_576);
-        assert_eq!(infer_model_context_window("gemini-1.5-flash", None), 1_048_576);
-        assert_eq!(infer_model_context_window("gemini-1.5-pro", None), 2_097_152);
-        assert_eq!(infer_model_context_window("google/gemma-3-27b-it", None), 128_000);
-
-        // Claude
-        assert_eq!(infer_model_context_window("anthropic/claude-3-5-sonnet", None), 200_000);
-        assert_eq!(infer_model_context_window("claude-3-7-sonnet", None), 200_000);
-        assert_eq!(infer_model_context_window("claude-sonnet-4", None), 200_000);
-        assert_eq!(infer_model_context_window("claude-opus-4-1m", None), 1_000_000);
-        assert_eq!(infer_model_context_window("claude-5-sonnet:1m", None), 1_000_000);
-
-        // OpenAI
-        assert_eq!(infer_model_context_window("openai/gpt-5", None), 400_000);
-        assert_eq!(infer_model_context_window("openai/gpt-4.1", None), 1_047_576);
-        assert_eq!(infer_model_context_window("openai/o3-mini", None), 200_000);
-        assert_eq!(infer_model_context_window("o4-mini", None), 200_000);
-        assert_eq!(infer_model_context_window("o1", None), 200_000);
-        assert_eq!(infer_model_context_window("gpt-4o", None), 128_000);
-        assert_eq!(infer_model_context_window("openai/gpt-oss-120b", None), 128_000);
-        assert_eq!(infer_model_context_window("gpt-4-turbo", None), 128_000);
-
-        // DeepSeek
-        assert_eq!(infer_model_context_window("deepseek-ai/deepseek-r1", None), 128_000);
-        assert_eq!(infer_model_context_window("deepseek-v3", None), 128_000);
-        assert_eq!(infer_model_context_window("deepseek-v4", None), 128_000);
-        assert_eq!(infer_model_context_window("deepseek-chat", None), 128_000);
-        assert_eq!(infer_model_context_window("deepseek-reasoner", None), 128_000);
-
-        // Llama
-        assert_eq!(infer_model_context_window("meta-llama/llama-4-scout-17b-16e", None), 10_000_000);
-        assert_eq!(infer_model_context_window("meta-llama/llama-4-maverick-17b-128e", None), 1_000_000);
-        assert_eq!(infer_model_context_window("meta-llama/llama-3.3-70b-instruct", None), 128_000);
-
-        // Qwen
-        assert_eq!(infer_model_context_window("qwen/qwen3-235b-a22b", None), 128_000);
-        assert_eq!(infer_model_context_window("qwen/qwen3-coder-480b-a35b", None), 262_144);
-        assert_eq!(infer_model_context_window("qwen/qwen2.5-72b-instruct-1m", None), 1_000_000);
-        assert_eq!(infer_model_context_window("qwen/qwq-32b", None), 128_000);
-
-        // Mistral
-        assert_eq!(infer_model_context_window("mistralai/mistral-large-2411", None), 128_000);
-        assert_eq!(infer_model_context_window("mistralai/codestral-2501", None), 128_000);
-        assert_eq!(infer_model_context_window("mistralai/devstral-small", None), 128_000);
-        assert_eq!(infer_model_context_window("mistralai/devstral-2", None), 256_000);
-        assert_eq!(infer_model_context_window("mistralai/mistral-large-4-1t-a52b", None), 262_144);
-
-        // NVIDIA & Grok & fallback
-        assert_eq!(infer_model_context_window("nvidia/nemotron-3-nano", None), 128_000);
-        assert_eq!(infer_model_context_window("nvidia/nemotron-3-super", None), 262_144);
-        assert_eq!(infer_model_context_window("x-ai/grok-3", None), 131_072);
-        assert_eq!(infer_model_context_window("x-ai/grok-4", None), 256_000);
-        assert_eq!(infer_model_context_window("some-vendor/custom-model", None), 128_000);
-
-        // A delimited "1m" in an id no family claimed is still a 1M claim.
-        assert_eq!(infer_model_context_window("some-vendor/long-context-1m", None), 1_000_000);
-        // ...but those letters inside a word are not a claim.
-        assert_eq!(infer_model_context_window("some-vendor/gpt-1mini", None), 128_000);
+    fn test_infer_known_context_window_never_guesses_from_family() {
+        for id in [
+            "google/gemini-2.5-pro",
+            "gemini-1.5-pro",
+            "anthropic/claude-sonnet-4",
+            "claude-opus-4-1m",
+            "openai/gpt-5",
+            "openai/gpt-4.1",
+            "gpt-4o",
+            "deepseek-ai/deepseek-r1",
+            "meta-llama/llama-4-scout-17b-16e",
+            "meta-llama/llama-3.3-70b-instruct",
+            "qwen/qwen3-coder-480b-a35b",
+            "mistralai/mistral-large-2411",
+            "nvidia/nemotron-3-super",
+            "x-ai/grok-4",
+            "some-vendor/long-context-1m",
+            "some-vendor/custom-model",
+        ] {
+            assert_eq!(
+                infer_known_model_context_window(id, None),
+                None,
+                "{id} must not have a guessed context window without API metadata"
+            );
+            assert_eq!(
+                infer_model_context_window(id, None),
+                DEFAULT_CONTEXT_WINDOW,
+                "internal budget falls back to default for {id}"
+            );
+        }
     }
 
     /// A context window nested inside `metadata` must be read, because NVIDIA NIM
@@ -1759,9 +1584,9 @@ mod tests {
             "acme/watts-assistant",
         ];
         for id in chat {
-            assert_eq!(
+            assert_ne!(
                 classify_model_kind(id, None),
-                ModelKind::Unknown,
+                ModelKind::Auxiliary,
                 "{id} is a chat model and must not be named auxiliary"
             );
             assert!(
@@ -1807,17 +1632,17 @@ mod tests {
             ("google/gemma-3-12b-it", 128_000),
             ("mistralai/mistral-large-4-1t-a52b", 262_144),
         ];
-        for (id, expected) in known_cases {
+        for (id, _ignored) in known_cases {
             assert_eq!(
                 infer_known_model_context_window(id, None),
-                Some(expected),
-                "{} has a family rule, so its window must be reported",
+                None,
+                "{} has no API metadata, so no window may be guessed from family",
                 id
             );
             assert_eq!(
                 infer_model_context_window(id, None),
-                expected,
-                "the budget uses the same number for {}",
+                DEFAULT_CONTEXT_WINDOW,
+                "the budget falls back to the default for {}",
                 id
             );
         }
@@ -1864,22 +1689,28 @@ mod tests {
     // reports 0 (unknown) rather than a made-up number.
     #[test]
     fn test_effective_max_context_tokens_and_capabilities() {
+        let api_400k = json!({ "context_length": 400_000 });
         assert_eq!(
-            effective_max_context_tokens("openai/gpt-5", 128_000, true, None),
+            effective_max_context_tokens("openai/gpt-5", 128_000, true, Some(&api_400k)),
             400_000
         );
         assert_eq!(
-            effective_max_context_tokens("openai/gpt-5", 64_000, false, None),
+            effective_max_context_tokens("openai/gpt-5", 64_000, false, Some(&api_400k)),
             64_000
         );
         assert_eq!(
-            effective_max_context_tokens("openai/gpt-5", 0, false, None),
+            effective_max_context_tokens("openai/gpt-5", 0, false, Some(&api_400k)),
             400_000
         );
 
-        let caps = resolve_model_capabilities("google/gemini-2.5-flash", None);
-        assert_eq!(caps.max_context_tokens, 1_048_576);
-        assert_eq!(caps.reasoning.support, ReasoningSupport::Configurable);
+        let caps_no_api = resolve_model_capabilities("google/gemini-2.5-flash", None);
+        assert_eq!(caps_no_api.max_context_tokens, 0);
+        assert_eq!(caps_no_api.reasoning.support, ReasoningSupport::Configurable);
+
+        let api_1m = json!({ "context_length": 1_048_576 });
+        let caps_with_api = resolve_model_capabilities("google/gemini-2.5-flash", Some(&api_1m));
+        assert_eq!(caps_with_api.max_context_tokens, 1_048_576);
+        assert_eq!(caps_with_api.reasoning.support, ReasoningSupport::Configurable);
 
         // The experimental Google-Search-Model is gone, so an id nobody recognises
         // must resolve to "unknown" rather than to a number nobody reported.
@@ -2109,22 +1940,22 @@ mod tests {
             );
         }
 
-        // Family coverage for newer Claude, Grok, Cohere, and Kimi ids.
+        // Without API metadata, no model family window is guessed.
         assert_eq!(
             infer_known_model_context_window("anthropic/claude-sonnet-4-6", None),
-            Some(200_000)
+            None
         );
         assert_eq!(
             infer_known_model_context_window("x-ai/grok-code-fast-1", None),
-            Some(131_072)
+            None
         );
         assert_eq!(
             infer_known_model_context_window("cohere/command-a-03-2025", None),
-            Some(256_000)
+            None
         );
         assert_eq!(
             infer_known_model_context_window("moonshotai/kimi-k2", None),
-            Some(256_000)
+            None
         );
     }
 }
