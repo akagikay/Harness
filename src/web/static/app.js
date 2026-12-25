@@ -15817,7 +15817,7 @@ window.selectProvider = function (pId) {
         keyState.textContent = stored
             ? (local ? 'A key is stored for this local endpoint (usually unnecessary). Leave the box empty to keep it, or paste a new one.'
                      : 'A key is stored. Leave the box empty to keep it, or paste a new one. A rejected key is shown as a soft warning.')
-            : 'No key stored — that is fine. Leave blank to call this endpoint without an Authorization header; if it rejects the request you will get a soft warning with a link back here.';
+            : '';
     }
     const probeStatus = document.getElementById('provider-probe-status');
     if (probeStatus) { probeStatus.textContent = ''; probeStatus.className = 'provider-test-status provider-probe-status hidden'; }
@@ -16144,9 +16144,9 @@ function updateAddProviderHints() {
     const optionalTag = document.getElementById('add-provider-key-optional');
     if (baseHint) {
         baseHint.textContent = !base
-            ? 'Local endpoints usually need no key; remote endpoints can also be keyless.'
-            : (local ? 'Looks like a local endpoint — a key is usually unnecessary and optional.'
-                     : 'Remote endpoint — a key is optional; leave it blank if the endpoint does not require one.');
+            ? 'IP:port is enough (no /v1 needed) — endpoints are scanned automatically.'
+            : (local ? 'Local endpoint — /v1 and native LM Studio/Ollama endpoints are scanned automatically.'
+                     : 'Remote endpoint — /v1 and native metadata endpoints are scanned automatically.');
     }
     if (keyHint) {
         keyHint.textContent = local
@@ -16201,8 +16201,12 @@ async function testNewProvider() {
             body: JSON.stringify({ api_base: base, api_key: key, provider_name: name || undefined })
         });
         const data = await res.json().catch(() => ({}));
+        if (data.normalized_base && data.normalized_base !== base) {
+            const baseEl = document.getElementById('add-provider-base');
+            if (baseEl) baseEl.value = data.normalized_base;
+        }
         if (data.ok) {
-            addProviderTested = { base, key };
+            addProviderTested = { base: data.normalized_base || base, key };
             const listed = Array.isArray(data.models) ? data.models.filter(m => m && m.id) : [];
             // The default model is the first CHAT model, never an embedding
             // or generator that happens to sort first.
@@ -21055,8 +21059,9 @@ const ONBOARDING_PRESETS = {
     openrouter: { base: 'https://openrouter.ai/api/v1',     model: 'openai/gpt-4o-mini', keyLabel: 'sk-or-... (optional)' },
     groq:       { base: 'https://api.groq.com/openai/v1',   model: 'llama-3.3-70b-versatile', keyLabel: 'gsk_... (optional)' },
     nvidia:     { base: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/llama-3.1-nemotron-70b-instruct', keyLabel: 'nvapi-... (optional)' },
-    ollama:     { base: 'http://localhost:11434/v1',        model: 'llama3.3',     keyLabel: 'not required (optional)' },
-    vllm:       { base: 'http://localhost:8000/v1',         model: 'default',      keyLabel: 'not required (optional)' }
+    ollama:     { base: 'http://localhost:11434',           model: 'llama3.3',     keyLabel: 'not required (optional)' },
+    'lm-studio': { base: 'http://localhost:1234',           model: 'local-model',  keyLabel: 'not required (optional)' },
+    vllm:       { base: 'http://localhost:8000',            model: 'default',      keyLabel: 'not required (optional)' }
 };
 
 async function checkOnboarding() {
@@ -21253,9 +21258,9 @@ function updateOnboardingHints() {
     const keyHint = document.getElementById('onboarding-key-hint');
     if (baseHint) {
         baseHint.textContent = !base
-            ? 'Local endpoints usually need no key; remote endpoints can also be keyless.'
-            : (local ? 'Looks like a local endpoint — no API key is needed.'
-                     : 'Remote endpoint — a key is optional; leave blank if your endpoint does not require one.');
+            ? 'IP:port is enough (no /v1 needed) — endpoints are scanned automatically.'
+            : (local ? 'Local endpoint — /v1 and native LM Studio/Ollama endpoints are scanned automatically.'
+                     : 'Remote endpoint — /v1 and native metadata endpoints are scanned automatically.');
     }
     if (keyHint) {
         keyHint.textContent = local

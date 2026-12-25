@@ -1630,8 +1630,8 @@
         </div>
         <div class="form-group">
             <label for="add-provider-base">API Base URL</label>
-            <input type="text" id="add-provider-base" class="form-input" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false">
-            <span class="form-hint provider-add-key-hint" id="add-provider-base-hint">Local endpoints usually need no key; remote endpoints can also be keyless.</span>
+            <input type="text" id="add-provider-base" class="form-input" placeholder="e.g. 192.168.1.10:1234 or https://api.openai.com/v1" autocomplete="off" spellcheck="false">
+            <span class="form-hint provider-add-key-hint" id="add-provider-base-hint">IP:port is enough (no /v1 needed) — endpoints are scanned automatically.</span>
         </div>
     </div>
     <div class="form-grid">
@@ -2877,13 +2877,14 @@
                         <option value="groq">Groq</option>
                         <option value="nvidia">NVIDIA NIM</option>
                         <option value="ollama">Local Ollama (no key needed)</option>
+                        <option value="lm-studio">LM Studio (Local)</option>
                         <option value="vllm">Local vLLM / SGLang</option>
                     </select>
                 </div>
                 <div class="form-group">
                     <label for="onboarding-api-base">API Base URL</label>
-                    <input type="text" id="onboarding-api-base" class="form-input" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
-                    <span class="form-hint" id="onboarding-base-hint">Local endpoints usually need no key; remote endpoints can also be keyless.</span>
+                    <input type="text" id="onboarding-api-base" class="form-input" placeholder="e.g. 192.168.1.10:1234 or https://api.example.com/v1" autocomplete="off" spellcheck="false">
+                    <span class="form-hint" id="onboarding-base-hint">IP:port is enough (no /v1 needed) — endpoints are scanned automatically.</span>
                 </div>
                 <div class="form-group">
                     <label for="onboarding-api-key">API Key <span class="provider-optional-tag">optional</span></label>

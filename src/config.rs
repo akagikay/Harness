@@ -482,11 +482,38 @@ pub fn is_local_provider_endpoint(api_base: &str) -> bool {
     LOCAL_HOSTS.contains(&host.as_str())
 }
 
+/// True when `host` is a private LAN IPv4 address (RFC 1918) or loopback IP.
+fn is_private_or_loopback_ip(host: &str) -> bool {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+        };
+    }
+    false
+}
+
+/// Extract `scheme://host[:port]` from a normalized base URL.
+pub fn provider_origin(base: &str) -> Option<String> {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("{}://{}:{}", url.scheme(), host, port)),
+        None => Some(format!("{}://{}", url.scheme(), host)),
+    }
+}
+
 /// Normalize a user-entered provider base URL:
 /// - trims whitespace and trailing `/`
-/// - prepends `http://` for bare local hosts like `localhost:11434`
-/// - strips accidental `/chat/completions` or `/models` suffixes
-/// - appends `/v1` to bare Ollama default `http://localhost:11434`
+/// - prepends `http://` for local hosts, private LAN IPs, or bare `host:port`
+///   (and `https://` for public domains without a scheme)
+/// - strips accidental `/chat/completions`, `/models`, `/api/v0/models`, or `/api/tags` suffixes
+/// - preserves bare `ip:port` URLs so model discovery can auto-scan `/v1/models` and native endpoints
 pub fn normalize_provider_base_url(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     if s.is_empty() {
@@ -494,7 +521,15 @@ pub fn normalize_provider_base_url(raw: &str) -> String {
     }
     let lower = s.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        if is_local_provider_endpoint(&s) {
+        let host_is_local_or_private = base_url_host(&s)
+            .map(|h| LOCAL_HOSTS.contains(&h.as_str()) || is_private_or_loopback_ip(&h))
+            .unwrap_or(false);
+        let looks_like_host_port = s.split('/').next().map(|a| {
+            a.rsplit_once(':')
+                .map(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false)
+        }).unwrap_or(false);
+        if host_is_local_or_private || looks_like_host_port {
             s = format!("http://{}", s);
         } else {
             s = format!("https://{}", s);
@@ -503,7 +538,7 @@ pub fn normalize_provider_base_url(raw: &str) -> String {
     while s.ends_with('/') {
         s.pop();
     }
-    for suffix in ["/chat/completions", "/models"] {
+    for suffix in ["/chat/completions", "/api/v0/models", "/api/v1/models", "/api/tags", "/models"] {
         if s.to_ascii_lowercase().ends_with(suffix) {
             let new_len = s.len() - suffix.len();
             s.truncate(new_len);

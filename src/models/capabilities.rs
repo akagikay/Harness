@@ -799,34 +799,6 @@ fn name_is_auxiliary(short: &str) -> bool {
         .any(|token| has_delimited_token(short, token))
 }
 
-/// Known conversational LLM families and suffixes, checked ONLY after
-/// `name_is_auxiliary` so guard/embed/rerank variants remain `Auxiliary`.
-const CONVERSATIONAL_NAME_PREFIXES: &[&str] = &[
-    "gpt-3", "gpt-4", "gpt-5", "gpt-oss", "chatgpt-",
-    "o1-", "o3-", "o4-",
-    "claude-", "gemini-", "gemma-",
-    "deepseek-", "llama-", "llama3", "llama4",
-    "qwen", "qwq", "mistral", "mixtral", "codestral", "devstral", "pixtral",
-    "grok-", "nemotron", "command-r", "command-a", "kimi-",
-    "glm-", "phi-3", "phi-4", "minimax-", "step-", "yi-",
-];
-const CONVERSATIONAL_NAME_TOKENS: &[&str] = &[
-    "o1", "o3", "o4",
-    "chat", "instruct", "coder", "reasoner", "reasoning", "vlm", "llm", "turbo",
-];
-
-fn name_is_conversational(short: &str) -> bool {
-    if CONVERSATIONAL_NAME_PREFIXES
-        .iter()
-        .any(|prefix| short.starts_with(prefix))
-    {
-        return true;
-    }
-    CONVERSATIONAL_NAME_TOKENS
-        .iter()
-        .any(|token| has_delimited_token(short, token))
-}
-
 /// Classify a model from provider metadata, then from its name as a last resort.
 ///
 /// Precedence: provider-declared type field (top level or nested under
@@ -897,18 +869,36 @@ pub fn classify_model_kind(model_id: &str, api_item: Option<&Value>) -> ModelKin
                 };
             }
         }
+
+        // 3c. Ollama / native REST `capabilities` string array (e.g.
+        // ["completion", "tools", "vision"] or ["embedding"]).
+        if let Some(arr) = item.get("capabilities").and_then(|v| v.as_array()) {
+            let caps: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(canonical_model_type)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !caps.is_empty() {
+                if caps.iter().any(|c| AUXILIARY_TYPE_TOKENS.iter().any(|t| c.contains(t)))
+                    && !caps.iter().any(|c| c.contains("completion") || c.contains("chat") || c.contains("generate"))
+                {
+                    return ModelKind::Auxiliary;
+                }
+                if caps.iter().any(|c| c.contains("completion") || c.contains("chat") || c.contains("generate") || c.contains("tools")) {
+                    return ModelKind::Conversational;
+                }
+            }
+        }
     }
 
-    // 4. Name / id heuristic, and only when it says something recognisable.
-    // Auxiliary markers win over conversational families so `llama-guard` or
-    // `nv-embed` are never misclassified as LLMs.
+    // 4. Name / id heuristic ONLY for unmistakable auxiliary markers (embed,
+    // rerank, whisper, tts, diffusion, etc.). Never guess `Conversational`
+    // from a model family name when the API did not report a type.
     let lower = model_id.trim().to_ascii_lowercase();
     let short = lower.rsplit('/').next().unwrap_or(&lower);
     if name_is_auxiliary(short) {
         return ModelKind::Auxiliary;
-    }
-    if name_is_conversational(short) {
-        return ModelKind::Conversational;
     }
     ModelKind::Unknown
 }

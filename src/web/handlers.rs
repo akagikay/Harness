@@ -5567,8 +5567,8 @@ pub async fn test_provider_connection(
 
     let started = std::time::Instant::now();
     let key_was_empty = effective_key.trim().is_empty();
-    match fetch_models_for_provider(pid, pname, normalized_base.clone(), effective_key).await {
-        Ok(models) => {
+    match fetch_models_for_provider_with_base(pid, pname, normalized_base.clone(), effective_key).await {
+        Ok((models, discovered_base)) => {
             let latency_ms = started.elapsed().as_millis() as u64;
             let count = models.len();
             Json(serde_json::json!({
@@ -5577,7 +5577,7 @@ pub async fn test_provider_connection(
                 "status_code": 200,
                 "model_count": count,
                 "models": models,
-                "normalized_base": normalized_base,
+                "normalized_base": discovered_base,
                 "hint": format!("Connected in {}ms · {} model{} available", latency_ms, count, if count == 1 { "" } else { "s" }),
             }))
         }
@@ -6007,32 +6007,49 @@ pub struct ListModelsBody {
     pub api_key: Option<String>,
 }
 
-async fn fetch_models_for_provider(
-    provider_id: String,
-    provider_name: String,
-    api_base: String,
-    api_key: String,
-) -> Result<Vec<RemoteModelItem>, ApiError> {
-    let normalized = crate::config::normalize_provider_base_url(&api_base);
-    let base = normalized.as_str();
-    if base.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let url = if base.ends_with("/models") {
-        base.to_string()
-    } else {
-        format!("{}/models", base)
+fn merge_json_missing_fields(target: &mut serde_json::Value, source: &serde_json::Value) {
+    let (Some(dst), Some(src)) = (target.as_object_mut(), source.as_object()) else {
+        return;
     };
+    for (k, v) in src {
+        if v.is_null() {
+            continue;
+        }
+        match dst.get_mut(k) {
+            None | Some(serde_json::Value::Null) => {
+                dst.insert(k.clone(), v.clone());
+            }
+            Some(existing) if existing.is_object() && v.is_object() => {
+                merge_json_missing_fields(existing, v);
+            }
+            _ => {}
+        }
+    }
+}
 
-    let mut req = client.get(&url);
+/// Extract model array items from OpenAI (`data`), LM Studio v1 (`models`), or Ollama (`models`).
+fn extract_model_entries(val: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    val.get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| val.get("models").and_then(|d| d.as_array()))
+}
+
+fn entry_model_id(item: &serde_json::Value) -> Option<&str> {
+    item.get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("key").and_then(|v| v.as_str()))
+        .or_else(|| item.get("name").and_then(|v| v.as_str()))
+}
+
+async fn get_json_with_auth(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    is_anthropic: bool,
+) -> Result<serde_json::Value, (Option<reqwest::StatusCode>, String)> {
+    let mut req = client.get(url);
     if !api_key.is_empty() {
-        if base.to_ascii_lowercase().contains("api.anthropic.com") {
+        if is_anthropic {
             req = req
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01");
@@ -6040,54 +6057,273 @@ async fn fetch_models_for_provider(
             req = req.header("Authorization", format!("Bearer {}", api_key));
         }
     }
-
     let resp = req
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to reach {}: {}", url, e)))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        // Cap the body read and redact: upstream error bodies can embed keys/HTML
-        // - and can be arbitrarily large, so reading them whole (as `text()` did)
-        // is a memory hazard the cap below only appeared to close.
+        .map_err(|e| (None, format!("Failed to reach {}: {}", url, e)))?;
+    let status = resp.status();
+    if !status.is_success() {
         let body = crate::plugins::web_fetch::read_body_capped(resp, 2048)
             .await
             .map(|(b, _)| b)
             .unwrap_or_default();
-        // Map upstream auth failures to 502: returning the provider's 401 would be
-        // indistinguishable from the harness's own auth failure, which made the UI
-        // prompt for a harness token whenever a provider key was rejected.
-        let out_status = match status {
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                StatusCode::BAD_GATEWAY
-            }
-            _ => StatusCode::BAD_GATEWAY,
-        };
-        return Err(ApiError::from((            out_status,
-            format!(
-                "{} rejected the request: {}",
-                provider_name,
-                crate::plugins::web_search::redact_provider_error(status, &body)
-            ),)));
+        return Err((
+            Some(status),
+            crate::plugins::web_search::redact_provider_error(status, &body),
+        ));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| (Some(status), format!("Invalid JSON from {}: {}", url, e)))
+}
+
+async fn fetch_models_for_provider(
+    provider_id: String,
+    provider_name: String,
+    api_base: String,
+    api_key: String,
+) -> Result<Vec<RemoteModelItem>, ApiError> {
+    fetch_models_for_provider_with_base(provider_id, provider_name, api_base, api_key)
+        .await
+        .map(|(models, _)| models)
+}
+
+async fn fetch_models_for_provider_with_base(
+    provider_id: String,
+    provider_name: String,
+    api_base: String,
+    api_key: String,
+) -> Result<(Vec<RemoteModelItem>, String), ApiError> {
+    let normalized = crate::config::normalize_provider_base_url(&api_base);
+    let base = normalized.as_str();
+    if base.is_empty() {
+        return Ok((Vec::new(), normalized));
     }
 
-    let val = resp
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to parse {} response: {}", provider_name, e)))?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| client.clone());
 
-    let arr = val.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("{} returned no model list (unexpected response shape)", provider_name),
-        )
-    })?;
+    let is_anthropic = base.to_ascii_lowercase().contains("api.anthropic.com");
+    let origin = crate::config::provider_origin(base);
+    let has_version_path = {
+        let lb = base.to_ascii_lowercase();
+        lb.ends_with("/v1")
+            || lb.ends_with("/v1beta/openai")
+            || lb.contains("/api/v")
+            || lb.ends_with("/models")
+    };
+
+    // Candidate URLs: if the user entered bare `ip:port` without `/v1`, try
+    // `{base}/v1/models` and native LM Studio/Ollama endpoints automatically.
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if base.ends_with("/models") {
+        let clean = base.trim_end_matches("/models").trim_end_matches('/').to_string();
+        candidates.push((base.to_string(), clean));
+    } else if has_version_path {
+        candidates.push((format!("{}/models", base), base.to_string()));
+    } else {
+        candidates.push((format!("{}/v1/models", base), format!("{}/v1", base)));
+        candidates.push((format!("{}/models", base), base.to_string()));
+        if let Some(ref orig) = origin {
+            candidates.push((format!("{}/api/v0/models", orig), format!("{}/v1", orig)));
+            candidates.push((format!("{}/api/v1/models", orig), format!("{}/v1", orig)));
+            candidates.push((format!("{}/api/tags", orig), format!("{}/v1", orig)));
+        }
+    }
+
+    let mut discovered_base = normalized.clone();
+    let mut raw_entries: Option<Vec<serde_json::Value>> = None;
+    let mut last_err: Option<(Option<reqwest::StatusCode>, String)> = None;
+
+    for (url, candidate_base) in &candidates {
+        match get_json_with_auth(&client, url, &api_key, is_anthropic).await {
+            Ok(val) => {
+                if let Some(entries) = extract_model_entries(&val) {
+                    raw_entries = Some(entries.clone());
+                    discovered_base = candidate_base.clone();
+                    break;
+                }
+                last_err = Some((
+                    None,
+                    format!("{} returned no model list (unexpected response shape)", provider_name),
+                ));
+            }
+            Err((status, msg)) => {
+                // Auth failures are authoritative on the first matching endpoint.
+                let is_auth = matches!(
+                    status,
+                    Some(reqwest::StatusCode::UNAUTHORIZED) | Some(reqwest::StatusCode::FORBIDDEN)
+                );
+                last_err = Some((status, msg));
+                if is_auth {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut entries = match raw_entries {
+        Some(e) => e,
+        None => {
+            let msg = last_err
+                .map(|(_, m)| m)
+                .unwrap_or_else(|| format!("Failed to reach {}", provider_name));
+            return Err(ApiError::from((
+                StatusCode::BAD_GATEWAY,
+                format!("{} rejected the request: {}", provider_name, msg),
+            )));
+        }
+    };
+
+    // Enrich missing `max_context_tokens` or `kind == Unknown` from native
+    // LM Studio / Ollama REST APIs (ZERO guessing — only real API metadata).
+    let needs_enrichment = entries.iter().any(|item| {
+        let Some(id) = entry_model_id(item) else {
+            return false;
+        };
+        crate::models::capabilities::infer_known_model_context_window(id, Some(item)).is_none()
+            || classify_model_kind(id, Some(item)) == crate::models::capabilities::ModelKind::Unknown
+    });
+
+    if needs_enrichment && !is_anthropic {
+        if let Some(ref orig) = origin {
+            let mut extra_by_id: std::collections::HashMap<String, serde_json::Value> =
+                std::collections::HashMap::new();
+
+            // 1. LM Studio native REST API v0 (`/api/v0/models`) and v1 (`/api/v1/models`).
+            for native_url in [
+                format!("{}/api/v0/models", orig),
+                format!("{}/api/v1/models", orig),
+            ] {
+                if let Ok(val) = get_json_with_auth(&probe_client, &native_url, &api_key, false).await {
+                    if let Some(arr) = extract_model_entries(&val) {
+                        for m in arr {
+                            if let Some(id) = entry_model_id(m) {
+                                let target = extra_by_id
+                                    .entry(id.to_string())
+                                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                                merge_json_missing_fields(target, m);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Merge any LM Studio native metadata we found.
+            for item in &mut entries {
+                if let Some(id) = entry_model_id(item).map(|s| s.to_string()) {
+                    if let Some(extra) = extra_by_id.get(&id) {
+                        merge_json_missing_fields(item, extra);
+                    }
+                }
+            }
+
+            // 2. Ollama `/api/show` for models still missing ctx or kind.
+            let still_missing: Vec<String> = entries
+                .iter()
+                .filter_map(|item| {
+                    let id = entry_model_id(item)?;
+                    let missing_ctx = crate::models::capabilities::infer_known_model_context_window(
+                        id,
+                        Some(item),
+                    )
+                    .is_none();
+                    let missing_kind = classify_model_kind(id, Some(item))
+                        == crate::models::capabilities::ModelKind::Unknown;
+                    (missing_ctx || missing_kind).then(|| id.to_string())
+                })
+                .take(20)
+                .collect();
+
+            if !still_missing.is_empty() {
+                let show_url = format!("{}/api/show", orig);
+                // Quick check on the first model to see if this host speaks Ollama.
+                let first_id = &still_missing[0];
+                let mut first_req = probe_client
+                    .post(&show_url)
+                    .json(&serde_json::json!({ "model": first_id }));
+                if !api_key.is_empty() {
+                    first_req = first_req.header("Authorization", format!("Bearer {}", api_key));
+                }
+                if let Ok(resp) = first_req.send().await {
+                    if resp.status().is_success() {
+                        let mut ollama_info: std::collections::HashMap<String, serde_json::Value> =
+                            std::collections::HashMap::new();
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            ollama_info.insert(first_id.clone(), val);
+                        }
+                        let mut handles = Vec::new();
+                        for mid in still_missing.into_iter().skip(1) {
+                            let c = probe_client.clone();
+                            let u = show_url.clone();
+                            let k = api_key.clone();
+                            handles.push(tokio::spawn(async move {
+                                let mut r = c.post(&u).json(&serde_json::json!({ "model": mid }));
+                                if !k.is_empty() {
+                                    r = r.header("Authorization", format!("Bearer {}", k));
+                                }
+                                let resp = r.send().await.ok()?;
+                                if !resp.status().is_success() {
+                                    return None;
+                                }
+                                let v = resp.json::<serde_json::Value>().await.ok()?;
+                                Some((mid, v))
+                            }));
+                        }
+                        for h in handles {
+                            if let Ok(Some((mid, v))) = h.await {
+                                ollama_info.insert(mid, v);
+                            }
+                        }
+                        for item in &mut entries {
+                            let Some(id) = entry_model_id(item).map(|s| s.to_string()) else {
+                                continue;
+                            };
+                            let Some(info) = ollama_info.get(&id) else {
+                                continue;
+                            };
+                            // Flatten `model_info["<arch>.context_length"]` into `metadata.context_length`
+                            // so the existing extractor picks up the exact reported value.
+                            let mut patch = serde_json::Map::new();
+                            if let Some(caps) = info.get("capabilities") {
+                                patch.insert("capabilities".to_string(), caps.clone());
+                            }
+                            if let Some(mi) = info.get("model_info").and_then(|m| m.as_object()) {
+                                let mut meta = serde_json::Map::new();
+                                for (k, v) in mi {
+                                    if k.ends_with(".context_length") {
+                                        meta.insert("context_length".to_string(), v.clone());
+                                        break;
+                                    }
+                                }
+                                if !meta.is_empty() {
+                                    patch.insert("metadata".to_string(), serde_json::Value::Object(meta));
+                                }
+                            }
+                            if !patch.is_empty() {
+                                merge_json_missing_fields(item, &serde_json::Value::Object(patch));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut list = Vec::new();
-    for item in arr {
-        if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-            let owned_by = item.get("owned_by").and_then(|o| o.as_str()).map(|s| s.to_string());
+    for item in &entries {
+        if let Some(id) = entry_model_id(item) {
+            let owned_by = item
+                .get("owned_by")
+                .or_else(|| item.get("publisher"))
+                .and_then(|o| o.as_str())
+                .map(|s| s.to_string());
             let caps = resolve_model_capabilities(id, Some(item));
             list.push(RemoteModelItem {
                 id: id.to_string(),
@@ -6097,14 +6333,8 @@ async fn fetch_models_for_provider(
                 reasoning: caps.reasoning,
                 modalities: caps.modalities,
                 kind: classify_model_kind(id, Some(item)),
-                // What is actually KNOWN: what the provider said, or a family rule that
-                // matches this id. `null` only when nobody knows, which is the
-                // one case the picker must not state a number for - it used to
-                // report the provider's field alone, so a provider that omits it
-                // (NVIDIA's /models does) left every row at 128k by guess, and
-                // after the first fix left every row at "ctx ?" even for models
-                // whose window is well known. The compaction budget keeps using
-                // the inferred default through `effective_max_context_tokens`.
+                // Strictly what the API reported (including LM Studio / Ollama
+                // native endpoints). Never guessed from model family.
                 max_context_tokens: crate::models::capabilities::infer_known_model_context_window(
                     id,
                     Some(item),
@@ -6113,7 +6343,7 @@ async fn fetch_models_for_provider(
             });
         }
     }
-    Ok(list)
+    Ok((list, discovered_base))
 }
 
 pub async fn list_remote_models(
