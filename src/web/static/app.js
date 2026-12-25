@@ -3477,13 +3477,22 @@ document.addEventListener('DOMContentLoaded', () => {
             openUnifiedModelPicker(btnSubagentModelPicker, {
                 title: 'Subagent Model',
                 hideOrchestrator: true,
-                selectedModel: draftOrchState.subagent_model || draftOrchState.model || (currentConfig && currentConfig.model) || '',
+                allowInheritOrchestrator: true,
+                selectedModel: draftOrchState.subagent_model || '',
                 selectedProviderId: draftOrchState.subagent_provider_id || draftOrchState.provider_id || '',
-                selectedEffort: draftOrchState.subagent_thinking_effort || 'medium',
+                selectedEffort: draftOrchState.subagent_model
+                    ? (draftOrchState.subagent_thinking_effort || 'medium')
+                    : (draftOrchState.thinking_effort || (currentConfig && currentConfig.reasoning_effort) || 'high'),
                 onSelect: (sel) => {
-                    draftOrchState.subagent_model = sel.model;
-                    draftOrchState.subagent_provider_id = sel.provider_id;
-                    if (sel.thinking_effort) draftOrchState.subagent_thinking_effort = sel.thinking_effort;
+                    if (sel.inherit) {
+                        draftOrchState.subagent_model = '';
+                        draftOrchState.subagent_provider_id = '';
+                        draftOrchState.subagent_thinking_effort = 'inherit';
+                    } else {
+                        draftOrchState.subagent_model = sel.model;
+                        draftOrchState.subagent_provider_id = sel.provider_id;
+                        if (sel.thinking_effort) draftOrchState.subagent_thinking_effort = sel.thinking_effort;
+                    }
                     updateOrchPickerLabels();
                 }
             });
@@ -15416,6 +15425,45 @@ function renderFilteredModels(preserveScroll = true) {
 
     quickModelsList.innerHTML = '';
 
+    // Dedicated "Inherit Orchestrator" option when picking a subagent model.
+    if (activeModelPickerContext && activeModelPickerContext.allowInheritOrchestrator) {
+        const orchModel = (draftOrchState && draftOrchState.model) || (currentConfig && currentConfig.model) || '';
+        const orchEffort = (draftOrchState && draftOrchState.thinking_effort) || (currentConfig && currentConfig.reasoning_effort) || 'high';
+        const isInheriting = !activeModelPickerContext.selectedModel;
+        const inheritRow = document.createElement('button');
+        inheritRow.type = 'button';
+        inheritRow.className = `model-entry-card model-inherit-row${isInheriting ? ' active' : ''}`;
+        inheritRow.innerHTML = `
+            <div class="model-row-main">
+                <span class="model-row-name">Inherit Orchestrator</span>
+                <span class="model-row-effort">${escapeHtml(orchModel ? orchModel.split('/').pop() : 'Active model')} · ${escapeHtml(formatReasoningLevelLabel(orchEffort))}</span>
+            </div>
+            <div class="model-row-right">${isInheriting ? '<span class="model-row-check">✓</span>' : ''}</div>
+        `;
+        inheritRow.addEventListener('mouseenter', () => {
+            hideThinkingEffortSubmenu();
+            showModelHoverDetail(`
+                <div class="model-hover-detail-top">
+                    <span>Inherit Orchestrator</span>
+                </div>
+                <div class="model-hover-detail-meta">
+                    <span>Uses the orchestrator's model and thinking level (${escapeHtml(formatReasoningLevelLabel(orchEffort))}) automatically.</span>
+                </div>
+            `);
+        });
+        inheritRow.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const cb = activeModelPickerContext && activeModelPickerContext.onSelect;
+            activeModelPickerContext = null;
+            if (modelPopover) modelPopover.classList.add('hidden');
+            hideThinkingEffortSubmenu();
+            if (typeof cb === 'function') {
+                cb({ inherit: true, model: '', provider_id: '', thinking_effort: 'inherit' });
+            }
+        });
+        quickModelsList.appendChild(inheritRow);
+    }
+
     // Dedicated Orchestrator Mode card at top when in main chat picker
     if (!hideOrch) {
         const orchModelName = (orch.model || activeModelId || 'Active Model').split('/').pop();
@@ -17736,14 +17784,17 @@ function updateOrchPickerLabels() {
     if (labelOrchProviderHint) labelOrchProviderHint.textContent = getProviderNameLabel(draftOrchState.provider_id);
 
     const subModel = draftOrchState.subagent_model;
+    const orchEffort = draftOrchState.thinking_effort || (currentConfig && currentConfig.reasoning_effort) || 'high';
     if (labelSubagentModel) labelSubagentModel.textContent = subModel ? subModel.split('/').pop() : 'Inherit Orchestrator';
     if (labelSubagentEffort) {
-        const orchEffort = draftOrchState.thinking_effort || (currentConfig && currentConfig.reasoning_effort) || 'high';
-        const resolved = resolveSubagentEffort(draftOrchState.subagent_thinking_effort, orchEffort);
-        labelSubagentEffort.textContent = formatReasoningLevelLabel ? formatReasoningLevelLabel(resolved) : resolved;
+        const eff = subModel ? resolveSubagentEffort(draftOrchState.subagent_thinking_effort, orchEffort) : orchEffort;
+        labelSubagentEffort.textContent = formatReasoningLevelLabel ? formatReasoningLevelLabel(eff) : eff;
     }
-    if (labelSubagentProviderHint) labelSubagentProviderHint.textContent = getProviderNameLabel(draftOrchState.subagent_provider_id);
-    if (typeof syncSubagentEffortControls === 'function') syncSubagentEffortControls();
+    if (labelSubagentProviderHint) {
+        labelSubagentProviderHint.textContent = subModel
+            ? getProviderNameLabel(draftOrchState.subagent_provider_id)
+            : 'Inherits model & thinking level from Orchestrator';
+    }
 }
 
 function syncOrchestratorControls() {
@@ -17972,6 +18023,34 @@ function updateProjDefPickerLabels() {
     }
 }
 
+function renderProjExtraPaths() {
+    const list = document.getElementById('proj-extra-paths-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const extras = (draftProjSettings && Array.isArray(draftProjSettings.extra_paths)) ? draftProjSettings.extra_paths : [];
+    if (extras.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'proj-extra-paths-empty';
+        empty.textContent = 'No additional folders. Add folders the agent should be able to read and edit for this project.';
+        list.appendChild(empty);
+        return;
+    }
+    extras.forEach((folder, idx) => {
+        const row = document.createElement('div');
+        row.className = 'proj-extra-path-row';
+        row.innerHTML = `<span class="proj-extra-path-icon" aria-hidden="true">📁</span><span class="proj-extra-path-text" title="${escapeHtml(folder)}">${escapeHtml(folder)}</span><button type="button" class="btn-ghost proj-extra-path-remove" title="Remove folder" aria-label="Remove folder">✕</button>`;
+        const removeBtn = row.querySelector('.proj-extra-path-remove');
+        if (removeBtn) {
+            removeBtn.addEventListener('click', () => {
+                if (!draftProjSettings || !Array.isArray(draftProjSettings.extra_paths)) return;
+                draftProjSettings.extra_paths.splice(idx, 1);
+                renderProjExtraPaths();
+            });
+        }
+        list.appendChild(row);
+    });
+}
+
 function openProjectSettingsModal(projectId) {
     const project = allProjects.find(p => p.id === projectId);
     if (!project || !projectSettingsModal) return;
@@ -17981,6 +18060,7 @@ function openProjectSettingsModal(projectId) {
         id: project.id,
         name: project.name,
         icon: project.icon || '📁',
+        extra_paths: Array.isArray(project.extra_paths) ? [...project.extra_paths] : [],
         defaults: {
             provider_id: def.provider_id || '',
             model: def.model || '',
@@ -17996,6 +18076,28 @@ function openProjectSettingsModal(projectId) {
     if (projDefName) projDefName.value = project.name || '';
     if (projDefIcon) projDefIcon.value = project.icon || '📁';
     if (projDefPath) projDefPath.value = project.path || '';
+    renderProjExtraPaths();
+    const btnAddExtra = document.getElementById('btn-add-proj-extra-path');
+    if (btnAddExtra && !btnAddExtra.dataset.bound) {
+        btnAddExtra.dataset.bound = '1';
+        btnAddExtra.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (!draftProjSettings) return;
+            openFileBrowser(projDefPath ? projDefPath.value : '', {
+                title: 'Add Folder to Project',
+                onSelect: (chosen) => {
+                    if (!chosen || !draftProjSettings) return;
+                    const primary = (projDefPath ? projDefPath.value : '').trim();
+                    if (chosen === primary || draftProjSettings.extra_paths.includes(chosen)) {
+                        showToast('That folder is already in this project.', 'info');
+                        return;
+                    }
+                    draftProjSettings.extra_paths.push(chosen);
+                    renderProjExtraPaths();
+                }
+            });
+        });
+    }
     if (projDefServer) {
         const servers = (currentConfig && currentConfig.servers) || [];
         projDefServer.innerHTML = '<option value="">Use Active Server</option>' +
@@ -18030,6 +18132,7 @@ async function saveProjectDefaults() {
         name: projDefName ? projDefName.value.trim() : draftProjSettings.name,
         icon: projDefIcon ? projDefIcon.value.trim() : draftProjSettings.icon,
         path: projDefPath ? projDefPath.value.trim() : undefined,
+        extra_paths: Array.isArray(draftProjSettings.extra_paths) ? draftProjSettings.extra_paths : [],
         defaults: draftProjSettings.defaults
     };
     try {

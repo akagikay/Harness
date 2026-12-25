@@ -1696,17 +1696,6 @@
                                         <span class="arrow-down">⌵</span>
                                     </button>
                                     <span class="settings-sub-caption" id="label-subagent-provider-hint">Provider resolved from selected model</span>
-                                    <label for="orch-subagent-effort" style="margin-top:8px;">Subagent Thinking Effort</label>
-                                    <select id="orch-subagent-effort" class="form-input">
-                                        <option value="step_down">One level below orchestrator (recommended)</option>
-                                        <option value="inherit">Same as orchestrator</option>
-                                        <option value="high">High (fixed)</option>
-                                        <option value="medium">Medium (fixed)</option>
-                                        <option value="low">Low (fixed)</option>
-                                        <option value="minimal">Minimal (fixed)</option>
-                                        <option value="none">None (fixed)</option>
-                                    </select>
-                                    <span class="settings-sub-caption" id="label-subagent-effort-resolved">Subagents run one thinking level below the orchestrator.</span>
                                 </div>
                                 <div class="form-group">
                                     <label for="orch-subagent-server">Default Subagent Server</label>
@@ -2499,10 +2488,18 @@
                     </div>
                 </div>
                 <div class="form-group">
-                    <label for="proj-def-path">Workspace Directory</label>
+                    <label for="proj-def-path">Project Folders</label>
                     <div class="input-with-action-row">
-                        <input type="text" id="proj-def-path" class="form-input" placeholder="Workspace directory path...">
-                        <button type="button" class="btn-secondary" id="btn-browse-proj-def-path" title="Browse Directory">📁 Browse...</button>
+                        <input type="text" id="proj-def-path" class="form-input" placeholder="Primary workspace directory path...">
+                        <button type="button" class="btn-secondary" id="btn-browse-proj-def-path" title="Browse Primary Directory">📁 Browse...</button>
+                    </div>
+                    <span class="settings-sub-caption">Primary folder (used as the default working directory).</span>
+                    <div class="proj-extra-paths-section">
+                        <div class="proj-extra-paths-head">
+                            <span class="settings-sub-caption">Additional Folders</span>
+                            <button type="button" class="btn-card-action" id="btn-add-proj-extra-path" title="Add another folder to this project">+ Add Folder</button>
+                        </div>
+                        <div class="proj-extra-paths-list" id="proj-extra-paths-list"></div>
                     </div>
                 </div>
                 <div class="form-group">

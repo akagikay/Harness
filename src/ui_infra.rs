@@ -3208,7 +3208,7 @@ mod tests {
             one_px, 258,
             "a border literal moved - migrate it onto --border-width or update the count"
         );
-        assert_eq!(token_borders, 28, "a --border-width border was removed");
+        assert_eq!(token_borders, 30, "a --border-width border was removed");
         assert_eq!(
             literal_shadows, 31,
             "a box-shadow literal moved - migrate it onto --shadow-* or update the count"
@@ -4915,7 +4915,6 @@ mod tests {
             "orch-enabled",
             "btn-orch-model-picker",
             "btn-subagent-model-picker",
-            "orch-subagent-effort",
             "orch-subagent-server",
             "orch-rsi-auto-swarm",
             "stall-monitor-enabled",

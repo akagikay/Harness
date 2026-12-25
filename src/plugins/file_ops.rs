@@ -175,8 +175,63 @@ pub(crate) fn effective_roots(
                 roots.push(r.clone());
             }
         }
+        for r in &c.config.extra_access_roots {
+            if !roots.iter().any(|x| x == r) {
+                roots.push(r.clone());
+            }
+        }
     }
     roots
+}
+
+/// Resolve a file path for `read_file` / `write_file` / `edit_file` / `list_dir`.
+///
+/// Checks live `extra_access_roots` from `ctx.state` (so paths granted mid-turn
+/// work immediately) and allows outside-workspace paths when permission mode is
+/// `Autonomous` or `Yolo`.
+pub(crate) async fn resolve_tool_path(
+    sandbox: &Path,
+    ctx: Option<&super::SessionToolContext>,
+    rel: &str,
+) -> Result<(Vec<PathBuf>, PathBuf), String> {
+    if rel.contains('\0') {
+        return Err("Path escapes the workspace sandbox: null bytes are not allowed".to_string());
+    }
+    let mut roots = effective_roots(sandbox, ctx);
+    let mut mode = ctx
+        .map(|c| c.config.permissions.mode)
+        .unwrap_or(crate::config::PermissionMode::Auto);
+    if let Some(c) = ctx {
+        if let Some(ref st) = c.state {
+            let live = st.config.read().await;
+            mode = live.permissions.mode;
+            for r in &live.extra_access_roots {
+                if !roots.iter().any(|x| x == r) {
+                    roots.push(r.clone());
+                }
+            }
+        }
+    }
+    match resolve_sandboxed_path_multi(&roots, rel) {
+        Ok(p) => Ok((roots, p)),
+        Err(err) => {
+            let allow_outside = matches!(
+                mode,
+                crate::config::PermissionMode::Autonomous | crate::config::PermissionMode::Yolo
+            );
+            if allow_outside {
+                let p = Path::new(rel);
+                let resolved = if p.is_absolute() {
+                    lexically_normalize(p)
+                } else {
+                    lexically_normalize(&sandbox.join(p))
+                };
+                Ok((roots, resolved))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Refuse a write to a path another worker's active task owns.
@@ -330,7 +385,7 @@ impl ToolPlugin for ReadFilePlugin {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'path'".to_string())?;
 
-        let full_path = resolve_sandboxed_path_multi(&effective_roots(sandbox, ctx), path_str)?;
+        let (_roots, full_path) = resolve_tool_path(sandbox, ctx, path_str).await?;
         let content = fs::read_to_string(&full_path).await
             .map_err(|e| format!("Failed to read file '{}': {}", full_path.display(), e))?;
 
@@ -455,8 +510,7 @@ impl ToolPlugin for WriteFilePlugin {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'content'".to_string())?;
 
-        let roots = effective_roots(sandbox, ctx);
-        let full_path = resolve_sandboxed_path_multi(&roots, path_str)?;
+        let (roots, full_path) = resolve_tool_path(sandbox, ctx, path_str).await?;
         check_task_write_ownership(&roots, &full_path, ctx).await?;
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent).await
@@ -600,8 +654,7 @@ impl ToolPlugin for EditFilePlugin {
             edit_pairs.push((target, replacement));
         }
 
-        let roots = effective_roots(sandbox, ctx);
-        let full_path = resolve_sandboxed_path_multi(&roots, path_str)?;
+        let (roots, full_path) = resolve_tool_path(sandbox, ctx, path_str).await?;
         check_task_write_ownership(&roots, &full_path, ctx).await?;
         let content = fs::read_to_string(&full_path).await
             .map_err(|e| format!("Failed to read file '{}': {}", full_path.display(), e))?;
@@ -750,7 +803,7 @@ impl ToolPlugin for ListDirPlugin {
         ctx: Option<&super::SessionToolContext>,
     ) -> Result<String, String> {
         let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let full_path = resolve_sandboxed_path_multi(&effective_roots(sandbox, ctx), path_str)?;
+        let (_roots, full_path) = resolve_tool_path(sandbox, ctx, path_str).await?;
 
         let mut read_dir = fs::read_dir(&full_path).await
             .map_err(|e| format!("Failed to read directory '{}': {}", full_path.display(), e))?;
