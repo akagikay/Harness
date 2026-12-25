@@ -3390,11 +3390,37 @@ document.addEventListener('DOMContentLoaded', () => {
             renderFilteredModels();
         });
         modelSearchInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'ArrowDown') {
+                const firstCard = quickModelsList ? quickModelsList.querySelector('.model-entry-card') : null;
+                if (firstCard) {
+                    e.preventDefault();
+                    firstCard.focus();
+                }
+            } else if (e.key === 'Enter') {
                 const firstCard = quickModelsList ? quickModelsList.querySelector('.model-entry-card') : null;
                 if (firstCard) {
                     e.preventDefault();
                     firstCard.click();
+                }
+            }
+        });
+    }
+    if (quickModelsList) {
+        quickModelsList.addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+            const cards = [...quickModelsList.querySelectorAll('.model-entry-card')];
+            if (cards.length === 0) return;
+            const idx = cards.indexOf(document.activeElement);
+            if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                const next = cards[idx < 0 ? 0 : Math.min(idx + 1, cards.length - 1)];
+                if (next) next.focus();
+            } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (idx <= 0) {
+                    if (modelSearchInput) modelSearchInput.focus();
+                } else {
+                    cards[idx - 1].focus();
                 }
             }
         });
@@ -15212,13 +15238,15 @@ function modelMatchesCapsAndCtx(m) {
 }
 
 async function selectModel(modelId, effortOverride = null, providerIdOverride = null) {
-    const spec = await resolveModelReasoningSpec(modelId, providerIdOverride);
+    // Use cached/local spec immediately so switching feels instant; never block
+    // closing the popover or updating the pill on a network round-trip.
+    const cachedSpec = modelReasoningCache.get(modelId) || getModelReasoningSpec(modelId);
     const pickerCtx = activeModelPickerContext;
     let nextEffort = effortOverride || (pickerCtx ? pickerCtx.selectedEffort : (currentConfig && currentConfig.reasoning_effort)) || 'high';
-    if (spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0 && !spec.levels.includes(nextEffort)) {
-        nextEffort = (spec.default_level && spec.levels.includes(spec.default_level))
-            ? spec.default_level
-            : spec.levels[spec.levels.length - 1];
+    if (cachedSpec.support === 'configurable' && Array.isArray(cachedSpec.levels) && cachedSpec.levels.length > 0 && !cachedSpec.levels.includes(nextEffort)) {
+        nextEffort = (cachedSpec.default_level && cachedSpec.levels.includes(cachedSpec.default_level))
+            ? cachedSpec.default_level
+            : cachedSpec.levels[cachedSpec.levels.length - 1];
     }
 
     if (pickerCtx && typeof pickerCtx.onSelect === 'function') {
@@ -15231,6 +15259,7 @@ async function selectModel(modelId, effortOverride = null, providerIdOverride = 
             provider_id: providerIdOverride || pickerCtx.selectedProviderId || '',
             thinking_effort: nextEffort
         });
+        resolveModelReasoningSpec(modelId, providerIdOverride).catch(() => {});
         return;
     }
 
@@ -15241,9 +15270,7 @@ async function selectModel(modelId, effortOverride = null, providerIdOverride = 
         if (providerIdOverride && Array.isArray(currentConfig.custom_providers)) {
             const targetProv = currentConfig.custom_providers.find(p => p.id === providerIdOverride);
             if (targetProv) {
-                // Every provider stays active: the selected one is marked because its MODEL is
-            // in force, and the rest are not switched off by that choice.
-            currentConfig.custom_providers.forEach(p => { if (p.id === targetProv.id) p.is_active = true; });
+                currentConfig.custom_providers.forEach(p => { if (p.id === targetProv.id) p.is_active = true; });
                 currentConfig.provider = targetProv.id;
                 if (targetProv.api_base) currentConfig.api_base = targetProv.api_base;
                 if (targetProv.api_key) currentConfig.api_key = targetProv.api_key;
@@ -15254,25 +15281,59 @@ async function selectModel(modelId, effortOverride = null, providerIdOverride = 
         }
         currentConfig.model = modelId;
         currentConfig.reasoning_effort = nextEffort;
-        if (isAutoDetectContextEnabled()) {
-            const nextCtx = await resolveModelContextWindow(modelId, providerIdOverride);
+        // Optimistically apply any cached context window right away.
+        const cachedCtx = modelContextCache.get(modelId);
+        if (isAutoDetectContextEnabled() && typeof cachedCtx === 'number' && cachedCtx > 0) {
             if (!currentConfig.memory) currentConfig.memory = {};
-            currentConfig.memory.max_context_tokens = nextCtx;
-            applyResolvedContextWindow(nextCtx);
+            currentConfig.memory.max_context_tokens = cachedCtx;
+            applyResolvedContextWindow(cachedCtx);
         }
-        persistCurrentConfigInBackground();
-    } else {
-        await syncModelContextWindowIfAuto(modelId, providerIdOverride);
     }
+
+    // Close and repaint immediately for zero-latency switching.
+    closeAllPopovers();
     updateModelPillDisplay();
     updateComposerReadiness();
     renderModelActiveCapsBar();
     renderComposerAttachments();
-    checkModelCapabilities(modelId);
-    renderFilteredModels(true);
     renderConfiguredProviders();
-    syncActiveConversationConfig();
-    closeAllPopovers();
+    if (currentConfig) {
+        persistCurrentConfigInBackground();
+        syncActiveConversationConfig();
+    }
+
+    // Reconcile authoritative capabilities, context window, and reasoning spec
+    // in the background — only persist again if something actually changed.
+    (async () => {
+        try {
+            const [spec, resolvedCtx] = await Promise.all([
+                resolveModelReasoningSpec(modelId, providerIdOverride),
+                isAutoDetectContextEnabled() ? resolveModelContextWindow(modelId, providerIdOverride) : Promise.resolve(null),
+            ]);
+            if (!currentConfig || currentConfig.model !== modelId) return;
+            let dirty = false;
+            if (!effortOverride && spec && spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0 && !spec.levels.includes(currentConfig.reasoning_effort)) {
+                currentConfig.reasoning_effort = (spec.default_level && spec.levels.includes(spec.default_level))
+                    ? spec.default_level
+                    : spec.levels[spec.levels.length - 1];
+                dirty = true;
+            }
+            if (typeof resolvedCtx === 'number' && resolvedCtx > 0) {
+                if (!currentConfig.memory) currentConfig.memory = {};
+                if (currentConfig.memory.max_context_tokens !== resolvedCtx) {
+                    currentConfig.memory.max_context_tokens = resolvedCtx;
+                    applyResolvedContextWindow(resolvedCtx);
+                    dirty = true;
+                }
+            }
+            if (dirty) {
+                updateModelPillDisplay();
+                persistCurrentConfigInBackground();
+                syncActiveConversationConfig();
+            }
+            checkModelCapabilities(modelId);
+        } catch (_) {}
+    })();
 }
 
 function scheduleCloseThinkingSubmenu() {
@@ -15971,10 +16032,7 @@ window.selectProvider = function (pId) {
         : (local ? 'Optional for a local endpoint' : 'Optional — leave blank for a keyless endpoint');
     const keyState = document.getElementById('provider-key-state');
     if (keyState) {
-        keyState.textContent = stored
-            ? (local ? 'A key is stored for this local endpoint (usually unnecessary). Leave the box empty to keep it, or paste a new one.'
-                     : 'A key is stored. Leave the box empty to keep it, or paste a new one. A rejected key is shown as a soft warning.')
-            : '';
+        keyState.textContent = stored ? 'Key stored — leave blank to keep.' : '';
     }
     const probeStatus = document.getElementById('provider-probe-status');
     if (probeStatus) { probeStatus.textContent = ''; probeStatus.className = 'provider-test-status provider-probe-status hidden'; }
@@ -16300,15 +16358,10 @@ function updateAddProviderHints() {
     const keyHint = document.getElementById('add-provider-key-hint');
     const optionalTag = document.getElementById('add-provider-key-optional');
     if (baseHint) {
-        baseHint.textContent = !base
-            ? 'IP:port is enough (no /v1 needed) — endpoints are scanned automatically.'
-            : (local ? 'Local endpoint — /v1 and native LM Studio/Ollama endpoints are scanned automatically.'
-                     : 'Remote endpoint — /v1 and native metadata endpoints are scanned automatically.');
+        baseHint.textContent = 'IP:port works — /v1 scanned automatically.';
     }
     if (keyHint) {
-        keyHint.textContent = local
-            ? 'Optional for a local server (Ollama, LM Studio, vLLM). Leave blank unless your setup uses an auth proxy.'
-            : 'Optional. Leave blank to send requests without an Authorization header; a rejected key shows as a soft warning.';
+        keyHint.textContent = 'Optional.';
     }
     if (optionalTag) optionalTag.textContent = 'optional';
     const idPreview = document.getElementById('add-provider-id-preview');
@@ -21470,15 +21523,10 @@ function updateOnboardingHints() {
     const baseHint = document.getElementById('onboarding-base-hint');
     const keyHint = document.getElementById('onboarding-key-hint');
     if (baseHint) {
-        baseHint.textContent = !base
-            ? 'IP:port is enough (no /v1 needed) — endpoints are scanned automatically.'
-            : (local ? 'Local endpoint — /v1 and native LM Studio/Ollama endpoints are scanned automatically.'
-                     : 'Remote endpoint — /v1 and native metadata endpoints are scanned automatically.');
+        baseHint.textContent = 'IP:port works — /v1 scanned automatically.';
     }
     if (keyHint) {
-        keyHint.textContent = local
-            ? 'Optional for local servers (Ollama, LM Studio, vLLM). Leave blank unless you use an auth proxy.'
-            : 'Stored encrypted on disk. Optional — leave blank for keyless gateways; a rejected key is a soft warning.';
+        keyHint.textContent = local ? 'Optional for local servers.' : 'Optional. Stored encrypted.';
     }
 }
 

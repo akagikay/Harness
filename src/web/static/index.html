@@ -306,7 +306,7 @@
                                     
                                     <!-- Unified Model & Thinking Effort Picker Pill -->
                                     <button type="button" class="model-picker-pill" id="btn-model-dropdown" aria-haspopup="listbox" aria-expanded="false" title="Select Model &amp; Thinking Effort">
-                                        <span class="model-name" id="label-active-model">Nemotron-3-Nano Reasoning</span>
+                                        <span class="model-name" id="label-active-model">Select model</span>
                                         <span class="model-effort-inline" id="label-reasoning-effort">High</span>
                                         <span class="arrow-down">⌵</span>
                                     </button>
@@ -1275,7 +1275,7 @@
                             <div class="form-group">
                                 <label for="cfg-update-pin">Pin updates to a version</label>
                                 <input type="text" id="cfg-update-pin" class="form-input" placeholder="empty = follow the latest release" autocomplete="off" spellcheck="false">
-                                <p class="form-hint">Installs exactly this release, even when it is older than the running build (a rollback). Leave empty to follow <code>latest</code>.</p>
+                                <p class="form-hint">Leave empty for <code>latest</code>.</p>
                             </div>
                         </div>
                     </section>
@@ -1297,7 +1297,7 @@
                         <div class="settings-warning-card" id="privileged-shell-warning" role="note">
                             <strong>Not sandboxed.</strong> The <code>bash</code> tool runs a real shell with this machine's full privileges: it can read <code>harness.key</code>, the database, and every file the Harness process can open. File tools stay inside the workspace; <code>bash</code> does not. Enable it only when you trust the agent with the whole machine.
                         </div>
-                        <p class="form-hint">The tool list the agent sees updates immediately - no restart needed.</p>
+                        <p class="form-hint">Updates immediately — no restart needed.</p>
                     </section>
 
                     <!-- PAGE 1c: ACCOUNTS (login system + access levels) -->
@@ -1513,7 +1513,7 @@
                 <div class="form-group">
                     <label for="edit-provider-key">API Key <span class="provider-optional-tag">optional</span></label>
                     <input type="password" id="edit-provider-key" class="form-input" autocomplete="off" placeholder="Stored key — leave blank to keep (optional)">
-                    <span class="form-hint provider-key-hint" id="provider-key-state">Optional. Leave blank to keep the stored key, or to use this endpoint without a key.</span>
+                    <span class="form-hint provider-key-hint" id="provider-key-state">Leave blank to keep stored key.</span>
                 </div>
                 <div class="form-group provider-field-wide">
                     <label for="edit-provider-model">Default Model</label>
@@ -1597,7 +1597,7 @@
 
     <div class="provider-menu-col provider-menu-col-empty" id="provider-menu-col-empty">
         <span class="provider-menu-col-title">No provider selected</span>
-        <p class="form-hint">Pick a provider on the left to see and change its settings, its models, and what each model can do.</p>
+        <p class="form-hint">Pick a provider to edit settings and inspect models.</p>
     </div>
 </div>
 
@@ -1608,18 +1608,18 @@
     <div class="editor-header">
         <div>
             <strong>Add a provider</strong>
-            <div class="provider-picker-sub">Pick a preset or connect any OpenAI-compatible endpoint. API keys are optional — a keyless provider still saves and can be tested at any time.</div>
+            <div class="provider-picker-sub">Pick a preset or enter any OpenAI-compatible URL.</div>
         </div>
         <button type="button" class="btn-ghost" id="btn-cancel-provider-editor" title="Close" aria-label="Close add provider">✕</button>
     </div>
     <div class="provider-preset-picker">
         <div class="provider-preset-chips" id="add-provider-preset-chips" role="group" aria-label="Provider presets"></div>
-        <div class="form-group">
+        <div class="form-group hidden">
             <label for="add-provider-preset">Preset</label>
             <select id="add-provider-preset" class="form-input">
                 <option value="">Custom OpenAI-compatible endpoint</option>
             </select>
-            <span class="form-hint">Pick a service to prefill the URL and model, or fill the fields yourself.</span>
+            <span class="form-hint">Prefills URL and default model.</span>
         </div>
     </div>
     <div class="form-grid">
@@ -1631,14 +1631,14 @@
         <div class="form-group">
             <label for="add-provider-base">API Base URL</label>
             <input type="text" id="add-provider-base" class="form-input" placeholder="e.g. 192.168.1.10:1234 or https://api.openai.com/v1" autocomplete="off" spellcheck="false">
-            <span class="form-hint provider-add-key-hint" id="add-provider-base-hint">IP:port is enough (no /v1 needed) — endpoints are scanned automatically.</span>
+            <span class="form-hint provider-add-key-hint" id="add-provider-base-hint">IP:port works — /v1 scanned automatically.</span>
         </div>
     </div>
     <div class="form-grid">
         <div class="form-group">
             <label for="add-provider-key">API Key <span class="provider-optional-tag" id="add-provider-key-optional">optional</span></label>
             <input type="password" id="add-provider-key" class="form-input" autocomplete="off" placeholder="sk-... (optional)">
-            <span class="form-hint provider-add-key-hint" id="add-provider-key-hint">Optional. Leave blank to send requests without an Authorization header.</span>
+            <span class="form-hint provider-add-key-hint" id="add-provider-key-hint">Optional.</span>
         </div>
         <div class="form-group">
             <label for="add-provider-model">Default Model</label>
@@ -1712,7 +1712,7 @@
                                 </span>
                                 <span>RSI forces this session into swarm mode</span>
                             </label>
-                            <span class="settings-sub-caption">When on, a /rsi turn sets this session's orchestrator flag. The /rsi directive and its tools are the same either way: swarm tools are exposed by subagent depth, so off does not make /rsi a single agent.</span>
+                            <span class="settings-sub-caption">Enables swarm orchestration for <code>/rsi</code> turns.</span>
                         </div>
 
                         <div class="form-group">
@@ -1723,19 +1723,19 @@
                                 </span>
                                 <span>Watch the swarm for stalls</span>
                             </label>
-                            <span class="settings-sub-caption">An always-on five-minute check: a running or waiting subagent with no progress for 15 minutes gets one board warning, cleared when it moves again. With no swarm active it does nothing at all.</span>
+                            <span class="settings-sub-caption">Warns on the board if a subagent stalls for 15 minutes.</span>
                         </div>
 
                         <div class="form-group">
                             <label for="stall-monitor-model">Stall Monitor Model (optional)</label>
                             <input type="text" id="stall-monitor-model" class="form-input" autocomplete="off" placeholder="Empty: the deterministic check only">
-                            <span class="settings-sub-caption">When set, the monitor may add one short model-written line to a suspected stall. Empty never guesses a model - there is no price table to pick the "cheapest" from.</span>
+                            <span class="settings-sub-caption">Optional model for stall summaries. Leave empty for deterministic checks only.</span>
                         </div>
 
                         <div class="form-group">
                             <label for="cfg-discord-webhook">Discord Webhook URL</label>
                             <input type="password" id="cfg-discord-webhook" class="form-input" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
-                            <span class="settings-sub-caption">Where finished /rsi waves post their summary. Empty disables it. A project or conversation can set its own; the most specific one wins.</span>
+                            <span class="settings-sub-caption">Posts <code>/rsi</code> summaries. Overridden by project/conversation webhooks.</span>
                         </div>
 
                         <div class="form-group">
@@ -2074,7 +2074,7 @@
                             <h4>Per-tool overrides</h4>
                             <button type="button" class="btn-secondary btn-small" id="btn-reload-perm-policies">Refresh</button>
                         </div>
-                        <p class="form-hint">A rule here beats the global mode for that one tool. Use it to pin an MCP tool or a new tool you have not decided about yet. An empty rule means the mode decides.</p>
+                        <p class="form-hint">Overrides the global mode for a single tool.</p>
                         <div class="permission-matrix" id="perm-tool-rules"></div>
 
                         <div class="search-save-actions">
@@ -2861,10 +2861,10 @@
             <!-- Step 2: provider -->
             <div id="onboarding-step-2" class="hidden">
                 <p style="margin:0 0 12px;line-height:1.6;">
-                    Pick a preset or connect any OpenAI-compatible endpoint. Nothing is configured by default.
+                    Pick a preset or enter any OpenAI-compatible endpoint.
                 </p>
                 <div class="provider-preset-chips onboarding-preset-chips" id="onboarding-preset-chips" role="group" aria-label="Provider presets"></div>
-                <div class="form-group">
+                <div class="form-group hidden">
                     <label for="onboarding-preset">Preset</label>
                     <select id="onboarding-preset" class="form-input">
                         <option value="">Choose a provider...</option>
@@ -2882,12 +2882,12 @@
                 <div class="form-group">
                     <label for="onboarding-api-base">API Base URL</label>
                     <input type="text" id="onboarding-api-base" class="form-input" placeholder="e.g. 192.168.1.10:1234 or https://api.example.com/v1" autocomplete="off" spellcheck="false">
-                    <span class="form-hint" id="onboarding-base-hint">IP:port is enough (no /v1 needed) — endpoints are scanned automatically.</span>
+                    <span class="form-hint" id="onboarding-base-hint">IP:port works — /v1 scanned automatically.</span>
                 </div>
                 <div class="form-group">
                     <label for="onboarding-api-key">API Key <span class="provider-optional-tag">optional</span></label>
                     <input type="password" id="onboarding-api-key" class="form-input" autocomplete="off" placeholder="sk-... (optional)">
-                    <span class="form-hint" id="onboarding-key-hint">Stored encrypted on disk. Optional — leave blank for local endpoints or keyless gateways.</span>
+                    <span class="form-hint" id="onboarding-key-hint">Optional. Stored encrypted.</span>
                 </div>
                 <div class="form-group">
                     <div class="label-with-action">
@@ -2903,7 +2903,7 @@
                     </div>
                     <input type="hidden" id="onboarding-effort" value="high">
                     <span class="cb-selection-label hidden" id="onboarding-model-selection"></span>
-                    <span class="form-hint" id="onboarding-model-hint">The list fills in once the URL and key are entered. Use a row's chevron to set the thinking level. Typing a name still works.</span>
+                    <span class="form-hint" id="onboarding-model-hint">Fills in after entering a URL, or type a model name.</span>
                 </div>
                 <div id="onboarding-provider-status" style="font-size:0.8rem;"></div>
                 <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
@@ -2921,7 +2921,7 @@
                 <div class="form-group">
                     <label for="onboarding-project-path">Project Folder</label>
                     <input type="text" id="onboarding-project-path" class="form-input">
-                    <span class="form-hint" id="onboarding-project-hint">A <code>Project</code> folder was created inside the workspace the harness was started with. You can change it to any folder inside that workspace.</span>
+                    <span class="form-hint" id="onboarding-project-hint">Default workspace folder. Change it to any folder inside the granted workspace.</span>
                     <span class="form-hint hidden" id="onboarding-path-error" role="alert"></span>
                 </div>
                 <div class="form-group">
