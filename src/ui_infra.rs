@@ -1641,7 +1641,7 @@ pub struct ProviderPresetSpec {
 }
 
 /// Ordered catalog: Popular Cloud, Local (No Key Needed), and Custom OpenAI-Compatible.
-pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
+pub const PROVIDER_CATALOG: [ProviderPresetSpec; 17] = [
     ProviderPresetSpec {
         id: "openai",
         name: "OpenAI",
@@ -1781,6 +1781,16 @@ pub const PROVIDER_CATALOG: [ProviderPresetSpec; 16] = [
         default_model: "local-model",
         requires_key: false,
         key_placeholder: "Optional for LM Studio",
+    },
+    ProviderPresetSpec {
+        id: "llama-cpp",
+        name: "llama.cpp (Local)",
+        category: "local",
+        badge: "Local",
+        api_base: "http://localhost:8080/v1",
+        default_model: "default",
+        requires_key: false,
+        key_placeholder: "Optional for llama.cpp server",
     },
     ProviderPresetSpec {
         id: "vllm",

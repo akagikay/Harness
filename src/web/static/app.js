@@ -15351,6 +15351,58 @@ function showThinkingEffortSubmenu(rowEl, modelObj, spec, providerId = null) {
     thinkingEffortSubmenu.style.bottom = '';
 }
 
+const STARRED_MODELS_KEY = 'harness_starred_models';
+const COLLAPSED_PROVIDERS_KEY = 'harness_collapsed_providers';
+
+function loadStarredModels() {
+    try {
+        const raw = localStorage.getItem(STARRED_MODELS_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(arr) ? arr : []);
+    } catch (_) {
+        return new Set();
+    }
+}
+
+function saveStarredModels(set) {
+    try { localStorage.setItem(STARRED_MODELS_KEY, JSON.stringify([...set])); } catch (_) {}
+}
+
+function modelStarKey(providerId, modelId) {
+    return `${providerId || ''}::${modelId || ''}`;
+}
+
+function toggleStarredModel(providerId, modelId) {
+    const starred = loadStarredModels();
+    const key = modelStarKey(providerId, modelId);
+    if (starred.has(key)) starred.delete(key);
+    else starred.add(key);
+    saveStarredModels(starred);
+    renderFilteredModels(true);
+}
+
+function loadCollapsedProviders() {
+    try {
+        const raw = localStorage.getItem(COLLAPSED_PROVIDERS_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(arr) ? arr : []);
+    } catch (_) {
+        return new Set();
+    }
+}
+
+function saveCollapsedProviders(set) {
+    try { localStorage.setItem(COLLAPSED_PROVIDERS_KEY, JSON.stringify([...set])); } catch (_) {}
+}
+
+function toggleProviderCollapsed(providerKey) {
+    const collapsed = loadCollapsedProviders();
+    if (collapsed.has(providerKey)) collapsed.delete(providerKey);
+    else collapsed.add(providerKey);
+    saveCollapsedProviders(collapsed);
+    renderFilteredModels(true);
+}
+
 function renderFilteredModels(preserveScroll = true) {
     if (!quickModelsList) return;
     const prevScroll = preserveScroll ? quickModelsList.scrollTop : 0;
@@ -15424,125 +15476,182 @@ function renderFilteredModels(preserveScroll = true) {
     }
 
     const groups = getAllModelsWithProviders();
+    const starredSet = loadStarredModels();
+    const collapsedSet = loadCollapsedProviders();
+    const isSearching = Boolean(query && query.trim());
     let totalRendered = 0;
 
-    groups.forEach(group => {
+    const buildModelCard = (m, group) => {
+        const card = document.createElement('button');
+        card.type = 'button';
+        const provId = m.provider_id || group.provider_id;
+        const isActive = m.id === activeModelId && (!activeProviderId || provId === activeProviderId);
+        const isStarred = starredSet.has(modelStarKey(provId, m.id));
+        card.className = `model-entry-card${isActive ? ' active' : ''}${isStarred ? ' is-starred' : ''}`;
+        card.title = `${m.id} (${group.provider_name || provId})`;
+
+        const shortName = m.id.split('/').pop();
+        const idLower = m.id.toLowerCase();
+        const spec = m.reasoning || getModelReasoningSpec(m.id);
+        const mods = m.modalities || getModelModalityCaps(m.id) || {};
+        const rowCtx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
+            ? m.max_context_tokens : null;
+        const ctxKnown = rowCtx !== null ? rowCtx : knownModelContextWindow(m.id);
+        const isExperimental = Boolean(m.experimental) || idLower.includes('google-search-model');
+        const hasSubmenu = spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0;
+
+        let effortInlineHtml = '';
+        if (hasSubmenu) {
+            const rowEffort = isActive
+                ? (spec.levels.includes(activeEffort) ? activeEffort : (spec.default_level || spec.levels[spec.levels.length - 1]))
+                : (spec.default_level && spec.levels.includes(spec.default_level) ? spec.default_level : spec.levels[spec.levels.length - 1]);
+            effortInlineHtml = `<span class="model-row-effort">${escapeHtml(formatReasoningLevelLabel(rowEffort))}</span>`;
+        } else if (spec.support === 'fixed') {
+            effortInlineHtml = `<span class="model-row-effort">Fixed</span>`;
+        }
+
+        let badgeHtml = '';
+        if (isExperimental) {
+            badgeHtml = `<span class="model-row-badge experimental">Experimental</span>`;
+        } else if (ctxKnown) {
+            badgeHtml = `<span class="model-row-badge model-row-ctx-hover">${escapeHtml(formatTokenCount(ctxKnown))}</span>`;
+        } else {
+            badgeHtml = `<span class="model-row-badge ctx-unknown model-row-ctx-hover" title="Context window not reported by this provider">ctx ?</span>`;
+        }
+
+        const rightHtml = hasSubmenu
+            ? `<span class="model-row-chevron" aria-hidden="true">›</span>`
+            : (isActive ? `<span class="model-row-check">✓</span>` : '');
+
+        card.innerHTML = `
+            <div class="model-row-main">
+                <span class="model-star-btn${isStarred ? ' starred' : ''}" role="button" tabindex="0" aria-label="${isStarred ? 'Unstar model' : 'Star model'}" title="${isStarred ? 'Unstar model' : 'Star model (pin to top)'}">${isStarred ? '★' : '☆'}</span>
+                <span class="model-row-name">${escapeHtml(shortName)}</span>
+                ${effortInlineHtml}
+                ${badgeHtml}
+            </div>
+            <div class="model-row-right">${rightHtml}</div>
+        `;
+
+        card.addEventListener('mouseenter', () => {
+            if (hasSubmenu) {
+                showThinkingEffortSubmenu(card, m, spec, provId);
+            } else {
+                hideThinkingEffortSubmenu();
+            }
+            const kindMeta = formatModelKindMeta(m.kind);
+            const capTags = ['vision', 'reasoning', 'tools', 'audio', 'video', 'pdf']
+                .filter(c => c === 'reasoning' ? spec.support !== 'none' : Boolean(mods[c]))
+                .map(c => `<span class="cap-pill supported">${escapeHtml(c)}</span>`)
+                .join('');
+            showModelHoverDetail(`
+                <div class="model-hover-detail-top">
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.id)}</span>
+                    <span class="model-kind-badge ${kindMeta.cls}" title="${escapeHtml(kindMeta.description)}">${escapeHtml(kindMeta.shortLabel)}</span>
+                    <span class="tag-ctx">${ctxKnown ? `${ctxKnown.toLocaleString()} tokens (${escapeHtml(formatTokenCount(ctxKnown))})` : 'context window not reported'}</span>
+                </div>
+                <div class="model-hover-detail-meta">
+                    <span>${escapeHtml(group.provider_name || provId)}</span>
+                    <span>·</span>
+                    <span>Thinking: ${hasSubmenu ? escapeHtml(spec.levels.join('/')) : escapeHtml(spec.support || 'standard')}</span>
+                    ${capTags ? `<span style="margin-left:auto;display:inline-flex;gap:3px;">${capTags}</span>` : ''}
+                </div>
+            `);
+        });
+        card.addEventListener('click', (e) => {
+            if (e.target.closest('.model-star-btn')) {
+                e.stopPropagation();
+                toggleStarredModel(provId, m.id);
+                return;
+            }
+            const clickedChevron = e.target.closest('.model-row-chevron');
+            if (clickedChevron && hasSubmenu) {
+                e.stopPropagation();
+                showThinkingEffortSubmenu(card, m, spec, provId);
+                return;
+            }
+            selectModel(m.id, null, provId);
+        });
+        const starEl = card.querySelector('.model-star-btn');
+        if (starEl) {
+            starEl.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    toggleStarredModel(provId, m.id);
+                }
+            });
+        }
+        return card;
+    };
+
+    const filteredGroups = groups.map(group => {
         const filtered = (group.models || []).filter(m => {
             if (!modelMatchesCapsAndCtx(m)) return false;
-            // Non-chat models (embeddings, generators, ...) cannot hold a
-            // turn, so they are not offered - except the model already
-            // selected here, which must never vanish from its own picker.
             const rowProvId = m.provider_id || group.provider_id;
             const isSelectedRow = m.id === activeModelId && (!activeProviderId || rowProvId === activeProviderId);
             if (!isSelectedRow && !isChatModel(m)) return false;
-            if (!query || !query.trim()) return true;
+            if (!isSearching) return true;
             const shortName = m.id.split('/').pop();
             return matchesModelSearch(query, m.id, shortName, m.owned_by || '', group.provider_name || '');
         });
+        return { group, filtered };
+    }).filter(x => x.filtered.length > 0);
 
-        if (filtered.length === 0) return;
+    // Starred section pinned to top of the model selector.
+    const starredEntries = [];
+    filteredGroups.forEach(({ group, filtered }) => {
+        filtered.forEach(m => {
+            const provId = m.provider_id || group.provider_id;
+            if (starredSet.has(modelStarKey(provId, m.id))) {
+                starredEntries.push({ m, group });
+            }
+        });
+    });
+    if (starredEntries.length > 0) {
+        const sHeader = document.createElement('div');
+        sHeader.className = 'model-provider-header model-starred-header';
+        sHeader.innerHTML = `<span class="model-provider-header-left"><span class="model-star-icon">★</span><span>Starred (${starredEntries.length})</span></span>`;
+        quickModelsList.appendChild(sHeader);
+        starredEntries.forEach(({ m, group }) => {
+            totalRendered += 1;
+            quickModelsList.appendChild(buildModelCard(m, group));
+        });
+    }
 
-        const header = document.createElement('div');
-        header.className = 'model-provider-header';
+    filteredGroups.forEach(({ group, filtered }) => {
+        const provKey = group.provider_id || group.provider_name || 'default';
+        const isCollapsed = !isSearching && collapsedSet.has(provKey);
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.className = `model-provider-header model-provider-toggle${isCollapsed ? ' collapsed' : ''}`;
+        header.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+        header.title = isCollapsed ? 'Click to expand models' : 'Click to collapse models';
         header.innerHTML = `
-            <span>${escapeHtml(group.provider_name || group.provider_id)} (${filtered.length})</span>
+            <span class="model-provider-header-left">
+                <span class="model-provider-chevron" aria-hidden="true">${isCollapsed ? '▸' : '▾'}</span>
+                <span>${escapeHtml(group.provider_name || group.provider_id)}</span>
+                <span class="model-provider-count">${filtered.length}</span>
+            </span>
             <span class="model-provider-badge${group.has_credentials === false ? ' missing-key' : ''}">
                 ${group.has_credentials === false ? 'No Key' : 'Ready'}
             </span>
         `;
+        header.addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggleProviderCollapsed(provKey);
+        });
         quickModelsList.appendChild(header);
 
-        filtered.forEach(m => {
-            totalRendered += 1;
-            const card = document.createElement('button');
-            card.type = 'button';
-            const provId = m.provider_id || group.provider_id;
-            const isActive = m.id === activeModelId && (!activeProviderId || provId === activeProviderId);
-            card.className = `model-entry-card${isActive ? ' active' : ''}`;
-            card.title = `${m.id} (${group.provider_name})`;
-
-            const shortName = m.id.split('/').pop();
-            const idLower = m.id.toLowerCase();
-            const spec = m.reasoning || getModelReasoningSpec(m.id);
-            const mods = m.modalities || getModelModalityCaps(m.id) || {};
-            // This row's own window first: the same id on another provider
-            // must not lend this row its window through the id-keyed cache.
-            const rowCtx = (typeof m.max_context_tokens === 'number' && m.max_context_tokens > 0)
-                ? m.max_context_tokens : null;
-            const ctxKnown = rowCtx !== null ? rowCtx : knownModelContextWindow(m.id);
-            const ctxTokens = ctxKnown || 0;
-            const isExperimental = Boolean(m.experimental) || idLower.includes('google-search-model');
-            const hasSubmenu = spec.support === 'configurable' && Array.isArray(spec.levels) && spec.levels.length > 0;
-
-            let effortInlineHtml = '';
-            if (hasSubmenu) {
-                const rowEffort = isActive
-                    ? (spec.levels.includes(activeEffort) ? activeEffort : (spec.default_level || spec.levels[spec.levels.length - 1]))
-                    : (spec.default_level && spec.levels.includes(spec.default_level) ? spec.default_level : spec.levels[spec.levels.length - 1]);
-                effortInlineHtml = `<span class="model-row-effort">${escapeHtml(formatReasoningLevelLabel(rowEffort))}</span>`;
-            } else if (spec.support === 'fixed') {
-                effortInlineHtml = `<span class="model-row-effort">Fixed</span>`;
-            }
-
-            let badgeHtml = '';
-            if (isExperimental) {
-                badgeHtml = `<span class="model-row-badge experimental">Experimental</span>`;
-            } else if (ctxKnown) {
-                badgeHtml = `<span class="model-row-badge">${escapeHtml(formatTokenCount(ctxKnown))}</span>`;
-            } else {
-                // Nothing knows this model's window: say so instead of inventing 128k.
-                badgeHtml = `<span class="model-row-badge ctx-unknown" title="Context window not reported by this provider">ctx ?</span>`;
-            }
-
-            const rightHtml = hasSubmenu
-                ? `<span class="model-row-chevron" aria-hidden="true">›</span>`
-                : (isActive ? `<span class="model-row-check">✓</span>` : '');
-
-            card.innerHTML = `
-                <div class="model-row-main">
-                    <span class="model-row-name">${escapeHtml(shortName)}</span>
-                    ${effortInlineHtml}
-                    ${badgeHtml}
-                </div>
-                <div class="model-row-right">${rightHtml}</div>
-            `;
-
-            card.addEventListener('mouseenter', () => {
-                if (hasSubmenu) {
-                    showThinkingEffortSubmenu(card, m, spec, provId);
-                } else {
-                    hideThinkingEffortSubmenu();
-                }
-                const kindMeta = formatModelKindMeta(m.kind);
-                const capTags = ['vision', 'reasoning', 'tools', 'audio', 'video', 'pdf']
-                    .filter(c => c === 'reasoning' ? spec.support !== 'none' : Boolean(mods[c]))
-                    .map(c => `<span class="cap-pill supported">${escapeHtml(c)}</span>`)
-                    .join('');
-                showModelHoverDetail(`
-                    <div class="model-hover-detail-top">
-                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.id)}</span>
-                        <span class="model-kind-badge ${kindMeta.cls}" title="${escapeHtml(kindMeta.description)}">${escapeHtml(kindMeta.shortLabel)}</span>
-                        <span class="tag-ctx">${ctxKnown ? `${ctxKnown.toLocaleString()} tokens (${escapeHtml(formatTokenCount(ctxKnown))})` : 'context window not reported'}</span>
-                    </div>
-                    <div class="model-hover-detail-meta">
-                        <span>${escapeHtml(group.provider_name || provId)}</span>
-                        <span>·</span>
-                        <span>Thinking: ${hasSubmenu ? escapeHtml(spec.levels.join('/')) : escapeHtml(spec.support || 'standard')}</span>
-                        ${capTags ? `<span style="margin-left:auto;display:inline-flex;gap:3px;">${capTags}</span>` : ''}
-                    </div>
-                `);
+        if (!isCollapsed) {
+            filtered.forEach(m => {
+                totalRendered += 1;
+                quickModelsList.appendChild(buildModelCard(m, group));
             });
-            card.addEventListener('click', (e) => {
-                const clickedChevron = e.target.closest('.model-row-chevron');
-                if (clickedChevron && hasSubmenu) {
-                    e.stopPropagation();
-                    showThinkingEffortSubmenu(card, m, spec, provId);
-                    return;
-                }
-                selectModel(m.id, null, provId);
-            });
-            quickModelsList.appendChild(card);
-        });
+        } else {
+            totalRendered += filtered.length;
+        }
     });
 
     if (totalRendered === 0) {
@@ -21061,6 +21170,7 @@ const ONBOARDING_PRESETS = {
     nvidia:     { base: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/llama-3.1-nemotron-70b-instruct', keyLabel: 'nvapi-... (optional)' },
     ollama:     { base: 'http://localhost:11434',           model: 'llama3.3',     keyLabel: 'not required (optional)' },
     'lm-studio': { base: 'http://localhost:1234',           model: 'local-model',  keyLabel: 'not required (optional)' },
+    'llama-cpp': { base: 'http://localhost:8080',           model: 'default',      keyLabel: 'not required (optional)' },
     vllm:       { base: 'http://localhost:8000',            model: 'default',      keyLabel: 'not required (optional)' }
 };
 

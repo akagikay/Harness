@@ -10643,6 +10643,94 @@ body[data-verbosity="compact"] .ag-activity-steps {
     color: var(--text-dim);
 }
 
+/* Sleeker model selector: collapsible provider headers, star pin-to-top,
+   and ctx badge revealed only on hover/focus. */
+.model-provider-toggle {
+    appearance: none;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+    transition: background var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+.model-provider-toggle:hover {
+    background: var(--hover-surface);
+    color: var(--text-primary);
+}
+
+.model-provider-header-left {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+}
+
+.model-provider-chevron {
+    display: inline-flex;
+    width: 12px;
+    justify-content: center;
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+    flex-shrink: 0;
+}
+
+.model-provider-count {
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+    font-weight: 500;
+}
+
+.model-starred-header {
+    color: var(--accent-amber);
+}
+
+.model-star-icon {
+    color: var(--accent-amber);
+}
+
+.model-star-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    opacity: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) ease;
+}
+
+.model-entry-card:hover .model-star-btn,
+.model-entry-card:focus-visible .model-star-btn,
+.model-star-btn.starred {
+    opacity: 1;
+}
+
+.model-star-btn.starred {
+    color: var(--accent-amber);
+}
+
+.model-star-btn:hover {
+    transform: scale(1.15);
+    color: var(--accent-amber);
+}
+
+/* Hide ctx / ctx ? badge until the row is hovered or focused. */
+.model-row-ctx-hover {
+    opacity: 0;
+    transition: opacity var(--motion-fast) ease;
+}
+
+.model-entry-card:hover .model-row-ctx-hover,
+.model-entry-card:focus-visible .model-row-ctx-hover {
+    opacity: 1;
+}
+
 /* Onboarding visual stepper & preset chips */
 .onboarding-stepper {
     display: flex;
