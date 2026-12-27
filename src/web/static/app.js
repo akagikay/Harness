@@ -2372,7 +2372,7 @@ function refreshCfgModelSelectionLabel(modelId) {
         return;
     }
     const spec = getModelReasoningSpec(model);
-    const effort = (cfgReasoningEffort && cfgReasoningEffort.value) || 'high';
+    const effort = (currentConfig && currentConfig.reasoning_effort) || (cfgReasoningEffort && cfgReasoningEffort.value) || 'high';
     const level = (spec && spec.support === 'configurable')
         ? formatReasoningLevelLabel(effort)
         : null;
@@ -16822,6 +16822,8 @@ function setReasoningEffort(effort, shouldClosePopovers = true, persist = true, 
     const activeModelId = modelIdOverride || (currentConfig && currentConfig.model) || (cfgModel && cfgModel.value.trim()) || '';
     const effective = renderReasoningUiForModel(activeModelId, effort);
 
+    if (cfgReasoningEffort) cfgReasoningEffort.value = effective;
+
     if (persist && currentConfig) {
         currentConfig.reasoning_effort = effective;
         persistCurrentConfigInBackground();
@@ -17626,6 +17628,7 @@ async function loadConfig() {
         if (cfgApiBase) cfgApiBase.value = currentConfig.api_base || '';
         if (cfgApiKey) cfgApiKey.value = currentConfig.api_key || '';
         if (cfgModel) cfgModel.value = currentConfig.model || '';
+        if (cfgReasoningEffort) cfgReasoningEffort.value = currentConfig.reasoning_effort || 'high';
         if (cfgMaxOut) cfgMaxOut.value = currentConfig.max_tool_output_bytes || 16384;
         if (cfgSandbox) cfgSandbox.value = currentConfig.sandbox_root || '';
 

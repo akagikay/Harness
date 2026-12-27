@@ -1188,7 +1188,13 @@ pub fn infer_model_reasoning_spec(model_id: &str, api_item: Option<&Value>) -> M
                 )
             });
 
-            if !has_reasoning_param && family.support != ReasoningSupport::Fixed {
+            // A provider whose metadata omits reasoning parameters is not proof
+            // that the model cannot reason: local servers (llama.cpp, Ollama,
+            // LM Studio) often report a partial `supported_parameters` list that
+            // omits reasoning even for thinking models. Trust the family table
+            // when it already knows the model is reasoning-capable, and only
+            // downgrade to "not exposed" for families we have no evidence for.
+            if !has_reasoning_param && family.support == ReasoningSupport::None {
                 return ModelReasoningSpec {
                     support: ReasoningSupport::None,
                     levels: Vec::new(),

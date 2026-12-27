@@ -13,7 +13,7 @@ use crate::config::{HarnessConfig, PermissionLevel};
 use crate::engine::context::{ChatAttachment, ChatMessage, ConversationContext};
 use crate::engine::events::HarnessEvent;
 use crate::engine::recovery;
-use crate::models::openai_client::{is_partial_stream_error, MODEL_CALL_DEADLINE_AT};
+use crate::models::openai_client::{is_partial_stream_error, IdleDeadline, MODEL_CALL_DEADLINE_AT};
 use crate::models::ModelAdapter;
 use crate::plugins::contract::{ToolContract, ToolPermission};
 use crate::plugins::{PluginRegistry, SessionToolContext};
@@ -57,21 +57,28 @@ const TRANSIENT_BACKOFF_CAP_MS: u64 = 20_000;
 /// those end on their own schedule rather than immediately.
 const RATE_LIMIT_BACKOFF_BASE_MS: u64 = 4_000;
 
-/// One total deadline for a single model call, shared by both retry layers.
+/// One idle window for a single model call, shared by both retry layers.
 ///
 /// The client retries transient HTTP failures on its own and the runner retries
 /// the call again, so a persistent 429 with a `Retry-After` could keep one
 /// model call alive for minutes - each layer spending its own budget and
-/// multiplying the other's. The runner scopes this deadline around the call
+/// multiplying the other's. The runner scopes this window around the call
 /// (`MODEL_CALL_DEADLINE_AT`) and the client clamps its retry sleeps to it, so
 /// the total is bounded rather than hoped for.
 ///
-/// Three minutes, not one: measured on a real endpoint under load, a busy
-/// provider can answer with retryable errors (429/5xx) for over a minute and a
-/// 60s budget turned a working turn into "retry budget spent" at turn 20 of a
-/// benchmark run. The deadline still bounds the call - it just does not punish
-/// a provider that is merely slow to recover.
-const MODEL_CALL_DEADLINE: Duration = Duration::from_secs(180);
+/// The cut is on SILENCE, not elapsed time: [`stream_with_deadline`] re-arms
+/// its watchdog on every streamed event, so a call that is still generating -
+/// thinking tokens, content, tool arguments - is never cut however long it
+/// runs, and a stream that goes quiet for a full window was wedged. The window
+/// has been raised twice because the same failure mode kept biting: measured on
+/// a real endpoint under load, a busy provider can answer with retryable errors
+/// (429/5xx) for over a minute and a 60s budget turned a working turn into
+/// "retry budget spent" at turn 20 of a benchmark run; then reasoning models
+/// arrived, and the old 180s TOTAL cap cut live generations mid-thought
+/// ("...without a completed reply" while deltas were still arriving) and long
+/// content and tool-writing turns. Ten minutes of silence is a dead stream, not
+/// a slow one.
+const MODEL_CALL_DEADLINE: Duration = Duration::from_secs(600);
 
 /// The permission wait. Three surfaces must agree on this number: the
 /// engine's timeout here, the web's "timed out after Ns" label, and the
@@ -136,10 +143,10 @@ fn transient_backoff_ms(attempt: usize, err: &str) -> u64 {
 }
 
 /// The wait a retry may still take: the backoff, clamped to what is left of
-/// the model call's one deadline. `None` means the budget is spent and the
+/// the model call's silence window. `None` means the budget is spent and the
 /// call must fail now instead of sleeping again.
-fn retry_wait_within(backoff: Duration, deadline: Instant) -> Option<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+fn retry_wait_within(backoff: Duration, idle: &IdleDeadline) -> Option<Duration> {
+    let remaining = idle.remaining();
     if remaining.is_zero() {
         None
     } else {
@@ -147,11 +154,12 @@ fn retry_wait_within(backoff: Duration, deadline: Instant) -> Option<Duration> {
     }
 }
 
-/// Marker for a model call cut off by its own total deadline.
+/// Marker for a model call cut off by its own silence window.
 ///
 /// Deliberately refused by [`plan_model_retry`]: the call may already have
 /// streamed part of an answer into the transcript, and a retry would re-stream
-/// the whole prefix into the same bubble. A deadline is a bound, not a hiccup.
+/// the whole prefix into the same bubble. A silence window is a bound, not a
+/// hiccup.
 const MODEL_DEADLINE_ERROR: &str = "Model call deadline exceeded";
 
 /// One model call's measured usage, in the shape the Stats graph needs it.
@@ -247,12 +255,18 @@ fn note_first_delta(first: &mut Option<Instant>, event: &HarnessEvent) {
 /// has to absorb a burst of deltas between two of its sends.
 const MODEL_EVENT_PROXY_DEPTH: usize = 64;
 
-/// One model call under the shared deadline, timed.
+/// One model call under the shared idle deadline, timed.
 ///
-/// `MODEL_CALL_DEADLINE_AT` only lets the CLIENT clamp its own retry sleeps; a
-/// stream that stalls without erroring had no bound in the runner at all, so
-/// the "one total deadline" was enforced on the paths that cooperated and
-/// hoped for the rest. The timeout here is the bound itself.
+/// The bound is a window of SILENCE, not an elapsed-time cap: the call is
+/// cut only when no event arrives for [`MODEL_CALL_DEADLINE`], and every
+/// forwarded event pushes the cut out again. A call that is still generating -
+/// thinking tokens, content, tool arguments - runs as long as it keeps
+/// producing events; a stream that wedges fails instead of hanging the session.
+/// The old total cap cut live generations mid-thought; this does not.
+///
+/// `MODEL_CALL_DEADLINE_AT` carries the same sliding clock to the client, so
+/// its retry sleeps clamp to what is left of the silence window instead of
+/// spending a budget of their own.
 ///
 /// The returned [`CallTiming`] is the Stats graph's half of the call: prefill
 /// is request sent -> first content/reasoning delta, decode is everything
@@ -260,65 +274,84 @@ const MODEL_EVENT_PROXY_DEPTH: usize = 64;
 /// those events, so the call streams through a proxy that forwards them here
 /// and stamps the first delta on the way. Forwarding happens inline, in the
 /// same select as the call, so no delta can arrive after the call's result
-/// and none is lost when it ends.
+/// and none is lost when it ends - the idle cut drains what is already queued
+/// before its error surfaces too.
 async fn stream_with_deadline(
     model: &dyn ModelAdapter,
     messages: &[ChatMessage],
     tools: &serde_json::Value,
     event_tx: &mpsc::Sender<HarnessEvent>,
-    deadline: Instant,
+    idle: &IdleDeadline,
 ) -> Result<(crate::models::ModelTurnResult, CallTiming), String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    if idle.expired() {
         return Err(MODEL_DEADLINE_ERROR.to_string());
     }
     let (model_tx, mut model_rx) = mpsc::channel(MODEL_EVENT_PROXY_DEPTH);
     let started = Instant::now();
     let mut first_delta: Option<Instant> = None;
 
-    let call = MODEL_CALL_DEADLINE_AT.scope(deadline, async {
-        let fut = model.stream_completion(messages, tools, &model_tx);
-        tokio::pin!(fut);
-        let result = loop {
-            tokio::select! {
-                event = model_rx.recv() => {
-                    if let Some(event) = event {
-                        note_first_delta(&mut first_delta, &event);
-                        // A closed sink is the turn's problem, not the call's:
-                        // keep draining so the model never blocks on a dead UI.
-                        let _ = event_tx.send(event).await;
+    MODEL_CALL_DEADLINE_AT
+        .scope(idle.clone(), async {
+            let fut = model.stream_completion(messages, tools, &model_tx);
+            tokio::pin!(fut);
+            // The watchdog enforcing the silence window: re-armed every
+            // iteration from the shared clock, so after an event it gets a
+            // fresh full window. There is no elapsed-time cap around it - the
+            // window is the bound. Re-creating it each iteration (rather than
+            // resetting one in place) sidesteps re-arm races: a fresh sleep is
+            // always polled from a clean state.
+            let result = loop {
+                let mut sign_of_life = false;
+                // Re-armed every iteration from the shared clock: after an
+                // event the clock was reset to a full window, so this arm is
+                // the window the watchdog actually enforces.
+                let armed = idle.remaining();
+                let watchdog = tokio::time::sleep(armed);
+                tokio::pin!(watchdog);
+                tokio::select! {
+                    // Biased so a ready event always beats the watchdog: a cut
+                    // at the boundary must never fire while the channel still
+                    // holds deltas. A completed call beats the watchdog too.
+                    biased;
+                    event = model_rx.recv() => {
+                        if let Some(event) = event {
+                            note_first_delta(&mut first_delta, &event);
+                            // A closed sink is the turn's problem, not the call's:
+                            // keep draining so the model never blocks on a dead UI.
+                            let _ = event_tx.send(event).await;
+                            sign_of_life = true;
+                        }
                     }
+                    result = &mut fut => break result,
+                    _ = &mut watchdog => break Err(format!(
+                        "{} after {}s of silence without a completed reply",
+                        MODEL_DEADLINE_ERROR,
+                        armed.as_secs()
+                    )),
                 }
-                result = &mut fut => break result,
+                if sign_of_life {
+                    idle.reset();
+                }
+            };
+            // Everything the model sent before returning is already queued:
+            // forward it before the caller sees the result - the idle cut
+            // included, so the last deltas are not lost with the error.
+            while let Ok(event) = model_rx.try_recv() {
+                note_first_delta(&mut first_delta, &event);
+                let _ = event_tx.send(event).await;
             }
-        };
-        // Everything the model sent before returning is already queued:
-        // forward it before the caller sees the result.
-        while let Ok(event) = model_rx.try_recv() {
-            note_first_delta(&mut first_delta, &event);
-            let _ = event_tx.send(event).await;
-        }
-        result
-    });
-
-    let call = tokio::time::timeout(remaining, call).await;
-    let total = started.elapsed();
-    match call {
-        Ok(result) => result.map(|turn| {
+            result
+        })
+        .await
+        .map(|turn| {
             (
                 turn,
                 CallTiming {
                     ttft: first_delta.map(|at| at.saturating_duration_since(started)),
-                    total,
+                    total: started.elapsed(),
                 },
             )
-        }),
-        Err(_) => Err(format!(
-            "{} after {}s without a completed reply",
-            MODEL_DEADLINE_ERROR,
-            MODEL_CALL_DEADLINE.as_secs()
-        )),
-    }
+        })
 }
 
 /// Decide the next model retry: the attempt number about to start and how long
@@ -333,7 +366,7 @@ fn plan_model_retry(
     attempt: usize,
     max_retries: usize,
     err: &str,
-    deadline: Instant,
+    idle: &IdleDeadline,
 ) -> Option<(usize, Duration)> {
     if err.starts_with(MODEL_DEADLINE_ERROR)
         || attempt >= max_retries
@@ -345,7 +378,7 @@ fn plan_model_retry(
     let next = attempt + 1;
     let wait = retry_wait_within(
         Duration::from_millis(transient_backoff_ms(next, err)),
-        deadline,
+        idle,
     )?;
     Some((next, wait))
 }
@@ -1626,14 +1659,14 @@ impl AgentLoopRunner {
             // cancellation.
             let mut model_attempt = 0usize;
             let max_model_retries = MAX_MODEL_RETRIES;
-            // One deadline for this whole model call, shared with the client's
+            // One idle window for this whole model call, shared with the client's
             // own retries through the task-local below.
-            let model_deadline = Instant::now() + MODEL_CALL_DEADLINE;
+            let idle = IdleDeadline::new(MODEL_CALL_DEADLINE);
 
             let (turn_result, turn_timing) = loop {
-                if Instant::now() >= model_deadline {
+                if idle.expired() {
                     let msg = format!(
-                        "Model call did not complete within its {}s total retry budget.",
+                        "Model call did not complete within its {}s silence budget.",
                         MODEL_CALL_DEADLINE.as_secs()
                     );
                     let _ = event_tx
@@ -1668,7 +1701,7 @@ impl AgentLoopRunner {
                         &context.messages,
                         &tools_schema,
                         &event_tx,
-                        model_deadline,
+                        &idle,
                     ) => res,
                 };
 
@@ -1685,7 +1718,7 @@ impl AgentLoopRunner {
                             model_attempt,
                             max_model_retries,
                             &err,
-                            model_deadline,
+                            &idle,
                         ) {
                             model_attempt = next_attempt;
                             let _ = event_tx.send(HarnessEvent::Warning {
@@ -2977,11 +3010,11 @@ mod transient_retry_tests {
         );
     }
 
-    /// A retry may never wait past the model call's one deadline.
+    /// A retry may never wait past the model call's one silence window.
     #[test]
     fn retry_waits_are_clamped_to_the_one_deadline() {
-        let deadline = Instant::now() + Duration::from_millis(40);
-        let wait = retry_wait_within(Duration::from_secs(20), deadline)
+        let idle = IdleDeadline::new(Duration::from_millis(40));
+        let wait = retry_wait_within(Duration::from_secs(20), &idle)
             .expect("the budget is not spent yet");
         assert!(
             !wait.is_zero() && wait <= Duration::from_millis(40),
@@ -2989,12 +3022,12 @@ mod transient_retry_tests {
         );
         // A short backoff is untouched while there is room.
         assert_eq!(
-            retry_wait_within(Duration::from_millis(1), Instant::now() + Duration::from_secs(60)),
+            retry_wait_within(Duration::from_millis(1), &IdleDeadline::new(Duration::from_secs(60))),
             Some(Duration::from_millis(1))
         );
         // A spent budget refuses to wait at all.
         assert_eq!(
-            retry_wait_within(Duration::from_secs(20), Instant::now() - Duration::from_millis(1)),
+            retry_wait_within(Duration::from_secs(20), &IdleDeadline::new(Duration::ZERO)),
             None
         );
     }
@@ -3003,11 +3036,11 @@ mod transient_retry_tests {
     /// exactly what is allowed to run.
     #[test]
     fn a_retry_is_planned_only_when_it_can_actually_happen() {
-        let far = Instant::now() + Duration::from_secs(60);
+        let far = IdleDeadline::new(Duration::from_secs(60));
         let transient = "Stream read error: connection reset";
 
         let (attempt, wait) =
-            plan_model_retry(0, MAX_MODEL_RETRIES, transient, far).expect("a transient error retries");
+            plan_model_retry(0, MAX_MODEL_RETRIES, transient, &far).expect("a transient error retries");
         assert_eq!(attempt, 1);
         assert_eq!(wait, Duration::from_millis(TRANSIENT_BACKOFF_BASE_MS));
 
@@ -3016,17 +3049,17 @@ mod transient_retry_tests {
             "{}connection reset",
             crate::models::openai_client::PARTIAL_STREAM_ERROR
         );
-        assert_eq!(plan_model_retry(0, MAX_MODEL_RETRIES, &partial, far), None);
+        assert_eq!(plan_model_retry(0, MAX_MODEL_RETRIES, &partial, &far), None);
 
         // A non-transient error is not retried.
-        assert_eq!(plan_model_retry(0, MAX_MODEL_RETRIES, "Model API error (status 400): bad", far), None);
+        assert_eq!(plan_model_retry(0, MAX_MODEL_RETRIES, "Model API error (status 400): bad", &far), None);
 
         // Attempts are finite.
-        assert_eq!(plan_model_retry(MAX_MODEL_RETRIES, MAX_MODEL_RETRIES, transient, far), None);
+        assert_eq!(plan_model_retry(MAX_MODEL_RETRIES, MAX_MODEL_RETRIES, transient, &far), None);
 
         // And a spent deadline refuses even a transient error with attempts left.
         assert_eq!(
-            plan_model_retry(0, MAX_MODEL_RETRIES, transient, Instant::now() - Duration::from_millis(1)),
+            plan_model_retry(0, MAX_MODEL_RETRIES, transient, &IdleDeadline::new(Duration::ZERO)),
             None,
             "a retry that cannot wait must not be announced"
         );
@@ -4689,7 +4722,7 @@ mod context_meter_tests {
             &[],
             &serde_json::json!([]),
             &tx,
-            Instant::now() + Duration::from_millis(60),
+            &IdleDeadline::new(Duration::from_millis(60)),
         )
         .await
         .expect_err("a stalled stream must be cut");
@@ -4700,10 +4733,114 @@ mod context_meter_tests {
                 0,
                 MAX_MODEL_RETRIES,
                 &err,
-                Instant::now() + Duration::from_secs(60)
+                &IdleDeadline::new(Duration::from_secs(60))
             ),
             None,
             "a deadline cut is never retried: the stream may already have emitted part of an answer"
+        );
+    }
+
+    /// A stream that keeps emitting is ALIVE, however long it runs: the cut is
+    /// on silence, so a reasoning model thinking for minutes - or a long
+    /// content reply - outruns the window instead of being cut mid-generation.
+    /// The old total cap cut this call at its window (400ms); the idle
+    /// watchdog re-arms on every delta and lets it finish (800ms).
+    struct TrickleModel {
+        emissions: usize,
+        gap: Duration,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for TrickleModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            for _ in 0..self.emissions {
+                tokio::time::sleep(self.gap).await;
+                let _ = event_tx
+                    .send(HarnessEvent::ThoughtDelta {
+                        delta: "thinking".into(),
+                    })
+                    .await;
+            }
+            Ok(ModelTurnResult {
+                content: Some("done".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_active_stream_outruns_its_window_while_it_keeps_emitting() {
+        let (tx, _rx) = mpsc::channel(64);
+        // 16 emissions 50ms apart: the call lives ~800ms inside a 400ms
+        // window. No gap ever goes silent long enough to cut - total length
+        // is simply not the bound.
+        let model = TrickleModel {
+            emissions: 16,
+            gap: Duration::from_millis(50),
+        };
+        let started = Instant::now();
+        let (turn, _timing) = stream_with_deadline(
+            &model,
+            &[],
+            &serde_json::json!([]),
+            &tx,
+            &IdleDeadline::new(Duration::from_millis(400)),
+        )
+        .await
+        .expect("an actively generating stream is never cut");
+        assert_eq!(turn.content.as_deref(), Some("done"));
+        assert!(
+            started.elapsed() >= Duration::from_millis(700),
+            "the call ran its full course instead of being cut at the window"
+        );
+    }
+
+    /// Silence is still what gets cut - measured from the LAST event, not
+    /// from the call's start: a model that emits a delta and then wedges is
+    /// cut one window later, and the error says so.
+    struct ThenHangModel;
+
+    #[async_trait]
+    impl ModelAdapter for ThenHangModel {
+        async fn stream_completion(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &serde_json::Value,
+            event_tx: &mpsc::Sender<HarnessEvent>,
+        ) -> Result<ModelTurnResult, String> {
+            let _ = event_tx
+                .send(HarnessEvent::ThoughtDelta {
+                    delta: "first".into(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(ModelTurnResult::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_wedges_after_its_first_event_is_cut_a_window_later() {
+        let (tx, _rx) = mpsc::channel(8);
+        let started = Instant::now();
+        let err = stream_with_deadline(
+            &ThenHangModel,
+            &[],
+            &serde_json::json!([]),
+            &tx,
+            &IdleDeadline::new(Duration::from_millis(150)),
+        )
+        .await
+        .expect_err("a wedged stream must be cut");
+        assert!(err.starts_with(MODEL_DEADLINE_ERROR), "unexpected error: {err}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(5),
+            "the cut follows the last event by one window, not the call's start: {elapsed:?}"
         );
     }
 }
@@ -5287,7 +5424,7 @@ mod usage_sample_tests {
             &[],
             &serde_json::json!([]),
             &tx,
-            Instant::now() + Duration::from_secs(10),
+            &IdleDeadline::new(Duration::from_secs(10)),
         )
         .await
         .expect("the call completes");
@@ -5343,7 +5480,7 @@ mod usage_sample_tests {
             &[],
             &serde_json::json!([]),
             &tx,
-            Instant::now() + Duration::from_secs(10),
+            &IdleDeadline::new(Duration::from_secs(10)),
         )
         .await
         .expect("the call completes");

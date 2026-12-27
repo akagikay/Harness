@@ -4,6 +4,20 @@ All notable changes to Harness are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Model call deadline: now idle-based (600s of silence)**: the per-call budget
+  used to be a TOTAL bound, so a reasoning model streaming thinking tokens (or
+  writing a long reply) could be cut off mid-generation with "Model call
+  deadline exceeded after 180s without a completed reply". The watchdog now
+  re-arms on every streamed event: an actively generating call is never cut
+  however long it runs, and a stream that goes silent for 600s - a wedged
+  stream, not a slow one - fails instead of hanging the session. The shared
+  budget (client retry sleeps, runner backoffs, the outer retry loop) follows
+  the same sliding window.
+
 ## [1.9.1] - 2026-12-25
 
 Smoother onboarding, cleaner provider and model management, optional API keys

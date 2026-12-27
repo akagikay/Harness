@@ -4,6 +4,9 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -243,15 +246,80 @@ async fn emit_content_segments(
     }
 }
 
+/// A deadline that slides with observed activity: the model call is cut when
+/// it goes this long WITHOUT a single event, not when a total elapsed time
+/// runs out.
+///
+/// Shared through the `MODEL_CALL_DEADLINE_AT` task-local so both retry
+/// layers spend ONE budget: the runner resets it on every event it forwards
+/// and enforces it around the call; the client clamps its retry sleeps to
+/// what is left of the silence window. Clones share the same instant - the
+/// struct is a handle, not a copy.
+#[derive(Debug, Clone)]
+pub struct IdleDeadline {
+    /// The cut instant in milliseconds since [`idle_base`], monotonic.
+    deadline_ms: Arc<AtomicI64>,
+    /// The silence window this clock was built with; `reset` re-arms to it.
+    window: Duration,
+}
+
+impl IdleDeadline {
+    /// A clock that cuts after `window` of silence from now.
+    pub fn new(window: Duration) -> Self {
+        Self {
+            deadline_ms: Arc::new(AtomicI64::new(
+                idle_now_ms() + window.as_millis().try_into().unwrap_or(i64::MAX),
+            )),
+            window,
+        }
+    }
+
+    /// Push the cut out by the clock's own window from now: one event's worth
+    /// of life. The window is fixed at construction, so an idle-based clock
+    /// built with 150ms (a test) re-arms to 150ms rather than to the
+    /// production 600s.
+    pub fn reset(&self) {
+        self.deadline_ms.store(
+            idle_now_ms() + self.window.as_millis().try_into().unwrap_or(i64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// What is left of the silence window; zero once it is spent.
+    pub fn remaining(&self) -> Duration {
+        let left = self.deadline_ms.load(Ordering::Relaxed) - idle_now_ms();
+        Duration::from_millis(left.max(0) as u64)
+    }
+
+    /// True once the silence window is spent: no event for a full window.
+    pub fn expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+}
+
+/// The monotonic epoch the shared clock counts from. One `Instant` for the
+/// process, because the deadline must be shareable through an atom.
+fn idle_base() -> &'static Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now)
+}
+
+fn idle_now_ms() -> i64 {
+    idle_base().elapsed().as_millis().try_into().unwrap_or(i64::MAX)
+}
+
 tokio::task_local! {
-    /// The instant by which the CURRENT model call must be finished.
+    /// The idle deadline of the CURRENT model call: the instant by which the
+    /// call must show its NEXT sign of life, sliding forward with every event.
     ///
     /// Set by the runner around `stream_completion` so the client's retry
     /// sleeps and the runner's own backoffs share ONE budget: each layer
-    /// retrying on its own multiplied into minutes on a persistent 429,
-    /// contradicting the "tens of seconds" contract. Unset means unbounded
-    /// (direct callers and tests).
-    pub static MODEL_CALL_DEADLINE_AT: Instant;
+    /// retrying on its own multiplied into minutes on a persistent 429.
+    /// The cut is on SILENCE, not elapsed time - the runner resets the clock
+    /// on every event it forwards, and the client clamps its retry sleeps to
+    /// what is left of the silence window. Unset means unbounded (direct
+    /// callers and tests).
+    pub static MODEL_CALL_DEADLINE_AT: IdleDeadline;
 }
 
 /// Characters that continue an `@mention` token (the filename alphabet).
@@ -1250,11 +1318,9 @@ fn compute_transient_retry_delay(headers: &HeaderMap, status_code: u16, attempt:
     Duration::from_millis(1200)
 }
 
-/// What is left of the current model call's deadline, if the runner set one.
+/// What is left of the current model call's silence window, if the runner set one.
 fn model_call_budget() -> Option<Duration> {
-    MODEL_CALL_DEADLINE_AT
-        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
-        .ok()
+    MODEL_CALL_DEADLINE_AT.try_with(|idle| idle.remaining()).ok()
 }
 
 fn model_deadline_error() -> String {
@@ -1270,8 +1336,8 @@ async fn sleep_with_cancel(
     if event_tx.is_closed() {
         return Err("Stream cancelled: event receiver dropped".to_string());
     }
-    // Never sleep past the model call's shared deadline: the runner and this
-    // client both retry, and each spending its own budget multiplied into
+    // Never sleep past the model call's shared silence window: the runner and
+    // this client both retry, and each spending its own budget multiplied into
     // minutes on a persistent 429. The wait is clamped to what is left.
     let wait = match model_call_budget() {
         Some(remaining) => duration.min(remaining),
@@ -2102,7 +2168,7 @@ mod tests {
         let start = Instant::now();
         let err = MODEL_CALL_DEADLINE_AT
             .scope(
-                Instant::now() + Duration::from_millis(50),
+                IdleDeadline::new(Duration::from_millis(50)),
                 sleep_with_cancel(Duration::from_secs(30), &tx),
             )
             .await
@@ -2117,7 +2183,7 @@ mod tests {
         // An already-spent budget fails without sleeping at all.
         let err = MODEL_CALL_DEADLINE_AT
             .scope(
-                Instant::now() - Duration::from_millis(1),
+                IdleDeadline::new(Duration::ZERO),
                 sleep_with_cancel(Duration::from_secs(30), &tx),
             )
             .await
